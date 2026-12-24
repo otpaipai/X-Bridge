@@ -1,0 +1,42 @@
+{
+  "sha256": {
+    "xb-client": "6b0ddb385b3ef25d0e2982ca297b52ede6be5c6d24dd0be7124336091cab29f2",
+    "xb-server": "55daec210e0240cb7a22be004e99496d68d2e52141229e64d95d358a44f252b5",
+    "ticker": "e1d1edefec1822c8a8bb8a93e136e4326ff7bba14618b176ccbdaad68d2c6c32",
+    "inspect_x11": "ae4a5034841111a4c34725f5ba1b7f29f1984a53123e20c5408cd6f33d5c7309"
+  },
+  "blocked": {
+    "body": 2131248,
+    "readable": 219264,
+    "release_ms": 4.13,
+    "invalidated": 2,
+    "reset": 3
+  },
+  "chain": {
+    "stamps": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "reset": 7,
+    "after_resize": 10
+  },
+  "rejected": [
+    "before-baseline",
+    "small",
+    "large",
+    "period",
+    "stale-base",
+    "stale-epoch",
+    "wrong-stamp",
+    "gap",
+    "duplicate",
+    "restart-serial",
+    "resume-drain",
+    "renew-reject",
+    "detach",
+    "resize"
+  ]
+}

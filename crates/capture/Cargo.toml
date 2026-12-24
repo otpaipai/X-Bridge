@@ -1,0 +1,12 @@
+[package]
+name = "xb-capture"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+xb-protocol.workspace = true
+
+[dev-dependencies]
+xb-raster.workspace = true

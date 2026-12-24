@@ -1,0 +1,596 @@
+{
+  "mode": "pixmaps",
+  "audit": true,
+  "wake": false,
+  "detail": true,
+  "size": [
+    1280,
+    800
+  ],
+  "linux": [
+    {
+      "epoch": 1,
+      "frames": 84,
+      "actions": 22,
+      "bytes": 3739691,
+      "copies": 0,
+      "resets": 1,
+      "final_diff": 0,
+      "steps": [
+        {
+          "action": "expand",
+          "updated": 4,
+          "bytes": 136160,
+          "copied": 0,
+          "patched": 597274,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 4,
+          "bytes": 170711,
+          "copied": 0,
+          "patched": 559488,
+          "restored": 0
+        },
+        {
+          "action": "right",
+          "updated": 3,
+          "bytes": 247917,
+          "copied": 0,
+          "patched": 587101,
+          "restored": 0
+        },
+        {
+          "action": "up",
+          "updated": 4,
+          "bytes": 238055,
+          "copied": 0,
+          "patched": 587101,
+          "restored": 0
+        },
+        {
+          "action": "left",
+          "updated": 3,
+          "bytes": 174937,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "down",
+          "updated": 3,
+          "bytes": 172961,
+          "copied": 0,
+          "patched": 587101,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 5,
+          "bytes": 371186,
+          "copied": 0,
+          "patched": 872128,
+          "restored": 0
+        },
+        {
+          "action": "out",
+          "updated": 6,
+          "bytes": 462951,
+          "copied": 0,
+          "patched": 1428117,
+          "restored": 0
+        },
+        {
+          "action": "fit",
+          "updated": 4,
+          "bytes": 131096,
+          "copied": 0,
+          "patched": 569189,
+          "restored": 0
+        },
+        {
+          "action": "detail",
+          "updated": 4,
+          "bytes": 125187,
+          "copied": 0,
+          "patched": 855677,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 4,
+          "bytes": 193348,
+          "copied": 0,
+          "patched": 1220373,
+          "restored": 0
+        },
+        {
+          "action": "right",
+          "updated": 4,
+          "bytes": 47433,
+          "copied": 0,
+          "patched": 568829,
+          "restored": 0
+        },
+        {
+          "action": "up",
+          "updated": 3,
+          "bytes": 46237,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "left",
+          "updated": 2,
+          "bytes": 73921,
+          "copied": 0,
+          "patched": 541265,
+          "restored": 0
+        },
+        {
+          "action": "down",
+          "updated": 3,
+          "bytes": 76176,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 4,
+          "bytes": 150706,
+          "copied": 0,
+          "patched": 1034737,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 3,
+          "bytes": 156287,
+          "copied": 0,
+          "patched": 1031899,
+          "restored": 0
+        },
+        {
+          "action": "out",
+          "updated": 4,
+          "bytes": 91080,
+          "copied": 0,
+          "patched": 1064439,
+          "restored": 0
+        },
+        {
+          "action": "refresh",
+          "updated": 5,
+          "bytes": 50511,
+          "copied": 0,
+          "patched": 587165,
+          "restored": 0
+        },
+        {
+          "action": "fit",
+          "updated": 3,
+          "bytes": 133019,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "collapse",
+          "updated": 3,
+          "bytes": 43421,
+          "copied": 0,
+          "patched": 591265,
+          "restored": 0
+        },
+        {
+          "action": "expand",
+          "updated": 2,
+          "bytes": 136986,
+          "copied": 0,
+          "patched": 595072,
+          "restored": 0
+        }
+      ],
+      "route": "tls"
+    },
+    {
+      "epoch": 2,
+      "frames": 82,
+      "actions": 22,
+      "bytes": 3734438,
+      "copies": 0,
+      "resets": 1,
+      "final_diff": 0,
+      "steps": [
+        {
+          "action": "expand",
+          "updated": 1,
+          "bytes": 9268,
+          "copied": 0,
+          "patched": 63173,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 3,
+          "bytes": 168949,
+          "copied": 0,
+          "patched": 531988,
+          "restored": 0
+        },
+        {
+          "action": "right",
+          "updated": 2,
+          "bytes": 246208,
+          "copied": 0,
+          "patched": 567865,
+          "restored": 0
+        },
+        {
+          "action": "up",
+          "updated": 3,
+          "bytes": 235772,
+          "copied": 0,
+          "patched": 541265,
+          "restored": 0
+        },
+        {
+          "action": "left",
+          "updated": 2,
+          "bytes": 174793,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "down",
+          "updated": 3,
+          "bytes": 170714,
+          "copied": 0,
+          "patched": 541265,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 3,
+          "bytes": 370769,
+          "copied": 0,
+          "patched": 853792,
+          "restored": 0
+        },
+        {
+          "action": "out",
+          "updated": 4,
+          "bytes": 391506,
+          "copied": 0,
+          "patched": 1024857,
+          "restored": 0
+        },
+        {
+          "action": "fit",
+          "updated": 4,
+          "bytes": 131008,
+          "copied": 0,
+          "patched": 568854,
+          "restored": 0
+        },
+        {
+          "action": "detail",
+          "updated": 3,
+          "bytes": 125152,
+          "copied": 0,
+          "patched": 855677,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 5,
+          "bytes": 237299,
+          "copied": 0,
+          "patched": 1495902,
+          "restored": 0
+        },
+        {
+          "action": "right",
+          "updated": 4,
+          "bytes": 47630,
+          "copied": 0,
+          "patched": 568829,
+          "restored": 0
+        },
+        {
+          "action": "up",
+          "updated": 6,
+          "bytes": 125075,
+          "copied": 0,
+          "patched": 1626413,
+          "restored": 0
+        },
+        {
+          "action": "left",
+          "updated": 8,
+          "bytes": 121244,
+          "copied": 0,
+          "patched": 1149277,
+          "restored": 0
+        },
+        {
+          "action": "down",
+          "updated": 4,
+          "bytes": 76745,
+          "copied": 0,
+          "patched": 568829,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 4,
+          "bytes": 210901,
+          "copied": 0,
+          "patched": 1330573,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 4,
+          "bytes": 161822,
+          "copied": 0,
+          "patched": 1051584,
+          "restored": 0
+        },
+        {
+          "action": "out",
+          "updated": 4,
+          "bytes": 50419,
+          "copied": 0,
+          "patched": 560940,
+          "restored": 0
+        },
+        {
+          "action": "refresh",
+          "updated": 3,
+          "bytes": 47936,
+          "copied": 0,
+          "patched": 541265,
+          "restored": 0
+        },
+        {
+          "action": "fit",
+          "updated": 2,
+          "bytes": 133030,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "collapse",
+          "updated": 3,
+          "bytes": 41602,
+          "copied": 0,
+          "patched": 584737,
+          "restored": 0
+        },
+        {
+          "action": "expand",
+          "updated": 3,
+          "bytes": 137003,
+          "copied": 0,
+          "patched": 595072,
+          "restored": 0
+        }
+      ],
+      "route": "ssh"
+    },
+    {
+      "epoch": 3,
+      "frames": 82,
+      "actions": 22,
+      "bytes": 3456232,
+      "copies": 0,
+      "resets": 1,
+      "final_diff": 0,
+      "steps": [
+        {
+          "action": "expand",
+          "updated": 3,
+          "bytes": 12887,
+          "copied": 0,
+          "patched": 71267,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 5,
+          "bytes": 170745,
+          "copied": 0,
+          "patched": 559488,
+          "restored": 0
+        },
+        {
+          "action": "right",
+          "updated": 2,
+          "bytes": 247469,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "up",
+          "updated": 2,
+          "bytes": 237580,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "left",
+          "updated": 2,
+          "bytes": 174896,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "down",
+          "updated": 2,
+          "bytes": 172525,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 4,
+          "bytes": 374277,
+          "copied": 0,
+          "patched": 908792,
+          "restored": 0
+        },
+        {
+          "action": "out",
+          "updated": 4,
+          "bytes": 229838,
+          "copied": 0,
+          "patched": 706609,
+          "restored": 0
+        },
+        {
+          "action": "fit",
+          "updated": 4,
+          "bytes": 131074,
+          "copied": 0,
+          "patched": 569189,
+          "restored": 0
+        },
+        {
+          "action": "detail",
+          "updated": 4,
+          "bytes": 125634,
+          "copied": 0,
+          "patched": 874013,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 6,
+          "bytes": 192895,
+          "copied": 0,
+          "patched": 1220373,
+          "restored": 0
+        },
+        {
+          "action": "right",
+          "updated": 4,
+          "bytes": 47433,
+          "copied": 0,
+          "patched": 568829,
+          "restored": 0
+        },
+        {
+          "action": "up",
+          "updated": 3,
+          "bytes": 45823,
+          "copied": 0,
+          "patched": 587101,
+          "restored": 0
+        },
+        {
+          "action": "left",
+          "updated": 7,
+          "bytes": 121092,
+          "copied": 0,
+          "patched": 1130413,
+          "restored": 0
+        },
+        {
+          "action": "down",
+          "updated": 4,
+          "bytes": 76513,
+          "copied": 0,
+          "patched": 568829,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 4,
+          "bytes": 210901,
+          "copied": 0,
+          "patched": 1330573,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 3,
+          "bytes": 156287,
+          "copied": 0,
+          "patched": 1031899,
+          "restored": 0
+        },
+        {
+          "action": "out",
+          "updated": 4,
+          "bytes": 49393,
+          "copied": 0,
+          "patched": 560940,
+          "restored": 0
+        },
+        {
+          "action": "refresh",
+          "updated": 3,
+          "bytes": 49741,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "fit",
+          "updated": 3,
+          "bytes": 131214,
+          "copied": 0,
+          "patched": 541265,
+          "restored": 0
+        },
+        {
+          "action": "collapse",
+          "updated": 2,
+          "bytes": 41419,
+          "copied": 0,
+          "patched": 584737,
+          "restored": 0
+        },
+        {
+          "action": "expand",
+          "updated": 3,
+          "bytes": 137003,
+          "copied": 0,
+          "patched": 595072,
+          "restored": 0
+        }
+      ],
+      "route": "jump"
+    }
+  ],
+  "visible": [],
+  "complete": true,
+  "programs": {
+    "xb-client": "6b0ddb385b3ef25d0e2982ca297b52ede6be5c6d24dd0be7124336091cab29f2",
+    "xb-server": "7d006c3b6f7a581fab1cfa14fe26bb6918cbdec2d3a60b44bfc3ea75003fe5b2",
+    "Xvfb": "276def15399fa26cf99c8204ca655243ae0e63673ff74a3c439a9b0970c21990",
+    "main.il": "b6269a76ba8ca561c3af28aef75ea1e324e0b61ef5d99138b77d6831f7214f31",
+    "layout.il": "77049a52c425aff21a90c54698cd2af5b8aec465f5d7f841d0c98346df592a2c",
+    "site.py": "cd290f21610e74696f2ea37c10af6a9469696e9cecc57e43ebf0b3b47167cfe2",
+    "start.il": "a77294febb1e007584346855f5d5db10c313398cb6565a7658da25831db11af1"
+  },
+  "manager": true,
+  "readonly": true,
+  "resolution": "VeryHigh",
+  "filter_px": 0.0,
+  "highest_pr": true,
+  "comparison": false,
+  "inputs_unchanged": true,
+  "lingering_x11": true,
+  "hierarchy": 31
+}

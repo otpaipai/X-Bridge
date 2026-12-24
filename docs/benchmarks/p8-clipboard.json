@@ -1,0 +1,56 @@
+[
+  {
+    "route": "tls",
+    "bytes": 25,
+    "set_epoch": 1,
+    "get_epoch": 3
+  },
+  {
+    "route": "tls",
+    "bytes": 0,
+    "set_epoch": 4,
+    "get_epoch": 6
+  },
+  {
+    "route": "tls",
+    "bytes": 1048576,
+    "set_epoch": 7,
+    "get_epoch": 9
+  },
+  {
+    "route": "ssh",
+    "bytes": 25,
+    "set_epoch": 10,
+    "get_epoch": 12
+  },
+  {
+    "route": "ssh",
+    "bytes": 0,
+    "set_epoch": 13,
+    "get_epoch": 15
+  },
+  {
+    "route": "ssh",
+    "bytes": 1048576,
+    "set_epoch": 16,
+    "get_epoch": 18
+  },
+  {
+    "route": "jump",
+    "bytes": 25,
+    "set_epoch": 19,
+    "get_epoch": 21
+  },
+  {
+    "route": "jump",
+    "bytes": 0,
+    "set_epoch": 22,
+    "get_epoch": 24
+  },
+  {
+    "route": "jump",
+    "bytes": 1048576,
+    "set_epoch": 25,
+    "get_epoch": 27
+  }
+]

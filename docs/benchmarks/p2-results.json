@@ -1,0 +1,347 @@
+{
+  "desktop": [
+    {
+      "bytes": 111080,
+      "compressed": 11,
+      "copies": 0,
+      "elapsed_us": 5276958,
+      "epoch": 1,
+      "frames": 12,
+      "idle": 208,
+      "resets": 1
+    },
+    {
+      "bytes": 43681,
+      "compressed": 8,
+      "copies": 35,
+      "elapsed_us": 1392268,
+      "epoch": 2,
+      "frames": 8,
+      "idle": 32,
+      "resets": 1
+    },
+    {
+      "bytes": 171979,
+      "compressed": 7,
+      "copies": 0,
+      "elapsed_us": 548165,
+      "epoch": 4,
+      "frames": 7,
+      "idle": 7,
+      "resets": 1
+    },
+    {
+      "bytes": 60671,
+      "compressed": 3,
+      "copies": 0,
+      "elapsed_us": 1507908,
+      "epoch": 5,
+      "frames": 28,
+      "idle": 10,
+      "resets": 1
+    },
+    {
+      "bytes": 158421,
+      "compressed": 4,
+      "copies": 0,
+      "elapsed_us": 1442783,
+      "epoch": 6,
+      "frames": 4,
+      "idle": 56,
+      "resets": 1
+    }
+  ],
+  "desktop-pixels": [
+    {
+      "bytes": 127005,
+      "compressed": 12,
+      "copies": 0,
+      "elapsed_us": 5274300,
+      "epoch": 1,
+      "frames": 12,
+      "idle": 208,
+      "resets": 1
+    },
+    {
+      "bytes": 94319,
+      "compressed": 8,
+      "copies": 0,
+      "elapsed_us": 1393221,
+      "epoch": 2,
+      "frames": 8,
+      "idle": 32,
+      "resets": 1
+    },
+    {
+      "bytes": 171979,
+      "compressed": 7,
+      "copies": 0,
+      "elapsed_us": 535263,
+      "epoch": 4,
+      "frames": 7,
+      "idle": 7,
+      "resets": 1
+    },
+    {
+      "bytes": 60970,
+      "compressed": 3,
+      "copies": 0,
+      "elapsed_us": 1511027,
+      "epoch": 5,
+      "frames": 29,
+      "idle": 9,
+      "resets": 1
+    },
+    {
+      "bytes": 204692,
+      "compressed": 6,
+      "copies": 0,
+      "elapsed_us": 1442660,
+      "epoch": 6,
+      "frames": 6,
+      "idle": 54,
+      "resets": 1
+    }
+  ],
+  "ingress": [
+    {
+      "bytes": 32437,
+      "compressed": 4,
+      "copies": 0,
+      "elapsed_us": 3972067,
+      "epoch": 1,
+      "frames": 5,
+      "idle": 160,
+      "resets": 1
+    },
+    {
+      "bytes": 36856,
+      "compressed": 1,
+      "copies": 0,
+      "elapsed_us": 201644,
+      "epoch": 3,
+      "frames": 1,
+      "idle": 7,
+      "resets": 1
+    },
+    {
+      "bytes": 36856,
+      "compressed": 1,
+      "copies": 0,
+      "elapsed_us": 188468,
+      "epoch": 4,
+      "frames": 1,
+      "idle": 7,
+      "resets": 1
+    }
+  ],
+  "viewer": [
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "tls",
+      "epoch": 1
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "tls",
+      "epoch": 1
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "ssh",
+      "epoch": 2
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "jump",
+      "epoch": 3
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "tls",
+      "epoch": 4
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "ssh-only",
+      "epoch": 1
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "ssh-only",
+      "epoch": 2
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "jump-only",
+      "epoch": 1
+    },
+    {
+      "width": 1280,
+      "height": 800,
+      "x": 4,
+      "y": 30,
+      "frames_checked": 2,
+      "pixel_diff": 0,
+      "mouse": true,
+      "keyboard": true,
+      "detach": true,
+      "side_buttons": [
+        8,
+        9
+      ],
+      "wheel": [
+        4,
+        5
+      ],
+      "release_held": 9,
+      "route": "jump-only",
+      "epoch": 2
+    }
+  ],
+  "wine": {
+    "applied": 35,
+    "bytes": 27258300,
+    "elapsed_us": 824772,
+    "epoch": 1,
+    "received": 35,
+    "resets": 1,
+    "verified": true
+  }
+}

@@ -1,0 +1,9 @@
+mode,route,epoch,ticks,transitions,patched,restored,bytes,resets
+split,tls,1,71,12,3225600,0,428642,1
+split,ssh,2,71,12,3225600,0,428641,1
+split,jump,3,71,12,3225600,0,428641,1
+split,tls,4,71,12,3225600,0,428641,1
+pixmaps,tls,1,71,12,349440,2876160,53482,1
+pixmaps,ssh,2,71,12,349440,2876160,53486,1
+pixmaps,jump,3,71,12,349440,2876160,53474,1
+pixmaps,tls,4,71,12,349440,2876160,53465,1

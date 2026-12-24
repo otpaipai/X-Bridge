@@ -1,0 +1,116 @@
+{
+  "totals": {
+    "cycles": 1671,
+    "epochs": 1838,
+    "elapsed_s": 3601.763,
+    "transitions": 20052,
+    "complete": true,
+    "resize_changes": 334,
+    "active_polls": 118641,
+    "routes": {
+      "tls": 557,
+      "ssh": 557,
+      "jump": 557
+    }
+  },
+  "cycle_seconds": {
+    "tls": {
+      "median_s": 2.008,
+      "p90_s": 2.257,
+      "max_s": 3.511
+    },
+    "ssh": {
+      "median_s": 2.221,
+      "p90_s": 2.554,
+      "max_s": 7.638
+    },
+    "jump": {
+      "median_s": 2.222,
+      "p90_s": 2.531,
+      "max_s": 3.898
+    }
+  },
+  "counters": {
+    "service": {
+      "rss_kib_min_max_last": [
+        45084,
+        124460,
+        122680
+      ],
+      "hwm_kib_max": 124460,
+      "fds_min_max_last": [
+        20,
+        21,
+        20
+      ],
+      "threads_min_max_last": [
+        5,
+        6,
+        6
+      ],
+      "initial_rss_kib": 45084,
+      "first_tenth_median_kib": 110036,
+      "final_tenth_median_kib": 115552,
+      "quarter_medians_kib": [
+        114292,
+        124456.0,
+        124460.0,
+        115552.0
+      ]
+    },
+    "xvfb": {
+      "rss_kib_min_max_last": [
+        138736,
+        143512,
+        142620
+      ],
+      "hwm_kib_max": 143512,
+      "fds_min_max_last": [
+        19,
+        19,
+        19
+      ],
+      "threads_min_max_last": [
+        1,
+        1,
+        1
+      ],
+      "initial_rss_kib": 138864,
+      "first_tenth_median_kib": 142968,
+      "final_tenth_median_kib": 142528,
+      "quarter_medians_kib": [
+        142968,
+        141348.0,
+        141892.0,
+        142528.0
+      ]
+    },
+    "app": {
+      "rss_kib_min_max_last": [
+        4068,
+        4068,
+        4068
+      ],
+      "hwm_kib_max": 4068,
+      "fds_min_max_last": [
+        4,
+        4,
+        4
+      ],
+      "threads_min_max_last": [
+        1,
+        1,
+        1
+      ],
+      "initial_rss_kib": 4068,
+      "first_tenth_median_kib": 4068,
+      "final_tenth_median_kib": 4068,
+      "quarter_medians_kib": [
+        4068,
+        4068.0,
+        4068.0,
+        4068.0
+      ]
+    }
+  }
+}

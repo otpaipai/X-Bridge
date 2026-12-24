@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Read-only check for the extracted Linux bundle. Do not open a display.
+set -eu
+cd "$(dirname "$0")"
+missing=0
+for name in xb-server xb-client xb-replay Xvfb; do
+    if [[ ! -x $name ]]; then
+        echo "missing executable $name" >&2
+        missing=1
+        continue
+    fi
+    # Inspect only this bundle's own binaries.
+    if ! libraries=$(ldd "./$name" 2>&1) || grep -q 'not found' <<<"$libraries"; then
+        printf '%s\n' "$name" "$libraries" >&2
+        missing=1
+    fi
+done
+for program in dbus-run-session xfce4-session xfwm4 xfsettingsd xfce4-panel xfdesktop Thunar xterm xkbcomp; do
+    if ! command -v "$program" >/dev/null; then
+        echo "missing $program" >&2
+        missing=1
+    fi
+done
+if [[ ! -r /usr/share/X11/xkb/rules/evdev ]]; then
+    echo "check keyboard data (xkb-data) or the local XKB root"
+fi
+if [[ ! -r /usr/share/fonts/X11/misc/6x13.pcf.gz ]]; then
+    echo "check that X11 fixed fonts are available (xfonts-base)"
+fi
+if [[ ! -r /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ]]; then
+    echo "optional Chinese text support: check CJK font coverage"
+fi
+if [[ ! -x /usr/bin/fcitx5 || ! -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; then
+    echo "optional --pinyin requires fcitx5 and fcitx5-pinyin"
+fi
+if [[ ! -x /usr/bin/openssl ]] || ! /usr/bin/openssl version | grep -q '^OpenSSL 3\.'; then
+    echo "optional init-tls requires OpenSSL 3 at /usr/bin/openssl"
+fi
+if [[ $missing == 0 ]]; then
+    ./xb-server --version
+    echo "basic runtime check passed. No services or sessions were started."
+fi
+exit "$missing"

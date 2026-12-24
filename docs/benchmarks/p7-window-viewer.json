@@ -1,0 +1,263 @@
+[
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "tls",
+    "epoch": 1
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "tls",
+    "epoch": 1
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "ssh",
+    "epoch": 2
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "jump",
+    "epoch": 3
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "tls",
+    "epoch": 4
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "ssh-only",
+    "epoch": 1
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "ssh-only",
+    "epoch": 2
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "jump-only",
+    "epoch": 1
+  },
+  {
+    "width": 1280,
+    "height": 800,
+    "x": 4,
+    "y": 49,
+    "frames_checked": 2,
+    "pixel_diff": 0,
+    "mouse": true,
+    "keyboard": true,
+    "detach": true,
+    "side_buttons": [
+      8,
+      9
+    ],
+    "wheel": [
+      4,
+      5
+    ],
+    "release_held": 9,
+    "cursor": [
+      23,
+      17,
+      20,
+      6,
+      39
+    ],
+    "route": "jump-only",
+    "epoch": 2
+  }
+]

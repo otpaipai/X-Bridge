@@ -1,0 +1,113 @@
+{
+  "samples": [
+    {
+      "route": "tls",
+      "epoch": 1,
+      "button": 1,
+      "count": 1,
+      "page": "second",
+      "pixel_diff": 0
+    },
+    {
+      "route": "tls",
+      "epoch": 1,
+      "button": 8,
+      "count": 1,
+      "page": "first",
+      "pixel_diff": 0
+    },
+    {
+      "route": "tls",
+      "epoch": 1,
+      "button": 9,
+      "count": 1,
+      "page": "second",
+      "pixel_diff": 0
+    },
+    {
+      "route": "tls",
+      "epoch": 1,
+      "button": 5,
+      "count": 1,
+      "page": "scrolled",
+      "pixel_diff": 0
+    },
+    {
+      "route": "tls",
+      "epoch": 1,
+      "button": 4,
+      "count": 3,
+      "page": "second",
+      "pixel_diff": 0
+    },
+    {
+      "route": "ssh",
+      "epoch": 2,
+      "button": 8,
+      "count": 1,
+      "page": "first",
+      "pixel_diff": 0
+    },
+    {
+      "route": "ssh",
+      "epoch": 2,
+      "button": 9,
+      "count": 1,
+      "page": "second",
+      "pixel_diff": 0
+    },
+    {
+      "route": "ssh",
+      "epoch": 2,
+      "button": 5,
+      "count": 1,
+      "page": "scrolled",
+      "pixel_diff": 0
+    },
+    {
+      "route": "ssh",
+      "epoch": 2,
+      "button": 4,
+      "count": 3,
+      "page": "second",
+      "pixel_diff": 0
+    },
+    {
+      "route": "jump",
+      "epoch": 3,
+      "button": 8,
+      "count": 1,
+      "page": "first",
+      "pixel_diff": 0
+    },
+    {
+      "route": "jump",
+      "epoch": 3,
+      "button": 9,
+      "count": 1,
+      "page": "second",
+      "pixel_diff": 0
+    },
+    {
+      "route": "jump",
+      "epoch": 3,
+      "button": 5,
+      "count": 1,
+      "page": "scrolled",
+      "pixel_diff": 0
+    },
+    {
+      "route": "jump",
+      "epoch": 3,
+      "button": 4,
+      "count": 3,
+      "page": "second",
+      "pixel_diff": 0
+    }
+  ],
+  "sha256": {
+    "xb-client": "7dc896d4489695fcc3dac419a58ac15ba79977de16582011f5f24317ea06b2f2",
+    "xb-server": "c7eb443e88779a45b683bab01a1c27c72a3d2502ca52c420645e8ed7a7939717",
+    "xb-viewer.exe": "4b95b37f7dc0ea6614749d725bee732fa0e6d3ef0977203e19fdf0e9b34e239a"
+  }
+}

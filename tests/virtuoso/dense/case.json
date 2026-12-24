@@ -1,0 +1,11 @@
+{
+  "mode": "scratch",
+  "act_expect": {"tileInstances": 101, "arrayInstances": 48},
+  "expect": {
+    "tech": "gpdk045", "readonly": true, "arrayInstances": 48,
+    "originalReferences": 1, "fets": 96, "capacitors": 4, "flavours": 8,
+    "nonemptyMasters": 100, "pcellOccurrences": 4800, "tileShapes": 472,
+    "topLabels": 48, "allTiles": true, "arrayOrigin": true, "arrayFarCorner": true,
+    "hasMetal1": true, "hasMetal2": true, "hasMetal3": true, "hasMetal4": true
+  }
+}

@@ -1,0 +1,44 @@
+[
+  {
+    "button": 1,
+    "disconnect": false,
+    "ms": 7.296,
+    "body": 2131248,
+    "buffered": 219264
+  },
+  {
+    "button": 1,
+    "disconnect": true,
+    "ms": 5.416,
+    "body": 2131248,
+    "buffered": 219264
+  },
+  {
+    "button": 8,
+    "disconnect": false,
+    "ms": 5.838,
+    "body": 2151511,
+    "buffered": 219264
+  },
+  {
+    "button": 8,
+    "disconnect": true,
+    "ms": 6.403,
+    "body": 2131248,
+    "buffered": 219264
+  },
+  {
+    "button": 9,
+    "disconnect": false,
+    "ms": 5.463,
+    "body": 2131248,
+    "buffered": 219264
+  },
+  {
+    "button": 9,
+    "disconnect": true,
+    "ms": 7.869,
+    "body": 2131248,
+    "buffered": 219264
+  }
+]

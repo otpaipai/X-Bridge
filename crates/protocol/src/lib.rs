@@ -1,0 +1,340 @@
+//! The same bounded byte stream is used for files, SSH stdio and TLS.
+#![forbid(unsafe_code)]
+
+mod codec;
+mod scroll;
+pub use scroll::Scroll;
+pub use xb_image_codec::is_opaque;
+pub mod control;
+pub mod exchange;
+pub mod live;
+pub mod window;
+pub use codec::{
+    HEADER, MAX_BODY, Packet, Reader, applied, decode_frame, encode_frame, parse_applied,
+};
+
+pub const MAX_SIDE: u32 = 8192;
+pub const MAX_PIXELS: usize = 4096 * 2160;
+pub const MAX_OPS: usize = 4096;
+pub const MAX_SURFACES: usize = 129;
+pub const MAX_RESOURCES: usize = 64 * 1024 * 1024;
+pub const MAX_WORK: usize = MAX_PIXELS * 16;
+pub const MAX_MASKS: usize = 1024;
+pub const MAX_MASK_ROWS: usize = 16 * 1024;
+pub const TRANSPARENT: u32 = u32::MAX;
+pub const ROOT: Handle = Handle {
+    id: 0,
+    generation: 1,
+};
+pub const VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("unknown version, tag or unsupported flags")]
+    Unsupported,
+    #[error("truncated or inconsistent length")]
+    Length,
+    #[error("resource or work budget exceeded")]
+    Limit,
+    #[error("invalid geometry or out-of-bounds operation")]
+    Bounds,
+    #[error("missing resource")]
+    Missing,
+    #[error("stale or reused object generation")]
+    Generation,
+    #[error("wrong epoch or frame dependency")]
+    Sequence,
+    #[error("expected a complete reset")]
+    Reset,
+    #[error("invalid pixel data")]
+    Pixels,
+    #[error("unexpected acknowledgement")]
+    Ack,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handle {
+    pub id: u32,
+    pub generation: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Size {
+    pub fn pixels(self) -> Result<usize> {
+        if self.w == 0 || self.h == 0 || self.w > MAX_SIDE || self.h > MAX_SIDE {
+            return Err(Error::Bounds);
+        }
+        Ok(self.w as usize * self.h as usize)
+    }
+    pub fn full(self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            size: self,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub size: Size,
+}
+
+impl Rect {
+    pub fn checked(self, canvas: Size) -> Result<usize> {
+        let pixels = self.size.pixels()?;
+        if self.x < 0
+            || self.y < 0
+            || self.x as u32 + self.size.w > canvas.w
+            || self.y as u32 + self.size.h > canvas.h
+        {
+            return Err(Error::Bounds);
+        }
+        Ok(pixels)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blit {
+    pub sx: i32,
+    pub sy: i32,
+    pub to: Rect,
+}
+
+/// X11's reduced raster operation after combining the foreground, function
+/// and plane mask. The high byte never participates in X11 depth-24 logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Logic {
+    pub and: u32,
+    pub xor: u32,
+}
+
+impl Logic {
+    pub fn checked(self) -> Result<Self> {
+        if (self.and | self.xor) > 0xff_ffff {
+            return Err(Error::Pixels);
+        }
+        Ok(self)
+    }
+
+    pub fn transform(self, pixel: u32) -> u32 {
+        ((pixel & self.and) ^ self.xor) | 0xff00_0000
+    }
+}
+
+/// A clipped run of an X11 zero-width solid segment. Retain the original
+/// slope and the error accumulator at the first visible point. Restarting
+/// with only two clipped endpoints can change the tie-breaking of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    pub x: i32,
+    pub y: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub error: i32,
+    pub count: u32,
+}
+
+impl Segment {
+    /// No x/y position is materialized before bounding the whole run.
+    /// With 16-bit X11 endpoint deltas, error stays in [-2*major,-1].
+    pub fn points(self, size: Size) -> Result<impl ExactSizeIterator<Item = (i32, i32)>> {
+        size.pixels()?;
+        let Self {
+            mut x,
+            mut y,
+            dx,
+            dy,
+            mut error,
+            count,
+        } = self;
+        if dx.unsigned_abs() > 65535
+            || dy.unsigned_abs() > 65535
+            || x < 0
+            || y < 0
+            || x as u32 >= size.w
+            || y as u32 >= size.h
+            || count > MAX_SIDE
+        {
+            return Err(Error::Bounds);
+        }
+        let (ax, ay) = (dx.abs(), dy.abs());
+        let (major, minor) = (ax.max(ay), ax.min(ay));
+        if count > major as u32 + 1
+            || (major == 0 && !(-1..=0).contains(&error))
+            || (major != 0 && !(-2 * major..0).contains(&error))
+        {
+            return Err(Error::Bounds);
+        }
+        // Both axes are monotone. How many minor-axis steps are needed
+        // before the final point? All multiplications fit even at MAX_SIDE.
+        let steps = (count as i32 - 1).max(0);
+        let advance = if major == 0 {
+            0
+        } else {
+            (error + 2 * major + 2 * minor * steps) / (2 * major)
+        };
+        let last_x = x + dx.signum() * if ax >= ay { steps } else { advance };
+        let last_y = y + dy.signum() * if ay > ax { steps } else { advance };
+        if last_x < 0 || last_y < 0 || last_x as u32 >= size.w || last_y as u32 >= size.h {
+            return Err(Error::Bounds);
+        }
+        Ok((0..count as usize).map(move |_| {
+            let point = (x, y);
+            error += minor * 2;
+            let step = error >= 0;
+            if step {
+                error -= major * 2;
+            }
+            if ax >= ay || step {
+                x += dx.signum();
+            }
+            if ay > ax || step {
+                y += dy.signum();
+            }
+            point
+        }))
+    }
+}
+
+/// The first bit in each row is the leftmost pixel. A mask's index is local
+/// to one frame, in definition order, starting at zero. Padding must be zero.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Bitmap {
+    pub width: u32,
+    pub rows: Vec<u32>,
+}
+
+impl Bitmap {
+    pub fn check(&self) -> Result<()> {
+        if !(1..=32).contains(&self.width) || !(1..=64).contains(&self.rows.len()) {
+            return Err(Error::Bounds);
+        }
+        if self.width < 32 && self.rows.iter().any(|row| row >> self.width != 0) {
+            return Err(Error::Pixels);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Create {
+        dst: Handle,
+        size: Size,
+    },
+    Drop(Handle),
+    Fill {
+        dst: Handle,
+        rect: Rect,
+        rgb: u32,
+    },
+    Logic {
+        dst: Handle,
+        rect: Rect,
+        logic: Logic,
+    },
+    Line {
+        dst: Handle,
+        segment: Segment,
+        logic: Logic,
+    },
+    DefineMask(Bitmap),
+    /// Repeat the referenced mask from rect's upper-left corner.
+    Mask {
+        dst: Handle,
+        rect: Rect,
+        index: u32,
+        fg: u32,
+        bg: Option<u32>,
+    },
+    /// All source rectangles within one operation refer to its initial state.
+    Copy {
+        src: Handle,
+        dst: Handle,
+        rects: Vec<Blit>,
+    },
+    /// References and literal colors are committed in one transaction.
+    Scroll(Scroll),
+    Patch {
+        dst: Handle,
+        rect: Rect,
+        bgra: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub epoch: u64,
+    pub frame: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub stamp: Stamp,
+    /// Zero denotes an independent full reset.
+    pub base: u64,
+    pub size: Size,
+    pub ops: Vec<Op>,
+}
+
+/// First implementation uses exactly one in-flight frame. Only a matching
+/// Applied may advance the sender's confirmed base.
+#[derive(Debug)]
+pub struct Sender {
+    epoch: u64,
+    confirmed: u64,
+    sent: u64,
+    waiting: bool,
+}
+
+impl Sender {
+    pub fn new(epoch: u64) -> Result<Self> {
+        if epoch == 0 {
+            return Err(Error::Sequence);
+        }
+        Ok(Self {
+            epoch,
+            confirmed: 0,
+            sent: 0,
+            waiting: false,
+        })
+    }
+
+    pub fn base(&self) -> u64 {
+        self.confirmed
+    }
+
+    pub fn submit(&mut self, frame: &Frame) -> Result<()> {
+        if self.waiting
+            || frame.stamp.epoch != self.epoch
+            || frame.stamp.frame <= self.sent
+            || (frame.base != 0
+                && (frame.base != self.confirmed
+                    || frame.base.checked_add(1) != Some(frame.stamp.frame)))
+        {
+            return Err(Error::Sequence);
+        }
+        self.sent = frame.stamp.frame;
+        self.waiting = true;
+        Ok(())
+    }
+
+    pub fn acknowledge(&mut self, stamp: Stamp, success: bool) -> Result<()> {
+        if !self.waiting || stamp.epoch != self.epoch || stamp.frame != self.sent {
+            return Err(Error::Ack);
+        }
+        self.waiting = false;
+        self.confirmed = if success { self.sent } else { 0 };
+        Ok(())
+    }
+}

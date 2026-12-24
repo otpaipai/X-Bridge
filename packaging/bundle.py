@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Build preview bundles from explicit inputs, never from a whole build tree."""
+import gzip
+import hashlib
+import io
+import json
+import os
+import posixpath
+import re
+from pathlib import Path
+import subprocess as sp
+import tarfile
+import tomllib
+import zipfile
+
+ROOT=Path(__file__).resolve().parents[1]
+OUT=ROOT/'dist'
+TARGET=ROOT/'build/package-target'
+WIN='x86_64-pc-windows-gnu'
+LINUX='x86_64-unknown-linux-gnu'
+VERSION=tomllib.loads((ROOT/'Cargo.toml').read_text())['workspace']['package']['version']
+PREFIX=f'X-Bridge-{VERSION}-preview'
+APACHE=Path('/usr/share/common-licenses/Apache-2.0')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def command(*args):
+    return sp.check_output(args,cwd=ROOT,text=True).strip()
+
+
+def documentation(entries):
+    """Keep links between bundled documents and remove source-only links."""
+    docs=('docs/deployment.md','docs/protocol.md','docs/architecture.md')
+    for path in docs:
+        def link(m):
+            label,target=m.groups()
+            if target.startswith(('https://','#')):
+                return m.group(0)
+            target=target.replace('../packaging/systemd/','../systemd/')
+            dest=posixpath.normpath(posixpath.join('docs',target.split('#')[0]))
+            if dest in docs or dest in entries:
+                return f'[{label}]({target})'
+            return label
+        body=(ROOT/path).read_text()
+        if path=='docs/deployment.md':
+            body=body.replace('示例假定当前路径为源码根目录。','以下 Linux 命令在解压后的 Linux 目录中执行。')
+            body=body.replace('使用源码时先构建程序。','首先检查解压目录中的程序。')
+            body=body.replace('make all\n','./check-runtime.sh\n')
+            body=body.replace('target/release/','./').replace('$PWD/build/xserver/probe/Xvfb','$PWD/Xvfb')
+            body=body.replace('首次试跑可直接执行 `make desktop`','在源码仓库内首次试跑可执行 `make desktop`')
+            body=body.replace('[构建](../README.md) · [接入记录](benchmarks/p2.md) · [交互验证](benchmarks/p8.md)',
+                              '[包内说明](../README.txt) · [架构](architecture.md)')
+        entries[path]=re.sub(r'\[([^]\n]+)\]\(([^)\n]+)\)',link,body).encode()
+
+
+def notices(platform):
+    meta=json.loads(command('cargo','metadata','--format-version','1','--locked','--offline',
+                            '--filter-platform',platform))
+    output=['X-Bridge third-party packages',
+            'Includes build-time and optional workspace packages for this target.',
+            'License declarations come from the locked Cargo manifests.',
+            'Packages with no standalone license file here use the Apache-2.0 option.',
+            'The source tree of X-Bridge has no redistribution license specified yet.']
+    texts={}
+    for pkg in sorted(meta['packages'],key=lambda p:(p['name'],p['version'])):
+        if not pkg['source']:
+            continue
+        title=pkg['name']+' '+pkg['version']
+        src=Path(pkg['manifest_path']).parent
+        files=sorted(p for p in src.iterdir() if p.is_file() and
+                     p.name.lower().startswith(('copying','license','licence','unlicense','notice')))
+        if not files:
+            if 'Apache-2.0' not in (pkg['license'] or ''):
+                raise ValueError('Missing license text for '+title)
+            files=[APACHE]
+        refs=[]
+        for p in files:
+            data=p.read_text(encoding='utf-8').strip()
+            if data not in texts:
+                texts[data]=len(texts)+1
+            refs.append(f'{p.name} [{texts[data]}]')
+        output.append(f"\n{title}  {pkg['license']}  {', '.join(refs)}")
+        output.append(f"https://crates.io/crates/{pkg['name']}/{pkg['version']}")
+        if not files[0].is_relative_to(src):
+            lib=src/'src/lib.rs'
+            if lib.exists():
+                output.extend(line.lstrip('/ ') for line in lib.read_text().splitlines()[:32]
+                              if 'copyright' in line.lower())
+    for text,n in texts.items():
+        output.extend([f'\n===== [{n}] =====\n',text])
+    return ('\n'.join(output)+'\n').encode()
+
+
+def files(platform):
+    windows=platform==WIN
+    suffix='.exe' if windows else ''
+    release=(TARGET/platform if windows else TARGET)/'release'
+    programs=['xb-client','xb-replay','xb-viewer' if windows else 'xb-server']
+    entries={p+suffix:(release/(p+suffix)).read_bytes() for p in programs}
+    for name,data in entries.items():
+        if Path.home().as_posix().encode() in data:
+            raise ValueError('Build paths leaked into '+name)
+        if not data.startswith(b'MZ' if windows else b'\x7fELF'):
+            raise ValueError('Unexpected binary '+name)
+    sysroot=Path(command('rustc','--print','sysroot'))
+    entries['notices/Rust-library.html']=(sysroot/'share/doc/rust/COPYRIGHT-library.html').read_bytes()
+    entries['notices/cargo.txt']=notices(platform)
+    entries['notices/Cargo.lock']=(ROOT/'Cargo.lock').read_bytes()
+    entries['README.txt']=(ROOT/'packaging'/('windows.txt' if windows else 'linux.txt')).read_bytes()
+    if windows:
+        for component in ('mingw-w64-common','gcc-mingw-w64-x86-64'):
+            entries[f'notices/{component}.txt']=Path('/usr/share/doc',component,'copyright').read_bytes()
+    else:
+        entries['Xvfb']=(ROOT/'build/xserver/probe/Xvfb').read_bytes()
+        entries['check-runtime.sh']=(ROOT/'packaging/check-runtime.sh').read_bytes()
+        entries['notices/Xorg-COPYING.txt']=(ROOT/'build/xserver/stock/src/COPYING').read_bytes()
+        entries['notices/Xorg-Ubuntu.txt']=Path('/usr/share/doc/xorg-server-source/copyright').read_bytes()
+        for name in ('hooks.patch','xb_capture.c','xb_capture.h','build.sh'):
+            entries['xserver/'+name]=(ROOT/'xserver'/name).read_bytes()
+        for name in ('xbridge-ingress.service','xbridge-session@.service'):
+            entries['systemd/'+name]=(ROOT/'packaging/systemd'/name).read_bytes()
+    documentation(entries)
+    sources=[ROOT/'Cargo.toml',ROOT/'Cargo.lock']
+    for base in ['client','server','crates','xserver']:
+        sources.extend(p for p in (ROOT/base).rglob('*') if p.is_file())
+    fingerprint=sha(''.join(f'{sha(p.read_bytes())}  {p.relative_to(ROOT)}\n'
+                            for p in sorted(sources)).encode())
+    entries['BUILD.txt']=(f'X-Bridge {VERSION} preview\n{platform}\n'+command('rustc','--version')+
+                          '\n'+command('cargo','--version')+'\nsource sha256 '+fingerprint+'\n').encode()
+    entries['SHA256SUMS']=''.join(f'{sha(entries[n])}  {n}\n' for n in sorted(entries)).encode()
+    for name,data in entries.items():
+        if name.endswith(('.key','.pem','.p12','.bgra','.cap','.xbr')) or 'Xauthority' in name:
+            raise ValueError(name)
+        if not name.endswith('.exe') and '/' in name and b'-----BEGIN PRIVATE KEY-----' in data:
+            raise ValueError('Unexpected secret material in '+name)
+    return entries
+
+
+def bundle(platform):
+    windows=platform==WIN
+    folder=PREFIX+('-windows-x64' if windows else '-ubuntu-26.04-x64')
+    path=OUT/(folder+('.zip' if windows else '.tar.gz'))
+    content={folder+'/'+name:data for name,data in files(platform).items()}
+    if windows:
+        with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=8) as z:
+            for name,data in sorted(content.items()):
+                info=zipfile.ZipInfo(name,date_time=(2026,12,24,0,0,0))
+                info.compress_type=zipfile.ZIP_DEFLATED
+                z.writestr(info,data)
+        with zipfile.ZipFile(path) as z:
+            if z.testzip() or {n:z.read(n) for n in z.namelist()}!=content:
+                raise ValueError('bad zip')
+    else:
+        with path.open('wb') as out,gzip.GzipFile(fileobj=out,filename='',mode='wb',mtime=0) as gz:
+            with tarfile.open(fileobj=gz,mode='w') as archive:
+                for name,data in sorted(content.items()):
+                    info=tarfile.TarInfo(name)
+                    info.size=len(data)
+                    info.mode=0o755 if Path(name).name in {'xb-server','xb-client','xb-replay','Xvfb','build.sh','check-runtime.sh'} else 0o644
+                    archive.addfile(info,io.BytesIO(data))
+        with tarfile.open(path) as archive:
+            if {m.name:archive.extractfile(m).read() for m in archive}!=content:
+                raise ValueError('bad tar')
+    print(path.name,path.stat().st_size,sha(path.read_bytes()))
+    return path
+
+
+if __name__=='__main__':
+    os.umask(0o022)
+    OUT.mkdir(exist_ok=True)
+    paths=[bundle(p) for p in (WIN,LINUX)]
+    (OUT/'SHA256SUMS').write_text(''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in paths))

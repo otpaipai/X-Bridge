@@ -1,0 +1,7 @@
+{
+  "mode": "check",
+  "expect": {
+    "target": true, "readonly": true, "geometry": true,
+    "technology": true, "missing": false, "wrongCell": false
+  }
+}

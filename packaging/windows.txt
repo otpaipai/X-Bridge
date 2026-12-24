@@ -1,0 +1,26 @@
+X-Bridge Windows x64 开发预览
+
+请使用同一批 0.3.0 Linux 和 Windows 包，不能混用 0.2.0。
+解压后启动 xb-viewer.exe。原生直连使用主机和端口，默认端口为 14500。
+请将受信的 ca.pem、个人证书 client.pem 和对应的 client.key 放在受保护的
+%USERPROFILE%\.xbridge 目录，或手动选择目录。本包不包含任何凭证。
+如果使用服务端 init-tls，接收分配给这台设备的 client 目录即可。不要复制 server 目录。
+
+SSH 可选择内置模式的 JSON 配置，或系统 OpenSSH 配置。请先核实目标及跳板主机公钥。
+选择“加载会话”后双击列表项接回，也可填写名称后新建。关闭窗口会保留远端应用。
+“最近连接”可切换已用的服务器，切换后重新加载会话。清空记录会保留远端会话。
+“画面更新”默认为标准。延迟较高且带宽充裕时，可试用 6 帧并比较流畅度。
+传文件时若键鼠变慢，可在加载会话前设置文件限速。例如在 8 Mbps 链路上先选 6 Mbps。
+以上两项设置按连接分别保存。想试用局部重绘，可在启动前设置 XBRIDGE_PAINT=dirty。
+大窗口拖动、版图平移和受限带宽的配置示例见 docs/deployment.md。
+“注销会话”将关闭它和其中的应用，未保存的内容可能丢失。
+鼠标后退、前进键转发为 X11 Button8 和 Button9，滚轮上下为 Button4 和 Button5，左右为 Button6 和 Button7。
+查看器菜单提供双向文本剪贴板、文件收发、原始尺寸、全屏和远端分辨率调整。
+左 Ctrl+Alt+C 取回远端文本，左 Ctrl+Alt+V 发送本机文本，之后在目标程序粘贴。
+左 Ctrl+Alt+U 发送到远端 Inbox，左 Ctrl+Alt+D 从 Outbox 取回。文件操作拒绝覆盖。
+左 Ctrl+Alt+F 切换全屏，左 Ctrl+Alt+A 切换远端尺寸跟随。按 Ctrl+Space 切换远端输入法。
+可在两个解压目录的 BUILD.txt 内核对 source sha256 是否一致。
+
+详细配置见 docs/deployment.md。xb-client.exe 和 xb-replay.exe 用于脚本及离线核对。
+请配合相同构建版本的 X-Bridge 服务端使用。此包未签名。已经过 Wine 测试，
+尚未在物理 Windows 机器及生产网络上验收。仅用于开发试用。

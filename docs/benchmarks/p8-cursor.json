@@ -1,0 +1,35 @@
+[
+  {
+    "epoch": 1,
+    "cursor": [
+      23,
+      17,
+      20,
+      6
+    ],
+    "cursor_changes": 3,
+    "cursor_bytes": 4564
+  },
+  {
+    "epoch": 2,
+    "cursor": [
+      23,
+      17,
+      20,
+      6
+    ],
+    "cursor_changes": 1,
+    "cursor_bytes": 1604
+  },
+  {
+    "epoch": 3,
+    "cursor": [
+      23,
+      17,
+      20,
+      6
+    ],
+    "cursor_changes": 3,
+    "cursor_bytes": 5552
+  }
+]

@@ -1,0 +1,4 @@
+run,display,xb_server,viewer,patched_xserver,steps,continuous,exit_ms,native_status,source_unchanged,editors_closed,manager_closed,exit_callback,accepted
+1,x11,0,0,0,17,144,9104,0,1,1,1,1,1
+2,x11,0,0,0,34,288,9691,-11,1,1,1,1,0
+3,local,0,0,0,34,288,9189,-6,1,1,1,1,0

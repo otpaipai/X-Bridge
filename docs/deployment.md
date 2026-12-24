@@ -1,0 +1,226 @@
+# X-Bridge 试用与部署
+
+[构建](../README.md) · [接入记录](benchmarks/p2.md) · [交互验证](benchmarks/p8.md) · [协议](protocol.md)
+
+建议先用测试账号及回环监听。所有命令都使用普通用户。示例假定当前路径为源码根目录。服务器在 Ubuntu 26.04 上构建，其他 Linux 发行版需要在本地重新核对 Xorg、XFCE 和库版本。
+
+## 1. 用户独立服务
+
+每个 Linux 用户启动一个会话服务。它能管理多个 XFCE 桌面。需要增强版 Xvfb、dbus-run-session、xfce4-session、xfwm4、xfsettingsd、xfce4-panel、xfdesktop、Thunar 和 xterm。测试还用到 Mousepad。无需启动已有图形桌面。
+
+### 首次配置原生直连
+
+已有证书或只用 SSH 的用户可跳过本小节中的初始化命令。使用源码时先构建程序。
+
+~~~bash
+make all
+~~~
+
+0.3.0 提供可选的 `init-tls`。它只在本机运行，依赖 `/usr/bin/openssl` 3，不监听端口，也不会注册系统信任。下面的回环示例限本机使用。要从另一台 Windows 机器访问，在**生成前**把 `--host` 替换或增加为实际输入的服务器名或 IP，如 `--host desktop.example --host 192.0.2.10`。不写端口或方括号。
+
+~~~bash
+base="$HOME/.config/xbridge"
+install -d -m 700 "$base"
+target/release/xb-server init-tls --output "$base/pair" \
+  --host localhost --host 127.0.0.1 --host ::1
+~~~
+
+输出目录必须是新路径。父目录由当前用户独占。成功后有两份配置。
+
+| 目录 | 保管方式 |
+|---|---|
+| `pair/server/` | 留在服务端，含 `ca.pem`、`server.pem`、`server.key` 和授权设备的公开证书 `client.pem` |
+| `pair/client/` | 通过可信的保密渠道交给这台设备，将其中的 `ca.pem`、`client.pem`、`client.key` 三个文件放入受保护的 `%USERPROFILE%\.xbridge`，或在启动器选择该目录。核对传输后从服务器移除这份设备凭据 |
+
+如有多台设备，可首次生成时加 `--clients 3`，额外得到 `client-2/`、`client-3/`，各用独立私钥。服务端按需追加 `--allow-client "$keys/client-2.pem"` 等参数。共享一个用户服务的授权设备均可看到该服务的所有桌面。不同用户按第 4 节配置。仅有同一 CA 签发的证书仍需明确授权。
+
+默认有效期 90 天，可用 `--days` 指定 1–365 天。CA 签名私钥只通过内存文件交给 OpenSSL，生成后关闭，无法用它继续签发。到期前或新增设备时，在新目录生成整套配置、重新分发并按计划重启监听服务。直接重启 `serve` 会关闭桌面，请先保存工作。需要持续签发或吊销管理时请使用独立管理的证书体系。密钥是无口令文件，不要附在日志、代码或安装包里。
+
+### 启动服务
+
+~~~bash
+run="$XDG_RUNTIME_DIR/xbridge"
+profiles="$HOME/.local/share/xbridge/desktops"
+install -d -m 700 "$run" "$profiles"
+keys="$HOME/.config/xbridge/pair/server"
+target/release/xb-server serve \
+  --socket "$run/service.sock" --profiles "$profiles" \
+  --xvfb "$PWD/build/xserver/probe/Xvfb" \
+  --listen 127.0.0.1:14500 --ca "$keys/ca.pem" \
+  --cert "$keys/server.pem" --key "$keys/server.key" \
+  --allow-client "$keys/client.pem"
+~~~
+
+- 首次试跑可直接执行 `make desktop`，测试自动生成短期证书、临时配置并回收测试进程。若使用已有证书，修改 `keys` 与文件名。服务端证书应含客户端实际输入的 DNS 名称或 IP 的 SAN，客户端证书用于 clientAuth。客户端、服务端的私钥分别保管。命令行只接受路径。
+- 服务只绑定显式指定的地址。回环示例只能从本机接入。部署到内网时将它替换为服务器相应接口地址，按实际访问范围配置网络策略。一个端口承载该服务内的所有授权桌面。`14500` 是启动器补全的端口，不随桌面或 X11 显示号递增。
+- 要仅用 SSH，去掉 `--listen`、`--ca`、`--cert`、`--key`、`--allow-client` 五项。保留本机 Unix 套接字及会话进程。两种入口同时启用时也共用一个会话目录。
+- 新会话默认 1920×1080，可用 `--width`、`--height` 改初值。一般预留 4096×2160 的 Xvfb 背板和共享槽，每份像素容量约 33.75 MiB。可用 `--max-size 2560x1440` 等限制每个桌面的容量。超宽双屏可选 `--max-size 5120x1440`。初始尺寸须在上限内，单边最多 8192，面积最多 8,847,360 像素。若初值的任一边超过默认值且未设置上限，取初值为上限。
+- `--pinyin` 为新会话启用 Fcitx5 离线拼音。服务端需有 `fcitx5`、`fcitx5-pinyin`、相应应用的输入法前端及中文字体。每个会话有独立的字典和总线。关闭云拼音和 Fcitx5 的剪贴板插件。
+- `--pixels` 强制只发无损补图。`--audit` 为测试取整屏并逐像素核对，会影响性能。`--trace` 只接收合成记录，不能代替桌面。实验图形开关见[架构](architecture.md)。
+- 每个新桌面的 `HOME`、Xauthority、运行目录、D-Bus 和桌面配置位于 `profiles/<session_id>` 下。会话不会读取原有桌面的自动启动项。应用仍享有所属 Linux UID 的权限，同 UID 下的多个桌面无操作系统级隔离。新 HOME 会影响应用配置、许可证搜索路径和文件保存位置。
+- 关闭客户端仅断开，应用继续运行。注销会终止桌面及其应用，保留该 HOME 的文件。服务进程本身退出也会终止它管理的桌面。服务重启不能恢复原进程，可将 TLS 监听独立为第 4 节的入口以便维护。不要把持久目录放在临时文件系统中。
+
+## 2. Windows 端
+
+打开 `xb-viewer.exe`。可选原生直连或 SSH。选择“加载会话”，输入名称后点“新建并连接”，或双击已有会话。忙碌的桌面不会抢占。关闭查看窗口会回到列表，点击“注销会话”需再次确认。界面随系统语言选择中英文，也可用 `XBRIDGE_LANG=zh` 或 `en`。缺少中文字体时回退为英文。
+
+**下次再连**　启动器记住上一次使用的连接。在“最近连接”中切换服务器后，点“加载会话”重新认证，即可看到当前可用的桌面。切换时清空上一个服务器的会话列表。即使换了电脑，只要能以同一身份接入原用户服务，也能找到仍在运行的桌面。
+
+0.3.0 在 `%LOCALAPPDATA%\X-Bridge\connection.json` 保留至多八项连接记录，按入口、主机、配置路径和跳板区分。每项分别保存画面更新设置、文件限速和上次选中的会话 ID。可以读取旧版的两个连接页。记录中没有证书内容、私钥、口令或桌面画面。选择“清空最近连接…”并确认，只清除本机这些记录，凭据文件和远端会话都保留。
+
+原生直连默认从 `%USERPROFILE%\.xbridge` 加载 `ca.pem`、`client.pem`、`client.key`。也可以选择其他受保护的证书目录。输入 `host.example:14500` 或带方括号的 IPv6 地址。没有 SSH 依赖。当前登录方式为双向证书，尚无用户名密码或 PAM 登录框。
+
+鼠标第 4、5 个实体键（Windows XBUTTON1 和 XBUTTON2）转发为 X11 Button8 和 Button9，供远端应用处理后退和前进。垂直滚轮保留 Button4 和 Button5，水平滚轮对应 Button6 和 Button7。关闭窗口或失去焦点时释放远端按键。鼠标驱动若将侧键改成键盘宏，查看器接收到的是该宏发出的键盘事件。
+
+0.3.0 的服务端默认给同方向的相邻滚轮按下保留至少 4 ms 间隔，降低网络集中送达时应用合并缩放动作的概率。连续快速滚动可能增加后续输入的等待。在 `serve` 的 Xvfb 参数中加 `--wheel-gap-ms 0` 可关闭，允许范围 0–8。这个选项不改变滚动方向、步数或侧键映射。
+
+0.2.0 起，查看器默认通过同一主连接独立发送键鼠事件，不必等正在接收的大图结束。只在排查问题时，可在本次启动的环境里设置 `XBRIDGE_INPUT=inline` 恢复跟随 Poll 的发送方式。两个程序需使用同一版本。
+
+**画面更新**　0.3.0 启动器右侧的画面下拉框默认选单帧，每帧确认一次。网络往返较慢、带宽充足时可在此菜单试用 2、4、6 或 8 帧的流水发送。数字限制同时等待确认的回复数。建议先比较 6 帧和单帧模式。更高的更新频率可能增加每秒流量。网络拥堵、操作后画面追赶时可切回单帧。
+
+启动器可用进程环境变量 `XBRIDGE_WINDOW=6` 临时覆盖已保存的选择。命令行接回可指定 `--window 6`，取值 1–8。流水发送要求独立输入，不能与 `XBRIDGE_INPUT=inline` 同用。查看器请求的采样间隔为 16 ms。静止时仍有无变化回复。服务端启动 `serve` 时可另加 `--idle-wake`，试用在静止后由画面变化或输入唤醒采样。此选项只对流水发送生效。
+
+带宽起伏、画面在持续变动时落后，可在测试服务上给 `serve` 加 `--adaptive-window`，客户端选择 3 至 8 帧。服务端会按实际回执临时减少未确认的帧数，客户端设置仍是上限。若要比较效果，在相同连接、画面设置和操作下分别启动有无该参数的测试服务。默认关闭。低带宽下的大图仍可能长时间独占发送队列。大面积水平或垂直平移可另试 `--scroll`，它会增加服务端的像素比较。
+
+### 如何选择试用设置
+
+服务端参数加在上面 `xb-server serve` 命令末尾。客户端在启动器中按连接保存画面更新帧数和文件限速，局部重绘通过启动查看器前设置的环境变量 `XBRIDGE_PAINT=dirty` 试用。同一个服务的两种入口共用服务端图形选项。
+
+| 场景 | 服务端可试 | 查看器可试 |
+|---|---|---|
+| 首次接入或排查画面差异 | 保持默认，必要时单独用 `--pixels` 取得纯像素对照 | 单帧、完整重绘 |
+| 经常拖动带遮挡的大窗口 | `--split --idle-wake`，输入频繁时可加 `--merge-moves` | 六帧、局部重绘，优先 1∶1 |
+| 密集版图平移、滚动网页 | `--pixmaps --masks --raster --xeda --delta --scroll --idle-wake` | 六帧、局部重绘 |
+| 带宽波动、长队列 | 在试用配置上加 `--adaptive-window`，同时传文件可设文件限速 | 六至八帧，比较恢复时的画面年龄和松键 |
+
+当输入速度高于画面采样速度时，同一窗口可能在一次采样里被搬动多次。服务端的 `--merge-moves` 可[合并同一帧的重复复制](architecture.md#同一帧内连续移动)，减少查看器的内存搬运量。默认关闭，不与 `--pixels` 同用。若每帧只有一次窗口位移，或移动的是应用窗口内部的版图，通常无此收益。可用 `xb-server serve --help` 核对当前构建是否有此选项。
+
+组合选项增加 CPU 与缓存使用。图形问题应先保留相同应用、显示尺寸和操作记录，逐项对照。切换服务端启动参数需要重启该服务，运行中的桌面会受影响。建议在独立试验服务上验证。
+
+用 `xb-viewer.exe --open 会话ID` 加上相同的连接参数直达桌面时，可另加 `--presentation-log 新文件.csv`，以本地单调时钟记录收帧、解码、应用、确认和 GDI 绘制的时间点，单位为微秒。文件必须不存在，默认不记录。只保存帧号、消息字节数和计时，不保存按键或像素。最多暂存 65,536 条记录，超出时在末行记录跳过数量，正常关闭时才写入。这项诊断不能测得显示器的物理刷新时间。
+
+0.3.0 可设置 `XBRIDGE_PAINT=dirty` 试用按写入区域重绘，适用于 1∶1 或未发生缩放的适合窗口模式。用 `XBRIDGE_PAINT=full` 对照完整重绘。此选项只影响本地绘制，不影响远端像素精度。
+
+### 查看器操作
+
+窗口顶部有会话、剪贴板、文件和显示菜单。快捷键使用左 Ctrl 和左 Alt，右 Alt 留给 AltGr。全屏时可用同一快捷键返回窗口。窗口关闭相当于断开，应用留在后台。
+
+| 快捷键 | 用法 |
+|---|---|
+| Ctrl+Alt+C | 先在远端应用复制。按此键将远端剪贴板文本取回本机，再在本机粘贴 |
+| Ctrl+Alt+V | 将本机剪贴板文本送到远端。在远端应用使用它自己的粘贴键，例如 Ctrl+V 或 Ctrl+Shift+V |
+| Ctrl+Alt+U | 选择一个本地文件，发送到该桌面 `~/X-Bridge/Inbox` |
+| Ctrl+Alt+D | 从远端 `~/X-Bridge/Outbox` 选择文件并另存到本地新路径 |
+| Ctrl+Alt+X | 请求取消当前文件传输。若文件已发布，请核实目标 |
+| Ctrl+Alt+I | 向远端发送 Ctrl+Space。使用 `--pinyin` 时可切换拼音，输入拼音并按空格选词。使用远端输入法，无需改动剪贴板 |
+| Ctrl+Alt+1 | 切换原始像素与等比例缩放。原始尺寸超过窗口时用滚动条查看 |
+| Ctrl+Alt+F / M | 当前显示器全屏 / 跨所有显示器铺展。远端目前为单个矩形桌面 |
+| Ctrl+Alt+R / A | 将远端桌面调整为窗口客户区尺寸 / 切换持续跟随。持续跟随默认关闭，停稳 350 ms 后才调整。也可在显示菜单选择预设尺寸 |
+| Alt+F4 | 断开并保留桌面。要关闭远端应用请使用会话菜单的“发送 Alt+F4” |
+
+剪贴板仅手动传输文本，最多 1 MiB UTF-8，不传图片、文件或 PRIMARY 选区。接收时如果本机刚复制了新内容，保留本机的新内容。文件和剪贴板各自使用通过相同入口重新认证的连接，仍使用原端口。系统 OpenSSH 模式可能需要多次开启 SSH 子系统。
+
+**文件限速**　启动器在加载会话按钮上方提供文件下拉框。默认不限速，上传和下载共用所选的单文件上限。若传文件时鼠标操作明显变慢，可以先留出四分之一以上带宽。例如在 8 Mbit/s 链路上选“文件 · 6 Mbps”，再观察交互。远程桌面、其他进程和协议开销也会占用链路。多次并发传输时各自计费，不提供整个网络的带宽保证。
+
+命令行在子命令前指定 `--file-mbps 6`，也可设进程环境变量 `XBRIDGE_FILE_MBPS=6`。两者接受整数 0–65535，0 明确取消限速。启动器选择“默认”时跟随环境变量，明确选择的连接设置或命令行参数优先。设置不影响剪贴板、画面或键鼠。
+
+单文件上限 8 GiB。仅列出 Outbox 中当前用户拥有的普通文件，最多显示 128 项。请使用跨平台合法文件名，避免隐藏文件、软链接、硬链接和特殊文件。双方均拒绝覆盖。Windows 下载目录需要支持硬链接，建议 NTFS。断开时未完成的临时文件会被清理，当前不支持断点续传。
+
+### 命令行
+
+服务器返回的 ID 为 32 位十六进制字符串。`observe` 适合无界面检查，`attach --verify` 仅供录制轨迹使用。剪贴板、文件和改尺寸命令在执行期间会取得独占控制权，若已有查看器连接，请直接用窗口菜单。注销前通过 `info` 读取最新 epoch。
+
+~~~bash
+target/release/xb-client --tls host.example:14500 --ca ca.pem --cert client.pem --key client.key list
+target/release/xb-client --ssh workstation create "项目 A" --size 1920x1080
+target/release/xb-client --ssh workstation resize "$id" 2560x1440
+target/release/xb-client --ssh workstation clipboard-set "$id" local.txt
+target/release/xb-client --ssh workstation clipboard-get "$id" --out remote.txt
+target/release/xb-client --ssh workstation send "$id" layout.txt
+target/release/xb-client --ssh workstation files "$id"
+target/release/xb-client --ssh workstation receive "$id" result.txt --out new-result.txt
+target/release/xb-client --ssh workstation info "$id"
+target/release/xb-client --ssh workstation observe "$id" --ticks 20
+target/release/xb-client --ssh workstation terminate "$id" --epoch "$epoch"
+~~~
+
+## 3. SSH 子系统和两种客户端
+
+目标 SSH 服务器需要管理员配置固定的 `xbridge` 子系统。在用户模式下指定上文服务套接字的实际绝对路径，下面路径仅示意。系统模式可省略 `--socket`，届时由入口按实际 UID 查找 `/run/xbridge-<UID>/service.sock`。不将用户输入拼入远端命令。命令和文件必须由管理员按实际安装位置配置。
+
+~~~text
+Subsystem xbridge /opt/xbridge/xb-server gateway --socket /run/user/1000/xbridge/service.sock
+~~~
+
+**内置 SSH** 使用 Rust 和 russh。选择可信的 JSON 配置文件，在界面填别名和可选跳板别名。私钥路径和每一跳单独核实的主机公钥路径可相对于该 JSON。当前内置实现使用 OpenSSH 格式的无口令 Ed25519 身份文件和预置主机公钥。请按用户限制文件访问权限。需要密钥代理等能力可用系统 OpenSSH。
+
+~~~json
+[
+  {"alias":"workstation","host":"workstation.example","port":22,"user":"alice",
+   "identity":"id_ed25519","host_key":"desk.pub"},
+  {"alias":"jump","host":"jump.example","port":22,"user":"alice",
+   "identity":"jump_identity","host_key":"jump.pub"}
+]
+~~~
+
+~~~bash
+target/release/xb-client --ssh workstation --ssh-profile profile.json --jump jump list
+~~~
+
+**系统 OpenSSH** 使用系统默认配置或选择普通 SSH 配置文件。界面选择扩展名为 `.json` 的文件会启用内置模式。只使用受信的本地配置文件。先为目标、跳板分别配置正确的 known_hosts 和非交互凭证。在跳板配置中明确启用严格校验。跳板只需要到目标的 TCP 转发。客户端用 `-G` 预检跳板的有效配置，选择跳板时使用别名，端口和账号在文件中填写。
+
+~~~text
+Host workstation
+    HostName workstation.example
+    User alice
+Host jump
+    HostName jump.example
+    User alice
+Host *
+    BatchMode yes
+    StrictHostKeyChecking yes
+    UpdateHostKeys no
+    VerifyHostKeyDNS no
+    ForwardAgent no
+    ControlMaster no
+    ControlPath none
+~~~
+
+~~~bash
+target/release/xb-client --ssh workstation --ssh-config ./ssh_config --jump jump list
+~~~
+
+## 4. 常驻原生入口与多个账户
+
+独立运行 `xb-server ingress`。它以一个专用普通账户运行，验证 TLS 1.3 和客户证书，按完整叶证书找到配置的一条路由。用户服务和入口通过 Linux 抽象 Unix 套接字通信，双方各自核验内核报告的对端 UID。入口和用户服务需在同一网络命名空间内。入口账户可访问其代理的用户服务，不能与普通桌面用户共用。用户独立 TLS 模式无需这一步。
+
+[用户服务模板](../packaging/systemd/xbridge-session@.service) 的实例名是数字 UID，每个需要使用的账号启一个实例。[入口模板](../packaging/systemd/xbridge-ingress.service) 只启动一个实例。在 `/etc/xbridge/ingress.env` 中填写 `INGRESS_UID=实际数字`。按实际环境配置模板中的账户、程序路径、证书、监听地址和端口。模板未在本机安装。SSH 子系统使用 `/opt/xbridge/xb-server gateway`，不依赖 TLS 入口进程。
+
+`/etc/xbridge/routes.json` 示例中每条记录绑定一个受信客户端公开证书。路由和证书路径必须是绝对路径，文件归 root 或入口账户所有，不能允许组或其他用户写。目录也应由受信管理员维护。服务私钥仅对入口账户可读。同一证书不能映射两次。`channel` 默认值为 `default`，与用户服务的 `--channel` 相同。
+
+~~~json
+[
+  {"uid":1000,"certificate":"/etc/xbridge/clients/alice.pem"},
+  {"uid":1001,"certificate":"/etc/xbridge/clients/bob.pem"}
+]
+~~~
+
+~~~bash
+/opt/xbridge/xb-server ingress --listen 127.0.0.1:14500 \
+  --ca /etc/xbridge/ca.pem --cert /etc/xbridge/server.pem \
+  --key /etc/xbridge/server.key --routes /etc/xbridge/routes.json
+~~~
+
+更新路由及证书后需重启入口，已有 TLS 流会断开，用户服务维持会话。任何重新接入都要认证和获取新代次。删除映射会影响之后的原生连接，SSH 凭证由相应系统单独管理。尚未验证生产环境内的实际多账号部署、证书轮换流程与高并发负载。
+
+## 5. 预览包的安装、升级和移除
+
+0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图和文件下载限速。0.1.0、0.2.0 和 0.3.0 之间均不能混用。请成对更新 Linux 服务和 Windows 程序。新版握手会核对程序版本、能力和消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
+
+两个包分别供 Ubuntu 26.04 x86_64 和 Windows x64 使用。核对从可信渠道得到的发行包 SHA256SUMS，解压到独立目录，再核对两端 BUILD.txt 末行的源码摘要。包内 SHA256SUMS 可用于发现解压损坏，摘要本身不提供发布方身份认证。这是未签名的开发预览。
+
+**用户独立运行**　在 Linux 解压目录用普通用户运行 `sha256sum -c SHA256SUMS` 和 `./check-runtime.sh`，再按第 1 节启动。Windows 端解压后运行 `xb-viewer.exe`。无需写入系统安装目录。不要把私钥放在将来会替换的发行目录。只有管理员选择系统部署时，才需要放置程序、配置 systemd 模板、SSH 子系统和证书路由。
+
+**升级**　先保留旧的配套包和配置，解压到新目录。只更新独立入口时，连接中断后可以接回用户服务里的会话。更新用户服务或 X Server 前先通知相关用户保存工作、逐一注销，停止旧用户服务，然后切换程序目录。请保留原有 profiles 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
+
+**移除**　先检查会话列表并保存远端工作。关闭查看器不会终止会话。通过客户端显式注销后，停止自己启动的进程。系统部署需由管理员停用对应服务和本项目的 SSH 子系统配置。移除发行目录不影响其他 Linux 服务。Windows 的连接偏好位于 `%LOCALAPPDATA%\X-Bridge`。证书目录、SSH 配置、私钥、用户资料和应用文档应分别按实际保留要求处理。不要批量清理整个 HOME、SSH 目录、X11 套接字或显示号。

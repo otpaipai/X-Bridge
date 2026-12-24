@@ -1,0 +1,599 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
+use std::{
+    collections::BTreeMap,
+    io::{BufWriter, Write},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use xb_protocol::{
+    HEADER, MAX_BODY, Op, ROOT, Stamp, applied,
+    control::{Control, Id, Info, Ticket},
+    live::{CURSOR, CursorShape, Input, InputStream, decode_live, idle, poll},
+    window::{Receipt, Window},
+};
+use xb_raster::Desktop;
+use xb_transport::{ClientEndpoint, Wire};
+
+/// Local monotonic timestamps only. No input, server identity or pixels.
+pub struct FrameTiming {
+    pub frame: u64,
+    pub bytes: usize,
+    pub start: Instant,
+    pub received: Instant,
+    pub decoded: Instant,
+    pub applied: Instant,
+    pub acknowledged: Instant,
+}
+
+pub struct View {
+    pub damage: Option<Arc<std::sync::Mutex<crate::damage::Damage>>>,
+    pub session: Info,
+    pub desktop: Arc<RwLock<Desktop>>,
+    base: Stamp,
+    tail: Stamp,
+    pending: u8,
+    receipt_serial: u64,
+    draining: bool,
+    pub frames: u64,
+    pub bytes: usize,
+    pub copies: usize,
+    pub copied_pixels: u64,
+    pub patched_pixels: u64,
+    pub restored_pixels: u64,
+    pub resets: usize,
+    pub compressed: usize,
+    pub cursor: Option<CursorShape>,
+    pub cursor_changes: usize,
+    pub cursor_bytes: usize,
+    pub measure: bool,
+    pub timing: Option<FrameTiming>,
+}
+
+impl View {
+    pub async fn authorize(&self, wire: &mut Wire) -> Result<Ticket> {
+        ensure!(self.pending == 0, "authorization during update window");
+        let Control::Granted(ticket) = wire.request(Control::Authorize(self.base)).await? else {
+            bail!("expected transfer authorization");
+        };
+        ensure!(
+            ticket.id == self.session.id && ticket.epoch == self.base.epoch,
+            "wrong transfer authorization"
+        );
+        Ok(ticket)
+    }
+    pub async fn attach(wire: &mut Wire, id: Id) -> Result<Self> {
+        let Control::Attached(s) = wire.request(Control::Attach(id)).await? else {
+            bail!("expected attachment")
+        };
+        ensure!(
+            s.id == id && s.live,
+            "this session is not an interactive desktop"
+        );
+        let desktop = Desktop::new(s.epoch)?;
+        Ok(Self {
+            damage: None,
+            session: s,
+            base: desktop.stamp(),
+            tail: desktop.stamp(),
+            pending: 0,
+            receipt_serial: 0,
+            draining: false,
+            desktop: Arc::new(RwLock::new(desktop)),
+            frames: 0,
+            bytes: 0,
+            copies: 0,
+            copied_pixels: 0,
+            patched_pixels: 0,
+            restored_pixels: 0,
+            resets: 0,
+            compressed: 0,
+            cursor: None,
+            cursor_changes: 0,
+            cursor_bytes: 0,
+            measure: false,
+            timing: None,
+        })
+    }
+    /// A refused size leaves the old image and coordinates usable. A new
+    /// size must commit a full frame before the next input poll.
+    pub async fn resize(&mut self, wire: &mut Wire, requested: xb_protocol::Size) -> Result<bool> {
+        ensure!(self.pending == 0, "resize during update window");
+        if self.session.size == requested {
+            return Ok(true);
+        }
+        let Control::Resized(stamp, actual) =
+            wire.request(Control::Resize(self.base, requested)).await?
+        else {
+            bail!("expected geometry receipt");
+        };
+        ensure!(stamp == self.base, "stale resize response");
+        if actual == self.session.size {
+            return Ok(false);
+        }
+        ensure!(actual == requested, "unexpected desktop size");
+        let before = self.resets;
+        self.session.size = actual;
+        ensure!(
+            self.step(wire, &[]).await? && self.resets == before + 1,
+            "resize baseline missing"
+        );
+        Ok(true)
+    }
+    pub async fn step(&mut self, wire: &mut Wire, events: &[Input]) -> Result<bool> {
+        ensure!(self.pending == 0, "poll during update window");
+        let start = self.measure.then(Instant::now);
+        wire.send(&poll(self.base, events)?).await?;
+        self.receive(wire, start, false).await
+    }
+
+    pub fn pending(&self) -> u8 {
+        self.pending
+    }
+
+    /// Consume a single response. Set window to None to drain without
+    /// replenishing. Never leave unread responses before a control command.
+    /// Remaining includes this response, or may be u64::MAX for a viewer.
+    pub async fn advance(
+        &mut self,
+        wire: &mut Wire,
+        window: Option<Window>,
+        remaining: u64,
+    ) -> Result<bool> {
+        ensure!(
+            remaining > 0 && remaining >= u64::from(self.pending),
+            "response budget below outstanding window"
+        );
+        let start = self.measure.then(Instant::now);
+        if self.pending == 0 {
+            let Some(config) =
+                window.filter(|w| self.base.frame != 0 && remaining >= u64::from(w.depth))
+            else {
+                return self.step(wire, &[]).await;
+            };
+            wire.send(&config.open(self.base)?).await?;
+            self.pending = config.depth;
+            self.tail = self.base;
+            self.draining = false;
+        }
+        let renew = window.is_some() && !self.draining && remaining > u64::from(self.pending);
+        self.receive(wire, start, renew).await
+    }
+
+    async fn confirm(
+        &mut self,
+        wire: &mut Wire,
+        stamp: Stamp,
+        ok: bool,
+        renew: bool,
+    ) -> Result<()> {
+        if self.pending == 0 {
+            return wire.send(&applied(stamp, ok)).await;
+        }
+        let serial = self
+            .receipt_serial
+            .checked_add(1)
+            .context("receipt sequence exhausted")?;
+        let ack = Receipt {
+            stamp,
+            serial,
+            applied: ok,
+            renew: renew && ok,
+        };
+        wire.send(&ack.encode()?).await?;
+        self.receipt_serial = serial;
+        self.tail = stamp;
+        if !ack.renew {
+            self.draining = true;
+            self.pending -= 1;
+        }
+        Ok(())
+    }
+
+    async fn receive(
+        &mut self,
+        wire: &mut Wire,
+        start: Option<Instant>,
+        renew: bool,
+    ) -> Result<bool> {
+        self.timing = None;
+        let windowed = self.pending > 0;
+        let invalid = windowed && self.base.frame == 0;
+        let previous = if windowed { self.tail } else { self.base };
+        let mut p = wire.read(MAX_BODY).await?;
+        if p.tag == CURSOR {
+            let cursor = CursorShape::parse(&p, previous)?;
+            if !invalid {
+                self.cursor = Some(cursor);
+            }
+            self.cursor_changes += 1;
+            self.cursor_bytes += HEADER + p.body.len();
+            p = wire.read(MAX_BODY).await?;
+        }
+        self.bytes += HEADER + p.body.len();
+        if p == idle(previous) {
+            ensure!(previous.frame != 0, "missing baseline");
+            if windowed {
+                self.confirm(wire, previous, !invalid, renew).await?;
+            }
+            return Ok(false);
+        }
+        let received = self.measure.then(Instant::now);
+        let frame = decode_live(&p)?;
+        let decoded = self.measure.then(Instant::now);
+        ensure!(
+            frame.stamp.epoch == self.session.epoch && frame.size == self.session.size,
+            "wrong live session"
+        );
+        if invalid {
+            // The previously displayed desktop stays untouched until a new
+            // complete baseline. Never apply a queued successor to it.
+            ensure!(frame.stamp.frame > previous.frame, "stale dependent frame");
+            self.confirm(wire, frame.stamp, false, false).await?;
+            return Ok(false);
+        }
+        let result = self.desktop.write().unwrap().apply(&frame);
+        if let Err(e) = result {
+            self.confirm(wire, frame.stamp, false, false).await?;
+            if frame.base == 0 {
+                return Err(e.into());
+            }
+            self.base.frame = 0;
+            return Ok(false);
+        }
+        self.base = frame.stamp;
+        if let Some(damage) = &self.damage {
+            damage.lock().unwrap().committed(&frame);
+        }
+        let replayed = self.measure.then(Instant::now);
+        self.confirm(wire, self.base, true, renew).await?;
+        if let (Some(start), Some(received), Some(decoded), Some(applied)) =
+            (start, received, decoded, replayed)
+        {
+            self.timing = Some(FrameTiming {
+                frame: self.base.frame,
+                bytes: HEADER + p.body.len(),
+                start,
+                received,
+                decoded,
+                applied,
+                acknowledged: Instant::now(),
+            });
+        }
+        self.frames += 1;
+        self.resets += usize::from(frame.base == 0);
+        self.compressed += usize::from(p.flags != 0);
+        for op in &frame.ops {
+            match op {
+                Op::Copy {
+                    src,
+                    dst: ROOT,
+                    rects,
+                } => {
+                    self.copies += rects.len();
+                    for b in rects {
+                        let pixels = b.to.size.pixels()? as u64;
+                        if *src == ROOT {
+                            self.copied_pixels += pixels;
+                        } else {
+                            self.restored_pixels += pixels;
+                        }
+                    }
+                }
+                Op::Scroll(patch) => {
+                    self.copied_pixels += patch.inherited() as u64;
+                    self.patched_pixels += (patch.rect().size.pixels()? - patch.inherited()) as u64;
+                }
+                Op::Patch {
+                    dst: ROOT, rect, ..
+                } => self.patched_pixels += rect.size.pixels()? as u64,
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+    pub async fn detach(self, wire: &mut Wire) -> Result<()> {
+        ensure!(self.pending == 0, "detach during update window");
+        ensure!(
+            wire.request(Control::Detach(self.base)).await? == Control::Detached(self.base),
+            "disconnect confirmation mismatch"
+        );
+        Ok(())
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Observe {
+    id: Id,
+    #[arg(long, default_value_t = 1)]
+    ticks: u64,
+    #[arg(long, default_value_t = 16)]
+    interval_ms: u64,
+    /// Restart pacing after a missed interval, without sending a burst to catch up.
+    #[arg(long)]
+    paced: bool,
+    /// Use independent input packets before each scheduled poll. Start at tick 1.
+    #[arg(long)]
+    separate_input: bool,
+    /// Bound outstanding graphical replies. Use separate input when depth > 1.
+    #[arg(long, default_value_t=1,value_parser=clap::value_parser!(u8).range(1..=8))]
+    window: u8,
+    /// Keep the controller attached after the trace. Sample the desktop every 500 ms.
+    #[arg(long, default_value_t=0, value_parser=clap::value_parser!(u64).range(0..=3_600_000))]
+    hold_ms: u64,
+    /// Run an upload concurrently with the timed input sequence.
+    #[arg(long)]
+    upload: Option<PathBuf>,
+    /// Fetch this Outbox file concurrently with the timed input sequence.
+    #[arg(long, requires = "destination", conflicts_with = "upload")]
+    download: Option<String>,
+    #[arg(long, requires = "download")]
+    destination: Option<PathBuf>,
+    /// Test actions by tick. Each line: N move X Y, N key CODE down|up,
+    /// N button NUMBER down|up, or N release.
+    #[arg(long)]
+    inputs: Option<PathBuf>,
+    /// Save the last unscaled BGRA image to a new file.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional new CSV for local monotonic timing, transfer and work counts.
+    #[arg(long)]
+    timings: Option<PathBuf>,
+    /// Synthetic marker to recognize in the applied image. Repeat X,Y,RRGGBB in order.
+    #[arg(long,requires="timings",value_parser=parse_marker)]
+    marker: Vec<Marker>,
+}
+
+#[derive(Clone)]
+struct Marker {
+    x: u16,
+    y: u16,
+    rgb: u32,
+}
+
+fn parse_marker(text: &str) -> Result<Marker> {
+    let mut fields = text.split(',');
+    let x = fields.next().context("marker X")?.parse()?;
+    let y = fields.next().context("marker Y")?.parse()?;
+    let color = fields.next().context("marker RGB")?;
+    ensure!(
+        color.len() == 6 && fields.next().is_none(),
+        "expected X,Y,RRGGBB"
+    );
+    let rgb = u32::from_str_radix(color, 16)?;
+    Ok(Marker { x, y, rgb })
+}
+
+fn marker_hit(view: &View, points: &[Marker]) -> usize {
+    if points.is_empty() {
+        return 0;
+    }
+    let guard = view.desktop.read().unwrap();
+    let Some((size, bgra)) = guard.image() else {
+        return 0;
+    };
+    points
+        .iter()
+        .position(|m| {
+            let i = (m.y as usize * size.w as usize + m.x as usize) * 4;
+            bgra[i..i + 3] == m.rgb.to_le_bytes()[..3]
+        })
+        .map_or(0, |i| i + 1)
+}
+
+fn state(s: &str) -> Result<bool> {
+    match s {
+        "down" => Ok(true),
+        "up" => Ok(false),
+        _ => bail!("expected down or up"),
+    }
+}
+fn parse(text: &str, ticks: u64) -> Result<BTreeMap<u64, Vec<Input>>> {
+    let mut events = BTreeMap::<u64, Vec<Input>>::new();
+    for line in text.lines() {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if fields.is_empty() {
+            continue;
+        }
+        let tick = fields[0].parse()?;
+        ensure!(tick < ticks, "event outside observation interval");
+        let event = match &fields[1..] {
+            ["move", x, y] => Input::Motion {
+                x: x.parse()?,
+                y: y.parse()?,
+            },
+            ["key", code, action] => Input::Key {
+                code: code.parse()?,
+                down: state(action)?,
+            },
+            ["button", num, action] => Input::Button {
+                button: num.parse()?,
+                down: state(action)?,
+            },
+            ["release"] => Input::ReleaseAll,
+            _ => bail!("invalid test action"),
+        };
+        let batch = events.entry(tick).or_default();
+        batch.push(event);
+        ensure!(
+            batch.len() <= xb_protocol::live::MAX_INPUT,
+            "too many input events in one tick"
+        );
+    }
+    Ok(events)
+}
+
+pub async fn observe(wire: &mut Wire, endpoint: &ClientEndpoint, args: Observe) -> Result<()> {
+    ensure!(
+        (1..=1_000_000).contains(&args.ticks) && args.interval_ms <= 5000,
+        "invalid test duration"
+    );
+    let mut events = match args.inputs {
+        None => BTreeMap::new(),
+        Some(file) => parse(&std::fs::read_to_string(file)?, args.ticks)?,
+    };
+    let window = if args.window > 1 {
+        ensure!(
+            (8..=100).contains(&args.interval_ms) && (args.separate_input || events.is_empty()),
+            "window requires 8..100 ms and separate input"
+        );
+        Some(Window {
+            depth: args.window,
+            period_ms: args.interval_ms as u8,
+        })
+    } else {
+        None
+    };
+    let mut view = View::attach(wire, args.id).await?;
+    let mut inputs = InputStream::new(view.session.epoch);
+    ensure!(
+        !args.separate_input || !events.contains_key(&0),
+        "independent input requires a committed first image, start at tick 1"
+    );
+    ensure!(
+        args.marker.len() <= 128
+            && args
+                .marker
+                .iter()
+                .all(|p| (p.x as u32) < view.session.size.w && (p.y as u32) < view.session.size.h),
+        "invalid marker list"
+    );
+    let mut timings = if let Some(path) = args.timings {
+        let mut w = BufWriter::new(
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)?,
+        );
+        writeln!(
+            w,
+            "tick,start_us,applied_us,updated,bytes,copied,patched,restored,marker,file_bytes"
+        )?;
+        Some(w)
+    } else {
+        None
+    };
+    super::output(json!({"attached":super::info(&view.session)}))?;
+    let start = Instant::now();
+    let request = args.upload.map(crate::files::Request::Send).or_else(|| {
+        args.download
+            .zip(args.destination)
+            .map(|(name, destination)| crate::files::Request::Receive { name, destination })
+    });
+    let progress = Arc::new(AtomicU64::new(0));
+    let file = if let Some(request) = request {
+        let current = progress.clone();
+        let ticket = view.authorize(wire).await?;
+        let connection = endpoint.clone();
+        Some(tokio::spawn(async move {
+            let outcome = crate::files::run(&connection, &ticket, request, |n, _| {
+                current.store(n, Ordering::Relaxed);
+            })
+            .await?;
+            let crate::files::Outcome::Complete(bytes) = outcome else {
+                bail!("unexpected file response");
+            };
+            Ok::<_, anyhow::Error>((bytes, start.elapsed().as_micros() as u64))
+        }))
+    } else {
+        None
+    };
+    let mut idle = 0;
+    let period = Duration::from_millis(args.interval_ms);
+    let mut due = start;
+    for i in 0..args.ticks {
+        if window.is_none() && i > 0 && Instant::now() < due {
+            tokio::time::sleep_until(due.into()).await;
+        }
+        if args.paced && Instant::now().saturating_duration_since(due) >= period {
+            due = Instant::now();
+        }
+        due += period;
+        let batch = events.remove(&i).unwrap_or_default();
+        let (bytes, copied, patched, restored) = (
+            view.bytes,
+            view.copied_pixels,
+            view.patched_pixels,
+            view.restored_pixels,
+        );
+        let begin = start.elapsed().as_micros();
+        if args.separate_input && !batch.is_empty() {
+            wire.send(&inputs.encode(&batch)?).await?;
+        }
+        let updated = if window.is_some() || args.separate_input {
+            view.advance(wire, window, args.ticks - i).await?
+        } else {
+            view.step(wire, &batch).await?
+        };
+        if let Some(log) = &mut timings {
+            let at = start.elapsed().as_micros();
+            writeln!(
+                log,
+                "{i},{begin},{at},{},{},{},{},{},{},{}",
+                u8::from(updated),
+                view.bytes - bytes,
+                view.copied_pixels - copied,
+                view.patched_pixels - patched,
+                view.restored_pixels - restored,
+                marker_hit(&view, &args.marker),
+                progress.load(Ordering::Relaxed)
+            )?;
+        }
+        if !updated {
+            idle += 1;
+        }
+        if !batch.is_empty() && timings.is_none() {
+            super::output(json!({"input_tick":i,"count":batch.len()}))?;
+        }
+    }
+    if let Some(mut log) = timings {
+        log.flush()?;
+    }
+    if let Some(path) = args.out {
+        let guard = view.desktop.read().unwrap();
+        let (_, image) = guard.image().context("missing visible image")?;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)?;
+        file.write_all(image)?;
+    }
+    let mut summary = json!({"id":view.session.id.to_string(),"epoch":view.session.epoch,"frames":view.frames,
+        "idle":idle,"bytes":view.bytes,"resets":view.resets,"compressed":view.compressed,
+        "copies":view.copies,"elapsed_us":start.elapsed().as_micros() as u64,
+        "cursor_changes":view.cursor_changes,"cursor_bytes":view.cursor_bytes,
+        "cursor":view.cursor.as_ref().map(|shape|[shape.width,shape.height,shape.xhot,shape.yhot])});
+    if let Some(file) = file {
+        while !file.is_finished() {
+            view.step(wire, &[]).await?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let (bytes, elapsed) = file.await??;
+        summary["file_bytes"] = json!(bytes);
+        summary["file_elapsed_us"] = json!(elapsed);
+    }
+    if args.hold_ms > 0 {
+        let (frames, bytes, resets) = (view.frames, view.bytes, view.resets);
+        let wait = Duration::from_millis(args.hold_ms);
+        let since = Instant::now();
+        let mut polls = 0u64;
+        while since.elapsed() < wait {
+            tokio::time::sleep(
+                wait.saturating_sub(since.elapsed())
+                    .min(Duration::from_millis(500)),
+            )
+            .await;
+            view.step(wire, &[]).await?;
+            polls += 1;
+        }
+        summary["hold"] = json!({"polls":polls,"frames":view.frames-frames,
+            "bytes":view.bytes-bytes,"resets":view.resets-resets,
+            "elapsed_ms":since.elapsed().as_millis() as u64});
+    }
+    view.detach(wire).await?;
+    super::output(summary)
+}

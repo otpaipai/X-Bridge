@@ -1,0 +1,19 @@
+X-Bridge Ubuntu 26.04 x86_64 开发预览
+
+本目录可作为 /opt/xbridge 的内容，也可以从其他路径启动。没有自动安装或开机启动。
+先核对发行包 SHA256SUMS，再在解压目录执行 sha256sum -c SHA256SUMS 和 ./check-runtime.sh。
+启动命令、入口配置、操作和卸载见 docs/deployment.md。核对配套 Windows 包 BUILD.txt 的源码摘要。
+运行环境需要 XFCE、D-Bus、xterm、X11 和软件渲染库。
+首次配置原生直连可用 ./xb-server init-tls，需 OpenSSL 3，详见 docs/deployment.md 第 1 节。
+需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
+使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
+大面积画布平移可另试 --scroll。请使用同一批 0.3.0 客户端和服务端。
+客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
+同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
+
+使用普通用户。每个服务和每个桌面目录均应由相应用户独占。关闭查看器只释放控制权，
+停止用户服务将关闭它管理的各个桌面。请先保存工作。保持默认回环或按内网策略部署，
+在正式验收前只使用测试账户。本包不包含证书、私钥、用户桌面或 SSH 配置。
+
+Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3。修改见 xserver/。
+systemd/ 是可选模板，请按部署文档配置账户和路径。Linux 其他版本尚未实测。

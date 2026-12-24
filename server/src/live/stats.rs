@@ -1,0 +1,205 @@
+//! Local, opt-in diagnostics for the live path. No identifiers from X11,
+//! input contents, credentials, geometry or image data belong in this file.
+use anyhow::{Context, Result};
+use std::{
+    fmt::Write as _,
+    fs::{File, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use xb_capture::{Capture, metrics::KEYS};
+use xb_protocol::{Frame, Op, ROOT};
+use xb_raster::DeltaStats;
+
+/// Window state at capture admission. Zeros for ordinary polls. Deferrals
+/// count only pre-capture pressure, not pacing or a prepared large update.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Flow {
+    pub credits: usize,
+    pub limit: usize,
+    pub pending: usize,
+    pub bytes: usize,
+    pub last_us: u64,
+    pub min_us: u64,
+    pub deferred: u8,
+    pub wait_us: u64,
+    pub phase_us: u64,
+}
+
+pub struct Log {
+    file: Mutex<File>,
+    next: AtomicU64,
+}
+
+pub struct Observer {
+    log: Arc<Log>,
+    number: u64,
+}
+
+// Elapsed microseconds in a single blocking task. These are local service
+// durations. The separate XBD1 timestamps come from the server's Xvfb.
+pub struct Sample {
+    line: String,
+    done: Instant,
+}
+
+impl Log {
+    pub fn create(path: &Path) -> Result<Arc<Self>> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .context("create capture statistics")?;
+        writeln!(
+            file,
+            "attachment,epoch,slot,flags,dirty,read_bytes,examined,accepted,rejected,accepted_area,rejected_area,{},capture_us,credits,window_limit,pending,pending_bytes,receipt_us,min_receipt_us,deferred,admission_wait_us,move_groups,phase_shift_us,plan_us,searches,candidates,translated,predicted,merge_tried,merge_pairs,merge_saved,merge_bounded,merge_clipped,merge_conflict,merge_missing,merge_unchanged,encode_us,frame,updated,wire_bytes,copied,restored,patched,draw_ops",
+            KEYS.join(",")
+        )?;
+        Ok(Arc::new(Self {
+            file: Mutex::new(file),
+            next: AtomicU64::new(1),
+        }))
+    }
+
+    pub fn attach(self: &Arc<Self>) -> Observer {
+        Observer {
+            log: self.clone(),
+            number: self.next.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl Observer {
+    pub fn sampled(&self, capture: &Capture, start: Instant, flow: Flow) -> Result<Sample> {
+        let elapsed = start.elapsed();
+        let c = capture.coverage;
+        let stamp = capture.frame.stamp;
+        let mut line = String::with_capacity(384);
+        write!(
+            line,
+            "{},{},{},{},{},{},{},{},{},{},{}",
+            self.number,
+            stamp.epoch,
+            stamp.frame,
+            capture.flags,
+            capture.dirty,
+            capture.read,
+            c.examined,
+            c.accepted,
+            c.rejected,
+            c.accepted_area,
+            c.rejected_area
+        )?;
+        for v in capture
+            .metrics
+            .as_ref()
+            .context("missing Xvfb diagnostics")?
+        {
+            write!(line, ",{v}")?;
+        }
+        write!(
+            line,
+            ",{},{},{},{},{},{},{},{},{},{},{}",
+            elapsed.as_micros(),
+            flow.credits,
+            flow.limit,
+            flow.pending,
+            flow.bytes,
+            flow.last_us,
+            flow.min_us,
+            flow.deferred,
+            flow.wait_us,
+            capture.move_groups,
+            flow.phase_us
+        )?;
+        Ok(Sample {
+            line,
+            done: Instant::now(),
+        })
+    }
+
+    pub fn finish(
+        &self,
+        mut sample: Sample,
+        frame: Option<&Frame>,
+        number: u64,
+        bytes: usize,
+    ) -> Result<()> {
+        let encode_us = sample.done.elapsed().as_micros();
+        let (mut copied, mut restored, mut patched, mut draw_ops) = (0, 0, 0, 0);
+        if let Some(frame) = frame {
+            for op in &frame.ops {
+                match op {
+                    Op::Copy {
+                        src,
+                        dst: ROOT,
+                        rects,
+                    } => {
+                        let area = if *src == ROOT {
+                            &mut copied
+                        } else {
+                            &mut restored
+                        };
+                        for blit in rects {
+                            *area += blit.to.size.pixels()?;
+                        }
+                    }
+                    Op::Scroll(patch) => {
+                        copied += patch.inherited();
+                        patched += patch.rect().size.pixels()? - patch.inherited();
+                    }
+                    Op::Patch {
+                        dst: ROOT, rect, ..
+                    } => patched += rect.size.pixels()?,
+                    Op::Fill { dst: ROOT, .. }
+                    | Op::Logic { dst: ROOT, .. }
+                    | Op::Line { dst: ROOT, .. }
+                    | Op::Mask { dst: ROOT, .. } => draw_ops += 1,
+                    _ => (),
+                }
+            }
+        }
+        let updated = u8::from(frame.is_some());
+        writeln!(
+            sample.line,
+            ",{encode_us},{number},{updated},{bytes},{copied},{restored},{patched},{draw_ops}"
+        )?;
+        self.log
+            .file
+            .lock()
+            .unwrap()
+            .write_all(sample.line.as_bytes())?;
+        Ok(())
+    }
+}
+
+impl Sample {
+    pub fn planned(&mut self, delta: DeltaStats, moves: super::moves::Stats) -> Result<()> {
+        write!(
+            self.line,
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            self.done.elapsed().as_micros(),
+            delta.searches,
+            delta.candidates,
+            delta.translated,
+            delta.predicted,
+            moves.tried,
+            moves.merged,
+            moves.saved,
+            moves.bounded,
+            moves.clipped,
+            moves.conflict,
+            moves.missing,
+            moves.unchanged
+        )?;
+        self.done = Instant::now();
+        Ok(())
+    }
+}

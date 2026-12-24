@@ -1,0 +1,34 @@
+[
+  {
+    "label": "restore-after-copy",
+    "strategy": "lz4",
+    "bytes": 8350,
+    "omitted": 0,
+    "inspected": 0,
+    "fragments": 0
+  },
+  {
+    "label": "restore-after-copy",
+    "strategy": "delta",
+    "bytes": 55003,
+    "omitted": 8866,
+    "inspected": 302993,
+    "fragments": 26
+  },
+  {
+    "label": "restore-after-copy",
+    "strategy": "xeda",
+    "bytes": 3934,
+    "omitted": 0,
+    "inspected": 0,
+    "fragments": 0
+  },
+  {
+    "label": "restore-after-copy",
+    "strategy": "both",
+    "bytes": 4146,
+    "omitted": 8866,
+    "inspected": 302993,
+    "fragments": 26
+  }
+]

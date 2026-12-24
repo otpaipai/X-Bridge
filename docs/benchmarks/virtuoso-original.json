@@ -1,0 +1,156 @@
+{
+  "mode": "default",
+  "audit": true,
+  "wake": false,
+  "detail": false,
+  "size": [
+    1280,
+    800
+  ],
+  "linux": [
+    {
+      "epoch": 1,
+      "frames": 56,
+      "actions": 14,
+      "bytes": 1956424,
+      "copies": 0,
+      "resets": 1,
+      "final_diff": 0,
+      "steps": [
+        {
+          "action": "expand",
+          "updated": 5,
+          "bytes": 264285,
+          "copied": 0,
+          "patched": 1436784,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 4,
+          "bytes": 94297,
+          "copied": 0,
+          "patched": 559488,
+          "restored": 0
+        },
+        {
+          "action": "right",
+          "updated": 5,
+          "bytes": 93129,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "up",
+          "updated": 3,
+          "bytes": 100309,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "left",
+          "updated": 3,
+          "bytes": 100535,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "down",
+          "updated": 3,
+          "bytes": 95818,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "in",
+          "updated": 4,
+          "bytes": 188030,
+          "copied": 0,
+          "patched": 905866,
+          "restored": 0
+        },
+        {
+          "action": "out",
+          "updated": 5,
+          "bytes": 95486,
+          "copied": 0,
+          "patched": 561004,
+          "restored": 0
+        },
+        {
+          "action": "fit",
+          "updated": 3,
+          "bytes": 82989,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 3,
+          "bytes": 170688,
+          "copied": 0,
+          "patched": 1033837,
+          "restored": 0
+        },
+        {
+          "action": "toggle",
+          "updated": 4,
+          "bytes": 171251,
+          "copied": 0,
+          "patched": 1033465,
+          "restored": 0
+        },
+        {
+          "action": "refresh",
+          "updated": 3,
+          "bytes": 83387,
+          "copied": 0,
+          "patched": 568765,
+          "restored": 0
+        },
+        {
+          "action": "collapse",
+          "updated": 3,
+          "bytes": 34795,
+          "copied": 0,
+          "patched": 591265,
+          "restored": 0
+        },
+        {
+          "action": "expand",
+          "updated": 4,
+          "bytes": 87430,
+          "copied": 0,
+          "patched": 585202,
+          "restored": 0
+        }
+      ],
+      "route": "tls"
+    }
+  ],
+  "visible": [],
+  "complete": true,
+  "programs": {
+    "xb-client": "6b0ddb385b3ef25d0e2982ca297b52ede6be5c6d24dd0be7124336091cab29f2",
+    "xb-server": "7d006c3b6f7a581fab1cfa14fe26bb6918cbdec2d3a60b44bfc3ea75003fe5b2",
+    "Xvfb": "276def15399fa26cf99c8204ca655243ae0e63673ff74a3c439a9b0970c21990",
+    "main.il": "b6269a76ba8ca561c3af28aef75ea1e324e0b61ef5d99138b77d6831f7214f31",
+    "layout.il": "77049a52c425aff21a90c54698cd2af5b8aec465f5d7f841d0c98346df592a2c",
+    "site.py": "cd290f21610e74696f2ea37c10af6a9469696e9cecc57e43ebf0b3b47167cfe2",
+    "start.il": "a77294febb1e007584346855f5d5db10c313398cb6565a7658da25831db11af1"
+  },
+  "manager": true,
+  "readonly": true,
+  "resolution": "VeryHigh",
+  "filter_px": 0.0,
+  "highest_pr": true,
+  "comparison": false,
+  "inputs_unchanged": true,
+  "lingering_x11": true,
+  "hierarchy": 31
+}

@@ -1,0 +1,247 @@
+//! Local, bounded list of previously authenticated endpoints. This is never
+//! used as a session catalogue. No secrets or paths supplied by the server.
+use serde_json::{Value, json};
+use xb_protocol::{control::Id, window::MAX_DEPTH};
+
+const LIMIT: usize = 8;
+pub const MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub ssh: bool,
+    pub host: String,
+    pub config: String,
+    pub jump: String,
+    pub window: u8,
+    /// None inherits the process preference, Some(0) explicitly disables the limit.
+    pub file_mbps: Option<u16>,
+    pub last: Option<Id>,
+}
+
+impl Profile {
+    pub fn blank(ssh: bool, native_dir: &str) -> Self {
+        Self {
+            ssh,
+            host: String::new(),
+            config: if ssh {
+                String::new()
+            } else {
+                native_dir.to_owned()
+            },
+            jump: String::new(),
+            window: 1,
+            file_mbps: None,
+            last: None,
+        }
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.ssh == other.ssh
+            && self.host == other.host
+            && self.config == other.config
+            && self.jump == other.jump
+    }
+
+    fn decode(v: &Value, ssh: bool, native_dir: &str) -> Option<Self> {
+        let field = |name: &str, default: &str| {
+            let text = match v.get(name) {
+                Some(v) => v.as_str()?,
+                None => default,
+            };
+            (text.encode_utf16().count() <= 1024 && !text.chars().any(char::is_control))
+                .then(|| text.trim().to_string())
+        };
+        let host = field("host", "")?;
+        if host.is_empty() {
+            return None;
+        }
+        let window = v["window"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| (1..=MAX_DEPTH).contains(n))
+            .unwrap_or(1);
+        Some(Self {
+            ssh,
+            host,
+            window,
+            file_mbps: v["file_mbps"].as_u64().and_then(|n| u16::try_from(n).ok()),
+            config: field("config", if ssh { "" } else { native_dir })?,
+            jump: if ssh {
+                field("jump", "")?
+            } else {
+                String::new()
+            },
+            last: v["last"].as_str().and_then(|s| s.parse().ok()),
+        })
+    }
+
+    fn encode(&self) -> Value {
+        json!({"ssh":self.ssh,"host":self.host,"config":self.config,
+            "jump":self.jump,"window":self.window,"file_mbps":self.file_mbps,"last":self.last.map(|id|id.to_string())})
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct History {
+    entries: Vec<Profile>,
+}
+impl History {
+    pub fn decode(bytes: &[u8], native_dir: &str) -> Self {
+        let mut history = Self::default();
+        if bytes.len() > MAX_BYTES {
+            return history;
+        }
+        let Ok(data) = serde_json::from_slice::<Value>(bytes) else {
+            return history;
+        };
+        if let Some(items) = data["recent"].as_array() {
+            for item in items.iter().take(LIMIT).rev() {
+                if let Some(ssh) = item["ssh"].as_bool()
+                    && let Some(e) = Profile::decode(item, ssh, native_dir)
+                {
+                    history.remember(e);
+                }
+            }
+        } else {
+            // 0.1 and 0.2 stored the two tabs and one global last selection.
+            let active = data["ssh"].as_bool().unwrap_or(false);
+            for ssh in [!active, active] {
+                let tab = if ssh { "openssh" } else { "native" };
+                if let Some(mut e) = Profile::decode(&data[tab], ssh, native_dir) {
+                    if ssh == active {
+                        e.last = data["last"].as_str().and_then(|s| s.parse().ok());
+                    }
+                    history.remember(e);
+                }
+            }
+        }
+        history
+    }
+
+    pub fn entries(&self) -> &[Profile] {
+        &self.entries
+    }
+
+    pub fn drafts(&self, native_dir: &str) -> [Profile; 2] {
+        [false, true].map(|ssh| {
+            self.entries
+                .iter()
+                .find(|e| e.ssh == ssh)
+                .cloned()
+                .unwrap_or_else(|| Profile::blank(ssh, native_dir))
+        })
+    }
+
+    pub fn remember(&mut self, p: Profile) {
+        self.entries.retain(|e| !e.matches(&p));
+        self.entries.insert(0, p);
+        self.entries.truncate(LIMIT);
+    }
+
+    pub fn encode(&self) -> serde_json::Result<Vec<u8>> {
+        let selected = self.entries.first();
+        let entry = |ssh| {
+            self.entries
+                .iter()
+                .find(|p| p.ssh == ssh)
+                .map(Profile::encode)
+        };
+        serde_json::to_vec_pretty(&json!({
+            "ssh":selected.is_some_and(|p|p.ssh),
+            "native":entry(false),"openssh":entry(true),
+            "last":selected.and_then(|p|p.last).map(|id|id.to_string()),
+            "recent":self.entries.iter().map(Profile::encode).collect::<Vec<_>>(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_both_tabs_without_copying_unknown_fields() {
+        let id = Id([0xa7; 16]);
+        let old = json!({"ssh":true,"native":{"host":"one","jump":"ignored"},
+            "openssh":{"host":"two","jump":"via","config":"profile.json","ticket":"do-not-save"},
+            "last":id.to_string(),"password":"do-not-save"});
+        let h = History::decode(old.to_string().as_bytes(), "cert");
+        let [direct, ssh] = h.drafts("other");
+        assert_eq!(direct.config, "cert");
+        assert!(direct.jump.is_empty());
+        assert_eq!(direct.last, None);
+        assert_eq!(direct.file_mbps, None);
+        assert_eq!(ssh.last, Some(id));
+        assert_eq!(ssh.jump, "via");
+        let bytes = h.encode().unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("do-not-save"));
+        assert_eq!(History::decode(&bytes, "other").entries(), h.entries());
+    }
+
+    #[test]
+    fn bookmarks_distinguish_routes_users_and_devices() {
+        let mut h = History::default();
+        let mut p = Profile::blank(false, "cert A");
+        p.host = "desk".into();
+        h.remember(p.clone());
+        p.config = "cert B".into();
+        h.remember(p.clone());
+        p.ssh = true;
+        h.remember(p.clone());
+        p.jump = "via".into();
+        h.remember(p.clone());
+        p.window = 6;
+        p.file_mbps = Some(6);
+        p.last = Some(Id([7; 16]));
+        h.remember(p.clone());
+        assert_eq!(h.entries().len(), 4);
+        assert_eq!(h.entries()[0], p);
+        for n in 1..=20 {
+            p.host = format!("server-{n}");
+            h.remember(p.clone());
+        }
+        assert_eq!(h.entries().len(), LIMIT);
+        assert_eq!(h.entries().first().unwrap().host, "server-20");
+        assert_eq!(h.entries().last().unwrap().host, "server-13");
+    }
+
+    #[test]
+    fn per_connection_file_limit_preserves_inherit_and_unlimited() {
+        let old = json!({"recent":[
+            {"ssh":false,"host":"one","file_mbps":0},
+            {"ssh":true,"host":"one","file_mbps":6},
+            {"ssh":true,"host":"two","file_mbps":65536},
+            {"ssh":true,"host":"three","file_mbps":-2},
+            {"ssh":true,"host":"also","file_mbps":"12"}
+        ]});
+        let h = History::decode(old.to_string().as_bytes(), "");
+        let limits: Vec<_> = h.entries().iter().map(|s| s.file_mbps).collect();
+        assert_eq!(limits, [Some(0), Some(6), None, None, None]);
+        assert_eq!(
+            History::decode(&h.encode().unwrap(), "").entries(),
+            h.entries()
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_labels_and_limits_local_preferences() {
+        let bad = json!({"recent":[{"ssh":true,"host":"a\tb"},
+            {"ssh":false,"host":"ok","config":"\0hidden"},
+            {"ssh":true,"host":"good","window":300,"last":"?"}]});
+        let h = History::decode(bad.to_string().as_bytes(), "");
+        assert_eq!(h.entries().len(), 1);
+        assert_eq!(h.entries()[0].window, 1);
+        assert!(h.entries()[0].last.is_none());
+        assert!(History::decode(b"{", "").entries().is_empty());
+        assert!(
+            History::decode(&vec![0; MAX_BYTES + 1], "")
+                .entries()
+                .is_empty()
+        );
+        assert!(
+            History::decode(&History::default().encode().unwrap(), "")
+                .entries()
+                .is_empty()
+        );
+    }
+}

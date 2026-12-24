@@ -1,0 +1,52 @@
+[
+  {
+    "bytes": 23149,
+    "compressed": 1,
+    "copies": 0,
+    "elapsed_us": 6873250,
+    "epoch": 1,
+    "frames": 1,
+    "idle": 219,
+    "resets": 1
+  },
+  {
+    "bytes": 30443,
+    "compressed": 8,
+    "copies": 35,
+    "elapsed_us": 1393616,
+    "epoch": 2,
+    "frames": 12,
+    "idle": 28,
+    "resets": 1
+  },
+  {
+    "bytes": 208480,
+    "compressed": 9,
+    "copies": 0,
+    "elapsed_us": 565157,
+    "epoch": 4,
+    "frames": 9,
+    "idle": 5,
+    "resets": 1
+  },
+  {
+    "bytes": 56523,
+    "compressed": 2,
+    "copies": 0,
+    "elapsed_us": 1511589,
+    "epoch": 5,
+    "frames": 28,
+    "idle": 10,
+    "resets": 1
+  },
+  {
+    "bytes": 153625,
+    "compressed": 5,
+    "copies": 0,
+    "elapsed_us": 1444620,
+    "epoch": 6,
+    "frames": 5,
+    "idle": 55,
+    "resets": 1
+  }
+]

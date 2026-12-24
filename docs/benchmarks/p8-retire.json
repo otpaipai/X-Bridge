@@ -1,0 +1,29 @@
+{
+  "sha256": {
+    "xb-client": "7dc896d4489695fcc3dac419a58ac15ba79977de16582011f5f24317ea06b2f2",
+    "xb-server": "c7eb443e88779a45b683bab01a1c27c72a3d2502ca52c420645e8ed7a7939717"
+  },
+  "trials": [
+    {
+      "action": "terminate",
+      "required_explicit_cleanup": false,
+      "leader_gone": true,
+      "helper_gone": true,
+      "elapsed_s": 0.118
+    },
+    {
+      "action": "logout",
+      "required_explicit_cleanup": false,
+      "leader_gone": true,
+      "helper_gone": true,
+      "elapsed_s": 0.294
+    },
+    {
+      "action": "server-exit",
+      "required_explicit_cleanup": false,
+      "leader_gone": true,
+      "helper_gone": true,
+      "elapsed_s": 0.871
+    }
+  ]
+}

@@ -1,0 +1,374 @@
+{
+  "depth": 6,
+  "paint": "dirty",
+  "optimized": true,
+  "sha256": {
+    "xb-client": "6b0ddb385b3ef25d0e2982ca297b52ede6be5c6d24dd0be7124336091cab29f2",
+    "xb-server": "55daec210e0240cb7a22be004e99496d68d2e52141229e64d95d358a44f252b5",
+    "xb-viewer.exe": "d2f4ffe855c473024a6096e42de33a13754bd1b821f509b13707ec71aebf2d21",
+    "view_control.exe": "8a96263fcd04531ea6002c603a74350568491ffe5b0eafc5f816479bdcfd16c4",
+    "paint_cases": "3fef6f5676d623599fdb3fceca64ee9af1b4487e518d2d4877a60b60df72e4fc"
+  },
+  "min_source_pixels": 493,
+  "draw_count": 32,
+  "cases": [
+    {
+      "case": "mapped",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "draw-b",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "draw-p",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "draw-l",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "draw-c",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "draw-t",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "draw-r",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "draw-a",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "coalesced",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "partial-expose",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "covered-update-expose",
+      "client": [
+        1280,
+        800
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1024000,
+      "diff": 0
+    },
+    {
+      "case": "centered",
+      "client": [
+        1445,
+        915
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1322175,
+      "diff": 0
+    },
+    {
+      "case": "centered-update",
+      "client": [
+        1445,
+        915
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1322175,
+      "diff": 0
+    },
+    {
+      "case": "scrolled-start",
+      "client": [
+        835,
+        533
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "partially-offscreen",
+      "client": [
+        835,
+        533
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "scrolled-end",
+      "client": [
+        835,
+        533
+      ],
+      "offset": [
+        445,
+        267
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "scrolled-update",
+      "client": [
+        835,
+        533
+      ],
+      "offset": [
+        445,
+        267
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "restore",
+      "client": [
+        835,
+        533
+      ],
+      "offset": [
+        445,
+        267
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "back-to-origin",
+      "client": [
+        835,
+        533
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "fit-m",
+      "client": [
+        835,
+        533
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "fit-brl",
+      "client": [
+        835,
+        533
+      ],
+      "checked_pixels": 445055,
+      "diff": 0
+    },
+    {
+      "case": "native-return",
+      "client": [
+        1445,
+        915
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "reported": [
+        0,
+        0
+      ],
+      "checked_pixels": 1322175,
+      "diff": 0
+    }
+  ]
+}

@@ -1,0 +1,128 @@
+[
+  {
+    "button": 1,
+    "disconnect": false,
+    "result": "released",
+    "ms": 244.92,
+    "route": "tls"
+  },
+  {
+    "button": 1,
+    "disconnect": true,
+    "result": "released",
+    "ms": 6.92,
+    "route": "tls"
+  },
+  {
+    "button": 8,
+    "disconnect": false,
+    "result": "released",
+    "ms": 243.55,
+    "route": "tls"
+  },
+  {
+    "button": 8,
+    "disconnect": true,
+    "result": "released",
+    "ms": 3.06,
+    "route": "tls"
+  },
+  {
+    "button": 9,
+    "disconnect": false,
+    "result": "released",
+    "ms": 245.41,
+    "route": "tls"
+  },
+  {
+    "button": 9,
+    "disconnect": true,
+    "result": "released",
+    "ms": 2.39,
+    "route": "tls"
+  },
+  {
+    "button": 1,
+    "disconnect": false,
+    "result": "released",
+    "ms": 245.12,
+    "route": "ssh"
+  },
+  {
+    "button": 1,
+    "disconnect": true,
+    "result": "released",
+    "ms": 2.19,
+    "route": "ssh"
+  },
+  {
+    "button": 8,
+    "disconnect": false,
+    "result": "released",
+    "ms": 244.78,
+    "route": "ssh"
+  },
+  {
+    "button": 8,
+    "disconnect": true,
+    "result": "released",
+    "ms": 3.0,
+    "route": "ssh"
+  },
+  {
+    "button": 9,
+    "disconnect": false,
+    "result": "released",
+    "ms": 244.54,
+    "route": "ssh"
+  },
+  {
+    "button": 9,
+    "disconnect": true,
+    "result": "released",
+    "ms": 2.44,
+    "route": "ssh"
+  },
+  {
+    "button": 1,
+    "disconnect": false,
+    "result": "released",
+    "ms": 244.76,
+    "route": "jump"
+  },
+  {
+    "button": 1,
+    "disconnect": true,
+    "result": "released",
+    "ms": 4.46,
+    "route": "jump"
+  },
+  {
+    "button": 8,
+    "disconnect": false,
+    "result": "released",
+    "ms": 244.33,
+    "route": "jump"
+  },
+  {
+    "button": 8,
+    "disconnect": true,
+    "result": "released",
+    "ms": 3.85,
+    "route": "jump"
+  },
+  {
+    "button": 9,
+    "disconnect": false,
+    "result": "released",
+    "ms": 244.39,
+    "route": "jump"
+  },
+  {
+    "button": 9,
+    "disconnect": true,
+    "result": "released",
+    "ms": 4.87,
+    "route": "jump"
+  }
+]

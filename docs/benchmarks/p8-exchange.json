@@ -1,0 +1,41 @@
+[
+  {
+    "route": "tls",
+    "clipboard": true,
+    "ime": true,
+    "each_direction": 105000,
+    "layout": true,
+    "sizes": [
+      "1280x800",
+      "1920x1080",
+      "1280x800"
+    ],
+    "pixel_diff": 0
+  },
+  {
+    "route": "ssh",
+    "clipboard": true,
+    "ime": true,
+    "each_direction": 105000,
+    "layout": false,
+    "sizes": [
+      "1280x800",
+      "1920x1080",
+      "1280x800"
+    ],
+    "pixel_diff": 0
+  },
+  {
+    "route": "jump",
+    "clipboard": true,
+    "ime": true,
+    "each_direction": 105000,
+    "layout": false,
+    "sizes": [
+      "1280x800",
+      "1920x1080",
+      "1280x800"
+    ],
+    "pixel_diff": 0
+  }
+]

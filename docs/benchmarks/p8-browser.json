@@ -1,0 +1,86 @@
+{
+  "samples": [
+    {
+      "route": "tls",
+      "epoch": 1,
+      "button": 0,
+      "count": 0,
+      "page": "first",
+      "frames": 10,
+      "bytes": 231097,
+      "marker": [
+        202,
+        208
+      ]
+    },
+    {
+      "route": "ssh",
+      "epoch": 2,
+      "button": 1,
+      "count": 1,
+      "page": "second",
+      "frames": 13,
+      "bytes": 296844,
+      "marker": [
+        202,
+        208
+      ]
+    },
+    {
+      "route": "jump",
+      "epoch": 3,
+      "button": 8,
+      "count": 1,
+      "page": "first",
+      "frames": 7,
+      "bytes": 215426,
+      "marker": [
+        202,
+        208
+      ]
+    },
+    {
+      "route": "tls",
+      "epoch": 4,
+      "button": 9,
+      "count": 1,
+      "page": "second",
+      "frames": 5,
+      "bytes": 180868,
+      "marker": [
+        202,
+        208
+      ]
+    },
+    {
+      "route": "ssh",
+      "epoch": 5,
+      "button": 5,
+      "count": 10,
+      "page": "scrolled",
+      "frames": 33,
+      "bytes": 1325212,
+      "marker": [
+        202,
+        208
+      ]
+    },
+    {
+      "route": "jump",
+      "epoch": 6,
+      "button": 4,
+      "count": 12,
+      "page": "second",
+      "frames": 25,
+      "bytes": 1205272,
+      "marker": [
+        202,
+        208
+      ]
+    }
+  ],
+  "sha256": {
+    "xb-client": "7dc896d4489695fcc3dac419a58ac15ba79977de16582011f5f24317ea06b2f2",
+    "xb-server": "c7eb443e88779a45b683bab01a1c27c72a3d2502ca52c420645e8ed7a7939717"
+  }
+}

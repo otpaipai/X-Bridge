@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Use physical shortcuts and native Wine dialogs in a disposable desktop."""
+import json
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import time
+
+from capture import BUILD, process
+from clipboard import provide, read_x
+from desktop import source, state, windows, xenv, desktop_ready
+from ime import editor
+from launcher import wait_for
+from lifecycle import session_env
+from links import certificates, cli, service, tls, require, ssh_pair, portable
+from resize import check_geometry
+from viewer import compare, send, screen
+from wine import WINE, BIN, wine_display, winpath
+
+KEYS={c:i+start for start,row in [(24,'qwertyuiop'),(38,'asdfghjkl'),(52,'zxcvbnm'),
+                                   (10,'1234567890')] for i,c in enumerate(row)}
+
+
+def chord(env,*keys):
+    send(env,''.join(f'k {KEYS.get(k,k)} {down}\n' for down in [1,0]
+                     for k in (keys if down else reversed(keys))))
+
+
+def hot(env,key):
+    chord(env,37,64,key)
+
+
+def tree(env):
+    s=sp.run(['xwininfo','-root','-tree'],env=env,text=True,capture_output=True,timeout=5).stdout
+    (BUILD/'exchange-tree.log').write_text(s)
+    return s
+
+
+def save_dialog(env,path):
+    # Paste a path only into a visible, private Wine common dialog.
+    with provide(env,winpath(path).encode()):
+        time.sleep(.32)
+        chord(env,37,'a')
+        chord(env,37,'v')
+        time.sleep(.25)
+        chord(env,36)
+
+
+def files(env,work,home,name):
+    src=work/(name+' 版图.txt')
+    data='版图数据 Ω'.encode()*7000
+    src.write_bytes(data)
+    hot(env,'u')
+    wait_for(lambda:'Send one file to' in tree(env))
+    save_dialog(env,src)
+    inbox=home/'X-Bridge/Inbox'/src.name
+    wait_for(lambda:inbox.exists())
+    require(inbox.read_bytes()==data,'UI upload differs')
+    wait_for(lambda:'Transferred' in tree(env))
+    outbox=home/'X-Bridge/Outbox'/src.name
+    inbox.rename(outbox)
+    hot(env,'d')
+    wait_for(lambda:'"Viewer Exchange  ·  X-Bridge"' in tree(env))
+    time.sleep(.3)
+    chord(env,116)
+    chord(env,36)
+    wait_for(lambda:'Save Outbox file' in tree(env))
+    dest=work/(name+'-copy.txt')
+    save_dialog(env,dest)
+    wait_for(lambda:dest.exists())
+    require(dest.read_bytes()==data,'UI download differs')
+    outbox.unlink()
+    return len(data)
+
+
+def check(env,work,home,name):
+    inner=xenv(home)
+    pos=compare(env,home)
+    x,y=pos
+    send(env,f'm {x+80} {y+180}\nb 1 1\nb 1 0\n')
+    value=f'输入 {name} 🖱\nΩ'.encode()
+    with provide(env,value):
+        hot(env,'v')
+        wait_for(lambda:'Text sent.' in tree(env))
+        require(read_x(inner)==value,'remote text')
+    other=f'远端 {name} ③\n第二行'.encode()
+    with provide(inner,other):
+        hot(env,'c')
+        wait_for(lambda:'Remote text copied' in tree(env))
+        require(read_x(env).replace(b'\r\n',b'\n')==other,'local text')
+    received=files(env,work,home,name)
+    if name=='tls':
+        # Unscaled placement on a large monitor and both fullscreen modes.
+        hot(env,'1')
+        hot(env,'f')
+        wait_for(lambda:'1920x1080+0+0' in tree(env))
+        require(compare(env,home)==(320,140),'unscaled fullscreen not centered')
+        hot(env,'m')
+        require(compare(env,home)==(320,140),'virtual screen placement')
+        hot(env,'m')
+        require(compare(env,home)==pos,'restore placement')
+        hot(env,'1')
+    hot(env,'a')
+    hot(env,'f')
+    wait_for(lambda:'1920 × 1080' in tree(env))
+    check_geometry(home,'1920x1080')
+    wait_for(lambda:screen(inner)==screen(env))
+    hot(env,'f')
+    wait_for(lambda:'1280 × 800' in tree(env))
+    check_geometry(home,'1280x800')
+    require(compare(env,home)==pos,'resized window restore')
+    hot(env,'a')
+    path=home/'Documents'/(name+'-ime.txt')
+    path.touch()
+    with process(['mousepad','--disable-server',path],env=session_env(home)):
+        editor(home,path)
+        from ime import im
+        if im(session_env(home))==b'1':
+            hot(env,'i')
+        time.sleep(.4)
+        for c in 'nihao':
+            chord(env,c)
+        time.sleep(.4)
+        chord(env,65)
+        time.sleep(.4)
+        chord(env,37,'s')
+        wait_for(lambda:path.read_text().rstrip('\n')=='你好',5)
+    require(state(home)[2:]==(0,0),'held input')
+    return dict(route=name,clipboard=True,ime=True,each_direction=received,layout=name=='tls',
+                sizes=['1280x800','1920x1080','1280x800'],pixel_diff=0)
+
+
+def main():
+    rows=[]
+    with tempfile.TemporaryDirectory(dir=BUILD,prefix='exchange-') as d:
+        work=Path(d)
+        profiles=work/'profiles'
+        profiles.mkdir(mode=0o700)
+        certificates(work)
+        with wine_display(work) as env, service(work,source=source(profiles)+['--pinyin']) as (sock,port),ssh_pair(work,sock):
+            env['XBRIDGE_LANG']='en'
+            direct=tls(work,port)
+            sid=cli(direct,'create','Viewer Exchange')['id']
+            home=profiles/sid
+            desktop_ready(home)
+            for name,ep in [('tls',direct),('ssh',portable(work)),('jump',portable(work,True))]:
+                args=[BIN/'xb-viewer.exe',*ep,'--open',sid]
+                cmd=[WINE]+[winpath(p) if isinstance(p,Path) else p for p in args]
+                with process(cmd,env=env,stdout=sp.DEVNULL) as p:
+                    wait_for(lambda:cli(direct,'info',sid)['busy'])
+                    try:
+                        row=check(env,work,home,name)
+                        rows.append(row)
+                        chord(env,64,70)
+                        require(p.wait(timeout=10)==0,'viewer exit')
+                        print(row,flush=True)
+                    except BaseException:
+                        (BUILD/'exchange.bgra').write_bytes(screen(env))
+                        (BUILD/'exchange-home.log').write_text(windows(home))
+                        tree(env)
+                        raise
+            cli(direct,'terminate',sid,'--epoch','3')
+    (BUILD/'exchange.json').write_text(json.dumps(rows,indent=2)+'\n')
+
+
+if __name__=='__main__':
+    main()

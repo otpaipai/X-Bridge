@@ -1,0 +1,55 @@
+{
+  "check": {
+    "mode": "check",
+    "status": "PASS",
+    "runner_sha256": "4ad8c03fd934aaeb269ecf401c34f62a6b56641092b30e4b0e9f2cf4460c0bbe",
+    "actual": {
+      "target": true,
+      "readonly": true,
+      "geometry": true,
+      "technology": true,
+      "missing": false,
+      "wrongCell": false
+    },
+    "sha256": {
+      "case.json": "589334003277644018e6d1d28e09cff579a81c8ee02ce41fd7d1ce4304958885",
+      "check.il": "071b9be48dedd752b13537e91a87661c961ab37fd4d086fd3fb3b3d6fd1e6a84",
+      "main.il": "b6269a76ba8ca561c3af28aef75ea1e324e0b61ef5d99138b77d6831f7214f31"
+    }
+  },
+  "dense": {
+    "mode": "scratch",
+    "status": "PASS",
+    "runner_sha256": "4ad8c03fd934aaeb269ecf401c34f62a6b56641092b30e4b0e9f2cf4460c0bbe",
+    "act_actual": {
+      "tileInstances": 101,
+      "arrayInstances": 48
+    },
+    "actual": {
+      "tech": "gpdk045",
+      "readonly": true,
+      "arrayInstances": 48,
+      "originalReferences": 1,
+      "fets": 96,
+      "capacitors": 4,
+      "flavours": 8,
+      "nonemptyMasters": 100,
+      "pcellOccurrences": 4800,
+      "tileShapes": 472,
+      "topLabels": 48,
+      "allTiles": true,
+      "arrayOrigin": true,
+      "arrayFarCorner": true,
+      "hasMetal1": true,
+      "hasMetal2": true,
+      "hasMetal3": true,
+      "hasMetal4": true
+    },
+    "sha256": {
+      "case.json": "6fe8db7903da113dd7cd9c0e63d42529cc2d195c8dd0f573ba49f722b4612830",
+      "check.il": "e64f7132898e2552762fbe1293b80e8851fae1635f4b739bc1eaa2470a3452fd",
+      "act.il": "ad6b115a91e5486251ee4fdbd5992f0f168d3bd85920c4bfdc61b664c2acbdb5",
+      "main.il": "f3a29ccb7b35a54fd1ecd408e687003832c18b53702aa640520f24c6e8c58431"
+    }
+  }
+}

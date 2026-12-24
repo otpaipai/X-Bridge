@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Controller-bound transfer, explicit Inbox/Outbox and concurrent input."""
+import argparse
+import csv
+import filecmp
+import os
+from pathlib import Path
+import random
+import subprocess as sp
+import tempfile
+import time
+
+from capture import BUILD
+from desktop import desktop_ready, source, terminal, windows, state, TRAJECTORY
+from links import CLIENT, certificates, cli, service, ssh_pair, portable, tls, ssh, require
+from summarize import write_csv, percentile
+
+
+def rejected(endpoint,*args):
+    r=sp.run([CLIENT,*endpoint,*args],capture_output=True,timeout=20)
+    require(r.returncode!=0,'unexpected transfer success')
+
+
+def wait_detach(endpoint,sid):
+    for _ in range(50):
+        if not cli(endpoint,'info',sid)['busy']:
+            return
+        time.sleep(.03)
+    raise RuntimeError('controller still busy')
+
+
+def trial(work,route,endpoint,sid,home,action,path):
+    _,x,y=terminal(windows(home))
+    x+=147
+    y-=15
+    instructions=['0 move %d %d'%(x,y),'1 button 1 down']
+    for i in range(80):
+        dx,dy=TRAJECTORY[i%8]
+        instructions.append(f'{i+3} move {x+dx} {y+dy}')
+    instructions.append('85 button 1 up')
+    (work/'move').write_text('\n'.join(instructions)+'\n')
+    log=work/f'{route}-{action}.csv'
+    destination=work/f'{route}-result'
+    size=path.stat().st_size
+    opts={'send':['--upload',path],'receive':['--download',path.name,'--destination',destination],
+          'idle':[]}[action]
+    r=cli(endpoint,'observe',sid,'--ticks','92','--interval-ms','18','--paced',
+          '--inputs',work/'move','--timings',log,*opts,timeout=120)
+    require(r['resets']==1 and r['copies']>0 and state(home)[2:]==(0,0),r)
+    with log.open() as f:
+        ticks=[{k:int(v) for k,v in row.items()} for row in csv.DictReader(f)]
+    require(len(ticks)==92,'timing data')
+    active=ticks[3:83]
+    overlap=[row for row in active if 0<row['file_bytes']<size]
+    if action!='idle':
+        require(r.get('file_bytes')==size,('transfer bytes',action,r.get('file_bytes'),size))
+        if action=='send':
+            destination=home/'X-Bridge/Inbox'/path.name
+        require(filecmp.cmp(path,destination,shallow=False),'file differs')
+        require(not (destination.stat().st_mode & 0o077), 'file permissions')
+        require(any(row['copied'] for row in overlap),
+                ('no window copy during transfer',route,action,size,
+                 r.get('file_elapsed_us'),len(overlap)))
+    intervals=[row['applied_us']-row['start_us'] for row in active]
+    result=dict(route=route,action=action,epoch=r['epoch'],file_bytes=r.get('file_bytes',0),
+                file_us=r.get('file_elapsed_us',0),moves=len(active),in_progress=len(overlap),
+                poll_p50_us=percentile(intervals,.5),poll_p90_us=percentile(intervals,.9),
+                poll_p99_us=percentile(intervals,.99),copies=r['copies'],
+                overlapping_copies=sum(row['copied']>0 for row in overlap))
+    print(result,flush=True)
+    return result
+
+
+def basic(work,home,sid,native,secure):
+    inbox=home/'X-Bridge/Inbox'
+    outbox=home/'X-Bridge/Outbox'
+    # No implicit visibility of the rest of the desktop or of uploads.
+    name='芯片 A ③.txt'
+    p=work/name
+    p.write_bytes('版图\n第二行 Ω'.encode())
+    require(cli(native,'send',sid,p)['bytes']==p.stat().st_size,'send failed')
+    require((inbox/name).read_bytes()==p.read_bytes(),'UTF-8 name')
+    require(not cli(secure,'files',sid)['names'],'Inbox was listed')
+    p.write_bytes(b'no overwrite')
+    rejected(secure,'send',sid,p)
+    require((inbox/name).read_bytes()!=p.read_bytes(),'overwritten')
+    wait_detach(native,sid)
+    (outbox/name).write_bytes(b'')
+    (outbox/'symlink').symlink_to(p)
+    os.link(p,outbox/'hardlink')
+    (outbox/'directory').mkdir()
+    os.mkfifo(outbox/'fifo')
+    require(cli(native,'files',sid)['names']==[name],'ineligible file listed')
+    for bad in ('../Documents','symlink','hardlink','fifo','directory'):
+        rejected(native,'receive',sid,bad,'--out',work/'never')
+        wait_detach(native,sid)
+        require(not (work/'never').exists(),bad)
+    require(cli(secure,'receive',sid,name,'--out',work/'empty')['bytes']==0,'empty download')
+    rejected(native,'receive',sid,name,'--out',p)
+    require(p.read_bytes()==b'no overwrite','local overwrite')
+    wait_detach(native,sid)
+    require(not list(work.glob('*.part')) and not list(inbox.glob('*.part')),'leftover partial file')
+
+
+def paced(work,home,sid,native):
+    if sp.check_output([CLIENT,'--version']).split()[1]==b'0.2.0':
+        return
+    payload=work/'limited.dat'
+    payload.write_bytes(random.Random(17).randbytes(125017))
+    ep=[*native,'--file-mbps','2']
+    rejected([*native,'--file-mbps','65536'],'send',sid,payload)
+    for send in (True,False):
+        if send:
+            result=cli(ep,'send',sid,payload)
+            (home/'X-Bridge/Inbox'/payload.name).rename(home/'X-Bridge/Outbox'/payload.name)
+        else:
+            result=cli(ep,'receive',sid,payload.name,'--out',work/'limited.received')
+        require(result['bytes']==125017 and 485000<=result['elapsed_us']<5_000_000,'file pacing')
+    require(filecmp.cmp(payload,work/'limited.received',shallow=False),'paced bytes')
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--mib',default=64,type=int,
+                        help='size in MiB, must be large enough to overlap real window movement')
+    parser.add_argument('--out',type=Path,default=BUILD/'files.csv')
+    args=parser.parse_args()
+    require(1<=args.mib<=512,'test size')
+    rows=[]
+    with tempfile.TemporaryDirectory(dir=BUILD,prefix='files-') as folder:
+        work=Path(folder)
+        profiles=work/'profiles'
+        profiles.mkdir(mode=0o700)
+        certificates(work)
+        with service(work,source=source(profiles)) as (sock,port), ssh_pair(work,sock):
+            native=tls(work,port)
+            sid=cli(native,'create','Transfers')['id']
+            home=profiles/sid
+            desktop_ready(home)
+            basic(work,home,sid,native,ssh(work))
+            paced(work,home,sid,native)
+            rng=random.Random(123)
+            for name,ep in [('tls',native),('ssh',ssh(work)),('jump',portable(work,True))]:
+                path=work/f'{name} 文件.bin'
+                with path.open('wb') as f:
+                    for _ in range(args.mib):
+                        f.write(rng.randbytes(1024*1024))
+                    f.write(rng.randbytes(113))
+                rows.append(trial(work,name,ep,sid,home,'idle',path))
+                rows.append(trial(work,name,ep,sid,home,'send',path))
+                (home/'X-Bridge/Inbox'/path.name).rename(home/'X-Bridge/Outbox'/path.name)
+                rows.append(trial(work,name,ep,sid,home,'receive',path))
+            cli(native,'terminate',sid,'--epoch',str(rows[-1]['epoch']))
+    write_csv(args.out,rows)
+
+
+if __name__=='__main__':
+    main()

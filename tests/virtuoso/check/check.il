@@ -1,0 +1,18 @@
+; Independent identity, geometry and mode checks on an existing cell.
+procedure(vsdCheck()
+  let((lib cell cv)
+    lib = getShellEnvVar("XB_LIB")
+    cell = getShellEnvVar("XB_CELL")
+    unless(lib && cell && ddGetObj(lib cell "layout") error("No existing layout\n"))
+    cv = dbOpenCellViewByType(lib cell "layout" "maskLayout" "r")
+    unless(cv error("Cannot open existing layout in read mode\n"))
+    vsdObserve("target" xbTarget(cv lib cell))
+    vsdObserve("readonly" equal(cv~>mode "r"))
+    vsdObserve("geometry" xbHasArea(cv))
+    vsdObserve("technology" equal(techGetTechLibName(ddGetObj(lib)) getShellEnvVar("XB_TECH")))
+    vsdObserve("missing" xbTarget(nil lib cell))
+    vsdObserve("wrongCell" xbTarget(cv lib strcat(cell "_other")))
+    dbClose(cv)
+    t
+  )
+)

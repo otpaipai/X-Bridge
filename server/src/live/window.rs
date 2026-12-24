@@ -1,0 +1,596 @@
+//! One capture producer and one ordered reader. The queue stores accounting
+//! only. No past packet bodies or desktop snapshots are retained for retries.
+mod feedback;
+use super::{
+    receive,
+    render::{Renderer, Sample, Update},
+    stats::Flow,
+};
+use crate::{display::Wake, sessions::Lease};
+use anyhow::{Result, ensure};
+use feedback::Feedback;
+use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep_until},
+};
+use xb_protocol::{
+    Size, Stamp,
+    live::InputStream,
+    window::{Receipt, Window},
+};
+use xb_transport::Wire;
+
+const HIGH_WATER: usize = 512 * 1024;
+const QUIET: u8 = 4;
+const HEARTBEAT: Duration = Duration::from_millis(128);
+
+/// Damage from a title bar or exposed background can arrive just ahead of
+/// CopyWindow. Sampling there on every other tick delivers two positions in
+/// one reply, followed by a reply with no movement. Both look like frames.
+/// Retarget the periodic clock only after seeing this twice in eight slots.
+#[derive(Default)]
+struct MovePhase {
+    no_move: bool,
+    bursts: u8,
+    hold: u8,
+}
+
+impl MovePhase {
+    fn observe(&mut self, groups: usize) -> bool {
+        self.bursts = (self.bursts << 1) | u8::from(self.no_move && groups >= 2);
+        self.no_move = groups == 0;
+        if self.hold != 0 {
+            self.hold -= 1;
+            return false;
+        }
+        if self.bursts.count_ones() < 2 {
+            return false;
+        }
+        self.bursts = 0;
+        self.hold = 16;
+        true
+    }
+}
+
+/// This is the latest time to sample if the previous publication was
+/// armed but no damage has arrived yet. During motion a small grace
+/// avoids sampling just before a periodic application submits its image.
+/// Do not shift subsequent deadlines on each such short wait.
+fn grace(quiet: u8, period: Duration) -> Duration {
+    if quiet >= QUIET {
+        HEARTBEAT.saturating_sub(period)
+    } else {
+        (period / 4).min(Duration::from_millis(4))
+    }
+}
+
+/// After a quiet interval the previous response was only a heartbeat.
+/// Real damage can cut the next wait short even if it arrives just after
+/// that heartbeat. Input without damage must still respect the period.
+fn input_deadline(now: Instant, due: Instant, heartbeat: Instant) -> Instant {
+    (now + Duration::from_millis(2)).clamp(due, heartbeat)
+}
+
+async fn await_sample(
+    due: Instant,
+    period: Duration,
+    quiet: u8,
+    signal: Option<&Wake>,
+    activity: &Notify,
+    queue: &Mutex<Queue>,
+) -> Result<Instant> {
+    let draining = || queue.lock().unwrap().draining;
+    let Some(signal) = signal.filter(|_| !draining()) else {
+        if due > Instant::now() {
+            sleep_until(due).await;
+        }
+        return Ok(due);
+    };
+    let resting = quiet >= QUIET;
+    if !resting && due > Instant::now() {
+        sleep_until(due).await;
+    }
+    if draining() {
+        return Ok(due);
+    }
+    let latest = due + grace(quiet, period);
+    tokio::select! {
+        biased;
+        result = signal.changed() => result?,
+        _ = activity.notified() => {
+            if resting && !draining() {
+                // The input stream can be handled before the X application
+                // draws. Give the write a short head start. Cursor-only input
+                // still gets a bounded response, with no spin on key repeats.
+                let until = input_deadline(Instant::now(), due, latest);
+                tokio::select! {
+                    result = signal.changed() => result?,
+                    _ = sleep_until(until) => {},
+                }
+            }
+        },
+        _ = sleep_until(latest) => {},
+    }
+    Ok(if resting { Instant::now() } else { due })
+}
+
+#[derive(Clone, Copy)]
+struct Flight {
+    stamp: Stamp,
+    bytes: usize,
+    reset: bool,
+    changed: bool,
+    issued: Option<Instant>,
+}
+
+struct Queue {
+    // Credits include issued responses and those still to be sampled.
+    credits: usize,
+    confirmed: Stamp,
+    tail: Stamp,
+    serial: u64,
+    inflight: VecDeque<Flight>,
+    bytes: usize,
+    invalid: bool,
+    draining: bool,
+    feedback: Option<Feedback>,
+}
+
+impl Queue {
+    fn new(window: Window, confirmed: Stamp, serial: u64) -> Self {
+        Self {
+            credits: window.depth as usize,
+            confirmed,
+            tail: confirmed,
+            serial,
+            inflight: VecDeque::new(),
+            bytes: 0,
+            invalid: false,
+            draining: false,
+            feedback: None,
+        }
+    }
+
+    fn limit(&self) -> usize {
+        if self.draining {
+            self.credits
+        } else {
+            self.feedback
+                .as_ref()
+                .map_or(self.credits, |f| f.limit.min(self.credits))
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.inflight.len() < self.limit()
+            && self.bytes < HIGH_WATER
+            && !self.inflight.back().is_some_and(|f| f.reset)
+    }
+
+    fn blocked(&self) -> u8 {
+        let mut mask = 0;
+        if self.inflight.len() >= self.credits {
+            mask |= 1;
+        } else if self.inflight.len() >= self.limit() {
+            mask |= 2;
+        }
+        if self.bytes >= HIGH_WATER {
+            mask |= 4;
+        }
+        if self.inflight.back().is_some_and(|f| f.reset) {
+            mask |= 8;
+        }
+        mask
+    }
+
+    fn status(&self, flow: &mut Flow) {
+        flow.credits = self.credits;
+        flow.limit = self.limit();
+        flow.pending = self.inflight.len();
+        flow.bytes = self.bytes;
+        if let Some(policy) = &self.feedback {
+            (flow.last_us, flow.min_us) = policy.times();
+        }
+    }
+
+    fn enqueue(&mut self, mut flight: Flight) -> Result<bool> {
+        ensure!(
+            flight.stamp.epoch == self.tail.epoch && flight.bytes > 0,
+            "invalid update"
+        );
+        if flight.changed {
+            ensure!(
+                flight.stamp.frame > self.tail.frame
+                    && (flight.reset || self.tail.frame.checked_add(1) == Some(flight.stamp.frame)),
+                "wrong pipeline predecessor"
+            );
+        } else {
+            ensure!(
+                flight.stamp == self.tail && !flight.reset,
+                "wrong idle stamp"
+            );
+        }
+        // Serialize a large message or a new baseline. One whole legal frame
+        // must always make progress, even when it exceeds the soft budget.
+        if !self.available()
+            || (!self.inflight.is_empty()
+                && (flight.reset || flight.bytes > HIGH_WATER - self.bytes))
+        {
+            return Ok(false);
+        }
+        self.tail = flight.stamp;
+        self.bytes += flight.bytes;
+        // Record admission, never the time spent waiting for a free slot.
+        // The interval includes writing and receiver replay, not scanout.
+        flight.issued = self.feedback.as_ref().map(|_| Instant::now());
+        self.inflight.push_back(flight);
+        Ok(true)
+    }
+
+    fn acknowledge(&mut self, ack: Receipt) -> Result<()> {
+        let next = self.inflight.front().ok_or(xb_protocol::Error::Ack)?;
+        ensure!(
+            ack.stamp == next.stamp && self.serial.checked_add(1) == Some(ack.serial),
+            "pipeline acknowledgement out of sequence"
+        );
+        ensure!(
+            !ack.renew || (ack.applied && !self.draining),
+            "cannot renew a draining pipeline"
+        );
+        if self.invalid {
+            ensure!(!ack.applied, "invalid dependency acknowledged");
+        } else if !ack.applied {
+            ensure!(
+                next.changed && !next.reset,
+                "rejected baseline or idle response"
+            );
+            self.invalid = true;
+        }
+        if ack.renew
+            && !next.reset
+            && next.bytes < HIGH_WATER
+            && let (Some(f), Some(start)) = (&mut self.feedback, next.issued)
+        {
+            f.observe(start, Instant::now(), next.changed);
+        }
+        self.serial = ack.serial;
+        self.bytes -= next.bytes;
+        if !ack.renew {
+            self.credits -= 1;
+            self.draining = true;
+        }
+        self.confirmed = if self.invalid {
+            Stamp {
+                frame: 0,
+                ..ack.stamp
+            }
+        } else {
+            ack.stamp
+        };
+        self.inflight.pop_front();
+        Ok(())
+    }
+}
+
+pub(super) struct Stream {
+    pub config: Window,
+    pub adaptive: bool,
+    pub base: Stamp,
+    pub serial: u64,
+    pub size: Size,
+}
+
+impl Stream {
+    pub async fn run(
+        self,
+        wire: &mut Wire,
+        lease: &Lease,
+        inputs: &mut InputStream,
+        mut renderer: Renderer,
+    ) -> Result<(Renderer, Stamp, u64)> {
+        let mut queue = Queue::new(self.config, self.base, self.serial);
+        if self.adaptive && self.config.depth > 2 {
+            queue.feedback = Some(Feedback::new(self.config));
+        }
+        let queue = Mutex::new(queue);
+        let wake = Notify::new();
+        let activity = Notify::new();
+        let writer = wire.writer();
+        let stats = renderer.has_stats();
+        let produce = async {
+            let mut due = Instant::now();
+            let period = Duration::from_millis(u64::from(self.config.period_ms));
+            let mut quiet = 0u8;
+            let mut armed = false;
+            let mut motion = MovePhase::default();
+            let mut shift = Duration::ZERO;
+            loop {
+                // Reading a partial packet is not cancellation safe. Keep the
+                // other future alive while pacing or blocked in the writer.
+                let mut flow = Flow {
+                    phase_us: shift.as_micros() as u64,
+                    ..Flow::default()
+                };
+                let mut paced = false;
+                let (previous, invalid, draining) = loop {
+                    let available = {
+                        let q = queue.lock().unwrap();
+                        if q.credits == 0 {
+                            return Ok::<_, anyhow::Error>(renderer);
+                        }
+                        let ready = q.available();
+                        if ready && (paced || q.invalid) {
+                            if stats {
+                                q.status(&mut flow);
+                            }
+                            break (q.tail, q.invalid, q.draining);
+                        }
+                        if !ready && stats {
+                            flow.deferred |= q.blocked();
+                        }
+                        ready
+                    };
+                    if available {
+                        let signal = renderer.wake.as_ref().filter(|_| armed);
+                        due = await_sample(due, period, quiet, signal, &activity, &queue).await?;
+                        // A receipt can lower the target during the timer.
+                        // Check again before acquiring a new desktop sample.
+                        paced = true;
+                    } else {
+                        let start = stats.then(Instant::now);
+                        wake.notified().await;
+                        if let Some(t) = start {
+                            flow.wait_us += t.elapsed().as_micros() as u64;
+                        }
+                    }
+                };
+                let update = if invalid {
+                    // The peer must be able to account for every remaining
+                    // credit without waiting for any more desktop activity.
+                    Update::idle(previous)
+                } else {
+                    if due.elapsed() >= period {
+                        due = Instant::now();
+                    }
+                    due += period;
+                    // Arm as part of publication, before the server can draw
+                    // again. A stale hint can only cause an extra sample.
+                    armed = renderer.wake.is_some() && !draining;
+                    let sample = Sample::Window { arm: armed, flow };
+                    let update;
+                    (renderer, update) = renderer
+                        .prepare(lease, previous, false, Vec::new(), sample)
+                        .await?;
+                    update
+                };
+                let flight = Flight {
+                    stamp: update.image.stamp,
+                    bytes: update.bytes(),
+                    reset: update.reset,
+                    changed: update.image.stamp != previous,
+                    issued: None,
+                };
+                shift = Duration::ZERO;
+                if armed && flight.changed && !flight.reset {
+                    if motion.observe(update.move_groups) && due > Instant::now() {
+                        // Keep the next deadlines at this phase. Do not use
+                        // a correction when the next deadline already passed.
+                        shift = grace(0, period);
+                        due += shift;
+                    }
+                } else {
+                    motion = MovePhase::default();
+                }
+                quiet = if flight.changed || update.cursor.is_some() {
+                    0
+                } else {
+                    quiet.saturating_add(1)
+                };
+                while !queue.lock().unwrap().enqueue(flight)? {
+                    wake.notified().await;
+                }
+                update.send(&writer).await?;
+            }
+        };
+        let confirm = async {
+            loop {
+                let msg = receive(wire, lease, inputs, self.size, true, Some(&activity)).await?;
+                let ack = Receipt::parse(&msg)?;
+                let mut q = queue.lock().unwrap();
+                q.acknowledge(ack)?;
+                wake.notify_one();
+                if q.draining {
+                    activity.notify_one();
+                }
+                if q.credits == 0 {
+                    return Ok::<_, anyhow::Error>((q.confirmed, q.serial));
+                }
+            }
+        };
+        let (renderer, (confirmed, serial)) = tokio::try_join!(produce, confirm)?;
+        Ok((renderer, confirmed, serial))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BASE: Stamp = Stamp { epoch: 5, frame: 1 };
+    #[test]
+    fn phase_only_shifts_for_repeated_alternating_window_moves() {
+        for normal in [vec![0; 100], vec![1; 100], vec![2; 100], [0, 1].repeat(50)] {
+            let mut phase = MovePhase::default();
+            for groups in normal {
+                assert!(!phase.observe(groups));
+            }
+        }
+        let mut phase = MovePhase::default();
+        for groups in [0, 2, 1, 1, 1, 1, 1, 1, 1, 0, 2, 0] {
+            assert!(!phase.observe(groups));
+        }
+        assert!(phase.observe(2));
+        for groups in [0, 2].repeat(8) {
+            assert!(!phase.observe(groups));
+        }
+    }
+
+    #[test]
+    fn damage_grace_is_short_and_heartbeat_is_bounded() {
+        for ms in 8..=100 {
+            let period = Duration::from_millis(ms);
+            let active = grace(QUIET - 1, period);
+            assert!(active <= period / 4 && active <= Duration::from_millis(4));
+            assert_eq!(period + grace(QUIET, period), HEARTBEAT);
+            assert_eq!(period + grace(u8::MAX, period), HEARTBEAT);
+        }
+    }
+    #[test]
+    fn input_without_damage_respects_pacing_and_heartbeat() {
+        let start = Instant::now();
+        let heartbeat = start + HEARTBEAT;
+        for ms in 8..=100 {
+            let due = start + Duration::from_millis(ms);
+            assert_eq!(input_deadline(start, due, heartbeat), due);
+            assert_eq!(
+                input_deadline(due, due, heartbeat),
+                due + Duration::from_millis(2)
+            );
+            assert_eq!(input_deadline(heartbeat, due, heartbeat), heartbeat);
+        }
+    }
+
+    fn queue() -> Queue {
+        Queue::new(
+            Window {
+                depth: 3,
+                period_ms: 16,
+            },
+            BASE,
+            10,
+        )
+    }
+    fn flight(frame: u64, bytes: usize) -> Flight {
+        Flight {
+            stamp: Stamp { frame, ..BASE },
+            bytes,
+            reset: false,
+            changed: true,
+            issued: None,
+        }
+    }
+    fn ack(frame: u64, serial: u64, applied: bool, renew: bool) -> Receipt {
+        Receipt {
+            stamp: Stamp { frame, ..BASE },
+            serial,
+            applied,
+            renew,
+        }
+    }
+
+    #[test]
+    fn sliding_window_requires_ordered_exact_receipts() {
+        let mut q = queue();
+        assert!(q.acknowledge(ack(2, 11, true, true)).is_err());
+        assert!(q.enqueue(flight(3, 16)).is_err());
+        for n in 2..=4 {
+            assert!(q.enqueue(flight(n, 16)).unwrap())
+        }
+        assert!(!q.enqueue(flight(5, 16)).unwrap());
+        assert!(q.acknowledge(ack(3, 11, true, true)).is_err());
+        assert!(q.acknowledge(ack(2, 12, true, true)).is_err());
+        assert!(
+            q.acknowledge(Receipt {
+                stamp: Stamp { epoch: 9, frame: 2 },
+                ..ack(2, 11, true, true)
+            })
+            .is_err()
+        );
+        assert_eq!((q.credits, q.confirmed, q.bytes), (3, BASE, 48));
+        q.acknowledge(ack(2, 11, true, true)).unwrap();
+        assert!(q.enqueue(flight(5, 16)).unwrap());
+        assert!(q.acknowledge(ack(2, 11, true, true)).is_err());
+        q.acknowledge(ack(3, 12, true, false)).unwrap();
+        assert!(q.acknowledge(ack(4, 13, true, true)).is_err());
+        q.acknowledge(ack(4, 13, true, false)).unwrap();
+        q.acknowledge(ack(5, 14, true, false)).unwrap();
+        assert_eq!((q.credits, q.confirmed.frame, q.bytes), (0, 5, 0));
+    }
+
+    #[test]
+    fn reduced_admission_still_drains_every_granted_response() {
+        let config = Window {
+            depth: 8,
+            period_ms: 16,
+        };
+        let mut q = Queue::new(config, BASE, 10);
+        let mut policy = Feedback::new(config);
+        policy.limit = 2;
+        q.feedback = Some(policy);
+        assert!(q.enqueue(flight(2, 32)).unwrap());
+        assert!(q.enqueue(flight(3, 32)).unwrap());
+        assert!(!q.enqueue(flight(4, 32)).unwrap());
+        assert_eq!(q.blocked(), 2);
+        let mut status = Flow::default();
+        q.status(&mut status);
+        assert_eq!(
+            (status.credits, status.limit, status.pending, status.bytes),
+            (8, 2, 2, 64)
+        );
+        assert_eq!(q.credits, 8);
+        assert!(q.acknowledge(ack(3, 11, true, false)).is_err());
+        assert!(!q.available());
+        q.acknowledge(ack(2, 11, true, false)).unwrap();
+        for n in 4..=9 {
+            assert!(q.enqueue(flight(n, 32)).unwrap());
+        }
+        assert!(!q.available());
+        assert_eq!(q.blocked(), 1);
+        for n in 3..=9 {
+            q.acknowledge(ack(n, n + 9, true, false)).unwrap();
+        }
+        assert_eq!((q.credits, q.bytes, q.confirmed.frame), (0, 0, 9));
+    }
+
+    #[test]
+    fn byte_bound_and_serialized_resets() {
+        let mut q = queue();
+        assert!(q.enqueue(flight(2, HIGH_WATER - 1)).unwrap());
+        assert!(!q.enqueue(flight(3, 2)).unwrap());
+        assert!(q.enqueue(flight(3, 1)).unwrap());
+        assert!(!q.available());
+        q.acknowledge(ack(2, 11, true, true)).unwrap();
+        let reset = Flight {
+            reset: true,
+            ..flight(7, HIGH_WATER + 1)
+        };
+        assert!(!q.enqueue(reset).unwrap());
+        q.acknowledge(ack(3, 12, true, true)).unwrap();
+        assert!(q.enqueue(reset).unwrap());
+        assert!(!q.available());
+        assert_eq!(q.blocked(), 4 | 8);
+        assert!(q.acknowledge(ack(7, 13, false, false)).is_err());
+        q.acknowledge(ack(7, 13, true, true)).unwrap();
+        assert!(q.available());
+    }
+
+    #[test]
+    fn failure_invalidates_every_later_dependency_including_idle() {
+        let mut q = queue();
+        assert!(q.enqueue(flight(2, 32)).unwrap());
+        assert!(q.enqueue(flight(3, 32)).unwrap());
+        q.acknowledge(ack(2, 11, false, false)).unwrap();
+        assert!(q.acknowledge(ack(3, 12, true, false)).is_err());
+        assert!(
+            q.enqueue(Flight {
+                changed: false,
+                ..flight(3, 32)
+            })
+            .unwrap()
+        );
+        q.acknowledge(ack(3, 12, false, false)).unwrap();
+        assert!(q.acknowledge(ack(3, 12, false, false)).is_err());
+        q.acknowledge(ack(3, 13, false, false)).unwrap();
+        assert_eq!((q.credits, q.bytes, q.confirmed.frame), (0, 0, 0));
+    }
+}

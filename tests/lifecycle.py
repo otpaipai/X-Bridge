@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Exercise only child sessions created in a private high-display fixture."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import tempfile
+import time
+
+from capture import BUILD
+from desktop import xenv, desktop_ready, observe, source
+from links import certificates, cli, require, service, ssh_pair, ssh, tls
+
+
+def status(home):
+    display, server, manager = map(int, (home/'.run/status').read_text().split())
+    require(300 <= display < 3000, 'unexpected display')
+    return display, server, manager
+
+
+def child_home(pid, home):
+    require(Path('/proc', str(pid), 'cwd').resolve(strict=True) == home.resolve(strict=True),
+            'process outside fixture')
+
+
+def session_env(home):
+    env = xenv(home)
+    _, _, leader = status(home)
+    # dbus-run-session created a NEW bus. Only use the address inherited by
+    # our own child xfce4-session, never the testing user's default bus.
+    child_home(leader, home)
+    for child in Path(f'/proc/{leader}/task/{leader}/children').read_text().split():
+        proc = Path('/proc', child)
+        if (proc/'exe').resolve().name != 'xfce4-session':
+            continue
+        fields = (proc/'environ').read_bytes().split(b'\0')
+        for k in ('HOME', 'XAUTHORITY', 'DISPLAY'):
+            require(f'{k}={env[k]}'.encode() in fields, 'wrong session manager')
+        address = next(record.split(b'=',1)[1].decode() for record in fields
+                       if record.startswith(b'DBUS_SESSION_BUS_ADDRESS='))
+        require(address.startswith('unix:path=/tmp/dbus-'), 'expected a private bus')
+        env['DBUS_SESSION_BUS_ADDRESS'] = address
+        for k in ['XMODIFIERS','GTK_IM_MODULE','QT_IM_MODULE']:
+            for field in fields:
+                if field.startswith((k+'=').encode()):
+                    env[k]=field.split(b'=',1)[1].decode()
+        return env
+    raise RuntimeError('private session manager missing')
+
+
+def logout(home):
+    sp.run(['xfce4-session-logout','--logout','--fast'], check=True, timeout=8,
+           env=session_env(home))
+
+
+def stop_display(home):
+    display, server, _ = status(home)
+    fd = os.pidfd_open(server)
+    try:
+        child_home(server, home)
+        proc = Path('/proc', str(server))
+        require((proc/'exe').resolve().name == 'Xvfb', 'unexpected executable')
+        args = (proc/'cmdline').read_bytes().split(b'\0')
+        require(f':{display}'.encode() in args and os.fsencode(home/'.run/Xauthority') in args,
+                'unauthorized display')
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    finally:
+        os.close(fd)
+
+
+def lose(endpoint, profiles, sid, action):
+    home = profiles/sid
+    display, server, manager = status(home)
+    marker = home/'Documents/retained'
+    marker.write_text('keep profile')
+    started = time.monotonic()
+    action(home)
+    while time.monotonic()-started < 18:
+        listed = {item['id'] for item in cli(endpoint, 'list')}
+        if sid not in listed and not (home/'.run/status').exists():
+            break
+        time.sleep(.2)
+    elapsed = round(time.monotonic()-started, 3)
+    require(sid not in listed, (action.__name__, 'stale session'))
+    cli(endpoint, 'info', sid, error='session unavailable')
+    require(marker.read_text() == 'keep profile', 'lost documents')
+    for path in [home/'.run/status',home/'.run/Xauthority', Path(f'/tmp/.X11-unix/X{display}'),
+                 Path('/proc',str(server)), Path('/proc',str(manager))]:
+        require(not path.exists(), ('not cleaned',path))
+    print(action.__name__, elapsed, 's', flush=True)
+    return elapsed
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir=BUILD,prefix='lifecycle-') as folder:
+        work = Path(folder)
+        profiles = work/'profiles'
+        profiles.mkdir(mode=0o700)
+        certificates(work)
+        unusable = source(profiles)
+        unusable[1] = '/usr/bin/false'
+        with service(work, source=unusable) as (_, port):
+            endpoint = tls(work,port)
+            cli(endpoint,'create','failed',error='session unavailable')
+            require(not cli(endpoint,'list'), 'failed launch was published')
+            require(not list(profiles.glob('*/.run/Xauthority')), 'failed launch kept cookie')
+        with service(work,source=source(profiles)) as (sock,port), ssh_pair(work,sock):
+            native, secure = tls(work,port), ssh(work)
+            a = cli(native,'create','logout')['id']
+            b = cli(secure,'create','survivor')['id']
+            require(len(cli(native,'list')) == 2, 'independent catalog entries')
+            desktop_ready(profiles/a)
+            desktop_ready(profiles/b)
+            original = status(profiles/b)
+            observe(work,secure,b,4)
+            results = {'logout_seconds':lose(native,profiles,a,logout)}
+            require(cli(secure,'list')[0]['id']==b and status(profiles/b)==original, 'lost second session')
+            require(observe(work,native,b,4)['epoch']==2, 'could not reconnect')
+            results['display_exit_seconds'] = lose(secure,profiles,b,stop_display)
+            require(not cli(native,'list'), 'dead sessions still visible')
+            c = cli(native,'create','replacement')['id']
+            require(c not in (a,b), 'identity reuse')
+            observe(work,secure,c,3)
+            cli(native,'terminate',c,'--epoch','1')
+            require(not cli(secure,'list'), 'unexpected sessions')
+            (BUILD/'lifecycle.json').write_text(json.dumps(results,indent=2)+'\n')
+
+
+if __name__ == '__main__':
+    main()

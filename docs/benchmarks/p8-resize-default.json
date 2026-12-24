@@ -1,0 +1,34 @@
+[
+  {
+    "route": "tls",
+    "epoch": 1,
+    "accepted": 3,
+    "resets": 4,
+    "end": "3840x2160",
+    "reconnect": 2
+  },
+  {
+    "route": "ssh",
+    "epoch": 3,
+    "accepted": 3,
+    "resets": 4,
+    "end": "1920x1200",
+    "reconnect": 4
+  },
+  {
+    "route": "jump",
+    "epoch": 5,
+    "accepted": 2,
+    "resets": 3,
+    "end": "1440x900",
+    "reconnect": 6
+  },
+  {
+    "route": "stress",
+    "epoch": 7,
+    "accepted": 65,
+    "resets": 66,
+    "end": "1280x800",
+    "reconnect": 8
+  }
+]
