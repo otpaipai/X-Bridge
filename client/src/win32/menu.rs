@@ -546,7 +546,7 @@ impl Capsule {
         unsafe {
             let owner = GetWindow(h, GW_OWNER);
             let command = match index {
-                EXIT => exchange::EXIT_FULLSCREEN,
+                EXIT => exchange::WINDOWED,
                 CANCEL => exchange::CANCEL,
                 _ => {
                     let popup = GetSubMenu(self.menu.get(), index as i32);
