@@ -168,7 +168,10 @@ mixed: all windows build/inspect_x11 build/button_clock build/wine_input
 navigation: all windows build/inspect_x11 build/paint_cases build/eda_probe build/wine_input
 	$(PYTHON) tests/navigation.py --batch
 
-.PHONY: wake-slot wake profiles
+.PHONY: wake-slot wake profiles cluster
+cluster: all build/inspect_x11
+	$(PYTHON) tests/cluster_auth_shadow.py
+
 wake-slot: xserver build/paint_cases
 	$(PYTHON) tests/wake_slot.py
 
@@ -180,6 +183,7 @@ wake: all wake-slot build/inspect_x11 build/ticker
 
 profiles: all windows build/inspect_x11 build/wine_input
 	$(PYTHON) tests/launcher_profiles.py
+	$(PYTHON) tests/launcher_auth.py
 
 flow: all build/inspect_x11 build/ticker
 	$(PYTHON) tests/window.py
@@ -280,7 +284,7 @@ desktop-codec: all build/inspect_x11
 	$(PYTHON) tests/desktop.py --masks --xeda --delta
 
 .NOTPARALLEL: integration
-integration: test links provision codec-cases budget-cases desktop desktop-pixels desktop-raster desktop-masks desktop-codec lifecycle cursor files clipboard ime resize grab duplex flow wake ingress wine profiles paint-cases drag-check drag-merge pan-check capture-stats scroll-check navigation
+integration: test links provision cluster codec-cases budget-cases desktop desktop-pixels desktop-raster desktop-masks desktop-codec lifecycle cursor files clipboard ime resize grab duplex flow wake ingress wine profiles paint-cases drag-check drag-merge pan-check capture-stats scroll-check navigation
 
 .PHONY: package package-test package-test-full
 package: xserver

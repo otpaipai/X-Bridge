@@ -129,11 +129,13 @@ struct PairingStoreState {
     by_der: BTreeMap<Vec<u8>, String>,
 }
 
-fn load_paired_index(
-    path: &Path,
-) -> Result<(Option<SystemTime>, PairedIndex, BTreeMap<Vec<u8>, String>)> {
+fn load_paired_index(path: &Path) -> Result<PairingStoreState> {
     if !path.exists() {
-        return Ok((None, PairedIndex::default(), BTreeMap::new()));
+        return Ok(PairingStoreState {
+            mtime: None,
+            index: PairedIndex::default(),
+            by_der: BTreeMap::new(),
+        });
     }
     let mtime = fs::symlink_metadata(path)?.modified().ok();
     let idx: PairedIndex = serde_json::from_slice(&fs::read(path)?)
@@ -149,20 +151,20 @@ fn load_paired_index(
         );
         map.insert(der, dev.user.clone());
     }
-    Ok((mtime, idx, map))
+    Ok(PairingStoreState {
+        mtime,
+        index: idx,
+        by_der: map,
+    })
 }
 
 impl NodePairingStore {
     fn open(dir: &Path) -> Result<Self> {
         let index_path = dir.join("paired_clients.json");
-        let (mtime, index, by_der) = load_paired_index(&index_path)?;
+        let state = load_paired_index(&index_path)?;
         Ok(Self {
             index_path,
-            state: Mutex::new(PairingStoreState {
-                mtime,
-                index,
-                by_der,
-            }),
+            state: Mutex::new(state),
         })
     }
 
@@ -172,11 +174,9 @@ impl NodePairingStore {
             .ok()
             .and_then(|m| m.modified().ok());
         if disk_mtime != st.mtime
-            && let Ok((mtime, index, by_der)) = load_paired_index(&self.index_path)
+            && let Ok(fresh) = load_paired_index(&self.index_path)
         {
-            st.mtime = mtime;
-            st.index = index;
-            st.by_der = by_der;
+            *st = fresh;
         }
         st.by_der.get(der).cloned()
     }
@@ -193,10 +193,7 @@ impl NodePairingStore {
             .ok()
             .and_then(|m| m.modified().ok());
         if disk_mtime != st.mtime {
-            let (mtime, index, by_der) = load_paired_index(&self.index_path)?;
-            st.mtime = mtime;
-            st.index = index;
-            st.by_der = by_der;
+            *st = load_paired_index(&self.index_path)?;
         }
 
         let mut next_index = PairedIndex {
@@ -244,7 +241,7 @@ pub fn revoke_from_node_index(index_path: &Path, target: &str) -> Result<usize> 
     }
     let needle = target.trim();
     ensure!(!needle.is_empty(), "device fingerprint prefix required");
-    let (_, mut idx, _) = load_paired_index(index_path)?;
+    let mut idx = load_paired_index(index_path)?.index;
     let before = idx.devices.len();
     idx.devices.retain(|fp, dev| {
         let fp_match = fp == needle

@@ -479,7 +479,7 @@ def scenario_hpc_cluster_admin_and_mode1_shadow(work):
             time.sleep(0.35)
             require(wang_shadow.poll() is None, 'wang shadow exited before resize')
             resized_res = run_cli([*alice_tls, 'resize', s_alice_1, '1280x800'])
-            require(resized_res['applied'] == 1, ('primary resize failed during shadow', resized_res))
+            require(resized_res['accepted'] == 1, ('primary resize failed during shadow', resized_res))
             out_w, err_w = wang_shadow.communicate(timeout=15)
             require(wang_shadow.returncode == 0, ('shadow disconnected on primary resize!', err_w))
             w_summary = json.loads([ln for ln in out_w.splitlines() if ln.strip()][-1])
