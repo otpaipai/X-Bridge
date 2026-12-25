@@ -157,6 +157,7 @@ impl MirrorHub {
         events: &[Input],
         arm: bool,
         last_mirror_gen: u64,
+        last_viewer_size: Option<Size>,
         force_mirror_reset: bool,
     ) -> anyhow::Result<SampledCapture> {
         let effective_events: &[Input] = if allows_input { events } else { &[] };
@@ -172,10 +173,11 @@ impl MirrorHub {
                 }
                 std::mem::take(&mut m.force_single_reset)
             };
-            let reset = previous.frame == 0 || resized || force_reset;
+            let size_changed = last_viewer_size.is_some_and(|s| s != device.current_size());
+            let reset = previous.frame == 0 || resized || force_reset || size_changed;
             let (capture, reference) =
                 device.update(previous.epoch, reset, effective_events, arm)?;
-            let cursor = device.cursor(previous.frame == 0 || force_reset)?;
+            let cursor = device.cursor(previous.frame == 0 || force_reset || size_changed)?;
             return Ok(SampledCapture {
                 capture,
                 reference,
@@ -241,7 +243,8 @@ impl MirrorHub {
 
         let current_gen = m.generation;
         let cursor = m.cursor.clone();
-        let reset_viewer = previous.frame == 0 || resized || force_mirror_reset;
+        let size_changed = last_viewer_size.is_some_and(|s| s != m.size);
+        let reset_viewer = previous.frame == 0 || resized || force_mirror_reset || size_changed;
         if !reset_viewer && last_mirror_gen == current_gen {
             let empty = Capture {
                 coverage: Coverage::default(),

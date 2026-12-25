@@ -27,7 +27,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     net::{TcpListener, UnixStream},
@@ -120,66 +120,157 @@ struct IndexedDevice {
 
 struct NodePairingStore {
     index_path: PathBuf,
-    by_der: Mutex<BTreeMap<Vec<u8>, String>>,
+    state: Mutex<PairingStoreState>,
+}
+
+struct PairingStoreState {
+    mtime: Option<SystemTime>,
+    index: PairedIndex,
+    by_der: BTreeMap<Vec<u8>, String>,
+}
+
+fn load_paired_index(
+    path: &Path,
+) -> Result<(Option<SystemTime>, PairedIndex, BTreeMap<Vec<u8>, String>)> {
+    if !path.exists() {
+        return Ok((None, PairedIndex::default(), BTreeMap::new()));
+    }
+    let mtime = fs::symlink_metadata(path)?.modified().ok();
+    let idx: PairedIndex = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("corrupted node pairing index {}", path.display()))?;
+    let mut map = BTreeMap::new();
+    for (expected_fp, dev) in &idx.devices {
+        let der = parse_pem_cert(dev.cert_pem.as_bytes())
+            .with_context(|| format!("invalid certificate PEM in {}", path.display()))?;
+        ensure!(
+            &fingerprint_sha256(&der) == expected_fp,
+            "mismatched certificate fingerprint in {}",
+            path.display()
+        );
+        map.insert(der, dev.user.clone());
+    }
+    Ok((mtime, idx, map))
 }
 
 impl NodePairingStore {
     fn open(dir: &Path) -> Result<Self> {
         let index_path = dir.join("paired_clients.json");
-        let mut map = BTreeMap::new();
-        if index_path.exists()
-            && let Ok(bytes) = fs::read(&index_path)
-            && let Ok(idx) = serde_json::from_slice::<PairedIndex>(&bytes)
-        {
-            for (_, dev) in idx.devices {
-                if let Ok(der) = parse_pem_cert(dev.cert_pem.as_bytes()) {
-                    map.insert(der, dev.user);
-                }
-            }
-        }
+        let (mtime, index, by_der) = load_paired_index(&index_path)?;
         Ok(Self {
             index_path,
-            by_der: Mutex::new(map),
+            state: Mutex::new(PairingStoreState {
+                mtime,
+                index,
+                by_der,
+            }),
         })
     }
 
     fn lookup(&self, der: &[u8]) -> Option<String> {
-        self.by_der.lock().unwrap().get(der).cloned()
+        let mut st = self.state.lock().unwrap();
+        let disk_mtime = fs::symlink_metadata(&self.index_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if disk_mtime != st.mtime
+            && let Ok((mtime, index, by_der)) = load_paired_index(&self.index_path)
+        {
+            st.mtime = mtime;
+            st.index = index;
+            st.by_der = by_der;
+        }
+        st.by_der.get(der).cloned()
     }
 
     fn record(&self, user: &str, pair: &DevicePair) -> Result<String> {
         let fp = fingerprint_sha256(&pair.cert_der);
         let pem = encode_pem_cert(&pair.cert_der)?;
-        {
-            let mut guard = self.by_der.lock().unwrap();
-            guard.insert(pair.cert_der.clone(), user.to_owned());
+        let parsed = parse_pem_cert(pem.as_bytes())?;
+        ensure!(parsed == pair.cert_der, "non-canonical certificate DER");
+
+        let mut st = self.state.lock().unwrap();
+        // Refresh from disk first if another tool (e.g. `xb-server devices revoke`) modified it.
+        let disk_mtime = fs::symlink_metadata(&self.index_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if disk_mtime != st.mtime {
+            let (mtime, index, by_der) = load_paired_index(&self.index_path)?;
+            st.mtime = mtime;
+            st.index = index;
+            st.by_der = by_der;
         }
-        let mut idx = if self.index_path.exists() {
-            serde_json::from_slice::<PairedIndex>(&fs::read(&self.index_path)?).unwrap_or_default()
-        } else {
-            PairedIndex::default()
+
+        let mut next_index = PairedIndex {
+            devices: st.index.devices.clone(),
         };
-        idx.devices.insert(
+        next_index.devices.insert(
             fp.clone(),
             IndexedDevice {
                 user: user.to_owned(),
                 cert_pem: pem,
             },
         );
-        let bytes = serde_json::to_vec_pretty(&idx)?;
-        let tmp = self.index_path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(&next_index)?;
+        let parent = self
+            .index_path
+            .parent()
+            .context("missing node TLS directory")?;
+        let nonce = getrandom::u64().unwrap_or(0);
+        let tmp = parent.join(format!(".tmp-paired-{nonce:016x}.json"));
         {
             let mut f = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp)?;
             f.write_all(&bytes)?;
+            f.sync_all()?;
         }
-        fs::rename(&tmp, &self.index_path)?;
+        if let Err(e) = fs::rename(&tmp, &self.index_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        st.mtime = fs::symlink_metadata(&self.index_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        st.index = next_index;
+        st.by_der.insert(pair.cert_der.clone(), user.to_owned());
         Ok(fp)
     }
+}
+
+pub fn revoke_from_node_index(index_path: &Path, target: &str) -> Result<usize> {
+    if !index_path.exists() {
+        return Ok(0);
+    }
+    let needle = target.trim();
+    ensure!(!needle.is_empty(), "device fingerprint prefix required");
+    let (_, mut idx, _) = load_paired_index(index_path)?;
+    let before = idx.devices.len();
+    idx.devices.retain(|fp, dev| {
+        let fp_match = fp == needle
+            || (needle.len() >= 8
+                && (fp.starts_with(needle) || fp["sha256:".len()..].starts_with(needle)));
+        let user_match = dev.user == needle;
+        !(fp_match || user_match)
+    });
+    let removed = before - idx.devices.len();
+    if removed > 0 {
+        let bytes = serde_json::to_vec_pretty(&idx)?;
+        let parent = index_path.parent().context("missing node TLS directory")?;
+        let nonce = getrandom::u64().unwrap_or(0);
+        let tmp = parent.join(format!(".tmp-paired-{nonce:016x}.json"));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, index_path)?;
+    }
+    Ok(removed)
 }
 
 #[derive(Clone)]
@@ -948,5 +1039,55 @@ async fn splice_packets(
     tokio::select! {
         r = upstream => r,
         r = downstream => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    use xb_transport::cert::generate_client_identity;
+
+    #[test]
+    fn pairing_store_serializes_updates_rejects_corruption_and_hot_revokes() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("xb-node-store-{}", getrandom::u64().unwrap_or(42)));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+
+        let store = NodePairingStore::open(&dir)?;
+        let d1 = generate_client_identity("pc-one", 30)?;
+        let d2 = generate_client_identity("pc-two", 30)?;
+        let fp1 = store.record(
+            "alice",
+            &DevicePair {
+                label: "pc-one".into(),
+                cert_der: d1.cert_der.clone(),
+            },
+        )?;
+        let fp2 = store.record(
+            "bob",
+            &DevicePair {
+                label: "pc-two".into(),
+                cert_der: d2.cert_der.clone(),
+            },
+        )?;
+        assert_eq!(store.lookup(&d1.cert_der).as_deref(), Some("alice"));
+        assert_eq!(store.lookup(&d2.cert_der).as_deref(), Some("bob"));
+
+        // External CLI revocation updates paired_clients.json; lookup hot-reloads!
+        let idx_path = dir.join("paired_clients.json");
+        // Ensure filesystem mtime advances past creation timestamp
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(revoke_from_node_index(&idx_path, &fp1[..18])?, 1);
+        assert_eq!(store.lookup(&d1.cert_der), None);
+        assert_eq!(store.lookup(&d2.cert_der).as_deref(), Some("bob"));
+        assert!(!fp2.is_empty());
+
+        // Corrupted JSON must be rejected rather than silently wiped to empty
+        fs::write(&idx_path, b"{bad json")?;
+        assert!(NodePairingStore::open(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

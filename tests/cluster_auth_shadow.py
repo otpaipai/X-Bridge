@@ -470,6 +470,30 @@ def scenario_hpc_cluster_admin_and_mode1_shadow(work):
             alice_summary = json.loads([ln for ln in out_alice.splitlines() if ln.strip()][-1])
             require(alice_summary['frames'] >= 1, ('alice primary summary', alice_summary))
 
+        # 6. Primary live Resize while Shadow is co-viewing: Shadow must stay connected and follow new size!
+        with process(
+            [str(TEST_CLIENT), *wang_tls, '--target-user', 'alice', 'observe', s_alice_1,
+             '--shadow', 'view', '--ticks', '80', '--interval-ms', '30'],
+            stdout=sp.PIPE, stderr=sp.PIPE, text=True,
+        ) as wang_shadow:
+            time.sleep(0.35)
+            require(wang_shadow.poll() is None, 'wang shadow exited before resize')
+            resized_res = run_cli([*alice_tls, 'resize', s_alice_1, '1280x800'])
+            require(resized_res['applied'] == 1, ('primary resize failed during shadow', resized_res))
+            out_w, err_w = wang_shadow.communicate(timeout=15)
+            require(wang_shadow.returncode == 0, ('shadow disconnected on primary resize!', err_w))
+            w_summary = json.loads([ln for ln in out_w.splitlines() if ln.strip()][-1])
+            require(w_summary['resets'] >= 2, ('shadow did not receive base=0 resize baseline', w_summary))
+
+        # 7. Node pairing index hot revocation (`xb-server devices revoke --node-tls-dir`)
+        sp.run(
+            [str(SERVER), 'devices', '--dir', str(homes['admin_wang'] / '.config/xbridge/authorized_clients'),
+             '--node-tls-dir', str(cluster_root / 'node01-tls'), 'revoke', wang_id['paired_fingerprint'][:20]],
+            check=True,
+            capture_output=True,
+        )
+        run_cli([*wang_tls, 'whoami'], error='negotiation failed')
+
         audit_text = Path(node_log).read_text()
         require(
             'AUDIT DENY admin=admin_wang target=admin_li reason=target_is_admin_or_root' in audit_text,

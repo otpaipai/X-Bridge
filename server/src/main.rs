@@ -143,6 +143,9 @@ struct DevicesOptions {
     /// Authorized client certificates directory (defaults to ~/.config/xbridge/authorized_clients).
     #[arg(long)]
     dir: Option<PathBuf>,
+    /// Optional node gateway TLS directory containing paired_clients.json (defaults to ~/.config/xbridge/node-tls).
+    #[arg(long)]
+    node_tls_dir: Option<PathBuf>,
     /// Emit machine-readable JSON output.
     #[arg(long)]
     json: bool,
@@ -1304,7 +1307,16 @@ fn run_devices(args: DevicesOptions) -> Result<()> {
             }
         }
         DeviceAction::Revoke { target } => {
-            let removed = revoke_paired_device(&dir, &target)?;
+            let mut removed = revoke_paired_device(&dir, &target)?;
+            let node_idx = match args.node_tls_dir {
+                Some(d) => Some(d.join("paired_clients.json")),
+                None => default_user_config_dir()
+                    .ok()
+                    .map(|d| d.join("node-tls/paired_clients.json")),
+            };
+            if let Some(idx_path) = node_idx {
+                removed += node::revoke_from_node_index(&idx_path, &target)?;
+            }
             ensure!(removed > 0, "no paired device matching '{target}'");
             if args.json {
                 println!(

@@ -40,6 +40,7 @@ impl LeaseRef {
         events: &[Input],
         arm: bool,
         last_mirror_gen: u64,
+        last_viewer_size: Option<xb_protocol::Size>,
         force_mirror_reset: bool,
     ) -> Result<SampledCapture> {
         self.hub.sample(
@@ -50,6 +51,7 @@ impl LeaseRef {
             events,
             arm,
             last_mirror_gen,
+            last_viewer_size,
             force_mirror_reset,
         )
     }
@@ -165,6 +167,7 @@ pub(super) struct Renderer {
     last_cursor: Option<CursorShape>,
     last_assist: AssistNotice,
     last_mirror_gen: u64,
+    last_size: Option<xb_protocol::Size>,
     masks: Option<MaskHistory>,
     sequence: u64,
     audit: Desktop,
@@ -188,6 +191,7 @@ impl Renderer {
             last_cursor: None,
             last_assist: AssistNotice::default(),
             last_mirror_gen: 0,
+            last_size: None,
             masks: None,
             sequence: 0,
             audit: Desktop::new(epoch)?,
@@ -234,6 +238,10 @@ impl Renderer {
         self.stats.is_some()
     }
 
+    pub(super) fn last_size(&self) -> Option<xb_protocol::Size> {
+        self.last_size
+    }
+
     pub async fn prepare(
         mut self,
         lease: &Lease,
@@ -246,7 +254,6 @@ impl Renderer {
         let active = lease.active.clone();
         let hub = lease.hub.clone();
         let shadow_id = lease.shadow_id();
-        let expected_size = lease.info.size;
         let lease_for_sample = LeaseRef {
             allows_input: lease.allows_input(),
             hub,
@@ -277,6 +284,7 @@ impl Renderer {
                     &events,
                     arm,
                     self.last_mirror_gen,
+                    self.last_size,
                     need_shadow_init,
                 )?;
                 if sampled.from_mirror {
@@ -287,11 +295,11 @@ impl Renderer {
                 let assist = lease_for_sample.hub.assist_for(lease_for_sample.shadow_id);
                 (sampled.capture, sampled.reference, sampled.cursor, assist)
             };
-            if lease_for_sample.shadow_id.is_some() && !capture.frame.ops.is_empty() {
-                ensure!(
-                    capture.frame.size == expected_size,
-                    "desktop geometry changed by primary session owner"
-                );
+            let size_changed = self.last_size.is_some_and(|prev_sz| {
+                !capture.frame.ops.is_empty() && prev_sz != capture.frame.size
+            });
+            if !capture.frame.ops.is_empty() {
+                self.last_size = Some(capture.frame.size);
             }
             let move_groups = capture.move_groups;
             let cursor = self.cursor_packet(cursor, previous)?;
@@ -313,7 +321,8 @@ impl Renderer {
             } else {
                 moves::Stats::default()
             };
-            let (planned, delta) = self.plan(capture, reference, previous, resized)?;
+            let (planned, delta) =
+                self.plan(capture, reference, previous, resized || size_changed)?;
             if let Some(s) = &mut measurement {
                 s.planned(delta, moves)?;
             }

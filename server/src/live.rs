@@ -173,6 +173,12 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
         ensure!(stamp == sent, "unexpected acknowledgement");
         if success {
             renderer.observe_rate(bytes, started.elapsed());
+            if let Some(delivered_size) = renderer.last_size()
+                && delivered_size != size
+            {
+                size = delivered_size;
+                inputs.resized()?;
+            }
         }
         known_geometry |= success;
         if !success && reset {
