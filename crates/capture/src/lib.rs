@@ -37,21 +37,19 @@ impl Capture {
     /// to hidden resources. A replica can only be populated by local copies
     /// of data already available to the client. Raw XIDs stay on the host.
     pub fn validate_live(&self, pixmaps: bool, raster: bool, masks: bool) -> Result<()> {
-        let replica =
-            |h: Handle| pixmaps && h.id > 0 && h.id < MAX_SURFACES as u32 && h.generation > 1;
+        let layers = self.scene.is_some() || self.stopped_after != 0;
+        let replica = |h: Handle| pixmaps && layers::replica(h, layers);
         let valid = |h| h == ROOT || replica(h);
-        if ((pixmaps || raster || masks) && self.scene.is_some())
-            || !self.frame.ops.iter().all(|op| match *op {
-                Op::Fill { dst, .. } | Op::Patch { dst, .. } => dst == ROOT,
-                Op::Logic { dst, .. } | Op::Line { dst, .. } => raster && dst == ROOT,
-                // The optional motion planner runs only after capture.
-                Op::Scroll(_) => false,
-                Op::DefineMask(_) => masks,
-                Op::Mask { dst, .. } => masks && dst == ROOT,
-                Op::Copy { dst, src, .. } => valid(src) && valid(dst),
-                Op::Create { dst, .. } | Op::Drop(dst) => replica(dst),
-            })
-        {
+        if !self.frame.ops.iter().all(|op| match *op {
+            Op::Fill { dst, .. } | Op::Patch { dst, .. } => dst == ROOT,
+            Op::Logic { dst, .. } | Op::Line { dst, .. } => raster && dst == ROOT,
+            // The optional motion planner runs only after capture.
+            Op::Scroll(_) => false,
+            Op::DefineMask(_) => masks,
+            Op::Mask { dst, .. } => masks && dst == ROOT,
+            Op::Copy { dst, src, .. } => valid(src) && valid(dst),
+            Op::Create { dst, .. } | Op::Drop(dst) => replica(dst),
+        }) {
             return Err(Error::Unsupported);
         }
         Ok(())
@@ -87,7 +85,7 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
     let redirected_subtrees = r.u32()?;
     let stopped_after = r.u32()?;
     let mask_bytes = r.u32()? as usize;
-    if mask_bytes > MAX_MASK_ROWS * 4 || (mask_bytes != 0 && tree_bytes != 0) {
+    if mask_bytes > MAX_MASK_ROWS * 4 {
         return Err(Error::Limit);
     }
     let metrics_tag = r.u32()?;

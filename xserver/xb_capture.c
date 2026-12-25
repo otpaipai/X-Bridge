@@ -166,11 +166,18 @@ cancel_learns(Object *o, const BoxRec *box, RegionPtr region)
     }
 }
 
-/* The default live and scene modes keep no offscreen resources. */
+/* With XBG1, the planner owns the last anonymous handle and generation 2.
+ * Reserve its full screen even when an individual tree is truncated. */
 static inline unsigned
 object_limit(void)
 {
-    return root_only ? 1 : MAX_OBJECTS;
+    return root_only ? 1 : MAX_OBJECTS - (with_tree ? 1 : 0);
+}
+
+static inline size_t
+pixmap_budget(void)
+{
+    return RESOURCE_BUDGET - (with_tree ? (size_t)w * h * 4 : 0);
 }
 
 /* One hint at most between armed publications, even if an operation
@@ -351,12 +358,12 @@ visible_source(PixmapPtr p)
     unsigned width = p->drawable.width, height = p->drawable.height;
     size_t size = (size_t)width * height * 4;
     if (width > 8192 || height > 8192 || size < 4096U * 4 ||
-        size > RESOURCE_BUDGET || generation == UINT32_MAX ||
+        size > pixmap_budget() || generation == UINT32_MAX ||
         !p->devPrivates || dixGetPrivate(&p->devPrivates, &ordinary_key) != p)
         return NULL;
     for (;;) {
         Object *victim = NULL, *empty = NULL;
-        for (unsigned i = 1; i < MAX_OBJECTS; ++i) {
+        for (unsigned i = 1; i < object_limit(); ++i) {
             Object *o = &objects[i];
             if (!o->pix) {
                 if (!empty)
@@ -365,7 +372,7 @@ visible_source(PixmapPtr p)
                 victim = o;
             }
         }
-        if (empty && tracked_bytes + size <= RESOURCE_BUDGET) {
+        if (empty && tracked_bytes + size <= pixmap_budget()) {
             if (!track(empty, p, empty - objects, 0))
                 return NULL;
             tracked_bytes += size;
@@ -990,7 +997,8 @@ open_slot(WindowPtr root)
         return FALSE;
     }
     RegionNull(&dirty);
-    split_copies = raster_ops || visible_pixmaps || with_masks || getenv("XB_SPLIT_COPIES") != NULL;
+    split_copies = with_tree || raster_ops || visible_pixmaps || with_masks ||
+        getenv("XB_SPLIT_COPIES") != NULL;
     slot = ptr;
     force_reset(0);
     return TRUE;
@@ -1101,7 +1109,7 @@ within_budget(RegionPtr residual)
         uint64_t n = (uint64_t)op->w * op->h;
         if (op->kind == XB_CREATE) {
             allocated += n * 4;
-            if (allocated > RESOURCE_BUDGET)
+            if (allocated > pixmap_budget())
                 return FALSE;
             continue;
         }
@@ -1223,7 +1231,9 @@ publish(WindowPtr root, CARD32 frame)
         nlearns = 0;
         for (unsigned i = 1; i < object_limit(); ++i) {
             Object *o = &objects[i];
-            if (o->pix && visible_pixmaps) {
+            /* Growing the root can reduce the available pixmap budget.
+             * No old generation survives a reset on the client. */
+            if (o->pix && visible_pixmaps && tracked_bytes <= pixmap_budget()) {
                 o->gen = 0;
                 invalidate_pixmap(o);
             } else if (flags & RESET) {
@@ -1267,7 +1277,7 @@ publish(WindowPtr root, CARD32 frame)
     snapshot_tree(root, bytes);
     if (with_masks && mask_rows) {
         slot->reserved[5] = mask_rows * sizeof(uint32_t);
-        memcpy(slot->pixels + bytes, mask_data, slot->reserved[5]);
+        memcpy(slot->pixels + bytes + slot->reserved[1], mask_data, slot->reserved[5]);
     }
     if (with_metrics) {
         slot->reserved[6] = 0x31444258; /* XBD1 */
@@ -1425,20 +1435,20 @@ receive_wake(int fd)
 void
 xb_init(void)
 {
-    with_metrics = getenv("XB_CAPTURE_METRICS") && getenv("XB_LIVE_CAPTURE");
-    with_tree = getenv("XB_SCENE") != NULL &&
-        (getenv("XB_CAPTURE_FD") != NULL || getenv("XB_LIVE_CAPTURE") != NULL);
+    Bool live = getenv("XB_LIVE_CAPTURE") != NULL;
+    Bool capture = live || getenv("XB_CAPTURE_FD") != NULL;
+    with_metrics = live && getenv("XB_CAPTURE_METRICS") != NULL;
+    with_tree = capture && getenv("XB_SCENE") != NULL;
     if (with_tree && !dixRegisterPrivateKey(&serial_key, PRIVATE_WINDOW,
                                             sizeof(WindowIdentity)))
         FatalError("X-Bridge: could not allocate window identities\n");
-    visible_pixmaps = !with_tree && getenv("XB_VISIBLE_PIXMAPS") != NULL &&
-        (getenv("XB_CAPTURE_FD") != NULL || getenv("XB_LIVE_CAPTURE") != NULL);
-    raster_ops = !with_tree && getenv("XB_RASTER") != NULL &&
-        (getenv("XB_CAPTURE_FD") != NULL || getenv("XB_LIVE_CAPTURE") != NULL);
-    with_masks = !with_tree && getenv("XB_MASKS") != NULL &&
-        (getenv("XB_CAPTURE_FD") != NULL || getenv("XB_LIVE_CAPTURE") != NULL);
-    root_only = with_tree || (!visible_pixmaps && (raster_ops || with_masks ||
-                getenv("XB_LIVE_CAPTURE") != NULL || getenv("XB_ROOT_ONLY") != NULL));
+    if (with_tree && generation == 1)
+        generation = 2;
+    visible_pixmaps = capture && getenv("XB_VISIBLE_PIXMAPS") != NULL;
+    raster_ops = capture && getenv("XB_RASTER") != NULL;
+    with_masks = capture && getenv("XB_MASKS") != NULL;
+    root_only = !visible_pixmaps && (with_tree || raster_ops || with_masks ||
+                                    live || getenv("XB_ROOT_ONLY") != NULL);
     if (visible_pixmaps && !dixRegisterPrivateKey(&ordinary_key, PRIVATE_PIXMAP, 0))
         FatalError("X-Bridge: could not allocate pixmap identities\n");
 }

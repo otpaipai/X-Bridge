@@ -88,13 +88,13 @@ struct Serve {
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     layers: bool,
     /// Cache visible areas of regular pixmaps on the client. Implies --split.
-    #[arg(long, requires = "xvfb", conflicts_with_all = ["pixels","layers"])]
+    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     pixmaps: bool,
     /// Replay reduced X11 solid raster operations and verified zero-width lines.
-    #[arg(long, requires="xvfb", conflicts_with_all=["pixels","layers"])]
+    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     raster: bool,
     /// Use visible monochrome glyphs and verified binary patterns. Implies --split.
-    #[arg(long, requires="xvfb", conflicts_with_all=["pixels","layers"])]
+    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     masks: bool,
     /// Compare root patches with the ordered client shadow. Costs an extra desktop.
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]

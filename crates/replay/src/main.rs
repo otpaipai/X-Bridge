@@ -152,6 +152,10 @@ fn run(base: &Path, mode: &str, faults: bool) -> Result<()> {
     let manifest: Vec<Value> = serde_json::from_reader(File::open(out.join("frames.json"))?)?;
     ensure!(!manifest.is_empty());
     let mut sender = Sender::new(1)?;
+    let layers = matches!(mode, "layers" | "unified");
+    let pixmaps = matches!(mode, "pixmaps" | "unified");
+    let raster = matches!(mode, "raster" | "unified");
+    let masks = matches!(mode, "masks" | "unified");
     let mut layer = xb_capture::layers::Underlay::default();
     let mut desktop = Desktop::new(1)?;
     let mut chain = vec![];
@@ -174,14 +178,14 @@ fn run(base: &Path, mode: &str, faults: bool) -> Result<()> {
         let mut cap =
             xb_capture::parse(&fs::read(&path)?, 1).with_context(|| path.display().to_string())?;
         ensure!(cap.frame.stamp.frame == id);
-        if matches!(mode, "pixmaps" | "raster" | "masks" | "flat") {
-            cap.validate_live(mode == "pixmaps", mode == "raster", mode == "masks")?;
-            if mode == "masks" {
+        if layers || pixmaps || raster || masks || mode == "flat" {
+            cap.validate_live(pixmaps, raster, masks)?;
+            if masks {
                 xb_capture::masks::patterns(&mut cap.frame)?;
             }
         }
         let mut f = cap.frame;
-        let usage = if mode == "layers" {
+        let usage = if layers {
             Some(layer.plan(&mut f, cap.scene)?)
         } else {
             None
@@ -230,7 +234,7 @@ fn run(base: &Path, mode: &str, faults: bool) -> Result<()> {
             row["layers"] = json!({"tested":stats.tested,"stored":stats.stored,"restored":stats.restored,
                 "moves":stats.moved,"resizes":stats.resized,"reparent":stats.reparented,"stack":stats.restacked});
         }
-        if mode == "masks" {
+        if masks {
             let count =
                 |predicate: fn(&Op) -> bool| f.ops.iter().filter(|op| predicate(op)).count();
             row["definitions"] = json!(count(|op| matches!(op, Op::DefineMask(_))));
@@ -322,6 +326,7 @@ fn main() -> Result<()> {
                     | "pixmaps"
                     | "raster"
                     | "masks"
+                    | "unified"
                     | "flat"
             ) =>
         {
@@ -333,7 +338,7 @@ fn main() -> Result<()> {
             )
         }
         _ => bail!(
-            "usage: xb-replay <case-dir> probe|pixels|split|flat|layers|pixmaps|raster|masks|faults OR xb-replay compare <case-dir> <mode> OR xb-replay repro.xbr"
+            "usage: xb-replay <case-dir> probe|pixels|split|flat|layers|pixmaps|raster|masks|unified|faults OR xb-replay compare <case-dir> <mode> OR xb-replay repro.xbr"
         ),
     }
 }

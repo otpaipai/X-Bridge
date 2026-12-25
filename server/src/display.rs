@@ -120,11 +120,11 @@ struct Slot {
     channel: UnixStream,
     sequence: u32,
     size: Size,
-    scene_capacity: usize,
+    tree_capacity: usize,
+    mask_capacity: usize,
     stats_bytes: usize,
     pixmaps: bool,
     raster: bool,
-    masks: bool,
 }
 impl Slot {
     fn new(size: Size, cmd: &mut Command, config: &Launch) -> Result<Self> {
@@ -138,10 +138,13 @@ impl Slot {
         if config.raster {
             cmd.env("XB_RASTER", "1");
         }
-        let scene_capacity = if config.layers {
+        let tree_capacity = if config.layers {
             cmd.env("XB_SCENE", "1");
             MAX_TREE
-        } else if config.masks {
+        } else {
+            0
+        };
+        let mask_capacity = if config.masks {
             cmd.env("XB_MASKS", "1");
             xb_protocol::MAX_MASK_ROWS * 4
         } else {
@@ -153,9 +156,8 @@ impl Slot {
         } else {
             0
         };
-        file.set_len(
-            (IMAGE_OFFSET + config.capacity.pixels()? * 4 + scene_capacity + stats_bytes) as u64,
-        )?;
+        let extensions = tree_capacity + mask_capacity + stats_bytes;
+        file.set_len((IMAGE_OFFSET + config.capacity.pixels()? * 4 + extensions) as u64)?;
         fcntl_add_seals(&file, SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL)?;
         let (ours, theirs) = socketpair(
             AddressFamily::UNIX,
@@ -181,11 +183,11 @@ impl Slot {
             channel,
             sequence: 0,
             size,
-            scene_capacity,
+            tree_capacity,
+            mask_capacity,
             stats_bytes,
             pixmaps: config.pixmaps,
             raster: config.raster,
-            masks: config.masks,
         })
     }
 
@@ -232,10 +234,13 @@ impl Slot {
         ensure!(data[..4] == ack, "mismatched shared memory publication");
         let count = u32::from_le_bytes(data[32..36].try_into()?) as usize;
         let bytes = u32::from_le_bytes(data[36..40].try_into()?) as usize;
-        let meta = u32::from_le_bytes(data[68..72].try_into()?) as usize
-            + u32::from_le_bytes(data[84..88].try_into()?) as usize;
+        let tree = u32::from_le_bytes(data[68..72].try_into()?) as usize;
+        let masks = u32::from_le_bytes(data[84..88].try_into()?) as usize;
         ensure!(
-            count <= MAX_OPS && bytes <= self.size.pixels()? * 4 && meta <= self.scene_capacity,
+            count <= MAX_OPS
+                && bytes <= self.size.pixels()? * 4
+                && tree <= self.tree_capacity
+                && masks <= self.mask_capacity,
             "slot overrun"
         );
         ensure!(
@@ -243,7 +248,7 @@ impl Slot {
             "unexpected capture metrics size"
         );
         let records = HEADER_SIZE + count * OP_SIZE;
-        data.resize(records + bytes + meta + self.stats_bytes, 0);
+        data.resize(records + bytes + tree + masks + self.stats_bytes, 0);
         self.file
             .read_exact_at(&mut data[HEADER_SIZE..records], HEADER_SIZE as u64)?;
         self.file
@@ -251,9 +256,9 @@ impl Slot {
         self.file.write_all_at(&[0; 4], 0)?;
         self.sequence = id;
         let mut cap = xb_capture::parse(&data, epoch)?;
-        cap.validate_live(self.pixmaps, self.raster, self.masks)
+        cap.validate_live(self.pixmaps, self.raster, self.mask_capacity != 0)
             .context("unexpected live resource")?;
-        if self.masks {
+        if self.mask_capacity != 0 {
             xb_capture::masks::patterns(&mut cap.frame)?;
         }
         ensure!(

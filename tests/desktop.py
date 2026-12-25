@@ -230,10 +230,14 @@ def main():
     strategy.add_argument('--pixels', action='store_true')
     strategy.add_argument('--raster', action='store_true',help='Enable raster and visible pixmap commands together')
     strategy.add_argument('--masks', action='store_true',help='Combine glyphs, patterns, raster and visible pixmaps')
+    parser.add_argument('--layers', action='store_true', help='Also enable verified background restores')
+    parser.add_argument('--capture-stats', type=Path, help='Record local XBD1 counters in a new CSV')
     parser.add_argument('--delta',action='store_true')
     parser.add_argument('--scroll',action='store_true')
     parser.add_argument('--xeda',action='store_true')
     args=parser.parse_args()
+    if args.layers and args.pixels:
+        parser.error('--layers conflicts with --pixels')
     with desktop_directory() as work:
         certificates(work)
         profiles=work/'profiles'
@@ -242,6 +246,10 @@ def main():
             options=['--raster','--pixmaps'] if args.raster or args.masks else []
             if args.masks:
                 options.append('--masks')
+            if args.layers:
+                options.append('--layers')
+            if args.capture_stats:
+                options.extend(['--capture-stats', args.capture_stats.resolve()])
             if args.scroll:
                 options.append('--scroll')
             if args.delta:
@@ -253,6 +261,8 @@ def main():
                 r.pop('id')
             filename=('desktop-masks.json' if args.masks else 'desktop-raster.json' if args.raster
                       else 'desktop-pixels.json' if args.pixels else 'desktop.json')
+            if args.layers:
+                filename=filename[:-5]+'-layers.json'
             if args.scroll:
                 filename=filename[:-5]+'-scroll.json'
             if args.delta or args.xeda:

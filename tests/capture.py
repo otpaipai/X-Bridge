@@ -238,12 +238,13 @@ def run(base, case, mode, repeats, hz=0):
     with contextlib.ExitStack() as stack:
         log = stack.enter_context((out / 'server.log').open('w'))
         slot = None if mode == 'stock' else stack.enter_context(contextlib.closing(
-            Slot(mode=='layers',mode=='masks')))
+            Slot(mode in ('layers','unified'), mode in ('masks','unified'))))
         if slot:
             slot.arm(1, mode, faults)
         srv, env = stack.enter_context(display(binary, log, slot,
-            split=mode in ('split','layers','pixmaps','raster','masks','flat'),
-            pixmaps=mode == 'pixmaps',raster=mode == 'raster',flat=mode == 'flat'))
+            split=mode in ('split','layers','pixmaps','raster','masks','flat','unified'),
+            pixmaps=mode in ('pixmaps','unified'), raster=mode in ('raster','unified'),
+            flat=mode == 'flat'))
         if verify:
             env['XB_TEST_ORACLE'] = str(out)
         # Linux dynamic process clock, independent of the driver and client.
@@ -302,7 +303,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path, default=BUILD/'traces')
     parser.add_argument('--case', choices=['suite','faults','perf','windows','resources','raster','text','budget','images'],default='suite')
-    parser.add_argument('--modes', nargs='+', choices=['stock','probe','pixels','split','layers','pixmaps','raster','masks','flat'])
+    parser.add_argument('--modes', nargs='+', choices=['stock','probe','pixels','split','layers','pixmaps','raster','masks','flat','unified'])
     parser.add_argument('--repeats', type=int, default=60)
     args = parser.parse_args()
     if not 1 <= args.repeats <= 100000:
