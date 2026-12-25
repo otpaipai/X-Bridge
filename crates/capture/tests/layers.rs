@@ -130,3 +130,234 @@ fn no_op_can_reuse_its_number_without_losing_the_layer() {
         }
     }
 }
+
+const REPLICA: Handle = Handle {
+    id: 1,
+    generation: 3,
+};
+
+fn copy(src: Handle, dst: Handle) -> Op {
+    Op::Copy {
+        src,
+        dst,
+        rects: vec![Blit {
+            sx: 0,
+            sy: 0,
+            to: SIZE.full(),
+        }],
+    }
+}
+
+fn band(y: i32, h: u32, color: u8) -> Op {
+    Op::Patch {
+        dst: ROOT,
+        rect: Rect {
+            x: 0,
+            y,
+            size: Size { w: SIZE.w, h },
+        },
+        bgra: [color, color, color, 255].repeat((SIZE.w * h) as usize),
+    }
+}
+
+#[test]
+fn mixed_frames_preserve_read_before_drop_and_save_after_restore() {
+    let mut cache = Underlay::default();
+    let mut oracle = Desktop::new(3).unwrap();
+    let mut client = oracle.clone();
+    let mut shadow = oracle.clone();
+    let next = Handle {
+        generation: 4,
+        ..REPLICA
+    };
+    let clear = Op::Fill {
+        dst: ROOT,
+        rect: SIZE.full(),
+        rgb: 0,
+    };
+    let mut pattern = band(8, 16, 0);
+    if let Op::Patch { bgra, .. } = &mut pattern {
+        for px in bgra.as_chunks_mut::<8>().0 {
+            px[0] = 1;
+        }
+    }
+    let mut seed = make(2, 1, 0);
+    seed.ops = vec![
+        clear.clone(),
+        Op::Create {
+            dst: REPLICA,
+            size: SIZE,
+        },
+        band(0, 8, 9),
+        pattern,
+        band(24, 8, 17),
+        copy(ROOT, REPLICA),
+    ];
+    let logic = Logic {
+        and: 0xffffff,
+        xor: 0xff,
+    };
+    let mut mixed = make(3, 2, 0);
+    mixed.ops = vec![
+        clear.clone(),
+        copy(REPLICA, ROOT),
+        Op::Drop(REPLICA),
+        Op::Create {
+            dst: next,
+            size: SIZE,
+        },
+        Op::Logic {
+            dst: ROOT,
+            rect: SIZE.full(),
+            logic,
+        },
+        Op::Line {
+            dst: ROOT,
+            segment: Segment {
+                x: 2,
+                y: 10,
+                dx: 8,
+                dy: 0,
+                error: -8,
+                count: 9,
+            },
+            logic,
+        },
+        Op::DefineMask(Bitmap {
+            width: 2,
+            rows: vec![1, 2],
+        }),
+        Op::Mask {
+            dst: ROOT,
+            rect: SIZE.full(),
+            index: 0,
+            fg: 0xdf,
+            bg: None,
+        },
+        band(0, 8, 21),
+        band(24, 8, 17),
+        copy(ROOT, next),
+    ];
+    let mut reuse = make(4, 3, 0);
+    reuse.ops = vec![clear, copy(next, ROOT), Op::Drop(next)];
+    for mut f in [make(1, 0, 9), seed, mixed, reuse] {
+        let n = f.stamp.frame;
+        oracle.apply(&f).unwrap();
+        assert_eq!(
+            xb_capture::masks::patterns(&mut f).unwrap(),
+            usize::from(n == 2)
+        );
+        let before = f.ops.clone();
+        let stats = cache.plan(&mut f, Some(scene(n as i32))).unwrap();
+        if n == 2 || n == 3 {
+            assert_eq!((stats.stored, stats.restored), (256, 256));
+            let layer = Handle {
+                id: 128,
+                generation: 2,
+            };
+            if n == 2 {
+                assert_eq!(
+                    f.ops[0],
+                    Op::Create {
+                        dst: layer,
+                        size: SIZE
+                    }
+                );
+                assert_eq!(f.ops[1], copy(ROOT, layer));
+            } else {
+                assert_eq!(&f.ops[..8], &before[..8]);
+            }
+            assert_eq!(f.ops[f.ops.len() - 2], *before.last().unwrap());
+            assert!(matches!(f.ops.last(), Some(Op::Copy { src: ROOT, dst, .. }) if *dst == layer));
+        }
+        shadow.compact(&mut f).unwrap();
+        let decoded = live::decode_live(&live::encode_live(&f).unwrap()).unwrap();
+        client.apply(&decoded).unwrap();
+        assert_eq!(client, shadow);
+        assert_eq!(client.image(), oracle.image());
+    }
+}
+
+#[test]
+fn missing_tree_cannot_authorize_an_alias_or_late_root_write() {
+    let mut cache = Underlay::default();
+    cache.plan(&mut make(1, 0, 9), Some(scene(0))).unwrap();
+    for invalid in [
+        vec![Op::Drop(Handle {
+            id: 128,
+            generation: 8,
+        })],
+        vec![copy(
+            Handle {
+                id: 1,
+                generation: 2,
+            },
+            ROOT,
+        )],
+        vec![band(0, 8, 0), copy(REPLICA, ROOT)],
+        vec![band(0, 8, 0), copy(ROOT, REPLICA), band(8, 8, 1)],
+        vec![
+            band(0, 8, 0),
+            Op::Mask {
+                dst: ROOT,
+                rect: SIZE.full(),
+                index: 0,
+                fg: 1,
+                bg: Some(0),
+            },
+        ],
+    ] {
+        let mut f = make(2, 1, 0);
+        f.ops = invalid;
+        let original = f.clone();
+        assert!(cache.plan(&mut f, None).is_err());
+        assert_eq!(f, original);
+    }
+    // Failures never advance the stamp or invalidate the previous scene.
+    assert_eq!(
+        cache
+            .plan(&mut make(2, 1, 9), Some(scene(1)))
+            .unwrap()
+            .restored,
+        1024
+    );
+    for n in 3..=5 {
+        let scene = (n != 3).then(|| scene(n as i32));
+        let stats = cache.plan(&mut make(n, n - 1, 9), scene).unwrap();
+        assert_eq!(stats.restored != 0, n == 5);
+    }
+}
+
+#[test]
+fn crowded_initial_batch_never_defers_a_stale_snapshot() {
+    let pixel = Size { w: 1, h: 1 }.full();
+    for op in [
+        Op::Copy {
+            src: ROOT,
+            dst: ROOT,
+            rects: vec![
+                Blit {
+                    sx: 0,
+                    sy: 0,
+                    to: pixel
+                };
+                MAX_OPS - 1
+            ],
+        },
+        Op::Create {
+            dst: REPLICA,
+            size: Size { w: 4096, h: 4096 },
+        },
+    ] {
+        let mut cache = Underlay::default();
+        cache.plan(&mut make(1, 0, 0), Some(scene(0))).unwrap();
+        let mut crowded = make(2, 1, 0);
+        crowded.ops = vec![op];
+        let original = crowded.clone();
+        cache.plan(&mut crowded, Some(scene(1))).unwrap();
+        assert_eq!(crowded, original);
+        let mut later = make(3, 2, 0);
+        cache.plan(&mut later, Some(scene(2))).unwrap();
+        assert_eq!(later, make(3, 2, 0));
+    }
+}

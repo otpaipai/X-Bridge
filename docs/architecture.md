@@ -73,7 +73,9 @@ Win32 的输入与图形走同一条双向主连接。发送端只在写一条�
 | `--raster` | 已约简的逻辑运算、可验证的单像素点和线，保留裁剪时的误差 | 不支持的混合请求整体补图，详见 [P5](benchmarks/p5.md) |
 | `--masks` | 可见核心字形和从完整补图证明的二色图案 | 只在帧内复用，中文 XRender 结果按像素发送，详见 [P6](benchmarks/p6.md) |
 
-后四项都包括拆分，默认关闭。`--layers` 与后三项互斥。`--audit` 仅用于隔离测试，每次采集再读一次独立 GetImage 和服务端影子回放比对。X Server 的抓取必须在释放 X11 请求前结束，不允许跨网络等待。
+后四项默认关闭，都包括拆分，可任意组合。开启 `--layers` 时从离屏资源中预留一个编号和一屏图像，剩余预算供至多 127 个可见画布使用。`--pixels` 仍与这些绘图选项互斥。`--audit` 仅用于隔离测试，每次采集再读一次独立 GetImage 和服务端影子回放比对。X Server 的抓取必须在释放 X11 请求前结束，不允许跨网络等待。
+
+离线核对可用 `python3 -B tests/capture.py --case windows --modes stock unified` 采集，再用 `target/release/xb-replay build/traces/windows unified` 对照原版 Xvfb。场景名还可选 `resources`、`raster` 和 `text`。实时核对用 `python3 -B tests/desktop.py --layers --masks`，该脚本的 `--masks` 会一并传入 `--pixmaps --raster`。
 
 发送端另有两个可独立启用的选项。`--delta` 维护一份按指令顺序更新的回放副本，比较行内短段并合并相邻变化。没有变化时可回复 Idle。`--xeda` 对较大的根屏幕补图尝试 64×64 索引色块，未缩小时保留原像素。最后再决定是否使用整帧 LZ4。两个选项均增加 CPU 开销，见[同轨迹对照](benchmarks/p7.md)。
 

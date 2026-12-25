@@ -6,11 +6,20 @@ use crate::scene::Scene;
 use std::collections::BTreeMap;
 use xb_protocol::*;
 
+// XBC1 reserves the last replica slot and the first post-reset generation.
+// Generations increase across *all* handles, not just within a slot.
 const LAYER: Handle = Handle {
-    id: 1,
+    id: MAX_SURFACES as u32 - 1,
     generation: 2,
 };
 const MIN_PIXELS: usize = 256;
+
+pub(crate) fn replica(h: Handle, layers: bool) -> bool {
+    h.id > 0
+        && h.id < MAX_SURFACES as u32
+        && h.generation > ROOT.generation
+        && (!layers || (h.id != LAYER.id && h.generation > LAYER.generation))
+}
 
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -29,7 +38,7 @@ pub struct Underlay {
     last: Option<Scene>,
     active: bool,
     // The next operation must refer to the exact confirmed state.
-    stamp: Option<Stamp>,
+    baseline: Option<(Stamp, Size)>,
 }
 
 fn blit(rect: Rect) -> Blit {
@@ -94,25 +103,126 @@ fn candidate(rect: Rect, clips: &[Rect], budget: &mut usize) -> bool {
     })
 }
 
+#[derive(Default)]
+struct Cost {
+    ops: usize,
+    work: usize,
+    allocated: usize,
+}
+
+// Preserve the command prefix verbatim. Only the final damage bands (including
+// patches converted to opaque patterns) can feed a deferred underlay save.
+// After these bands, XBC1 permits only root-to-replica saves.
+fn check_batch(frame: &Frame) -> Result<Cost> {
+    let size = frame.size;
+    let valid = |h| h == ROOT || replica(h, true);
+    let mut cost = Cost::default();
+    let mut prior: Option<Rect> = None;
+    let mut saving = false;
+    for op in &frame.ops {
+        cost.ops += 1;
+        let save = matches!(op, Op::Copy { src: ROOT, dst, .. } if replica(*dst, true));
+        if saving && !save {
+            return Err(Error::Sequence);
+        }
+        match op {
+            Op::Patch {
+                dst: ROOT, rect, ..
+            }
+            | Op::Mask {
+                dst: ROOT,
+                rect,
+                bg: Some(_),
+                ..
+            } => {
+                let n = rect.checked(size)?;
+                if let Op::Patch { bgra, .. } = op
+                    && bgra.len() != n * 4
+                {
+                    return Err(Error::Length);
+                }
+                if let Some(last) = prior
+                    && rect.y < last.y + last.size.h as i32
+                    && !(rect.y == last.y
+                        && rect.size.h == last.size.h
+                        && rect.x >= last.x + last.size.w as i32)
+                {
+                    return Err(Error::Sequence);
+                }
+                prior = Some(*rect);
+                cost.work += n;
+            }
+            Op::DefineMask(_) => {}
+            _ if prior.is_some() && !save => return Err(Error::Sequence),
+            Op::Copy { src, dst, rects } if valid(*src) && valid(*dst) => {
+                saving = prior.is_some();
+                if rects.is_empty() || rects.len() > MAX_OPS {
+                    return Err(Error::Length);
+                }
+                cost.ops += rects.len() - 1;
+                for b in rects {
+                    if *src == ROOT {
+                        Rect {
+                            x: b.sx,
+                            y: b.sy,
+                            size: b.to.size,
+                        }
+                        .checked(size)?;
+                    }
+                    cost.work += if *dst == ROOT {
+                        b.to.checked(size)?
+                    } else {
+                        b.to.size.pixels()?
+                    };
+                }
+            }
+            Op::Create { dst, size } if replica(*dst, true) => {
+                cost.allocated += size.pixels()? * 4;
+            }
+            Op::Drop(dst) if replica(*dst, true) => {}
+            Op::Fill {
+                dst: ROOT, rect, ..
+            }
+            | Op::Logic {
+                dst: ROOT, rect, ..
+            }
+            | Op::Mask {
+                dst: ROOT, rect, ..
+            } => cost.work += rect.checked(size)?,
+            Op::Line {
+                dst: ROOT, segment, ..
+            } => cost.work += segment.points(size)?.len(),
+            _ => return Err(Error::Unsupported),
+        }
+        if cost.ops > MAX_OPS || cost.work > MAX_WORK || cost.allocated > MAX_RESOURCES {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(cost)
+}
+
 impl Underlay {
     /// If the final patch pass removed every write there is no new client
     /// frame. Resource writes are never elided, so only the stamp rolls back.
     pub fn unchanged(&mut self, frame: &Frame) -> Result<()> {
         if !frame.ops.is_empty()
             || frame.base == 0
-            || self.stamp != Some(frame.stamp)
+            || self.baseline != Some((frame.stamp, frame.size))
             || frame.base.checked_add(1) != Some(frame.stamp.frame)
         {
             return Err(Error::Sequence);
         }
-        self.stamp = Some(Stamp {
-            epoch: frame.stamp.epoch,
-            frame: frame.base,
-        });
+        self.baseline = Some((
+            Stamp {
+                frame: frame.base,
+                ..frame.stamp
+            },
+            frame.size,
+        ));
         Ok(())
     }
 
-    /// Only call for nonempty root-only frames, after the previous Applied.
+    /// Only call for ordered live frames, before optional delta compaction.
     /// A lost acknowledgement discards the connection. Invalidate is followed
     /// by a baseline and replaces both sides' entire resource catalogues.
     pub fn plan(&mut self, frame: &mut Frame, scene: Option<Scene>) -> Result<Stats> {
@@ -122,15 +232,15 @@ impl Underlay {
         if pixels > MAX_PIXELS {
             return Err(Error::Limit);
         }
-        let prev = std::mem::replace(&mut self.last, scene);
-        let last = self.stamp.replace(frame.stamp);
         if frame.base == 0 {
-            self.active = false;
-            self.image.clear();
             if !matches!(frame.ops.as_slice(),[Op::Patch{dst:ROOT,rect,bgra}] if *rect==size.full()&&bgra.len()==4*pixels)
             {
                 return Err(Error::Reset);
             }
+            self.active = false;
+            self.image.clear();
+            self.last = scene;
+            self.baseline = Some((frame.stamp, size));
             if self.last.is_some()
                 && let Op::Patch { bgra, .. } = &frame.ops[0]
             {
@@ -138,77 +248,33 @@ impl Underlay {
             }
             return Ok(stats);
         }
-        if last
-            != Some(Stamp {
-                epoch: frame.stamp.epoch,
-                frame: frame.base,
-            })
+        let predecessor = Stamp {
+            frame: frame.base,
+            ..frame.stamp
+        };
+        if self.baseline != Some((predecessor, size))
+            || frame.base.checked_add(1) != Some(frame.stamp.frame)
         {
             return Err(Error::Sequence);
         }
+        let mut cost = check_batch(frame)?;
+        let prev = std::mem::replace(&mut self.last, scene);
+        self.baseline = Some((frame.stamp, size));
         if self.image.is_empty() {
             return Ok(stats);
         }
-        if self.image.len() != 4 * pixels {
-            return Err(Error::Bounds);
-        }
-        // Leave enough room for the two additional copy passes. If the
-        // original batch is close to the limit use it unchanged.
-        let mut ops = 0;
-        let mut work = 0;
-        let mut prior: Option<Rect> = None;
-        for op in &frame.ops {
-            if prior.is_some() && !matches!(op, Op::Patch { .. }) {
-                return Err(Error::Sequence);
-            }
-            match op {
-                Op::Copy {
-                    src: ROOT,
-                    dst: ROOT,
-                    rects,
-                } => {
-                    ops += rects.len();
-                    for b in rects {
-                        work += b.to.checked(size)?;
-                    }
-                }
-                Op::Fill {
-                    dst: ROOT, rect, ..
-                } => {
-                    ops += 1;
-                    work += rect.checked(size)?;
-                }
-                Op::Patch {
-                    dst: ROOT,
-                    rect,
-                    bgra,
-                } => {
-                    let n = rect.checked(size)?;
-                    if n * 4 != bgra.len() {
-                        return Err(Error::Length);
-                    }
-                    if let Some(last) = prior
-                        && rect.y < last.y + last.size.h as i32
-                        && !(rect.y == last.y
-                            && rect.size.h == last.size.h
-                            && rect.x >= last.x + last.size.w as i32)
-                    {
-                        return Err(Error::Sequence);
-                    }
-                    prior = Some(*rect);
-                    ops += 1;
-                    work += n;
-                }
-                _ => return Err(Error::Unsupported),
-            }
-        }
-        if ops + 2 > MAX_OPS || work + 2 * pixels > MAX_WORK {
-            if !self.active {
-                self.image.clear();
-            }
-            return Ok(stats);
-        }
         if !self.active {
+            // The baseline snapshot must precede both the first root write
+            // and any higher-generation Create. Never defer it to a later frame.
+            if cost.ops + 2 > MAX_OPS
+                || cost.work + pixels > MAX_WORK
+                || cost.allocated + pixels * 4 > MAX_RESOURCES
+            {
+                self.image.clear();
+                return Ok(stats);
+            }
+            cost.ops += 2;
+            cost.work += pixels;
             frame.ops.splice(
                 ..0,
                 [
@@ -233,7 +299,12 @@ impl Underlay {
         let mut save = Vec::new();
         let stride = size.w as usize * 4;
         for op in &mut frame.ops {
-            let Op::Patch { rect, bgra, .. } = op else {
+            let Op::Patch {
+                dst: ROOT,
+                rect,
+                bgra,
+            } = op
+            else {
                 continue;
             };
             let n = bgra.len() / 4;
@@ -254,7 +325,7 @@ impl Underlay {
                     rects: vec![copy],
                 };
                 stats.restored += n;
-            } else if ops + save.len() + 3 <= MAX_OPS && stats.stored + n <= pixels {
+            } else if cost.ops + save.len() < MAX_OPS && cost.work + stats.stored + n <= MAX_WORK {
                 for (y, row) in bgra.chunks_exact(width).enumerate() {
                     let p = start + y * stride;
                     self.image[p..p + width].copy_from_slice(row);
@@ -263,8 +334,8 @@ impl Underlay {
                 stats.stored += n;
             }
         }
-        // XBC1 patches are the final nonoverlapping root damage rectangles.
-        // Save only after every restore has read the old layer.
+        // All restores have read the old layer and all original pixmap saves
+        // have read the completed root. No root writer can intervene.
         if !save.is_empty() {
             frame.ops.push(Op::Copy {
                 src: ROOT,

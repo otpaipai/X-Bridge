@@ -183,6 +183,57 @@ fn glyph_tail_is_distinct_from_pixels_and_cannot_leak_padding() {
 }
 
 #[test]
+fn combined_slot_separates_tree_glyphs_and_diagnostics() {
+    let create = [1, 1, 3, 0, 0, 0, 0, 2, 1, 0, 0, 0];
+    let logic = [8, 0, 1, 0xffffff, 4, 0, 0, 2, 1, 0, 0, 0];
+    let glyph = [10, 0, 1, 0, 0, 0, 0, 2, 1, 0, 0, 0xbada55];
+    let save = [7, 1, 3, 0, 1, 0, 0, 2, 1, 0, 0, 1];
+    let mut data = slot(0, &[create, logic, glyph, PATCH, save], &[5; 8]);
+    let tree = [42u32, 1, 0, 0, 0, 0, 2, 1, 0, 1, 0, 0, 2, 1];
+    word(&mut data, 16, scene::MAGIC);
+    word(&mut data, 17, tree.len() as u32 * 4);
+    word(&mut data, 18, 1);
+    word(&mut data, 21, 4);
+    data.extend(tree.into_iter().flat_map(u32::to_le_bytes));
+    data.extend(2u32.to_le_bytes());
+    let plain = parse(&data, 1).unwrap();
+    word(&mut data, 22, metrics::TAG);
+    word(&mut data, 23, metrics::BYTES as u32);
+    for i in 0..metrics::KEYS.len() {
+        data.extend((0xabc00000 + i as u64).to_le_bytes());
+    }
+    let cap = parse(&data, 1).unwrap();
+    assert_eq!(cap.frame, plain.frame);
+    assert_eq!(cap.scene.as_ref().unwrap().nodes[0].id.xid, 42);
+    assert!(matches!(&cap.frame.ops[2], Op::DefineMask(bitmap) if bitmap.rows == [2]));
+    assert_eq!(cap.metrics.unwrap()[0], 0xabc00000);
+    cap.validate_live(true, true, true).unwrap();
+    assert!(cap.validate_live(false, true, true).is_err());
+    assert!(cap.validate_live(true, false, true).is_err());
+    assert!(cap.validate_live(true, true, false).is_err());
+    for n in 0..data.len() {
+        assert!(parse(&data[..n], 1).is_err(), "prefix {n}");
+    }
+    for (index, value) in [(17, 52), (17, 60), (18, 2), (21, 3), (21, 8), (23, 0)] {
+        let mut bad = data.clone();
+        word(&mut bad, index, value);
+        assert!(parse(&bad, 1).is_err(), "{index}={value}");
+    }
+    // The last slot and generation two are still available without layers.
+    for (index, value) in [(33, 128), (34, 2)] {
+        let mut bad = data.clone();
+        word(&mut bad, index, value);
+        let mut cap = parse(&bad, 1).unwrap();
+        assert!(cap.validate_live(true, true, true).is_err());
+        cap.scene = None;
+        cap.stopped_after = 4096;
+        assert!(cap.validate_live(true, true, true).is_err());
+        cap.stopped_after = 0;
+        cap.validate_live(true, true, true).unwrap();
+    }
+}
+
+#[test]
 fn optional_diagnostics_have_exact_boundaries_and_no_wire_effect() {
     let mut buf = slot(RESET, &[PATCH], &[1; 8]);
     for (i, value) in [7, 5, 2, 140, 50].into_iter().enumerate() {
