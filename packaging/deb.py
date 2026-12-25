@@ -28,6 +28,12 @@ PAM_CONF = """#%PAM-1.0
 @include common-account
 """
 
+PAM_SESSION_CONF = """#%PAM-1.0
+# PAM session stack for X-Bridge per-user desktop services (limits, umask, systemd-logind)
+@include common-account
+@include common-session
+"""
+
 SSHD_CONF = """# X-Bridge binary transport subsystem for SSH connection & 1-click TLS pairing
 Subsystem xbridge /opt/xbridge/xb-gateway
 """
@@ -53,6 +59,7 @@ XBRIDGE_PASSWORD_AUTH=auto
 XBRIDGE_ADMIN_GROUP=xbridge-admins
 INGRESS_UID=
 XBRIDGE_NODE_EXTRA_ARGS=
+XBRIDGE_SESSION_EXTRA_ARGS=
 """
 
 XSTARTUP_EXAMPLE = """#!/bin/sh
@@ -70,12 +77,45 @@ XSTARTUP_EXAMPLE = """#!/bin/sh
 # exec xfce4-terminal
 """
 
+LIGHT_EDA_PROFILE_EXAMPLE = """# Optional administrator-published X-Bridge desktop profile (ETX-style catalog item).
+# Copy or rename to /etc/xbridge/profiles.d/light-eda.conf (owned by root:root, mode 0644)
+# so users can choose it per session in the Launcher UI or via `--desktop-profile light-eda`.
+id=light-eda
+label=轻量 EDA 环境 (xfwm4 + 终端)
+exec=xfwm4 --compositor=off & if command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal; else exec xterm; fi
+"""
+
+PRE_SESSION_SITE_ENV_EXAMPLE = """# Optional mandatory cluster-wide pre-session environment hook.
+# Copy or rename to /etc/xbridge/pre-session.d/00-site-env.sh (owned by root:root, mode 0644)
+# to pre-load Environment Modules, EDA tool paths, and license servers before every user desktop.
+#
+# if [ -r /etc/profile.d/modules.sh ]; then
+#     . /etc/profile.d/modules.sh
+#     module load eda/base 2>/dev/null || true
+# fi
+# export CDS_LIC_FILE="5280@lic01.internal"
+# export SNPSLMD_LICENSE_FILE="27020@lic01.internal"
+#
+# Optional: protect desktop daemons from incompatible user LD_LIBRARY_PATH
+# (original value is preserved in XB_USER_LD_LIBRARY_PATH for terminal shells)
+# export XBRIDGE_CLEAN_DE_LIBS=1
+"""
+
 XB_GATEWAY = """#!/usr/bin/env bash
 set -euo pipefail
 uid=$(id -u)
 
 find_live_sock() {
-    for sock in "/run/xbridge-${uid}/service.sock" "/run/user/${uid}/xbridge/service.sock" "${HOME:-/nonexistent}/.local/share/xbridge/run/xbridge/service.sock"; do
+    local sock tmp_base="/tmp/xbridge-run-${uid}"
+    for sock in \\
+        "/run/xbridge-${uid}/service.sock" \\
+        "/run/user/${uid}/xbridge/service.sock" \\
+        "${XDG_RUNTIME_DIR:-/nonexistent}/xbridge/service.sock" \\
+        "${tmp_base}/xbridge/service.sock" \\
+        "${HOME:-/nonexistent}/.local/share/xbridge/run/xbridge/service.sock"; do
+        if [[ "$sock" == "${tmp_base}/"* ]]; then
+            [[ -d "$tmp_base" && ! -L "$tmp_base" && -O "$tmp_base" ]] || continue
+        fi
         if [[ -S "$sock" ]] && /opt/xbridge/xb-server list --socket "$sock" >/dev/null 2>&1; then
             printf '%s\\n' "$sock"
             return 0
@@ -107,8 +147,22 @@ PY
     done
 fi
 
-# Fallback: auto-spawn per-user background daemon without binding TCP port 14500
-RUN_BASE="${XDG_RUNTIME_DIR:-${HOME}/.local/share/xbridge/run}"
+# Fallback: auto-spawn per-user background daemon on node-local runtime storage
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
+    RUN_BASE="${XDG_RUNTIME_DIR}"
+else
+    RUN_BASE="/tmp/xbridge-run-${uid}"
+    if [[ -L "$RUN_BASE" || ( -e "$RUN_BASE" && ! -O "$RUN_BASE" ) ]]; then
+        echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+        exit 1
+    fi
+    install -d -m 0700 "$RUN_BASE"
+    chmod 0700 "$RUN_BASE"
+fi
+if [[ ! -O "$RUN_BASE" || -L "$RUN_BASE" ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+    exit 1
+fi
 SOCK="${RUN_BASE}/xbridge/service.sock"
 XBRIDGE_NO_LISTEN=1 setsid /opt/xbridge/xb-user-serve </dev/null >/dev/null 2>&1 &
 for _ in $(seq 1 50); do
@@ -117,11 +171,12 @@ for _ in $(seq 1 50); do
     fi
     sleep 0.05
 done
-exec /opt/xbridge/xb-server gateway
+exec /opt/xbridge/xb-server gateway --socket "$SOCK"
 """
 
 XB_USER_SERVE = """#!/usr/bin/env bash
 set -euo pipefail
+uid=$(id -u)
 if [[ -r /etc/default/locale ]]; then
     # shellcheck disable=SC1091
     source /etc/default/locale || true
@@ -131,16 +186,53 @@ if [[ -r /etc/xbridge/user.env ]]; then
     # shellcheck disable=SC1091
     source /etc/xbridge/user.env
 fi
-if [[ -n "${HOME:-}" && -r "$HOME/.config/xbridge/user.env" ]]; then
+if [[ -n "${HOME:-}" && -r "${HOME}/.config/xbridge/user.env" ]]; then
     # shellcheck disable=SC1091
-    source "$HOME/.config/xbridge/user.env"
+    source "${HOME}/.config/xbridge/user.env"
 fi
 
-RUN_BASE="${XDG_RUNTIME_DIR:-$HOME/.local/share/xbridge/run}"
-RUN_DIR="${RUN_BASE}/xbridge"
-PROFILES_DIR="${XBRIDGE_PROFILES_DIR:-$HOME/.local/share/xbridge/desktops}"
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
+    RUN_BASE="${XDG_RUNTIME_DIR}"
+else
+    RUN_BASE="/tmp/xbridge-run-${uid}"
+    if [[ -L "$RUN_BASE" || ( -e "$RUN_BASE" && ! -O "$RUN_BASE" ) ]]; then
+        echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+        exit 1
+    fi
+    install -d -m 0700 "$RUN_BASE"
+    chmod 0700 "$RUN_BASE"
+fi
+if [[ ! -d "$RUN_BASE" || ! -O "$RUN_BASE" || -L "$RUN_BASE" ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+    exit 1
+fi
 
-install -d -m 0700 "$RUN_DIR" "$HOME/.local/share/xbridge" "$PROFILES_DIR" "$HOME/.config/xbridge"
+RUN_DIR="${RUN_BASE}/xbridge"
+if [[ -L "$RUN_DIR" || ( -e "$RUN_DIR" && ! -O "$RUN_DIR" ) ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_DIR" >&2
+    exit 1
+fi
+install -d -m 0700 "$RUN_DIR"
+if [[ ! -d "$RUN_DIR" || ! -O "$RUN_DIR" || -L "$RUN_DIR" ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_DIR" >&2
+    exit 1
+fi
+
+PROFILES_DIR="${XBRIDGE_PROFILES_DIR:-/var/tmp/xbridge-${uid}}"
+if [[ -L "$PROFILES_DIR" || ( -e "$PROFILES_DIR" && ! -O "$PROFILES_DIR" ) ]]; then
+    echo "xbridge: unsafe profiles directory $PROFILES_DIR" >&2
+    exit 1
+fi
+install -d -m 0700 "$PROFILES_DIR"
+if [[ ! -d "$PROFILES_DIR" || ! -O "$PROFILES_DIR" || -L "$PROFILES_DIR" ]]; then
+    echo "xbridge: unsafe profiles directory $PROFILES_DIR" >&2
+    exit 1
+fi
+chmod 0700 "$PROFILES_DIR"
+
+if [[ -n "${HOME:-}" && -d "${HOME}" && -w "${HOME}" ]]; then
+    install -d -m 0700 "${HOME}/.config/xbridge" || true
+fi
 
 PINYIN_ARGS=()
 if [[ -x /usr/bin/fcitx5 && -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; then
@@ -182,17 +274,38 @@ if [[ -r /etc/default/locale ]]; then
     source /etc/default/locale || true
     export LANG="${LANG:-C.UTF-8}"
 fi
+
+parse_user_env() {
+    local file="$1" count=0 line key val sq="'" dq='"' cr=$'\\r'
+    local re="^[[:space:]]*(export[[:space:]]+)?(XBRIDGE_PROFILE|XBRIDGE_DESKTOP)=([A-Za-z0-9._-]+|${dq}[A-Za-z0-9._-]+${dq}|${sq}[A-Za-z0-9._-]+${sq})[[:space:]]*(#.*)?$"
+    [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        count=$((count + 1))
+        (( count <= 256 )) || break
+        line="${line:0:512}"
+        line="${line%"$cr"}"
+        if [[ "$line" =~ $re ]]; then
+            key="${BASH_REMATCH[2]}"
+            val="${BASH_REMATCH[3]}"
+            val="${val#"$dq"}"
+            val="${val%"$dq"}"
+            val="${val#"$sq"}"
+            val="${val%"$sq"}"
+            printf -v "$key" '%s' "$val"
+        fi
+    done < "$file" || true
+}
+
+if [[ -n "${HOME:-}" ]]; then
+    parse_user_env "${HOME}/.config/xbridge/user.env"
+fi
 if [[ -r /etc/xbridge/node.env ]]; then
     # shellcheck disable=SC1091
     source /etc/xbridge/node.env
 fi
-if [[ -n "${HOME:-}" && -r "$HOME/.config/xbridge/user.env" ]]; then
-    # shellcheck disable=SC1091
-    source "$HOME/.config/xbridge/user.env"
-fi
 
-if [[ -n "${HOME:-}" && -d "$HOME" && -w "$HOME" ]]; then
-    install -d -m 0700 "$HOME/.config/xbridge" || true
+if [[ -n "${HOME:-}" && -d "${HOME}" && -w "${HOME}" ]]; then
+    install -d -m 0700 "${HOME}/.config/xbridge" || true
 fi
 
 PINYIN_ARGS=()
@@ -220,6 +333,11 @@ if [[ "$TLS_PORT" =~ ^[0-9]+$ ]]; then
     )
 fi
 
+EXTRA=()
+if [[ -n "${XBRIDGE_SESSION_EXTRA_ARGS:-}" ]]; then
+    read -r -a EXTRA <<<"$XBRIDGE_SESSION_EXTRA_ARGS"
+fi
+
 exec /opt/xbridge/xb-server serve \\
     --socket "/run/xbridge-${uid}/service.sock" \\
     --profiles "/var/lib/xbridge-${uid}" \\
@@ -230,7 +348,8 @@ exec /opt/xbridge/xb-server serve \\
     "${INGRESS_ARGS[@]}" \\
     "${SHARED_AUTH_ARGS[@]}" \\
     "${PUB_TLS_ARGS[@]}" \\
-    "${PINYIN_ARGS[@]}"
+    "${PINYIN_ARGS[@]}" \\
+    "${EXTRA[@]}"
 """
 
 XB_NODE_SERVE = """#!/usr/bin/env bash
@@ -375,7 +494,6 @@ After=default.target
 
 [Service]
 Type=simple
-UMask=0077
 ExecStart=/opt/xbridge/xb-user-serve
 KillMode=mixed
 TimeoutStopSec=30s
@@ -444,12 +562,13 @@ WantedBy=multi-user.target
 
 SESSION_TEMPLATE_UNIT = """[Unit]
 Description=X-Bridge Per-User Session Service for UID %i
-After=local-fs.target
+After=local-fs.target remote-fs.target systemd-user-sessions.service nss-user-lookup.target
 
 [Service]
 Type=simple
 User=%i
-UMask=0077
+PAMName=xbridge-session
+LimitNOFILE=524288
 RuntimeDirectory=xbridge-%i
 RuntimeDirectoryMode=0700
 StateDirectory=xbridge-%i
@@ -600,11 +719,22 @@ def build_deb(rebuild_tar: bool = False) -> Path:
             (usr_bin / prog).symlink_to(f'/opt/xbridge/{prog}')
 
         write_text(stage / 'etc/pam.d/xbridge', PAM_CONF, 0o644)
+        write_text(stage / 'etc/pam.d/xbridge-session', PAM_SESSION_CONF, 0o644)
         write_text(stage / 'etc/ssh/sshd_config.d/xbridge.conf', SSHD_CONF, 0o644)
         write_text(stage / 'etc/ufw/applications.d/xbridge', UFW_CONF, 0o644)
         write_text(stage / 'etc/xbridge/user.env', USER_ENV, 0o644)
         write_text(stage / 'etc/xbridge/node.env', NODE_ENV, 0o644)
         write_text(stage / 'etc/xbridge/xstartup.example', XSTARTUP_EXAMPLE, 0o644)
+        write_text(
+            stage / 'etc/xbridge/profiles.d/light-eda.conf.example',
+            LIGHT_EDA_PROFILE_EXAMPLE,
+            0o644,
+        )
+        write_text(
+            stage / 'etc/xbridge/pre-session.d/00-site-env.sh.example',
+            PRE_SESSION_SITE_ENV_EXAMPLE,
+            0o644,
+        )
 
         write_text(stage / 'usr/lib/systemd/user/xbridge.service', USER_UNIT, 0o644)
         write_text(stage / 'usr/lib/systemd/system/xbridge-activate.socket', ACTIVATE_SOCKET_UNIT, 0o644)
@@ -640,7 +770,7 @@ Priority: optional
 Architecture: amd64
 Installed-Size: {installed_kib}
 Maintainer: X-Bridge Developers <noreply@xbridge.local>
-Depends: libc6 (>= 2.38), libpam0g, python3, dbus-user-session | dbus-x11, xfce4-session, xfwm4, xfce4-settings, xfce4-panel, xfdesktop4, thunar, xterm, x11-xkb-utils, xkb-data, xfonts-base
+Depends: libc6 (>= 2.38), libpam0g, python3, dbus-user-session | dbus-x11, x11-common, x11-xserver-utils, xfce4-session, xfwm4, xfce4-settings, xfce4-panel, xfdesktop4, thunar, xterm, x11-xkb-utils, xkb-data, xfonts-base
 Recommends: fcitx5, fcitx5-pinyin, fonts-noto-cjk, numactl, openssh-server, openssl
 Description: Lossless X11 remote desktop server and client for EDA and HPC
  X-Bridge provides a persistent, lossless X11 remote desktop optimized for
@@ -653,6 +783,7 @@ Description: Lossless X11 remote desktop server and client for EDA and HPC
         write_text(
             debian / 'conffiles',
             '/etc/pam.d/xbridge\n'
+            '/etc/pam.d/xbridge-session\n'
             '/etc/ssh/sshd_config.d/xbridge.conf\n'
             '/etc/ufw/applications.d/xbridge\n'
             '/etc/xbridge/user.env\n'
