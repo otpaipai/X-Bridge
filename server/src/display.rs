@@ -15,7 +15,7 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, FileExt, OpenOptionsExt},
+        fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
         net::UnixStream,
         process::CommandExt,
     },
@@ -48,12 +48,158 @@ use xb_protocol::{
 
 const WAIT: Duration = Duration::from_secs(4);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DesktopMode {
+    #[default]
+    Auto,
+    Xfce,
+    Mate,
+    Gnome,
+    Openbox,
+    Xterm,
+    Xstartup,
+}
+
+impl std::str::FromStr for DesktopMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim() {
+            "auto" => Ok(Self::Auto),
+            "xfce" => Ok(Self::Xfce),
+            "mate" => Ok(Self::Mate),
+            "gnome" => Ok(Self::Gnome),
+            "openbox" => Ok(Self::Openbox),
+            "xterm" => Ok(Self::Xterm),
+            "xstartup" => Ok(Self::Xstartup),
+            other => Err(format!(
+                "expected 'auto', 'xfce', 'mate', 'gnome', 'openbox', 'xterm', or 'xstartup', got '{other}'"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DesktopSession {
+    Auto { profiles: PathBuf },
+    Xfce,
+    Mate,
+    Gnome,
+    Openbox,
+    Xterm,
+    Script(PathBuf),
+}
+
+fn validate_xstartup(path: &Path) -> Result<PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("xstartup script {}", path.display()))?;
+    let m = fs::metadata(&canonical)?;
+    let me = rustix::process::getuid().as_raw();
+    ensure!(
+        m.is_file(),
+        "xstartup must be a regular file: {}",
+        canonical.display()
+    );
+    ensure!(
+        m.uid() == me || m.uid() == 0,
+        "xstartup must be owned by current user or root: {}",
+        canonical.display()
+    );
+    ensure!(
+        m.mode() & 0o111 != 0,
+        "xstartup must be executable (chmod +x {})",
+        canonical.display()
+    );
+    ensure!(
+        m.mode() & 0o022 == 0,
+        "xstartup must not be group/world-writable (chmod 700 {})",
+        canonical.display()
+    );
+    Ok(canonical)
+}
+
+impl DesktopSession {
+    pub fn resolve(mode: DesktopMode, xstartup: Option<&Path>, profiles: &Path) -> Result<Self> {
+        if let Some(script) = xstartup {
+            ensure!(
+                matches!(mode, DesktopMode::Auto | DesktopMode::Xstartup),
+                "--xstartup can only be combined with --desktop auto or --desktop xstartup"
+            );
+            return Ok(Self::Script(validate_xstartup(script)?));
+        }
+        let check_bin = |bin: &str, flag: &str| -> Result<()> {
+            ensure!(
+                Path::new(bin).is_file(),
+                "--desktop {flag} requires {bin} to be installed"
+            );
+            Ok(())
+        };
+        match mode {
+            DesktopMode::Auto => {
+                let candidate = profiles.join("xstartup");
+                if candidate.exists() {
+                    validate_xstartup(&candidate)?;
+                } else {
+                    check_bin("/usr/bin/xfce4-session", "auto (xfce fallback)")?;
+                }
+                Ok(Self::Auto {
+                    profiles: profiles.to_path_buf(),
+                })
+            }
+            DesktopMode::Xfce => {
+                check_bin("/usr/bin/xfce4-session", "xfce")?;
+                Ok(Self::Xfce)
+            }
+            DesktopMode::Mate => {
+                check_bin("/usr/bin/mate-session", "mate")?;
+                Ok(Self::Mate)
+            }
+            DesktopMode::Gnome => {
+                check_bin("/usr/bin/gnome-session", "gnome")?;
+                Ok(Self::Gnome)
+            }
+            DesktopMode::Openbox => {
+                check_bin("/usr/bin/openbox-session", "openbox")?;
+                Ok(Self::Openbox)
+            }
+            DesktopMode::Xterm => {
+                check_bin("/usr/bin/xterm", "xterm")?;
+                Ok(Self::Xterm)
+            }
+            DesktopMode::Xstartup => {
+                Ok(Self::Script(validate_xstartup(&profiles.join("xstartup"))?))
+            }
+        }
+    }
+
+    fn launch_command(&self) -> Result<(&'static str, &'static str, Option<PathBuf>)> {
+        match self {
+            Self::Auto { profiles } => {
+                let candidate = profiles.join("xstartup");
+                if candidate.exists() {
+                    Ok(("X-Bridge", "/bin/sh", Some(validate_xstartup(&candidate)?)))
+                } else {
+                    Ok(("XFCE", "/usr/bin/xfce4-session", None))
+                }
+            }
+            Self::Xfce => Ok(("XFCE", "/usr/bin/xfce4-session", None)),
+            Self::Mate => Ok(("MATE", "/usr/bin/mate-session", None)),
+            Self::Gnome => Ok(("GNOME", "/usr/bin/gnome-session", None)),
+            Self::Openbox => Ok(("Openbox", "/usr/bin/openbox-session", None)),
+            Self::Xterm => Ok(("X-Bridge", "/usr/bin/xterm", None)),
+            Self::Script(path) => Ok(("X-Bridge", "/bin/sh", Some(validate_xstartup(path)?))),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Launch {
     pub server: PathBuf,
     pub profiles: PathBuf,
     pub size: Size,
     pub capacity: Size,
+    pub desktop: DesktopSession,
     pub pinyin: bool,
     pub pixels: bool,
     pub split: bool,
@@ -108,7 +254,7 @@ impl Drop for Group {
 struct RuntimeFiles(File);
 impl Drop for RuntimeFiles {
     fn drop(&mut self) {
-        for name in ["status", "numa", "Xauthority"] {
+        for name in ["status", "numa", "desktop", "Xauthority"] {
             let _ = unlinkat(&self.0, name, AtFlags::empty());
         }
     }
@@ -543,12 +689,19 @@ impl Display {
                 .env("GTK_IM_MODULE", "fcitx")
                 .env("QT_IM_MODULE", "fcitx");
         }
-        run.args(["--", "/usr/bin/xfce4-session"]);
+        let (desktop_env, program, script_arg) = config.desktop.launch_command()?;
+        run.env("XDG_CURRENT_DESKTOP", desktop_env)
+            .arg("--")
+            .arg(program);
+        if let Some(script) = &script_arg {
+            run.arg(script);
+        }
         let desktop = Group::start(&mut run)?;
         fs::write(
             home.join(".run/status"),
             format!("{display} {} {}\n", server.0.id(), desktop.0.id()),
         )?;
+        fs::write(home.join(".run/desktop"), format!("{desktop_env}\n"))?;
         if let Some(node) = numa_node {
             fs::write(home.join(".run/numa"), format!("{node}\n"))?;
         }

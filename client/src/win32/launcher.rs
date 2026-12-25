@@ -22,7 +22,10 @@ use windows_sys::Win32::{
     },
 };
 use xb_client::profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile};
-use xb_protocol::control::{Control, Info};
+use xb_protocol::{
+    Size,
+    control::{Control, Info, desktop_size},
+};
 
 const W: i32 = 944;
 const H: i32 = 606;
@@ -41,6 +44,7 @@ const BROWSE: i32 = 112;
 const RECENT: i32 = 113;
 const ADVANCED: i32 = 114;
 const PRESET: i32 = 115;
+const NEW_SIZE: i32 = 116;
 const FINISHED: u32 = WM_APP + 20;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
@@ -139,7 +143,7 @@ fn save(history: &History) -> Result<()> {
 
 enum Action {
     List,
-    Create(String),
+    Create(String, Option<Size>),
     Open(Id),
     Terminate(Id, u64),
 }
@@ -156,9 +160,13 @@ fn work(endpoint: ClientEndpoint, action: Action, depth: u8, paint_full: bool) -
     let mut selected = None;
     let open = match action {
         Action::Open(id) => Some(id),
-        Action::Create(name) => Some(rt.block_on(async {
+        Action::Create(name, initial_size) => Some(rt.block_on(async {
             let mut wire = endpoint.connect().await?;
-            let Control::Details(s) = wire.request(Control::Create(name)).await? else {
+            let req = match initial_size {
+                Some(sz) => Control::CreateSized(name, sz),
+                None => Control::Create(name),
+            };
+            let Control::Details(s) = wire.request(req).await? else {
                 bail!("missing session details")
             };
             wire.finish().await?;
@@ -465,6 +473,7 @@ struct Launcher {
     depth: Cell<u8>,
     file_mbps: Cell<Option<u16>>,
     paint_full: Cell<bool>,
+    new_size: Cell<Option<Size>>,
     forced: Option<u8>,
     sessions: RefCell<Vec<Info>>,
     result: ResultSlot,
@@ -545,7 +554,7 @@ impl Launcher {
             Ok(())
         };
         edit(HOST, 41, 234, 276, 24)?;
-        button(ADVANCED, 30, 368, 298, 34)?;
+        button(ADVANCED, 30, 400, 298, 36)?;
         edit(CONFIG, 41, 333, 226, 22)?;
         button(BROWSE, 286, 325, 42, 38)?;
         edit(JUMP, 41, 395, 276, 22)?;
@@ -565,10 +574,11 @@ impl Launcher {
         unsafe {
             SendMessageW(list, LB_SETITEMHEIGHT, 0, s.px(64) as isize);
         }
-        button(TERMINATE, 390, 425, 142, 43)?;
-        button(ATTACH, 744, 425, 170, 43)?;
-        edit(NAME, 401, 539, 313, 24)?;
-        button(CREATE, 744, 528, 170, 44)?;
+        button(TERMINATE, 390, 422, 142, 42)?;
+        button(ATTACH, 744, 422, 170, 42)?;
+        edit(NAME, 410, 535, 166, 24)?;
+        button(NEW_SIZE, 594, 526, 142, 42)?;
+        button(CREATE, 744, 525, 160, 44)?;
         self.switch(h, self.ssh.get());
         set(h, NAME, tr("My desktop", "我的桌面"));
         self.layout_advanced(h);
@@ -582,7 +592,7 @@ impl Launcher {
         let adv_rect = if open {
             self.s.rect(30, 274, 298, 28)
         } else {
-            self.s.rect(30, 368, 298, 34)
+            self.s.rect(30, 400, 298, 36)
         };
         // SAFETY: all child HWNDs belong to this window on the UI thread.
         unsafe {
@@ -734,6 +744,7 @@ impl Launcher {
                 (ATTACH, idle && selected.is_some_and(|s| s.live)),
                 (TERMINATE, idle),
                 (NAME, linked),
+                (NEW_SIZE, linked),
                 (CREATE, linked && !text_of(h, NAME).is_empty()),
             ] {
                 EnableWindow(item(h, id), i32::from(state));
@@ -749,6 +760,7 @@ impl Launcher {
         }
         for id in [
             TLS, SSH, REFRESH, LIST, ATTACH, TERMINATE, CREATE, RECENT, ADVANCED, PRESET, BROWSE,
+            NEW_SIZE,
         ] {
             repaint(item(h, id));
         }
@@ -1129,6 +1141,71 @@ impl Launcher {
         Ok(())
     }
 
+    fn size_label(&self) -> String {
+        match self.new_size.get() {
+            None => tr("Server size", "默认分辨率").into(),
+            Some(sz) => format!("{} × {}", sz.w, sz.h),
+        }
+    }
+
+    fn local_monitor_size() -> Option<Size> {
+        // SAFETY: queries primary monitor dimensions without mutating state.
+        let (w, h) = unsafe {
+            (
+                GetSystemMetrics(SM_CXSCREEN).clamp(320, 4096) as u32,
+                GetSystemMetrics(SM_CYSCREEN).clamp(240, 2160) as u32,
+            )
+        };
+        desktop_size(Size { w, h }).ok()
+    }
+
+    fn size_menu(&self, h: HWND) -> Result<()> {
+        let menu = exchange::Menu::popup(&self.labels)?;
+        let mut options: Vec<(usize, Option<Size>, String)> = vec![(
+            1,
+            None,
+            tr("Server default resolution", "默认分辨率（使用服务端设定）").into(),
+        )];
+        let presets = [
+            (Size { w: 1280, h: 800 }, "1280 × 800"),
+            (Size { w: 1920, h: 1080 }, "1920 × 1080   (1080p)"),
+            (Size { w: 2560, h: 1440 }, "2560 × 1440   (2K)"),
+            (Size { w: 3840, h: 2160 }, "3840 × 2160   (4K)"),
+        ];
+        if let Some(mon) = Self::local_monitor_size() {
+            options.push((
+                2,
+                Some(mon),
+                format!(
+                    "{} ({} × {})",
+                    tr("Match local monitor", "匹配本机屏幕"),
+                    mon.w,
+                    mon.h
+                ),
+            ));
+        }
+        for (idx, (sz, label)) in presets.into_iter().enumerate() {
+            options.push((10 + idx, Some(sz), label.into()));
+        }
+        let active = self.new_size.get();
+        let mut current = None;
+        for (i, (id, sz, label)) in options.iter().enumerate() {
+            menu.item(*id, label)?;
+            if i == 0 {
+                menu.separator()?;
+            }
+            if current.is_none() && *sz == active {
+                current = Some(*id as u32);
+            }
+        }
+        let choice = menu.below(h, item(h, NEW_SIZE), current)?;
+        if let Some((_, sz, _)) = options.into_iter().find(|(id, _, _)| *id == choice) {
+            self.new_size.set(sz);
+            repaint(item(h, NEW_SIZE));
+        }
+        Ok(())
+    }
+
     fn browse(&self, h: HWND) {
         use windows_sys::Win32::UI::Controls::Dialogs::*;
         let ssh = self.ssh.get();
@@ -1187,6 +1264,7 @@ impl Launcher {
             }
             RECENT => return self.recent(h),
             PRESET => return self.preset_menu(h),
+            NEW_SIZE => return self.size_menu(h),
             BROWSE => {
                 self.browse(h);
                 return Ok(());
@@ -1202,7 +1280,7 @@ impl Launcher {
                         "会话名需要 1 至 64 个 UTF-8 字节。"
                     )
                 );
-                Action::Create(name)
+                Action::Create(name, self.new_size.get())
             }
             ATTACH | TERMINATE if self.linked.get() => {
                 let Some(s) = self.selected(h) else {
@@ -1461,17 +1539,29 @@ impl Launcher {
                 );
             }
         } else {
-            // Calm, clutter-free summary card showing pre-configured readiness & preset.
-            g.block(s.rect(30, 281, 298, 74), SUBTLE_CARD, LINE);
+            // Calm, balanced readiness card showing credentials, active preset,
+            // and server-side session workflow.
+            g.block(s.rect(30, 281, 298, 105), SUBTLE_CARD, LINE);
             let (badge_color, route_line) = self.route_summary(h);
-            g.dot(45, 304, 4, badge_color);
+            g.dot(45, 303, 4, badge_color);
             g.label(
-                (57, 293, 260, 22),
+                (57, 292, 260, 22),
                 f.small_strong,
                 if badge_color == AMBER { AMBER } else { INK },
                 &route_line,
             );
-            g.label((57, 321, 260, 22), f.small, MUTED, &self.preset_summary());
+            g.dot(45, 329, 3, TEAL);
+            g.label((57, 318, 260, 22), f.small, MUTED, &self.preset_summary());
+            g.fill(s.rect(44, 348, 270, 1), LINE);
+            g.label(
+                (44, 355, 270, 22),
+                f.small,
+                MUTED,
+                tr(
+                    "Tip: xb-server create pre-starts sessions on host",
+                    "支持服务端 xb-server create 预建后台会话",
+                ),
+            );
         }
 
         g.label(
@@ -1530,14 +1620,49 @@ impl Launcher {
             g.text(s.rect(402, 277, 500, 31), f.strong, INK, title, DT_CENTER);
             g.text(s.rect(402, 310, 500, 27), f.small, MUTED, detail, DT_CENTER);
         }
-        g.fill(s.rect(390, 489, 524, 1), LINE);
+        let hint = if let Some(sel) = self.selected(h) {
+            if !sel.live {
+                tr("Offline recording trace", "当前选中为离线录制轨迹")
+            } else if sel.busy {
+                tr("Active in another viewer", "该桌面已在另一窗口打开")
+            } else {
+                tr(
+                    "Double-click to open · closing keeps apps running",
+                    "双击卡片即可进入 · 关窗仍保留后台运行",
+                )
+            }
+        } else if self.linked.get() {
+            tr(
+                "Sessions stay alive on server after disconnect",
+                "断开连接不会关闭远端正在运行的程序",
+            )
+        } else {
+            ""
+        };
+        if !hint.is_empty() {
+            g.text(s.rect(538, 422, 200, 42), f.small, MUTED, hint, DT_CENTER);
+        }
+
+        // Dedicated "New Remote Desktop" workstation card with explicit desktop
+        // environment provenance and initial resolution picker.
+        g.block(s.rect(390, 482, 524, 98), SUBTLE_CARD, LINE);
         g.label(
-            (390, 497, 480, 26),
+            (404, 493, 180, 24),
+            f.small_strong,
+            INK,
+            tr("New remote desktop", "新建远程桌面"),
+        );
+        g.text(
+            s.rect(560, 493, 340, 24),
             f.small,
             MUTED,
-            tr("New session name", "新会话名称"),
+            tr(
+                "Desktop · Server config (XFCE / xstartup)",
+                "桌面环境 · 服务端配置（默认 XFCE / xstartup）",
+            ),
+            DT_RIGHT,
         );
-        g.input_card(s.rect(390, 529, 335, 42), focused == NAME);
+        g.input_card(s.rect(402, 526, 184, 42), focused == NAME);
 
         if !mem_dc.is_null() {
             // SAFETY: copy completed backbuffer to paint DC and release owned GDI objects.
@@ -1666,6 +1791,8 @@ impl Launcher {
             r,
             if id <= REFRESH || matches!(id, BROWSE | RECENT | ADVANCED | PRESET) {
                 PANEL
+            } else if id == NEW_SIZE || id == CREATE {
+                SUBTLE_CARD
             } else {
                 WHITE
             },
@@ -1690,12 +1817,17 @@ impl Launcher {
             tr("Advanced settings", "高级设置")
         };
         let preset_label;
+        let size_label;
         let label = match id {
             RECENT => tr("Recent", "最近连接"),
             ADVANCED => adv_label,
             PRESET => {
                 preset_label = self.preset_summary();
                 &preset_label
+            }
+            NEW_SIZE => {
+                size_label = self.size_label();
+                &size_label
             }
             TLS => tr("Direct TLS", "原生直连"),
             SSH => "SSH",
@@ -1713,7 +1845,7 @@ impl Launcher {
             _ => "",
         };
 
-        if matches!(id, RECENT | ADVANCED | PRESET) {
+        if matches!(id, RECENT | ADVANCED | PRESET | NEW_SIZE) {
             if id == ADVANCED && customized && !self.advanced_open.get() {
                 let cx = 18;
                 let cy = (r.bottom - r.top) * 96 / (2 * s.0.max(96));
@@ -1939,6 +2071,7 @@ pub fn run() -> Result<()> {
         depth: Cell::new(DEFAULT_WINDOW),
         file_mbps: Cell::new(None),
         paint_full: Cell::new(false),
+        new_size: Cell::new(None),
         forced,
         sessions: RefCell::new(Vec::new()),
         result: Arc::new(Mutex::new(None)),

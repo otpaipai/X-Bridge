@@ -84,8 +84,8 @@ def run(work,env):
                         click(168,512)
                         wait_for(lambda:check(host,6,None,False))
 
-                        # Expand Advanced settings drawer (x=30..328, y=368..402 -> center 179,385)
-                        click(179,385)
+                        # Expand Advanced settings drawer (x=30..328, y=400..436 -> center 179,418)
+                        click(179,418)
                         save('zh-expanded')
 
                         # Open hierarchical Preset menu (x=30..328, y=438..474 -> center 179,456)
@@ -135,7 +135,7 @@ def run(work,env):
                         # English UI: verify persisted (6, 6, False), expand Advanced, reset via Balanced preset
                         click(157,510)
                         wait_for(lambda:check(host,6,6,False))
-                        click(179,385)
+                        click(179,418)
                         save('en-expanded')
                         click(179,456)
                         save('rate-en')

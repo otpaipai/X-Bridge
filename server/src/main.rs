@@ -11,7 +11,8 @@ mod trace;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use display::{Launch, NumaMode, NumaPolicy};
+use display::{DesktopMode, DesktopSession, Launch, NumaMode, NumaPolicy};
+use serde_json::json;
 use sessions::Registry;
 use std::{
     fs,
@@ -50,6 +51,55 @@ enum Action {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// List active sessions directly on the local server over Unix domain socket.
+    List(LocalList),
+    /// Create a background desktop session directly on the local server.
+    Create(LocalCreate),
+    /// Terminate an idle session directly on the local server by ID, prefix, or name.
+    #[command(visible_alias = "terminate")]
+    Kill(LocalKill),
+}
+
+#[derive(Args)]
+struct LocalSocket {
+    /// Local user service Unix socket. Defaults to $XBRIDGE_SOCKET or /run/xbridge-<UID>/service.sock.
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Optional profile directory to display local :DISPLAY numbers alongside session metadata.
+    #[arg(long)]
+    profiles: Option<PathBuf>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct LocalList {
+    #[command(flatten)]
+    conn: LocalSocket,
+}
+
+#[derive(Args)]
+struct LocalCreate {
+    /// Human-readable session name (1–64 UTF-8 bytes).
+    name: String,
+    /// Initial desktop resolution, e.g. 2560x1440. Defaults to the server's configured size.
+    #[arg(long, value_parser = xb_protocol::control::parse_size)]
+    size: Option<Size>,
+    #[command(flatten)]
+    conn: LocalSocket,
+}
+
+#[derive(Args)]
+struct LocalKill {
+    /// Session 32-hex ID, unique hex ID prefix (>=4 chars), or exact session name.
+    target: String,
+    /// Local user service Unix socket. Defaults to $XBRIDGE_SOCKET or /run/xbridge-<UID>/service.sock.
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Profile {
@@ -91,6 +141,12 @@ struct Serve {
     /// Xvfb backing capacity per session, e.g. 5120x1440 for two QHD monitors.
     #[arg(long,requires="xvfb",value_parser=xb_protocol::control::parse_size)]
     max_size: Option<Size>,
+    /// Desktop environment to launch: 'auto' (<profiles>/xstartup or XFCE), 'xfce', 'mate', 'gnome', 'openbox', 'xterm', or 'xstartup'.
+    #[arg(long, requires = "xvfb", default_value = "auto")]
+    desktop: DesktopMode,
+    /// Executable VNC-style startup script for new sessions (overrides default XFCE session command).
+    #[arg(long, requires = "xvfb")]
+    xstartup: Option<PathBuf>,
     /// Enable offline Fcitx5 Pinyin in new desktop profiles (Ctrl+Space).
     #[arg(long, requires = "xvfb")]
     pinyin: bool,
@@ -446,11 +502,13 @@ async fn serve(mut args: Serve) -> Result<()> {
             capacity.w >= size.w && capacity.h >= size.h,
             "desktop exceeds --max-size"
         );
+        let desktop = DesktopSession::resolve(args.desktop, args.xstartup.as_deref(), &profiles)?;
         Some(Launch {
             server: server.canonicalize()?,
             profiles,
             size,
             capacity,
+            desktop,
             pinyin: args.pinyin,
             pixels: args.pixels,
             split: args.split || args.layers || args.pixmaps || args.raster || args.masks,
@@ -568,6 +626,180 @@ async fn serve(mut args: Serve) -> Result<()> {
     Ok(())
 }
 
+fn resolve_local_socket(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Some(env_sock) = std::env::var_os("XBRIDGE_SOCKET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_sock);
+    }
+    let systemd_sock = PathBuf::from(format!("/run/xbridge-{}/service.sock", uid()));
+    if systemd_sock.exists() {
+        return systemd_sock;
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(xdg).join("xbridge/service.sock");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    systemd_sock
+}
+
+async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {
+    let path = resolve_local_socket(explicit);
+    private_dir(&path)?;
+    let socket = UnixStream::connect(&path)
+        .await
+        .with_context(|| format!("connecting to local service socket {}", path.display()))?;
+    ensure!(socket.peer_cred()?.uid() == uid(), "wrong service owner");
+    let mut wire = Wire::new(socket);
+    wire.hello().await?;
+    Ok(wire)
+}
+
+fn read_display_number(profiles: Option<&Path>, id: xb_protocol::control::Id) -> Option<String> {
+    let status = profiles?.join(id.to_string()).join(".run/status");
+    let text = fs::read_to_string(status).ok()?;
+    let disp = text.split_whitespace().next()?;
+    Some(format!(":{disp}"))
+}
+
+fn session_json(s: &xb_protocol::control::Info, profiles: Option<&Path>) -> serde_json::Value {
+    let mut obj = json!({
+        "id": s.id.to_string(),
+        "name": s.name,
+        "width": s.size.w,
+        "height": s.size.h,
+        "epoch": s.epoch,
+        "busy": s.busy,
+        "live": s.live,
+    });
+    if let Some(disp) = read_display_number(profiles, s.id) {
+        obj["display"] = json!(disp);
+    }
+    obj
+}
+
+async fn local_list(args: LocalList) -> Result<()> {
+    let mut wire = local_wire(args.conn.socket).await?;
+    let Control::Sessions(sessions) = wire.request(Control::List).await? else {
+        bail!("unexpected session list response");
+    };
+    wire.finish().await?;
+    let profiles = args.conn.profiles.as_deref();
+    if args.conn.json {
+        let items: Vec<_> = sessions.iter().map(|s| session_json(s, profiles)).collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if sessions.is_empty() {
+        println!("No active sessions.");
+    } else {
+        for s in &sessions {
+            let state = if !s.live {
+                "trace"
+            } else if s.busy {
+                "attached"
+            } else {
+                "idle"
+            };
+            let disp = read_display_number(profiles, s.id)
+                .map(|d| format!("  {d:<5}"))
+                .unwrap_or_default();
+            println!(
+                "{}  {}x{:<4}  {:<8}  epoch={}{}  {}",
+                s.id, s.size.w, s.size.h, state, s.epoch, disp, s.name
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn local_create(args: LocalCreate) -> Result<()> {
+    let mut wire = local_wire(args.conn.socket).await?;
+    let req = match args.size {
+        Some(sz) => Control::CreateSized(args.name, sz),
+        None => Control::Create(args.name),
+    };
+    let Control::Details(info) = wire.request(req).await? else {
+        bail!("unexpected session creation response");
+    };
+    wire.finish().await?;
+    let profiles = args.conn.profiles.as_deref();
+    if args.conn.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&session_json(&info, profiles))?
+        );
+    } else {
+        let disp = read_display_number(profiles, info.id)
+            .map(|d| format!(" display={d}"))
+            .unwrap_or_default();
+        println!(
+            "Created {} \"{}\" ({}x{}, epoch={}{})",
+            info.id, info.name, info.size.w, info.size.h, info.epoch, disp
+        );
+    }
+    Ok(())
+}
+
+async fn local_kill(args: LocalKill) -> Result<()> {
+    let mut wire = local_wire(args.socket).await?;
+    let Control::Sessions(sessions) = wire.request(Control::List).await? else {
+        bail!("unexpected session list response");
+    };
+    let q = args.target.trim();
+    ensure!(!q.is_empty(), "specify a session ID, hex prefix, or name");
+    let lower = q.to_ascii_lowercase();
+    let is_hex_prefix = q.len() >= 4 && q.bytes().all(|b| b.is_ascii_hexdigit());
+    let matches: Vec<_> = sessions
+        .into_iter()
+        .filter(|s| {
+            let id_hex = s.id.to_string();
+            id_hex == lower || s.name == q || (is_hex_prefix && id_hex.starts_with(&lower))
+        })
+        .collect();
+    if matches.is_empty() {
+        let _ = wire.finish().await;
+        bail!("no session matching '{q}'");
+    }
+    if matches.len() > 1 {
+        let _ = wire.finish().await;
+        bail!(
+            "'{q}' matches {} sessions; specify a longer ID prefix",
+            matches.len()
+        );
+    }
+    let target = &matches[0];
+    if target.busy {
+        let _ = wire.finish().await;
+        bail!(
+            "session '{}' ({}) is currently attached; detach viewer first",
+            target.name,
+            target.id
+        );
+    }
+    let reply = wire
+        .request(Control::Terminate(target.id, target.epoch))
+        .await?;
+    ensure!(
+        reply == Control::Terminated(target.id),
+        "unexpected terminate reply"
+    );
+    wire.finish().await?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "terminated": target.id.to_string(),
+                "name": target.name,
+            }))?
+        );
+    } else {
+        println!("Terminated {} \"{}\"", target.id, target.name);
+    }
+    Ok(())
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     ensure!(uid() != 0, "use an unprivileged desktop account");
@@ -576,9 +808,11 @@ async fn main() -> Result<()> {
         Action::Serve(args) => serve(*args).await,
         Action::Ingress(args) => ingress::run(args).await,
         Action::Gateway { socket } => {
-            let path = socket
-                .unwrap_or_else(|| PathBuf::from(format!("/run/xbridge-{}/service.sock", uid())));
+            let path = resolve_local_socket(socket);
             gateway(&path).await
         }
+        Action::List(args) => local_list(args).await,
+        Action::Create(args) => local_create(args).await,
+        Action::Kill(args) => local_kill(args).await,
     }
 }

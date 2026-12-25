@@ -10,7 +10,7 @@ import time
 
 from capture import BUILD
 from desktop import xenv, desktop_ready, observe, source
-from links import certificates, cli, require, service, ssh_pair, ssh, tls
+from links import SERVER, certificates, cli, require, service, ssh_pair, ssh, tls
 
 
 def status(home):
@@ -124,6 +124,40 @@ def main():
             observe(work,secure,c,3)
             cli(native,'terminate',c,'--epoch','1')
             require(not cli(secure,'list'), 'unexpected sessions')
+
+        # Exercise server-side local CLI (xb-server create/list/kill) and VNC-style xstartup.
+        custom_profiles = work/'custom_profiles'
+        custom_profiles.mkdir(mode=0o700)
+        xstartup = custom_profiles/'xstartup'
+        xstartup.write_text('#!/bin/sh\nprintf "%s" "$XDG_CURRENT_DESKTOP" > "$HOME/desktop-tag"\nexec /usr/bin/xterm\n')
+        xstartup.chmod(0o700)
+        with service(work, source=source(custom_profiles)) as (sock, _):
+            created = json.loads(sp.check_output(
+                [SERVER, 'create', 'ServerLocal', '--size', '1440x900',
+                 '--socket', sock, '--profiles', custom_profiles, '--json'],
+                text=True, timeout=15))
+            sid = created['id']
+            require(created['width'] == 1440 and created['height'] == 900, created)
+            require(created['display'].startswith(':'), created)
+            listed = json.loads(sp.check_output(
+                [SERVER, 'list', '--socket', sock, '--profiles', custom_profiles, '--json'],
+                text=True, timeout=10))
+            require(len(listed) == 1 and listed[0]['id'] == sid and listed[0]['name'] == 'ServerLocal', listed)
+            tag_file = custom_profiles/sid/'desktop-tag'
+            for _ in range(50):
+                if tag_file.exists():
+                    break
+                time.sleep(.05)
+            require(tag_file.read_text() == 'X-Bridge', 'xstartup script did not execute')
+            killed = json.loads(sp.check_output(
+                [SERVER, 'kill', sid[:8], '--socket', sock, '--json'],
+                text=True, timeout=10))
+            require(killed['terminated'] == sid, killed)
+            after = json.loads(sp.check_output(
+                [SERVER, 'list', '--socket', sock, '--json'],
+                text=True, timeout=10))
+            require(after == [], after)
+            results['local_server_cli'] = True
             (BUILD/'lifecycle.json').write_text(json.dumps(results,indent=2)+'\n')
 
 
