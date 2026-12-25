@@ -1,20 +1,20 @@
 [Unit]
 Description=X-Bridge desktop service for UID %i
-After=local-fs.target
+After=local-fs.target remote-fs.target systemd-user-sessions.service nss-user-lookup.target
 
 [Service]
 Type=simple
 User=%i
-UMask=0077
+PAMName=xbridge-session
+LimitNOFILE=524288
 RuntimeDirectory=xbridge-%i
 RuntimeDirectoryMode=0700
 StateDirectory=xbridge-%i
 StateDirectoryMode=0700
 EnvironmentFile=/etc/xbridge/ingress.env
-ExecStart=/opt/xbridge/xb-server serve --socket /run/xbridge-%i/service.sock --profiles /var/lib/xbridge-%i --xvfb /opt/xbridge/Xvfb --ingress-uid ${INGRESS_UID}
+ExecStart=/opt/xbridge/xb-server serve --socket /run/xbridge-%i/service.sock --profiles /var/lib/xbridge-%i --xvfb /opt/xbridge/Xvfb --real-home --ingress-uid ${INGRESS_UID}
 KillMode=mixed
 TimeoutStopSec=30s
-NoNewPrivileges=yes
 PrivateTmp=yes
 Restart=on-failure
 RestartSec=5

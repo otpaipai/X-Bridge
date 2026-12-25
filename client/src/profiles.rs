@@ -18,6 +18,8 @@ pub struct Profile {
     pub file_mbps: Option<u16>,
     /// False uses dirty-region GDI repaint (recommended); true forces full-frame GDI repaint.
     pub paint_full: bool,
+    /// Preferred desktop environment profile ID on this server (empty = server default).
+    pub desktop_profile: String,
     pub last: Option<Id>,
     pub server_fp: Option<String>,
     pub ssh_host_fp: Option<String>,
@@ -41,6 +43,7 @@ impl Profile {
             window: DEFAULT_WINDOW,
             file_mbps: None,
             paint_full: false,
+            desktop_profile: String::new(),
             last: None,
             server_fp: None,
             ssh_host_fp: None,
@@ -109,6 +112,11 @@ impl Profile {
             window,
             file_mbps: v["file_mbps"].as_u64().and_then(|n| u16::try_from(n).ok()),
             paint_full: v["paint_full"].as_bool().unwrap_or(false),
+            desktop_profile: v["desktop_profile"]
+                .as_str()
+                .filter(|s| *s != "auto" && valid_profile_id(s))
+                .unwrap_or("")
+                .to_owned(),
             config: field("config", if ssh { "" } else { native_dir })?,
             jump: if ssh {
                 field("jump", "")?
@@ -129,12 +137,20 @@ impl Profile {
             "user":self.user,"server_fp":self.server_fp,"ssh_host_fp":self.ssh_host_fp,
             "remember_device":self.remember_device,"device_id":self.device_id,
             "jump":self.jump,"window":self.window,"file_mbps":self.file_mbps,
-            "paint_full":self.paint_full,"last":self.last.map(|id|id.to_string())})
+            "paint_full":self.paint_full,"desktop_profile":self.desktop_profile,
+            "last":self.last.map(|id|id.to_string())})
     }
 }
 
 pub fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn valid_profile_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[derive(Debug, Default)]
@@ -284,12 +300,22 @@ mod tests {
     fn rejects_malformed_labels_and_limits_local_preferences() {
         let bad = json!({"recent":[{"ssh":true,"host":"a\tb"},
             {"ssh":false,"host":"ok","config":"\0hidden"},
-            {"ssh":true,"host":"good","window":300,"paint_full":true,"last":"?"}]});
+            {"ssh":true,"host":"good","window":300,"paint_full":true,"desktop_profile":"../bad","last":"?"},
+            {"ssh":false,"host":"eda","desktop_profile":"light-eda"},
+            {"ssh":false,"host":"auto-host","desktop_profile":"auto"}]});
         let h = History::decode(bad.to_string().as_bytes(), "");
-        assert_eq!(h.entries().len(), 1);
+        assert_eq!(h.entries().len(), 3);
+        assert_eq!(h.entries()[0].host, "good");
         assert_eq!(h.entries()[0].window, DEFAULT_WINDOW);
         assert!(h.entries()[0].paint_full);
+        assert!(h.entries()[0].desktop_profile.is_empty());
         assert!(h.entries()[0].last.is_none());
+        assert_eq!(h.entries()[1].desktop_profile, "light-eda");
+        assert!(h.entries()[2].desktop_profile.is_empty());
+        assert_eq!(
+            History::decode(&h.encode().unwrap(), "").entries(),
+            h.entries()
+        );
         assert!(History::decode(b"{", "").entries().is_empty());
         assert!(
             History::decode(&vec![0; MAX_BYTES + 1], "")

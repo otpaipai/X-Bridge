@@ -10,6 +10,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use xb_protocol::{
@@ -66,6 +67,7 @@ pub fn cluster_nodes_dir(home: &Path) -> PathBuf {
 
 pub struct NodePublisher {
     file_path: PathBuf,
+    had_written: AtomicBool,
     pub instance_id: String,
     pub node: String,
     pub endpoint: String,
@@ -100,8 +102,10 @@ impl NodePublisher {
         };
         let instance_id = format!("{prefix}-{rand_id:012x}");
         let file_path = dir.join(format!("{instance_id}.json"));
+        let had_written = AtomicBool::new(file_path.exists());
         Ok(Self {
             file_path,
+            had_written,
             instance_id,
             node,
             endpoint,
@@ -111,6 +115,12 @@ impl NodePublisher {
     }
 
     pub fn publish(&self, items: &[(Info, u8)]) -> Result<()> {
+        if items.is_empty() {
+            if self.had_written.swap(false, Ordering::AcqRel) {
+                let _ = fs::remove_file(&self.file_path);
+            }
+            return Ok(());
+        }
         let sessions = items
             .iter()
             .map(|(s, viewers)| PublishedSession {
@@ -135,6 +145,12 @@ impl NodePublisher {
         };
         let bytes = serde_json::to_vec(&snap)?;
         let parent = self.file_path.parent().context("cluster dir parent")?;
+        if !parent.exists() {
+            if let Some(gp) = parent.parent() {
+                fs::create_dir_all(gp)?;
+            }
+            let _ = DirBuilder::new().mode(0o700).create(parent);
+        }
         let tmp = parent.join(format!(".tmp-{}.json", self.instance_id));
         {
             let mut f = OpenOptions::new()
@@ -146,13 +162,16 @@ impl NodePublisher {
             f.write_all(&bytes)?;
         }
         fs::rename(&tmp, &self.file_path)?;
+        self.had_written.store(true, Ordering::Release);
         Ok(())
     }
 }
 
 impl Drop for NodePublisher {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.file_path);
+        if self.had_written.swap(false, Ordering::AcqRel) {
+            let _ = fs::remove_file(&self.file_path);
+        }
     }
 }
 
@@ -238,4 +257,58 @@ pub fn read_user_cluster_sessions(
             .then_with(|| a.info.name.cmp(&b.info.name))
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_publisher_skips_writes_and_unlinks_when_sessions_drain() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("xb-cluster-idle-{}", getrandom::u64().unwrap_or(7)));
+        let uid = rustix::process::getuid().as_raw();
+        let pub_node = NodePublisher::new(
+            &dir,
+            "cad07".into(),
+            "cad07.hpc.local:14500".into(),
+            "alice".into(),
+            uid,
+        )?;
+
+        // Idle publish must NOT create a snapshot file on disk.
+        pub_node.publish(&[])?;
+        assert!(!pub_node.file_path.exists());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+
+        // Non-empty session list writes the 0600 heartbeat snapshot.
+        let info = Info {
+            id: Id([0x11; 16]),
+            name: "Virtuoso".into(),
+            size: Size { w: 1920, h: 1080 },
+            epoch: 2,
+            busy: true,
+            live: true,
+        };
+        pub_node.publish(&[(info.clone(), 2)])?;
+        assert!(pub_node.file_path.exists());
+        let discovered = read_user_cluster_sessions(&dir, Some(uid), None);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].info, info);
+        assert_eq!(discovered[0].node, "cad07");
+        assert_eq!(discovered[0].viewers, 2);
+
+        // Draining back to empty immediately unlinks the snapshot file and stops writes.
+        pub_node.publish(&[])?;
+        assert!(!pub_node.file_path.exists());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        assert!(read_user_cluster_sessions(&dir, Some(uid), None).is_empty());
+
+        // Subsequent idle ticks remain no-ops.
+        pub_node.publish(&[])?;
+        assert!(!pub_node.file_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

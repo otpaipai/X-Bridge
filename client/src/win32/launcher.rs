@@ -1,7 +1,7 @@
 //! Small native launcher. Session IDs and ownership always come from the
 //! authenticated service. Persist connection preferences, never bearer data.
 use super::*;
-use anyhow::{Context, bail};
+use anyhow::Context;
 use std::{
     cell::{Cell, RefCell},
     fs,
@@ -29,7 +29,7 @@ use xb_client::{
 };
 use xb_protocol::{
     Size,
-    control::{ClusterInfo, Control, desktop_size},
+    control::{ClusterInfo, Control, DesktopProfile, LaunchCatalog, desktop_size},
 };
 use xb_transport::{UntrustedServerCert, portable::UntrustedSshHostKey};
 
@@ -56,6 +56,7 @@ const PASSWORD: i32 = 118;
 const REMEMBER: i32 = 119;
 const SWITCH: i32 = 120;
 const PAIR: i32 = 121;
+const NEW_PROFILE: i32 = 122;
 const FINISHED: u32 = WM_APP + 20;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
@@ -149,7 +150,12 @@ fn save(history: &History) -> Result<()> {
 enum Action {
     List,
     Pair,
-    Create(String, Option<Size>),
+    Create {
+        name: String,
+        size: Option<Size>,
+        profile: Option<String>,
+        node: Option<String>,
+    },
     Open(ClusterInfo),
     Terminate(ClusterInfo),
 }
@@ -166,6 +172,7 @@ struct Job {
 
 struct Reply {
     sessions: Vec<ClusterInfo>,
+    catalog: LaunchCatalog,
     selected: Option<Id>,
     paired: Option<Profile>,
 }
@@ -189,21 +196,71 @@ impl Job {
                 )?;
                 selected = Some(row.info.id);
             }
-            Action::Create(name, size) => {
-                let id = rt.block_on(async {
-                    let mut wire = self.connection.login(None).await?;
-                    let req = match size {
-                        Some(sz) => Control::CreateSized(name.clone(), *sz),
-                        None => Control::Create(name.clone()),
-                    };
-                    let Control::Details(s) = wire.request(req).await? else {
-                        bail!("missing session details")
-                    };
-                    wire.finish().await?;
-                    Ok::<_, anyhow::Error>(s.id)
+            Action::Create {
+                name,
+                size,
+                profile,
+                node,
+            } => {
+                let (create_conn, id) = rt.block_on(async {
+                    if let Some(target_node) = node {
+                        if let Some(mut direct) = self.peer.clone() {
+                            direct.endpoint.file_mbps = self.connection.endpoint.file_mbps;
+                            let try_direct = async {
+                                let mut wire = direct.login(None).await?;
+                                if let Some(identity) = connection::whoami(&mut wire).await? {
+                                    ensure!(
+                                        identity.authenticated
+                                            && (self.site.user.is_empty()
+                                                || identity.user == self.site.user),
+                                        "different node account"
+                                    );
+                                }
+                                Ok::<_, anyhow::Error>(wire)
+                            };
+                            if let Ok(Ok(mut wire)) =
+                                tokio::time::timeout(std::time::Duration::from_secs(4), try_direct)
+                                    .await
+                            {
+                                let s = connection::create_desktop(
+                                    &mut wire,
+                                    name.clone(),
+                                    *size,
+                                    profile.clone(),
+                                )
+                                .await?;
+                                wire.finish().await?;
+                                return Ok::<_, anyhow::Error>((direct, s.id));
+                            }
+                        }
+                        let mut routed = self.connection.clone();
+                        routed.route(target_node.clone(), None);
+                        let mut wire = routed.login(None).await?;
+                        let s = connection::create_desktop(
+                            &mut wire,
+                            name.clone(),
+                            *size,
+                            profile.clone(),
+                        )
+                        .await?;
+                        wire.finish().await?;
+                        Ok::<_, anyhow::Error>((routed, s.id))
+                    } else {
+                        let mut create_conn = self.connection.clone();
+                        let mut wire = create_conn.login(None).await?;
+                        let s = connection::create_desktop(
+                            &mut wire,
+                            name.clone(),
+                            *size,
+                            profile.clone(),
+                        )
+                        .await?;
+                        wire.finish().await?;
+                        Ok::<_, anyhow::Error>((create_conn, s.id))
+                    }
                 })?;
                 viewer::open(
-                    self.connection.clone(),
+                    create_conn,
                     viewer::Target::Direct(id, None),
                     None,
                     Some(self.depth),
@@ -266,7 +323,7 @@ impl Job {
                 self.site.user = identity.user;
                 admin = identity.is_admin;
             }
-            let (sessions, paired) = if matches!(self.action, Action::Pair) {
+            let (sessions, catalog, paired) = if matches!(self.action, Action::Pair) {
                 let device = Pairing::new(
                     "X-Bridge Windows",
                     &devices().context("LOCALAPPDATA")?,
@@ -280,13 +337,28 @@ impl Job {
                     device.id(),
                     &default_dir(),
                 )?;
-                (vec![], Some(profile))
+                (
+                    vec![],
+                    LaunchCatalog {
+                        profiles: vec![],
+                        nodes: vec![],
+                    },
+                    Some(profile),
+                )
             } else {
-                (connection::cluster(&mut wire, admin).await?, None)
+                let sessions = connection::cluster(&mut wire, admin).await?;
+                let catalog = connection::catalog(&mut wire)
+                    .await
+                    .unwrap_or(LaunchCatalog {
+                        profiles: vec![],
+                        nodes: vec![],
+                    });
+                (sessions, catalog, None)
             };
             wire.finish().await?;
             Ok(Reply {
                 sessions,
+                catalog,
                 selected,
                 paired,
             })
@@ -617,6 +689,9 @@ struct Launcher {
     file_mbps: Cell<Option<u16>>,
     paint_full: Cell<bool>,
     new_size: Cell<Option<Size>>,
+    catalog: RefCell<LaunchCatalog>,
+    new_profile: RefCell<String>,
+    new_node: RefCell<Option<String>>,
     forced: Option<u8>,
     sessions: RefCell<Vec<ClusterInfo>>,
     active: RefCell<Option<Connection>>,
@@ -730,6 +805,7 @@ impl Launcher {
         button(TERMINATE, 390, 422, 142, 42)?;
         button(ATTACH, 744, 422, 170, 42)?;
         edit(NAME, 410, 535, 166, 24)?;
+        button(NEW_PROFILE, 594, 489, 310, 30)?;
         button(NEW_SIZE, 594, 526, 142, 42)?;
         button(CREATE, 744, 525, 160, 44)?;
         self.switch(h, self.ssh.get());
@@ -789,6 +865,7 @@ impl Launcher {
             window: self.depth.get(),
             file_mbps: self.file_mbps.get(),
             paint_full: self.paint_full.get(),
+            desktop_profile: self.new_profile.borrow().clone(),
             user: text_of(h, USER),
             remember_device: self.remember.get(),
             last: self.selected(h).map(|s| s.info.id),
@@ -843,6 +920,8 @@ impl Launcher {
         self.depth.set(site.window);
         self.file_mbps.set(site.file_mbps);
         self.paint_full.set(site.paint_full);
+        self.new_profile.replace(site.desktop_profile.clone());
+        self.new_node.replace(None);
         self.fill_user(h, Some(&site));
         set(h, HOST, &site.host);
         set(h, CONFIG, &site.config);
@@ -866,6 +945,11 @@ impl Launcher {
         self.linked.set(false);
         self.active.take();
         self.sessions.borrow_mut().clear();
+        self.catalog.replace(LaunchCatalog {
+            profiles: Vec::new(),
+            nodes: Vec::new(),
+        });
+        self.new_node.replace(None);
         self.status.replace(tr("Not connected", "未连接").into());
         // SAFETY: the list stores copies of its strings.
         unsafe {
@@ -898,6 +982,7 @@ impl Launcher {
                 (ATTACH, linked && selected.is_some_and(|s| s.info.live)),
                 (TERMINATE, idle),
                 (NAME, linked),
+                (NEW_PROFILE, linked),
                 (NEW_SIZE, linked),
                 (CREATE, linked && !text_of(h, NAME).is_empty()),
             ] {
@@ -913,8 +998,22 @@ impl Launcher {
             );
         }
         for id in [
-            TLS, SSH, REFRESH, LIST, ATTACH, TERMINATE, CREATE, RECENT, ADVANCED, PRESET, BROWSE,
-            NEW_SIZE, REMEMBER, SWITCH, PAIR,
+            TLS,
+            SSH,
+            REFRESH,
+            LIST,
+            ATTACH,
+            TERMINATE,
+            CREATE,
+            RECENT,
+            ADVANCED,
+            PRESET,
+            BROWSE,
+            NEW_PROFILE,
+            NEW_SIZE,
+            REMEMBER,
+            SWITCH,
+            PAIR,
         ] {
             repaint(item(h, id));
         }
@@ -1101,9 +1200,11 @@ impl Launcher {
     fn save_preference(&self, h: HWND) -> Result<()> {
         repaint(item(h, PRESET));
         repaint(item(h, ADVANCED));
+        repaint(item(h, NEW_PROFILE));
         repaint(h);
+        let site = self.settings(h);
+        self.drafts.borrow_mut()[usize::from(self.ssh.get())] = site.clone();
         if self.linked.get() {
-            let site = self.settings(h);
             self.history.borrow_mut().remember(site);
             save(&self.history.borrow())?;
         }
@@ -1307,6 +1408,129 @@ impl Launcher {
         Ok(())
     }
 
+    fn display_profile_name(id: &str, label: &str) -> String {
+        if id == "auto"
+            && (label.is_empty() || label == "Default Desktop" || label == "Default Desktop (Auto)")
+        {
+            tr("Default (Auto)", "默认 (Auto)").into()
+        } else {
+            label.to_owned()
+        }
+    }
+
+    fn profile_label(&self) -> String {
+        let cat = self.catalog.borrow();
+        let sel = self.new_profile.borrow();
+        let prof_name = if sel.is_empty() || *sel == "auto" {
+            cat.profiles
+                .iter()
+                .find(|p| p.id == "auto")
+                .map(|p| Self::display_profile_name(&p.id, &p.label))
+                .unwrap_or_else(|| tr("Default (Auto)", "默认 (Auto)").into())
+        } else if let Some(p) = cat.profiles.iter().find(|p| p.id == *sel) {
+            Self::display_profile_name(&p.id, &p.label)
+        } else if !self.linked.get() {
+            sel.clone()
+        } else {
+            tr("Default (Auto)", "默认 (Auto)").into()
+        };
+        let base = format!("{} · {prof_name}", tr("Desktop", "桌面"));
+        if cat.nodes.len() > 1 {
+            let node = self
+                .new_node
+                .borrow()
+                .clone()
+                .filter(|n| cat.nodes.contains(n))
+                .or_else(|| cat.nodes.first().cloned())
+                .unwrap_or_default();
+            if node.is_empty() {
+                base
+            } else {
+                format!("{base}  ·  {} {node}", tr("Node", "节点"))
+            }
+        } else {
+            base
+        }
+    }
+
+    fn profile_menu(&self, h: HWND) -> Result<()> {
+        const PROFILE_BASE: usize = 100;
+        const NODE_BASE: usize = 200;
+
+        let cat = self.catalog.borrow().clone();
+        let mut list = Vec::new();
+        if cat.profiles.is_empty() || !cat.profiles.iter().any(|p| p.id == "auto") {
+            list.push(DesktopProfile {
+                id: "auto".into(),
+                label: String::new(),
+            });
+        }
+        list.extend(cat.profiles.iter().cloned());
+
+        let menu = exchange::Menu::popup(&self.labels)?;
+        let mut checked = Vec::new();
+        let active_prof = self.new_profile.borrow().clone();
+        let is_auto = active_prof.is_empty() || active_prof == "auto";
+        for (i, p) in list.iter().enumerate() {
+            let cmd = PROFILE_BASE + i;
+            let name = Self::display_profile_name(&p.id, &p.label);
+            let caption = format!("{} · {}", tr("Desktop", "桌面"), name.replace('&', "&&"));
+            menu.item(cmd, &caption)?;
+            if (p.id == "auto" && is_auto) || (!is_auto && p.id == active_prof) {
+                checked.push(cmd as u32);
+            }
+        }
+        if cat.nodes.len() > 1 {
+            menu.separator()?;
+            let active_node = self
+                .new_node
+                .borrow()
+                .clone()
+                .filter(|n| cat.nodes.contains(n));
+            for (j, node) in cat.nodes.iter().enumerate() {
+                let cmd = NODE_BASE + j;
+                let caption = if j == 0 {
+                    format!(
+                        "{} · {}   ({})",
+                        tr("Node", "目标节点"),
+                        node.replace('&', "&&"),
+                        tr("Default", "默认")
+                    )
+                } else {
+                    format!("{} · {}", tr("Node", "目标节点"), node.replace('&', "&&"))
+                };
+                menu.item(cmd, &caption)?;
+                if match &active_node {
+                    None => j == 0,
+                    Some(sel) => sel == node,
+                } {
+                    checked.push(cmd as u32);
+                }
+            }
+        }
+        let choice = menu.below_checked(h, item(h, NEW_PROFILE), &checked)?;
+        if choice >= PROFILE_BASE && choice < PROFILE_BASE + list.len() {
+            let chosen = &list[choice - PROFILE_BASE].id;
+            self.new_profile.replace(if chosen == "auto" {
+                String::new()
+            } else {
+                chosen.clone()
+            });
+            self.save_preference(h)?;
+        } else if cat.nodes.len() > 1 && choice >= NODE_BASE && choice < NODE_BASE + cat.nodes.len()
+        {
+            let idx = choice - NODE_BASE;
+            self.new_node.replace(if idx == 0 {
+                None
+            } else {
+                Some(cat.nodes[idx].clone())
+            });
+            repaint(item(h, NEW_PROFILE));
+            repaint(h);
+        }
+        Ok(())
+    }
+
     fn size_label(&self) -> String {
         match self.new_size.get() {
             None => tr("Server size", "默认分辨率").into(),
@@ -1427,6 +1651,7 @@ impl Launcher {
             }
             RECENT => return self.recent(h),
             PRESET => return self.preset_menu(h),
+            NEW_PROFILE => return self.profile_menu(h),
             NEW_SIZE => return self.size_menu(h),
             BROWSE => {
                 self.browse(h);
@@ -1461,7 +1686,22 @@ impl Launcher {
                         "会话名需要 1 至 64 个 UTF-8 字节。"
                     )
                 );
-                Action::Create(name, self.new_size.get())
+                let cat = self.catalog.borrow();
+                let prof = self.new_profile.borrow().clone();
+                let profile = (!prof.is_empty()
+                    && prof != "auto"
+                    && !cat.profiles.is_empty()
+                    && cat.profiles.iter().any(|p| p.id == prof))
+                .then_some(prof);
+                let node = self.new_node.borrow().clone().filter(|n| {
+                    cat.nodes.len() > 1 && cat.nodes.first() != Some(n) && cat.nodes.contains(n)
+                });
+                Action::Create {
+                    name,
+                    size: self.new_size.get(),
+                    profile,
+                    node,
+                }
             }
             ATTACH | TERMINATE if self.linked.get() => {
                 let Some(s) = self.selected(h) else {
@@ -1526,6 +1766,19 @@ impl Launcher {
                 &site.user,
                 devices().as_deref(),
             ),
+            Action::Create {
+                node: Some(target_node),
+                ..
+            } => {
+                let advertised = self
+                    .sessions
+                    .borrow()
+                    .iter()
+                    .find(|s| s.node == *target_node && !s.endpoint.is_empty())
+                    .map(|s| s.endpoint.clone());
+                let ep = advertised.as_deref().unwrap_or(target_node.as_str());
+                site::known_peer(&self.history.borrow(), ep, &site.user, devices().as_deref())
+            }
             _ => None,
         };
         let depth = self.forced.unwrap_or(site.window);
@@ -1606,7 +1859,8 @@ impl Launcher {
                 set(h, PASSWORD, "");
                 let list = item(h, LIST);
                 let mut site = job.site;
-                if let Some(direct) = reply.paired {
+                if let Some(mut direct) = reply.paired {
+                    direct.desktop_profile.clone_from(&site.desktop_profile);
                     self.history.borrow_mut().remember(site.clone());
                     self.history.borrow_mut().remember(direct.clone());
                     self.drafts.replace([direct, site]);
@@ -1648,6 +1902,26 @@ impl Launcher {
                 }
                 let labels: Vec<_> = reply.sessions.iter().map(|s| wide(&s.info.name)).collect();
                 self.sessions.replace(reply.sessions);
+                let invalid_profile = !reply.catalog.profiles.is_empty()
+                    && !self.new_profile.borrow().is_empty()
+                    && !reply
+                        .catalog
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == *self.new_profile.borrow());
+                if invalid_profile {
+                    self.new_profile.replace(String::new());
+                    site.desktop_profile.clear();
+                }
+                let invalid_node = self.new_node.borrow().as_ref().is_some_and(|n| {
+                    reply.catalog.nodes.len() <= 1
+                        || reply.catalog.nodes.first() == Some(n)
+                        || !reply.catalog.nodes.contains(n)
+                });
+                if invalid_node {
+                    self.new_node.replace(None);
+                }
+                self.catalog.replace(reply.catalog);
                 unsafe {
                     for label in &labels {
                         SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
@@ -1942,23 +2216,13 @@ impl Launcher {
         }
 
         // Dedicated "New Remote Desktop" workstation card with explicit desktop
-        // environment provenance and initial resolution picker.
+        // environment / cluster node selector and initial resolution picker.
         g.block(s.rect(390, 482, 524, 98), SUBTLE_CARD, LINE);
         g.label(
-            (404, 493, 180, 24),
+            (404, 492, 182, 24),
             f.small_strong,
             INK,
             tr("New remote desktop", "新建远程桌面"),
-        );
-        g.text(
-            s.rect(560, 493, 340, 24),
-            f.small,
-            MUTED,
-            tr(
-                "Desktop · Server config (XFCE / xstartup)",
-                "桌面环境 · 服务端配置（默认 XFCE / xstartup）",
-            ),
-            DT_RIGHT,
         );
         g.input_card(s.rect(402, 526, 184, 42), focused == NAME);
 
@@ -2101,7 +2365,7 @@ impl Launcher {
                 )
             {
                 PANEL
-            } else if id == NEW_SIZE || id == CREATE {
+            } else if matches!(id, NEW_PROFILE | NEW_SIZE | CREATE) {
                 SUBTLE_CARD
             } else {
                 WHITE
@@ -2151,6 +2415,7 @@ impl Launcher {
             tr("Advanced settings", "高级设置")
         };
         let preset_label;
+        let profile_label;
         let size_label;
         let label = match id {
             RECENT => tr("Recent", "最近连接"),
@@ -2158,6 +2423,10 @@ impl Launcher {
             PRESET => {
                 preset_label = self.preset_summary();
                 &preset_label
+            }
+            NEW_PROFILE => {
+                profile_label = self.profile_label();
+                &profile_label
             }
             NEW_SIZE => {
                 size_label = self.size_label();
@@ -2194,7 +2463,7 @@ impl Launcher {
             _ => "",
         };
 
-        if matches!(id, RECENT | ADVANCED | PRESET | NEW_SIZE) {
+        if matches!(id, RECENT | ADVANCED | PRESET | NEW_PROFILE | NEW_SIZE) {
             if id == ADVANCED && customized && !self.advanced_open.get() {
                 let cx = 18;
                 let cy = (r.bottom - r.top) * 96 / (2 * s.0.max(96));
@@ -2202,7 +2471,14 @@ impl Launcher {
             }
             g.text(
                 RECT {
-                    left: r.left + s.px(if id == PRESET { 14 } else { 8 }),
+                    left: r.left
+                        + s.px(if id == PRESET {
+                            14
+                        } else if id == NEW_PROFILE {
+                            12
+                        } else {
+                            8
+                        }),
                     right: r.right - s.px(26),
                     ..r
                 },
@@ -2213,7 +2489,11 @@ impl Launcher {
                 },
                 ink,
                 label,
-                if id == PRESET { DT_LEFT } else { DT_CENTER },
+                if matches!(id, PRESET | NEW_PROFILE) {
+                    DT_LEFT
+                } else {
+                    DT_CENTER
+                },
             );
             let right = r.right - s.px(16);
             let upward = id == ADVANCED && self.advanced_open.get();
@@ -2327,14 +2607,25 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .find(|e| e.matches(&draft))
                         .cloned();
                     ui.fill_user(h, known.as_ref());
-                    let (depth, rate, full) = known.map_or((DEFAULT_WINDOW, None, false), |e| {
-                        (e.window, e.file_mbps, e.paint_full)
-                    });
+                    let (depth, rate, full, desk_prof) =
+                        known
+                            .as_ref()
+                            .map_or((DEFAULT_WINDOW, None, false, String::new()), |e| {
+                                (
+                                    e.window,
+                                    e.file_mbps,
+                                    e.paint_full,
+                                    e.desktop_profile.clone(),
+                                )
+                            });
                     ui.depth.set(depth);
                     ui.file_mbps.set(rate);
                     ui.paint_full.set(full);
+                    ui.new_profile.replace(desk_prof);
+                    ui.new_node.replace(None);
                     repaint(item(h, PRESET));
                     repaint(item(h, ADVANCED));
+                    repaint(item(h, NEW_PROFILE));
                     repaint(h);
                     if ui.linked.get() {
                         ui.clear(h);
@@ -2441,6 +2732,12 @@ pub fn run() -> Result<()> {
         file_mbps: Cell::new(None),
         paint_full: Cell::new(false),
         new_size: Cell::new(None),
+        catalog: RefCell::new(LaunchCatalog {
+            profiles: Vec::new(),
+            nodes: Vec::new(),
+        }),
+        new_profile: RefCell::new(String::new()),
+        new_node: RefCell::new(None),
         forced,
         sessions: RefCell::new(Vec::new()),
         active: RefCell::new(None),

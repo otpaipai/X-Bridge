@@ -76,8 +76,9 @@ target/release/xb-server serve \
 - 服务只绑定显式指定的地址。回环示例只能从本机接入。部署到内网时将它替换为服务器相应接口地址，按实际访问范围配置网络策略。一个端口承载该服务内的所有授权桌面。`14500` 是启动器补全的端口，不随桌面或 X11 显示号递增。
 - 要仅用 SSH，去掉 `--listen`、`--ca`、`--cert`、`--key`、`--allow-client` 五项。保留本机 Unix 套接字及会话进程。两种入口同时启用时也共用一个会话目录。
 - 新会话默认 1920×1080，可用 `--width`、`--height` 改初值，也可在启动器新建桌面时单独选择初始分辨率。一般预留 4096×2160 的 Xvfb 背板和共享槽，每份像素容量约 33.75 MiB。可用 `--max-size 2560x1440` 等限制每个桌面的容量。超宽双屏可选 `--max-size 5120x1440`。初始尺寸须在上限内，单边最多 8192，面积最多 8,847,360 像素。若初值的任一边超过默认值且未设置上限，取初值为上限。
-- 桌面环境由 `--desktop auto|xfce|mate|gnome|openbox|xterm|xstartup` 控制（默认 `auto`）。启用 `--real-home`（`.deb` 与生产服务默认开启）时，会话使用用户真实 `HOME`、`USER` 与登录 Shell（兼容 `bash`/`zsh`/`sh`/`tcsh`/`csh`，自动加载 `/etc/profile.d/*` 环境模块与用户配置），并按 `~/.config/xbridge/xstartup` → `profiles/xstartup` → `/etc/xbridge/xstartup`（管理员全局模板）→ `/usr/share/xsessions/*.desktop` + 系统原生 `Xsession`（Debian/Ubuntu `/etc/X11/Xsession`、RHEL/Rocky `/etc/X11/xinit/Xsession`）顺序启动目标机器原生桌面，同时隔离每会话 D-Bus/缓存并关闭窗口透明合成与锁屏。不带 `--real-home` 时保持独立测试沙箱目录 `profiles/<session_id>`。
-- 在服务端本机可直接通过本地 Unix 套接字免证书管理会话：`xb-server create "工作台" --size 2560x1440 --socket "$run/service.sock" --profiles "$profiles"`、`xb-server list --socket "$run/service.sock"`、`xb-server kill 工作台 --socket "$run/service.sock"`（或设置 `XBRIDGE_SOCKET` 省略 `--socket`），便于在集群登录机预建后台会话后再由 Windows 客户端接回。
+- 默认桌面环境由 `--desktop auto|xfce|mate|gnome|openbox|xterm|xstartup` 控制（默认 `auto`），同时支持**按会话动态选择桌面规格**：客户端连接后可自动拉取当前节点已安装的 `/usr/share/xsessions/*.desktop`、管理员发布的 `/etc/xbridge/profiles.d/*.conf`（如 `id=light-eda`、`label=轻量 EDA 环境 (xfwm4 + 终端)`、`exec=...`）以及内置 `light-eda` / `xterm` / `xstartup` 目录项，在同一用户守护进程内按需并存启动完整桌面或超轻量 EDA 窗口环境。
+- 启用 `--real-home`（`.deb` 与生产服务默认开启）时，会话使用用户真实 `HOME`、`USER` 与登录 Shell（兼容 `bash`/`zsh`/`sh`/`ksh`/`tcsh`/`csh`，自动加载 `/etc/profile.d/*` 环境模块与用户配置），并在启动桌面或 `xstartup` 前按字典序执行管理员只读前置钩子 `/etc/xbridge/pre-session.d/*.sh`（仅加载 `root` 拥有且非组/全局可写的脚本，可用于统一预载 Environment Modules、许可证变量或开启 `XBRIDGE_CLEAN_DE_LIBS=1` 将用户 `LD_LIBRARY_PATH` 转存至 `XB_USER_LD_LIBRARY_PATH` 以保护桌面守护进程），再按 `~/.config/xbridge/xstartup` → `profiles/xstartup` → `/etc/xbridge/xstartup` → 系统原生 `Xsession`（Debian/Ubuntu `/etc/X11/Xsession`、RHEL/Rocky `/etc/X11/xinit/Xsession`）顺序启动桌面，同时将 `XDG_RUNTIME_DIR`、`ICEAUTHORITY` 与会话日志隔离在节点本地目录，避免共享 NFS `$HOME` 锁竞争与 `.xsession-errors` 互相覆盖。不带 `--real-home` 时保持独立测试沙箱目录 `profiles/<session_id>`。
+- 在服务端本机可直接通过本地 Unix 套接字免证书管理会话：`xb-server create "工作台" --size 2560x1440 --desktop-profile light-eda --socket "$run/service.sock" --profiles "$profiles"`、`xb-server list --socket "$run/service.sock"`、`xb-server kill 工作台 --socket "$run/service.sock"`（或设置 `XBRIDGE_SOCKET` 省略 `--socket`），便于在集群登录机预建后台会话后再由 Windows 客户端接回。
 - `--pinyin` 为新会话启用 Fcitx5 离线拼音。服务端需有 `fcitx5`、`fcitx5-pinyin`、相应应用的输入法前端及中文字体。每个会话有独立的字典和总线。关闭云拼音和 Fcitx5 的剪贴板插件。
 - `--pixels` 强制只发无损补图。`--audit` 为测试取整屏并逐像素核对，会影响性能。`--trace` 只接收合成记录，不能代替桌面。实验图形开关见[架构](architecture.md)。
 - 每个新桌面的 `HOME`、Xauthority、运行目录、D-Bus 和桌面配置位于 `profiles/<session_id>` 下。会话不会读取原有桌面的自动启动项。应用仍享有所属 Linux UID 的权限，同 UID 下的多个桌面无操作系统级隔离。新 HOME 会影响应用配置、许可证搜索路径和文件保存位置。
@@ -85,7 +86,7 @@ target/release/xb-server serve \
 
 ## 2. Windows 端
 
-打开 `xb-viewer.exe`，选择原生直连或 SSH，填入服务器地址或 SSH 别名，点“加载会话”。双击已有会话即可接回，也可在右下角“新建远程桌面”卡片填入名称、选择初始分辨率（默认使用服务端尺寸，或选匹配本机屏幕、1080p、2K、4K）后点“新建并连接”。忙碌的桌面不会抢占。关闭查看窗口会回到列表，点击“注销会话”需再次确认。界面随系统语言选择中英文，也可用 `XBRIDGE_LANG=zh` 或 `en`。缺少中文字体时回退为英文。
+打开 `xb-viewer.exe`，选择原生直连或 SSH，填入服务器地址或 SSH 别名，点“加载会话”。双击已有会话即可接回，也可在右下角“新建远程桌面”卡片填入名称、按会话选择桌面环境规格（默认跟随服务端，或选择节点发布的 XFCE / MATE / GNOME / 轻量 EDA 环境 / 终端等规格）与目标计算节点（多节点集群下可直接指定在某台节点上新建会话），并选择初始分辨率（默认使用服务端尺寸，或选匹配本机屏幕、1080p、2K、4K）后点“新建并连接”。忙碌的桌面不会抢占。关闭查看窗口会回到列表，点击“注销会话”需再次确认。界面随系统语言选择中英文，也可用 `XBRIDGE_LANG=zh` 或 `en`。缺少中文字体时回退为英文。
 
 本节按当前源码构建的界面说明。使用默认凭据时，可直接查看连接区的就绪提示。要更换证书目录、指定 SSH 配置和跳板或调整性能预设，展开“高级设置”。凭据文件就绪后仍需通过服务器认证。
 
@@ -93,7 +94,7 @@ target/release/xb-server serve \
 
 启动器在 `%LOCALAPPDATA%\X-Bridge\connection.json` 保留至多八项连接记录，按入口、主机、配置路径和跳板区分。每项分别保存画面流水、文件限速、本地渲染方式和上次选中的会话 ID。可以读取旧版的两个连接页。旧记录中已有的帧数继续生效，缺少渲染设置时默认局部重绘。记录中没有证书内容、私钥、口令或桌面画面。选择“清空最近连接…”并确认，只清除本机这些记录，凭据文件和远端会话都保留。
 
-原生直连默认从 `%USERPROFILE%\.xbridge` 加载 `ca.pem`、`client.pem`、`client.key`。也可以选择其他受保护的证书目录。输入 `host.example:14500` 或带方括号的 IPv6 地址。没有 SSH 依赖。当前登录方式为双向证书，尚无用户名密码或 PAM 登录框。
+原生直连支持账号口令登录（临时登录或勾选“记住并配对此电脑”自动生成并配对设备证书），也支持从 `%USERPROFILE%\.xbridge` 或其他受保护目录加载手动签发的 `ca.pem`、`client.pem`、`client.key`。输入 `host.example:14500` 或带方括号的 IPv6 地址，没有 SSH 依赖。
 
 鼠标第 4、5 个实体键（Windows XBUTTON1 和 XBUTTON2）转发为 X11 Button8 和 Button9，供远端应用处理后退和前进。垂直滚轮保留 Button4 和 Button5，水平滚轮对应 Button6 和 Button7。关闭窗口或失去焦点时释放远端按键。鼠标驱动若将侧键改成键盘宏，查看器接收到的是该宏发出的键盘事件。
 
@@ -174,7 +175,8 @@ target/release/xb-server serve \
 
 ~~~bash
 target/release/xb-client --tls host.example:14500 --ca ca.pem --cert client.pem --key client.key list
-target/release/xb-client --ssh workstation create "项目 A" --size 1920x1080
+target/release/xb-client --ssh workstation catalog
+target/release/xb-client --ssh workstation create "项目 A" --size 1920x1080 --desktop-profile light-eda
 target/release/xb-client --ssh workstation resize "$id" 2560x1440
 target/release/xb-client --ssh workstation clipboard-set "$id" local.txt
 target/release/xb-client --ssh workstation clipboard-get "$id" --out remote.txt
@@ -236,7 +238,7 @@ target/release/xb-client --ssh workstation --ssh-config ./ssh_config --jump jump
 
 独立运行 `xb-server ingress`。它以一个专用普通账户运行，验证 TLS 1.3 和客户证书，按完整叶证书找到配置的一条路由。用户服务和入口通过 Linux 抽象 Unix 套接字通信，双方各自核验内核报告的对端 UID。入口和用户服务需在同一网络命名空间内。入口账户可访问其代理的用户服务，不能与普通桌面用户共用。用户独立 TLS 模式无需这一步。
 
-[用户服务模板](../packaging/systemd/xbridge-session@.service) 的实例名是数字 UID，每个需要使用的账号启一个实例。[入口模板](../packaging/systemd/xbridge-ingress.service) 只启动一个实例。在 `/etc/xbridge/ingress.env` 中填写 `INGRESS_UID=实际数字`。按实际环境配置模板中的账户、程序路径、证书、监听地址和端口。模板未在本机安装。SSH 子系统使用 `/opt/xbridge/xb-server gateway`，不依赖 TLS 入口进程。
+[用户服务模板](../packaging/systemd/xbridge-session@.service) 的实例名是数字 UID，每个需要使用的账号启一个实例（`.deb` 包中由 `xbridge-activate.socket` 按需激活），启用 `PAMName=xbridge-session`（对应 `/etc/pam.d/xbridge-session` 的 `common-account` + `common-session`，完整应用 `/etc/security/limits.conf` 资源限制、用户默认 `umask` 与 `systemd-logind` 会话，并内置 `LimitNOFILE=524288` 保底，满足大型 EDA 仿真器文件句柄与共享项目目录组权限要求），同时声明 `After=local-fs.target remote-fs.target systemd-user-sessions.service nss-user-lookup.target` 确保在 NFS `$HOME` 与 NIS/LDAP 就绪后启动。[入口模板](../packaging/systemd/xbridge-ingress.service) 只启动一个实例。在 `/etc/xbridge/ingress.env` 中填写 `INGRESS_UID=实际数字`。按实际环境配置模板中的账户、程序路径、证书、监听地址和端口。模板未在本机安装。SSH 子系统使用 `/opt/xbridge/xb-server gateway`（或 `.deb` 封装的 `/opt/xbridge/xb-gateway`，自动将无 `XDG_RUNTIME_DIR` 时的运行套接字与缓存放在节点本地 `/tmp/xbridge-run-<UID>` 和 `/var/tmp/xbridge-<UID>`），不依赖 TLS 入口进程。
 
 `/etc/xbridge/routes.json` 示例中每条记录绑定一个受信客户端公开证书。路由和证书路径必须是绝对路径，文件归 root 或入口账户所有，不能允许组或其他用户写。目录也应由受信管理员维护。服务私钥仅对入口账户可读。同一证书不能映射两次。`channel` 默认值为 `default`，与用户服务的 `--channel` 相同。
 
@@ -266,13 +268,14 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
   --advertise-endpoint cad01.hpc.internal:14500
 ~~~
 
-- **多节点发现与点对点（P2P）直连**：各计算节点的用户服务自动在 `~/.config/xbridge/cluster/nodes/` 维护活跃桌面快照；客户端连接任意节点即可查看自己在各台服务器上的会话，优先点对点直连目标节点，网络不直通时自动经当前网关 `RouteNode` 转发。
+- **多节点发现与点对点（P2P）直连**：各计算节点的用户服务仅在存在活跃桌面时于 `~/.config/xbridge/cluster/nodes/` 维护节点快照（空闲零会话时不产生 NFS 心跳写入），节点网关通过用户自有后端查询跨节点列表（兼容 `0700` 权限的共享 NFS `$HOME`）；客户端连接任意节点即可查看各台服务器上的会话并在新建桌面时指定目标节点，优先点对点直连目标节点，网络不直通时自动经当前网关 `RouteNode` 转发。
+- **集群级桌面规格目录与前置环境钩子**：管理员可在 `/etc/xbridge/profiles.d/*.conf`（参考 `.deb` 内置 `light-eda.conf.example`）发布自定义桌面/EDA 工作台规格，并在 `/etc/xbridge/pre-session.d/*.sh`（参考 `00-site-env.sh.example`）统一注入站点 Environment Modules 与 EDA 许可证配置。
 - **NIS/LDAP 管理员角色与管理员间硬隔离**：网关实时查询系统 NSS（`getent` / `id -Gn`）用户组。属于 `--admin-group` 的管理员可跨用户协助任意普通用户的桌面，但**技术底层硬性屏蔽并拒绝管理员查看或连接另一位管理员及 `root` 的桌面**，所有跨用户操作均输出 `AUDIT` 审计日志。
 - **模式 1 协同同屏（Shadow / 远程协助）**：管理员协助或个人多设备同时打开同一桌面时，原用户不断线；支持在查看器“会话”菜单中实时切换“仅查看（只读）”与“协同键鼠控制”，并在被协助端窗口标题与全屏顶栏实时显示协助者身份提示。Shadow 连接禁止更改远端分辨率、终止会话或访问文件与剪贴板通道。
 
 ## 5. 预览包的安装、升级和移除
 
-0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图、自适应帧压缩与跨帧掩码，0.4.0 增加服务端本机建会话与 `xstartup` 桌面环境配置、启动器分级预设与新建桌面规格卡片、全屏浮动工具条与正交缩放开关，0.5.0 增加 `--auto-tls` 免手动导证书、账号口令临时登录与多客户端热配对、SSH 一键自动配对 TLS、HPC 多节点会话发现与 NIS/LDAP 管理员模式 1 协同同屏，0.5.1 增加跨发行版原生 `Xsession` + 登录 Shell（含 `tcsh/csh`）桌面启动链、多用户按需会话激活、`Lanczos-2`/`Catmull-Rom` 高清缩放重采样与全屏悬浮胶囊窗亚像素抗锯齿渲染。不同主次版本之间均不能混用。请成对更新 Linux 服务和 Windows 程序。新版握手会核对程序版本、能力和消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
+0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图、自适应帧压缩与跨帧掩码，0.4.0 增加服务端本机建会话与 `xstartup` 桌面环境配置、启动器分级预设与新建桌面规格卡片、全屏浮动工具条与正交缩放开关，0.5.0 增加 `--auto-tls` 免手动导证书、账号口令临时登录与多客户端热配对、SSH 一键自动配对 TLS、HPC 多节点会话发现与 NIS/LDAP 管理员模式 1 协同同屏，0.5.1 增加跨发行版原生 `Xsession` + 登录 Shell（含 `tcsh/csh`）桌面启动链、多用户按需会话激活、`Lanczos-2`/`Catmull-Rom` 高清缩放重采样与全屏悬浮胶囊窗亚像素抗锯齿渲染，0.6.0 增加每会话桌面规格目录（`/etc/xbridge/profiles.d/*.conf`）与客户端按会话选桌面环境及目标计算节点、集群全局前置环境钩子（`/etc/xbridge/pre-session.d/*.sh`）、完整 PAM 会话栈（`/etc/pam.d/xbridge-session` 继承 `limits.conf`/用户 `umask`/`logind` 并设 `LimitNOFILE=524288`）及共享 NFS `$HOME` 节点本地运行时隔离。不同主次版本之间均不能混用。请成对更新 Linux 服务和 Windows 程序。新版握手会核对程序版本、能力和消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
 
 两个包分别供 Ubuntu 26.04 x86_64 和 Windows x64 使用。核对从可信渠道得到的发行包 SHA256SUMS，解压到独立目录，再核对两端 BUILD.txt 末行的源码摘要。包内 SHA256SUMS 可用于发现解压损坏，摘要本身不提供发布方身份认证。这是未签名的开发预览。
 

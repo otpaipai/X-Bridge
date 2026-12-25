@@ -5,14 +5,16 @@ use std::fmt;
 pub const MAX_CONTROL: usize = 65536;
 pub const MAX_SESSIONS: usize = 32;
 pub const MAX_CLUSTER_SESSIONS: usize = 256;
+pub const MAX_PROFILES: usize = 32;
+pub const MAX_NODES: usize = 64;
 pub const MAX_CERT_DER: usize = 4096;
 pub const MAX_PASSWORD: usize = 256;
 // Base, raster, masks, opaque XEDA, local cursor, auxiliary streams, resize,
 // asynchronous input, bounded update windows, lossless scroll patches,
-// per-download sender rate, Zstd / row-delta coding, mask history and
-// cluster authentication / shadow co-viewing.
+// per-download sender rate, Zstd / row-delta coding, mask history,
+// cluster authentication / shadow co-viewing, and launch catalog / profiles.
 pub const NEGOTIATE: u32 =
-    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192;
+    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 /// Public compatibility data only. Peers may supply a version for error
 /// display, never arbitrary text (including invisible control characters).
@@ -184,6 +186,18 @@ pub struct ClusterInfo {
     pub viewers: u8,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct DesktopProfile {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct LaunchCatalog {
+    pub profiles: Vec<DesktopProfile>,
+    pub nodes: Vec<String>,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
 pub enum Channel {
@@ -262,6 +276,13 @@ pub enum Control {
     },
     SetShadowAccess(Stamp, ShadowAccess),
     ShadowAccessChanged(Stamp, ShadowAccess),
+    ListCatalog,
+    Catalog(LaunchCatalog),
+    CreateDesktop {
+        name: String,
+        size: Option<Size>,
+        profile: Option<String>,
+    },
 }
 
 pub fn desktop_size(size: Size) -> Result<Size> {
@@ -338,6 +359,36 @@ fn read_account(r: &mut Reader<'_>) -> Result<String> {
         return Err(Error::Unsupported);
     }
     Ok(s)
+}
+fn profile_id(bytes: &mut Vec<u8>, s: &str) -> Result<()> {
+    if !(1..=32).contains(&s.len()) {
+        return Err(Error::Length);
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Unsupported);
+    }
+    bytes.push(s.len() as u8);
+    bytes.extend(s.as_bytes());
+    Ok(())
+}
+fn read_profile_id(r: &mut Reader<'_>) -> Result<String> {
+    let len = r.take(1)?[0] as usize;
+    if !(1..=32).contains(&len) {
+        return Err(Error::Length);
+    }
+    let raw = r.take(len)?;
+    if !raw
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Unsupported);
+    }
+    Ok(std::str::from_utf8(raw)
+        .map_err(|_| Error::Unsupported)?
+        .to_owned())
 }
 fn put_device_pair(v: &mut Vec<u8>, pair: &DevicePair) -> Result<()> {
     string(v, &pair.label)?;
@@ -614,6 +665,44 @@ impl Control {
                     91
                 }
             }
+            ListCatalog => 93,
+            Catalog(cat) => {
+                if cat.profiles.len() > MAX_PROFILES || cat.nodes.len() > MAX_NODES {
+                    return Err(Error::Limit);
+                }
+                v.push(cat.profiles.len() as u8);
+                for p in &cat.profiles {
+                    profile_id(&mut v, &p.id)?;
+                    string(&mut v, &p.label)?;
+                }
+                v.push(cat.nodes.len() as u8);
+                for n in &cat.nodes {
+                    string(&mut v, n)?;
+                }
+                94
+            }
+            CreateDesktop {
+                name,
+                size,
+                profile,
+            } => {
+                string(&mut v, name)?;
+                match size {
+                    Some(sz) => {
+                        v.push(1);
+                        put_size(&mut v, *sz)?;
+                    }
+                    None => v.push(0),
+                }
+                match profile {
+                    Some(pid) => {
+                        v.push(1);
+                        profile_id(&mut v, pid)?;
+                    }
+                    None => v.push(0),
+                }
+                95
+            }
         };
         Ok(Packet {
             tag,
@@ -808,6 +897,47 @@ impl Control {
             },
             90 => SetShadowAccess(p.stamp, ShadowAccess::read(&mut r)?),
             91 => ShadowAccessChanged(p.stamp, ShadowAccess::read(&mut r)?),
+            93 => ListCatalog,
+            94 => {
+                let np = r.take(1)?[0] as usize;
+                if np > MAX_PROFILES {
+                    return Err(Error::Limit);
+                }
+                let mut profiles = Vec::with_capacity(np);
+                for _ in 0..np {
+                    profiles.push(DesktopProfile {
+                        id: read_profile_id(&mut r)?,
+                        label: read_string(&mut r)?,
+                    });
+                }
+                let nn = r.take(1)?[0] as usize;
+                if nn > MAX_NODES {
+                    return Err(Error::Limit);
+                }
+                let mut nodes = Vec::with_capacity(nn);
+                for _ in 0..nn {
+                    nodes.push(read_string(&mut r)?);
+                }
+                Catalog(LaunchCatalog { profiles, nodes })
+            }
+            95 => {
+                let name = read_string(&mut r)?;
+                let size = match r.take(1)?[0] {
+                    0 => None,
+                    1 => Some(desktop_size(r.size()?)?),
+                    _ => return Err(Error::Unsupported),
+                };
+                let profile = match r.take(1)?[0] {
+                    0 => None,
+                    1 => Some(read_profile_id(&mut r)?),
+                    _ => return Err(Error::Unsupported),
+                };
+                CreateDesktop {
+                    name,
+                    size,
+                    profile,
+                }
+            }
             _ => return Err(Error::Unsupported),
         };
         r.end()?;
@@ -840,5 +970,173 @@ impl Control {
             _ => {}
         }
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_and_create_desktop_roundtrip_and_validate() {
+        let cat = LaunchCatalog {
+            profiles: vec![
+                DesktopProfile {
+                    id: "auto".into(),
+                    label: "Default Desktop (Auto)".into(),
+                },
+                DesktopProfile {
+                    id: "light-eda_v2.1".into(),
+                    label: "轻量 EDA 环境 (xfwm4 + 终端)".into(),
+                },
+            ],
+            nodes: vec!["cad01".into(), "cad02.hpc.local".into()],
+        };
+        let cases = [
+            Control::ListCatalog,
+            Control::Catalog(LaunchCatalog {
+                profiles: vec![],
+                nodes: vec![],
+            }),
+            Control::Catalog(cat),
+            Control::CreateDesktop {
+                name: "Virtuoso-IC23".into(),
+                size: None,
+                profile: None,
+            },
+            Control::CreateDesktop {
+                name: "Calibre-DRC".into(),
+                size: Some(Size { w: 2560, h: 1440 }),
+                profile: Some("light-eda_v2.1".into()),
+            },
+            Control::CreateDesktop {
+                name: "Xterm-Only".into(),
+                size: None,
+                profile: Some("xterm".into()),
+            },
+            Control::CreateDesktop {
+                name: "Sized-Default".into(),
+                size: Some(Size { w: 1920, h: 1080 }),
+                profile: None,
+            },
+        ];
+
+        for msg in cases {
+            let mut pkt = msg.encode().unwrap();
+            assert_eq!(pkt.stamp, PREAUTH);
+            assert_eq!(Control::decode(&pkt), Ok(msg.clone()));
+
+            // Reject trailing bytes
+            pkt.body.push(0);
+            assert!(Control::decode(&pkt).is_err());
+
+            // Reject non-PREAUTH stamps
+            let mut bad_stamp = msg.encode().unwrap();
+            bad_stamp.stamp = Stamp { epoch: 1, frame: 0 };
+            assert_eq!(Control::decode(&bad_stamp), Err(Error::Sequence));
+        }
+
+        // Verify exact wire tags
+        assert_eq!(Control::ListCatalog.encode().unwrap().tag, 93);
+        assert_eq!(
+            Control::Catalog(LaunchCatalog {
+                profiles: vec![],
+                nodes: vec![],
+            })
+            .encode()
+            .unwrap()
+            .tag,
+            94
+        );
+        assert_eq!(
+            Control::CreateDesktop {
+                name: "s".into(),
+                size: None,
+                profile: None,
+            }
+            .encode()
+            .unwrap()
+            .tag,
+            95
+        );
+
+        // Profile ID validation: 1..=32 ASCII [A-Za-z0-9._-]
+        for bad_pid in [
+            "",
+            &"a".repeat(33),
+            "xfce 4",
+            "eda/1",
+            "中文",
+            "a:b",
+            "a\nb",
+        ] {
+            assert!(
+                Control::CreateDesktop {
+                    name: "Desk".into(),
+                    size: None,
+                    profile: Some(bad_pid.into()),
+                }
+                .encode()
+                .is_err(),
+                "expected invalid profile_id: {bad_pid:?}"
+            );
+        }
+
+        // Corrupt flag bytes on CreateDesktop must fail with Error::Unsupported
+        let base_pkt = Control::CreateDesktop {
+            name: "Desk".into(),
+            size: None,
+            profile: None,
+        }
+        .encode()
+        .unwrap();
+        // body: [4, 'D', 'e', 's', 'k', 0 (size flag), 0 (profile flag)]
+        let mut bad_size_flag = base_pkt.clone();
+        bad_size_flag.body[5] = 2;
+        assert_eq!(Control::decode(&bad_size_flag), Err(Error::Unsupported));
+
+        let mut bad_prof_flag = base_pkt;
+        bad_prof_flag.body[6] = 0xff;
+        assert_eq!(Control::decode(&bad_prof_flag), Err(Error::Unsupported));
+
+        // Corrupt profile_id bytes on wire
+        let mut bad_wire_pid = Control::CreateDesktop {
+            name: "Desk".into(),
+            size: None,
+            profile: Some("xfce".into()),
+        }
+        .encode()
+        .unwrap();
+        let last = bad_wire_pid.body.len() - 1;
+        bad_wire_pid.body[last] = b'/';
+        assert_eq!(Control::decode(&bad_wire_pid), Err(Error::Unsupported));
+
+        // Enforce MAX_PROFILES and MAX_NODES on encode & decode
+        let too_many_profiles = LaunchCatalog {
+            profiles: (0..=MAX_PROFILES)
+                .map(|i| DesktopProfile {
+                    id: format!("p{i}"),
+                    label: format!("Profile {i}"),
+                })
+                .collect(),
+            nodes: vec![],
+        };
+        assert_eq!(
+            Control::Catalog(too_many_profiles).encode(),
+            Err(Error::Limit)
+        );
+        let too_many_nodes = LaunchCatalog {
+            profiles: vec![],
+            nodes: (0..=MAX_NODES).map(|i| format!("n{i}")).collect(),
+        };
+        assert_eq!(Control::Catalog(too_many_nodes).encode(), Err(Error::Limit));
+
+        let bad_cat_pkt = Packet {
+            tag: 94,
+            flags: 0,
+            stamp: PREAUTH,
+            body: vec![(MAX_PROFILES as u8) + 1],
+        };
+        assert_eq!(Control::decode(&bad_cat_pkt), Err(Error::Limit));
     }
 }

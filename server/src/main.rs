@@ -38,7 +38,8 @@ use tokio::{
 };
 use trace::Trace;
 use xb_protocol::control::{
-    AuthState, Channel, ClusterInfo, Control, Denial, MAX_CLUSTER_SESSIONS, TlsBootstrap,
+    AuthState, Channel, ClusterInfo, Control, Denial, DesktopProfile, LaunchCatalog,
+    MAX_CLUSTER_SESSIONS, TlsBootstrap,
 };
 use xb_protocol::{MAX_PIXELS, Size};
 use xb_transport::{
@@ -107,6 +108,9 @@ struct LocalCreate {
     /// Initial desktop resolution, e.g. 2560x1440. Defaults to the server's configured size.
     #[arg(long, value_parser = xb_protocol::control::parse_size)]
     size: Option<Size>,
+    /// Optional desktop environment profile ID (e.g. 'auto', 'xfce', 'light-eda', 'xterm').
+    #[arg(long)]
+    desktop_profile: Option<String>,
     #[command(flatten)]
     conn: LocalSocket,
 }
@@ -388,6 +392,15 @@ impl Service {
         }
     }
 
+    fn service_profiles(&self) -> Vec<DesktopProfile> {
+        let _ = &self.live;
+        // WIRE_PROFILE: map Launch::available_profiles() -> DesktopProfile when self.live.is_some()
+        vec![DesktopProfile {
+            id: "auto".into(),
+            label: "Default Desktop (Auto)".into(),
+        }]
+    }
+
     fn local(&self, stream: UnixStream, owner: u32, from_ingress: bool, limit: &Arc<Semaphore>) {
         if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(owner) {
             return;
@@ -526,6 +539,20 @@ impl Service {
                     Ok(Paired(boot))
                 }
                 List => Ok(Sessions(self.registry.list())),
+                ListCatalog => {
+                    let node = if !self.node_name.is_empty()
+                        && self.node_name.len() <= 64
+                        && !self.node_name.chars().any(char::is_control)
+                    {
+                        self.node_name.clone()
+                    } else {
+                        "local".to_owned()
+                    };
+                    Ok(Catalog(LaunchCatalog {
+                        profiles: self.service_profiles(),
+                        nodes: vec![node],
+                    }))
+                }
                 ListCluster { all_users } => {
                     if all_users {
                         Err(Denial::Forbidden)
@@ -562,6 +589,43 @@ impl Service {
                         Err(Denial::Forbidden)
                     } else {
                         Err(Denial::Unavailable)
+                    }
+                }
+                CreateDesktop {
+                    name,
+                    size,
+                    profile,
+                } => {
+                    if let Some(sz) = size
+                        && self
+                            .live
+                            .as_ref()
+                            .is_none_or(|c| sz.w > c.capacity.w || sz.h > c.capacity.h)
+                    {
+                        Err(Denial::Geometry)
+                    } else {
+                        let target_size = size.unwrap_or(self.size);
+                        let pool = self.registry.clone();
+                        let mut config = self.live.clone();
+                        if let Some(c) = &mut config {
+                            c.size = target_size;
+                        }
+                        let res = match self.launch_limit.clone().try_acquire_owned() {
+                            Ok(ticket) => {
+                                tokio::task::spawn_blocking(move || {
+                                    let _ticket = ticket;
+                                    let _ = &profile;
+                                    // WIRE_PROFILE: create_with_profile(name, target_size, config.as_ref(), profile.as_deref())
+                                    pool.create(name, target_size, config.as_ref()).map(Details)
+                                })
+                                .await?
+                            }
+                            Err(_) => Err(Denial::Capacity),
+                        };
+                        if res.is_ok() {
+                            self.sync_cluster_snapshot();
+                        }
+                        res
                     }
                 }
                 CreateSized(_, size)
@@ -810,11 +874,12 @@ async fn serve(mut args: Serve) -> Result<()> {
         .clone()
         .or_else(|| os_acct.as_ref().map(|a| a.user.clone()))
         .unwrap_or_else(|| format!("uid-{}", uid()));
-    let owner_home = os_acct
-        .as_ref()
-        .map(|a| a.home.clone())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let owner_home = resolve_owner_home(
+        os_acct.as_ref().map(|a| a.home.clone()),
+        std::env::var_os("HOME").map(PathBuf::from),
+        args.xvfb.is_some(),
+        &args.socket,
+    )?;
     let real_home_user = if args.real_home {
         let shell = os_acct
             .as_ref()
@@ -1151,24 +1216,75 @@ async fn serve(mut args: Serve) -> Result<()> {
     Ok(())
 }
 
-fn resolve_local_socket(explicit: Option<PathBuf>) -> PathBuf {
+fn resolve_owner_home(
+    os_home: Option<PathBuf>,
+    env_home: Option<PathBuf>,
+    is_xvfb: bool,
+    socket: &Path,
+) -> Result<PathBuf> {
+    if let Some(h) = os_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| env_home.filter(|p| !p.as_os_str().is_empty()))
+    {
+        return Ok(h);
+    }
+    if is_xvfb {
+        bail!("cannot determine user HOME directory");
+    }
+    Ok(socket
+        .parent()
+        .context("expected socket directory")?
+        .to_path_buf())
+}
+
+fn resolve_local_socket_with(
+    explicit: Option<PathBuf>,
+    env_sock: Option<PathBuf>,
+    my_uid: u32,
+    xdg_runtime_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+) -> PathBuf {
     if let Some(p) = explicit {
         return p;
     }
-    if let Some(env_sock) = std::env::var_os("XBRIDGE_SOCKET").filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_sock);
+    if let Some(sock) = env_sock.filter(|p| !p.as_os_str().is_empty()) {
+        return sock;
     }
-    let systemd_sock = PathBuf::from(format!("/run/xbridge-{}/service.sock", uid()));
+    let systemd_sock = PathBuf::from(format!("/run/xbridge-{my_uid}/service.sock"));
     if systemd_sock.exists() {
         return systemd_sock;
     }
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(xdg).join("xbridge/service.sock");
+    if let Some(xdg) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let candidate = xdg.join("xbridge/service.sock");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    let tmp_sock = PathBuf::from(format!("/tmp/xbridge-run-{my_uid}/xbridge/service.sock"));
+    if tmp_sock.exists() {
+        return tmp_sock;
+    }
+    if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let candidate = home.join(".local/share/xbridge/run/xbridge/service.sock");
         if candidate.exists() {
             return candidate;
         }
     }
     systemd_sock
+}
+
+fn resolve_local_socket(explicit: Option<PathBuf>) -> PathBuf {
+    let env_sock = std::env::var_os("XBRIDGE_SOCKET")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| current_os_account().ok().map(|a| a.home));
+    resolve_local_socket_with(explicit, env_sock, uid(), xdg, home)
 }
 
 async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {
@@ -1241,9 +1357,14 @@ async fn local_list(args: LocalList) -> Result<()> {
 
 async fn local_create(args: LocalCreate) -> Result<()> {
     let mut wire = local_wire(args.conn.socket).await?;
-    let req = match args.size {
-        Some(sz) => Control::CreateSized(args.name, sz),
-        None => Control::Create(args.name),
+    let req = match (args.desktop_profile, args.size) {
+        (Some(profile), size) => Control::CreateDesktop {
+            name: args.name,
+            size,
+            profile: Some(profile),
+        },
+        (None, Some(sz)) => Control::CreateSized(args.name, sz),
+        (None, None) => Control::Create(args.name),
     };
     let Control::Details(info) = wire.request(req).await? else {
         bail!("unexpected session creation response");
@@ -1436,5 +1557,178 @@ async fn main() -> Result<()> {
         Action::List(args) => local_list(args).await,
         Action::Create(args) => local_create(args).await,
         Action::Kill(args) => local_kill(args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn owner_home_never_falls_back_to_tmp() {
+        let sock = Path::new("/run/xbridge-1000/service.sock");
+        assert_eq!(
+            resolve_owner_home(Some(PathBuf::from("/home/alice")), None, true, sock).unwrap(),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            resolve_owner_home(None, Some(PathBuf::from("/home/bob")), true, sock).unwrap(),
+            PathBuf::from("/home/bob")
+        );
+        // Xvfb mode must fail rather than silently using /tmp when HOME cannot be determined.
+        let err = resolve_owner_home(None, None, true, sock).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot determine user HOME directory")
+        );
+        let err_empty =
+            resolve_owner_home(Some(PathBuf::new()), Some(PathBuf::new()), true, sock).unwrap_err();
+        assert!(
+            err_empty
+                .to_string()
+                .contains("cannot determine user HOME directory")
+        );
+        // Trace mode falls back to socket.parent(), never /tmp.
+        assert_eq!(
+            resolve_owner_home(None, None, false, sock).unwrap(),
+            PathBuf::from("/run/xbridge-1000")
+        );
+    }
+
+    #[test]
+    fn resolve_local_socket_checks_xdg_tmp_and_home_fallbacks() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("xb-sock-res-{}", getrandom::u64().unwrap_or(99)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let fake_uid = 4_294_967_290;
+
+        // 1. Default when nothing exists: /run/xbridge-<uid>/service.sock
+        assert_eq!(
+            resolve_local_socket_with(None, None, fake_uid, None, None),
+            PathBuf::from(format!("/run/xbridge-{fake_uid}/service.sock"))
+        );
+
+        // 2. $HOME/.local/share/xbridge/run/xbridge/service.sock
+        let fake_home = root.join("home");
+        let home_sock = fake_home.join(".local/share/xbridge/run/xbridge/service.sock");
+        fs::create_dir_all(home_sock.parent().unwrap())?;
+        fs::write(&home_sock, b"")?;
+        assert_eq!(
+            resolve_local_socket_with(None, None, fake_uid, None, Some(fake_home.clone())),
+            home_sock
+        );
+
+        // 3. /tmp/xbridge-run-<uid>/xbridge/service.sock takes precedence over $HOME fallback
+        let tmp_run_dir = PathBuf::from(format!("/tmp/xbridge-run-{fake_uid}/xbridge"));
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&tmp_run_dir)?;
+        let tmp_sock = tmp_run_dir.join("service.sock");
+        fs::write(&tmp_sock, b"")?;
+        assert_eq!(
+            resolve_local_socket_with(None, None, fake_uid, None, Some(fake_home.clone())),
+            tmp_sock
+        );
+
+        // 4. $XDG_RUNTIME_DIR/xbridge/service.sock takes precedence over /tmp fallback
+        let fake_xdg = root.join("xdg");
+        let xdg_sock = fake_xdg.join("xbridge/service.sock");
+        fs::create_dir_all(xdg_sock.parent().unwrap())?;
+        fs::write(&xdg_sock, b"")?;
+        assert_eq!(
+            resolve_local_socket_with(None, None, fake_uid, Some(fake_xdg), Some(fake_home),),
+            xdg_sock
+        );
+
+        let _ = fs::remove_dir_all(format!("/tmp/xbridge-run-{fake_uid}"));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_handles_list_catalog_and_create_desktop() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("xb-srv-cat-{}", getrandom::u64().unwrap_or(13)));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let svc = Service {
+            registry: Registry::default(),
+            trace: None,
+            live: None,
+            size: Size { w: 1600, h: 900 },
+            launch_limit: Arc::new(Semaphore::new(2)),
+            render: live::RenderOptions::new(
+                false,
+                false,
+                false,
+                false,
+                live::CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            owner_user: "alice".into(),
+            authorized_dir: dir.join("auth"),
+            extra_authorized_dir: None,
+            public_tls_cert: None,
+            public_tls_port: None,
+            cert_cache: AuthorizedCertCache::default(),
+            password_auth: PasswordAuthMode::Off,
+            pam_service: "xbridge".into(),
+            passwd_file: dir.join("passwd"),
+            limiter: AuthLimiter::default(),
+            tls_info: Arc::new(Mutex::new(None)),
+            node_name: "cad09".into(),
+            cluster_dir: None,
+            publisher: None,
+        };
+
+        let (c_stream, s_stream) = UnixStream::pair()?;
+        let srv_task = tokio::spawn(async move {
+            svc.handle(
+                Wire::new(s_stream),
+                ConnContext {
+                    authenticated: true,
+                    paired_fp: None,
+                    peer_ip: None,
+                    from_ingress: false,
+                },
+            )
+            .await
+        });
+
+        let mut client = Wire::new(c_stream);
+        client.hello().await?;
+
+        let Control::Catalog(cat) = client.request(Control::ListCatalog).await? else {
+            bail!("expected Catalog response");
+        };
+        assert_eq!(cat.nodes, vec!["cad09"]);
+        assert_eq!(
+            cat.profiles,
+            vec![DesktopProfile {
+                id: "auto".into(),
+                label: "Default Desktop (Auto)".into(),
+            }]
+        );
+
+        let Control::Details(created) = client
+            .request(Control::CreateDesktop {
+                name: "EDA-Profiled".into(),
+                size: None,
+                profile: Some("auto".into()),
+            })
+            .await?
+        else {
+            bail!("expected Details response");
+        };
+        assert_eq!(created.name, "EDA-Profiled");
+        assert_eq!(created.size, Size { w: 1600, h: 900 });
+
+        client.finish().await?;
+        srv_task.await??;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

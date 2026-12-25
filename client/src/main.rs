@@ -61,6 +61,8 @@ enum Action {
         #[arg(long)]
         all_users: bool,
     },
+    /// List available desktop environment profiles and cluster nodes.
+    Catalog,
     /// Exercise a live desktop and optionally save its last image.
     Observe(live::Observe),
     /// Put a UTF-8 text file on the remote desktop clipboard.
@@ -96,6 +98,9 @@ enum Action {
         /// Initial root size, e.g. 2560x1440. Defaults to the service setting.
         #[arg(long,value_parser=xb_protocol::control::parse_size)]
         size: Option<Size>,
+        /// Desktop environment profile ID from the server catalog.
+        #[arg(long, value_name = "ID")]
+        desktop_profile: Option<String>,
     },
     /// Change the size of an existing desktop without restarting its apps.
     Resize {
@@ -290,6 +295,17 @@ async fn main() -> Result<()> {
                     .collect::<Vec<_>>()
             ))?;
         }
+        Action::Catalog => {
+            let cat = connection::catalog(&mut wire).await?;
+            output(json!({
+                "profiles": cat
+                    .profiles
+                    .iter()
+                    .map(|p| json!({"id": p.id, "label": p.label}))
+                    .collect::<Vec<_>>(),
+                "nodes": cat.nodes,
+            }))?;
+        }
         Action::Observe(observation) => live::observe(&mut wire, &connection, observation).await?,
         Action::ClipboardSet { id, source } => {
             clipboard::command(&connection, &mut wire, id, clipboard::Action::Set(source)).await?
@@ -321,14 +337,12 @@ async fn main() -> Result<()> {
             };
             output(json!(items.iter().map(info).collect::<Vec<_>>()))?;
         }
-        Action::Create { name, size } => {
-            let request = match size {
-                Some(size) => Control::CreateSized(name, size),
-                None => Control::Create(name),
-            };
-            let Control::Details(s) = wire.request(request).await? else {
-                bail!("expected new session")
-            };
+        Action::Create {
+            name,
+            size,
+            desktop_profile,
+        } => {
+            let s = connection::create_desktop(&mut wire, name, size, desktop_profile).await?;
             output(info(&s))?;
         }
         Action::Resize { id, sizes } => {
@@ -410,5 +424,26 @@ mod tests {
             ])
             .is_ok()
         );
+        assert!(matches!(
+            parse(&["catalog"]).unwrap().action,
+            Action::Catalog
+        ));
+        let created = parse(&[
+            "create",
+            "eda-work",
+            "--size",
+            "1920x1080",
+            "--desktop-profile",
+            "light-eda",
+        ])
+        .unwrap();
+        assert!(matches!(
+            created.action,
+            Action::Create {
+                ref name,
+                size: Some(Size { w: 1920, h: 1080 }),
+                desktop_profile: Some(ref prof),
+            } if name == "eda-work" && prof == "light-eda"
+        ));
     }
 }
