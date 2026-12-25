@@ -718,6 +718,10 @@ impl Display {
         Ok(())
     }
 
+    pub fn masks_enabled(&self) -> bool {
+        self.slot.mask_capacity != 0
+    }
+
     pub fn wake(&self) -> Option<Wake> {
         self.slot.wake.clone()
     }

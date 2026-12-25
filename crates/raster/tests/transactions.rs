@@ -329,7 +329,7 @@ fn bounds_and_work_are_checked_before_allocating() {
 }
 
 #[test]
-fn mask_is_ordered_anchored_and_local_to_the_frame() {
+fn local_mask_indices_are_ordered_and_anchored() {
     let (mut desktop, _) = baseline();
     let definition = Op::DefineMask(Bitmap {
         width: 2,
@@ -410,6 +410,51 @@ fn mask_is_ordered_anchored_and_local_to_the_frame() {
     assert_eq!(
         &pixels(&desktop)[6..18],
         &[6, 222, 44, 222, 44, 222, 12, 44, 222, 44, 222, 44]
+    );
+}
+
+#[test]
+fn history_reads_the_base_until_commit_and_clears_on_reset() {
+    let (mut desktop, mut reset) = baseline();
+    let glyph = |bits| Bitmap {
+        width: 2,
+        rows: vec![bits],
+    };
+    let first = glyph(1);
+    let mut definitions = vec![Op::DefineMask(first.clone())];
+    for i in 1..MAX_MASKS {
+        definitions.push(Op::DefineMask(Bitmap {
+            width: 12,
+            rows: vec![i as u32],
+        }));
+    }
+    desktop.apply(&frame(2, definitions)).unwrap();
+    let slot = desktop.mask_history().index(&first).unwrap();
+    let draw = |index| Op::Mask {
+        dst: ROOT,
+        index,
+        rect: rect(0, 0, 2, 1),
+        fg: 9,
+        bg: Some(0),
+    };
+    let mut replace = frame(3, vec![Op::DefineMask(glyph(2)), draw(slot)]);
+    let mut rejected = desktop.clone();
+    replace.ops.push(draw(1));
+    assert_eq!(rejected.apply(&replace), Err(Error::Missing));
+    assert_eq!(rejected.mask_history(), desktop.mask_history());
+    assert_eq!(rejected.image(), desktop.image());
+    replace.ops.pop();
+    desktop.apply(&replace).unwrap();
+    assert_eq!(&pixels(&desktop)[..2], &[9, 0]);
+    assert_eq!(desktop.mask_history().index(&glyph(2)), Some(slot));
+    desktop.apply(&frame(4, vec![draw(slot)])).unwrap();
+    assert_eq!(&pixels(&desktop)[..2], &[0, 9]);
+    reset.stamp.frame = 5;
+    desktop.apply(&reset).unwrap();
+    assert_eq!(desktop.mask_history(), &MaskHistory::default());
+    assert_eq!(
+        desktop.apply(&frame(6, vec![draw(slot)])),
+        Err(Error::Missing)
     );
 }
 

@@ -20,7 +20,13 @@ fn roundtrip(packet: &Packet) -> Result<(Packet, Vec<u8>)> {
     Ok((decoded, data))
 }
 
-fn audit(f: &Frame, before: &[u8], now: &[u8], expected: &[u8]) -> Result<Value> {
+fn audit(
+    f: &Frame,
+    history: &MaskHistory,
+    before: &[u8],
+    now: &[u8],
+    expected: &[u8],
+) -> Result<Value> {
     ensure!(now.len() == expected.len(), "oracle length mismatch");
     let width = f.size.w as usize;
     let mut mask = vec![false; f.size.pixels()?];
@@ -44,7 +50,9 @@ fn audit(f: &Frame, before: &[u8], now: &[u8], expected: &[u8]) -> Result<Value>
                 if bg.is_some() {
                     mark(*rect);
                 } else {
-                    let glyph = masks[*index as usize];
+                    let glyph = history
+                        .resolve(&masks, *index)
+                        .context("missing audit mask")?;
                     for dy in 0..rect.size.h {
                         let bits = glyph.rows[dy as usize % glyph.rows.len()];
                         for dx in 0..rect.size.w {
@@ -156,6 +164,7 @@ fn run(base: &Path, mode: &str, faults: bool) -> Result<()> {
     let pixmaps = matches!(mode, "pixmaps" | "unified");
     let raster = matches!(mode, "raster" | "unified");
     let masks = matches!(mode, "masks" | "unified");
+    let mut history = MaskHistory::default();
     let mut layer = xb_capture::layers::Underlay::default();
     let mut desktop = Desktop::new(1)?;
     let mut chain = vec![];
@@ -189,6 +198,11 @@ fn run(base: &Path, mode: &str, faults: bool) -> Result<()> {
             Some(layer.plan(&mut f, cap.scene)?)
         } else {
             None
+        };
+        let reused = if masks {
+            xb_capture::masks::reuse(&mut f, &history)?
+        } else {
+            0
         };
         if faults {
             let required = match id {
@@ -238,6 +252,10 @@ fn run(base: &Path, mode: &str, faults: bool) -> Result<()> {
             let count =
                 |predicate: fn(&Op) -> bool| f.ops.iter().filter(|op| predicate(op)).count();
             row["definitions"] = json!(count(|op| matches!(op, Op::DefineMask(_))));
+            row["reused"] = json!(reused);
+            row["cached_paints"] = json!(count(
+                |op| matches!(op, Op::Mask { index, .. } if *index >= MAX_MASKS as u32)
+            ));
             row["glyphs"] = json!(count(|op| matches!(op, Op::Mask { bg: None, .. })));
             row["patterns"] = json!(count(|op| matches!(op, Op::Mask { bg: Some(_), .. })));
         }
@@ -258,13 +276,20 @@ fn run(base: &Path, mode: &str, faults: bool) -> Result<()> {
             }
             let expected = fs::read(base.join("stock").join(format!("{id:06}.bgra")))?;
             let (_, image) = desktop.image().context("no visible buffer")?;
-            let check = audit(&f, &before, image, &expected)?;
+            let check = audit(&f, &history, &before, image, &expected)?;
             row["pixels"] = check;
             if row["pixels"]["different"] != 0 || row["pixels"]["uncovered"] != 0 {
                 save_failure(&out, &chain, &row)?;
                 bail!(
                     "pixel check failed at {row}, replay {}/repro.xbr",
                     out.display()
+                );
+            }
+            if masks {
+                xb_capture::masks::commit(&mut history, &f)?;
+                ensure!(
+                    &history == desktop.mask_history(),
+                    "mask history mismatch at {id}"
                 );
             }
             before = expected;

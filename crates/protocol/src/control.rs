@@ -6,8 +6,8 @@ pub const MAX_CONTROL: usize = 8192;
 pub const MAX_SESSIONS: usize = 32;
 // Base, raster, masks, opaque XEDA, local cursor, auxiliary streams, resize,
 // asynchronous input, bounded update windows, lossless scroll patches,
-// per-download sender rate, and Zstd / row-delta lossless frame coding.
-pub const NEGOTIATE: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048;
+// per-download sender rate, Zstd / row-delta coding and mask history.
+pub const NEGOTIATE: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 /// Public compatibility data only. Peers may supply a version for error
 /// display, never arbitrary text (including invisible control characters).
