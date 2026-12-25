@@ -485,13 +485,34 @@ def scenario_hpc_cluster_admin_and_mode1_shadow(work):
             w_summary = json.loads([ln for ln in out_w.splitlines() if ln.strip()][-1])
             require(w_summary['resets'] >= 2, ('shadow did not receive base=0 resize baseline', w_summary))
 
-        # 7. Node pairing index hot revocation (`xb-server devices revoke --node-tls-dir`)
-        sp.run(
-            [str(SERVER), 'devices', '--dir', str(homes['admin_wang'] / '.config/xbridge/authorized_clients'),
-             '--node-tls-dir', str(cluster_root / 'node01-tls'), 'revoke', wang_id['paired_fingerprint'][:20]],
-            check=True,
-            capture_output=True,
+        # 7. Node pairing index hot revocation (`xb-server devices revoke --node-tls-dir`):
+        #    Test BOTH revoking by exact filename from `devices list` (alice) AND by fingerprint prefix (admin_wang),
+        #    verifying deduplicated `revoked == 1` even when present in both authorized_clients/ and paired_clients.json!
+        alice_auth_dir = homes['alice'] / '.config/xbridge/authorized_clients'
+        alice_devs = json.loads(
+            sp.check_output([str(SERVER), 'devices', '--dir', str(alice_auth_dir), '--json', 'list'], text=True)
         )
+        require(len(alice_devs) == 1, ('expected 1 alice device', alice_devs))
+        rev_alice = json.loads(
+            sp.check_output([
+                str(SERVER), 'devices',
+                '--dir', str(alice_auth_dir),
+                '--node-tls-dir', str(cluster_root / 'node01-tls'),
+                '--json', 'revoke', alice_devs[0]['file'],
+            ], text=True)
+        )
+        require(rev_alice['revoked'] == 1, ('filename revoke count must be 1', rev_alice))
+        run_cli([*alice_tls, 'whoami'], error='negotiation failed')
+
+        rev_wang = json.loads(
+            sp.check_output([
+                str(SERVER), 'devices',
+                '--dir', str(homes['admin_wang'] / '.config/xbridge/authorized_clients'),
+                '--node-tls-dir', str(cluster_root / 'node01-tls'),
+                '--json', 'revoke', wang_id['paired_fingerprint'][:20],
+            ], text=True)
+        )
+        require(rev_wang['revoked'] == 1, ('fingerprint prefix revoke count must be deduplicated to 1', rev_wang))
         run_cli([*wang_tls, 'whoami'], error='negotiation failed')
 
         audit_text = Path(node_log).read_text()

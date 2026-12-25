@@ -10,21 +10,22 @@
 use crate::{
     auth::{
         AccountDirectory, AuthLimiter, AuthorizedCertCache, NssAccount, PasswordAuthMode,
-        check_admin_shadow_policy, default_user_config_dir, ensure_auto_tls, save_paired_cert,
-        verify_secret,
+        check_admin_shadow_policy, default_user_config_dir, ensure_auto_tls, fingerprint_matches,
+        save_paired_cert, verify_secret,
     },
     cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions},
     ingress,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -124,20 +125,64 @@ struct NodePairingStore {
 }
 
 struct PairingStoreState {
-    mtime: Option<SystemTime>,
+    stamp: Option<(SystemTime, u64)>,
     index: PairedIndex,
     by_der: BTreeMap<Vec<u8>, String>,
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = fs::symlink_metadata(path).ok()?;
+    Some((m.modified().ok()?, m.ino()))
+}
+
+fn lock_index(index_path: &Path) -> Result<File> {
+    let parent = index_path.parent().context("missing node TLS directory")?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_path = parent.join(".paired_clients.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("opening lock file {}", lock_path.display()))?;
+    flock(&file, FlockOperation::LockExclusive).context("acquiring node pairing index lock")?;
+    Ok(file)
+}
+
+fn write_paired_index_locked(index_path: &Path, idx: &PairedIndex) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(idx)?;
+    let parent = index_path.parent().context("missing node TLS directory")?;
+    let nonce = getrandom::u64().unwrap_or(0);
+    let tmp = parent.join(format!(".tmp-paired-{nonce:016x}.json"));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp, index_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn load_paired_index(path: &Path) -> Result<PairingStoreState> {
     if !path.exists() {
         return Ok(PairingStoreState {
-            mtime: None,
+            stamp: None,
             index: PairedIndex::default(),
             by_der: BTreeMap::new(),
         });
     }
-    let mtime = fs::symlink_metadata(path)?.modified().ok();
+    let stamp = file_stamp(path);
     let idx: PairedIndex = serde_json::from_slice(&fs::read(path)?)
         .with_context(|| format!("corrupted node pairing index {}", path.display()))?;
     let mut map = BTreeMap::new();
@@ -152,7 +197,7 @@ fn load_paired_index(path: &Path) -> Result<PairingStoreState> {
         map.insert(der, dev.user.clone());
     }
     Ok(PairingStoreState {
-        mtime,
+        stamp,
         index: idx,
         by_der: map,
     })
@@ -161,6 +206,7 @@ fn load_paired_index(path: &Path) -> Result<PairingStoreState> {
 impl NodePairingStore {
     fn open(dir: &Path) -> Result<Self> {
         let index_path = dir.join("paired_clients.json");
+        let _flock = lock_index(&index_path)?;
         let state = load_paired_index(&index_path)?;
         Ok(Self {
             index_path,
@@ -170,13 +216,20 @@ impl NodePairingStore {
 
     fn lookup(&self, der: &[u8]) -> Option<String> {
         let mut st = self.state.lock().unwrap();
-        let disk_mtime = fs::symlink_metadata(&self.index_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        if disk_mtime != st.mtime
-            && let Ok(fresh) = load_paired_index(&self.index_path)
-        {
-            *st = fresh;
+        let disk_stamp = file_stamp(&self.index_path);
+        if disk_stamp != st.stamp {
+            let _flock = lock_index(&self.index_path).ok();
+            match load_paired_index(&self.index_path) {
+                Ok(fresh) => *st = fresh,
+                Err(e) => {
+                    // Fail closed if the on-disk pairing index is corrupted!
+                    eprintln!("node pairing index reload failed (failing closed): {e:#}");
+                    st.stamp = None;
+                    st.index = PairedIndex::default();
+                    st.by_der.clear();
+                    return None;
+                }
+            }
         }
         st.by_der.get(der).cloned()
     }
@@ -188,11 +241,9 @@ impl NodePairingStore {
         ensure!(parsed == pair.cert_der, "non-canonical certificate DER");
 
         let mut st = self.state.lock().unwrap();
-        // Refresh from disk first if another tool (e.g. `xb-server devices revoke`) modified it.
-        let disk_mtime = fs::symlink_metadata(&self.index_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        if disk_mtime != st.mtime {
+        let _flock = lock_index(&self.index_path)?;
+        let disk_stamp = file_stamp(&self.index_path);
+        if disk_stamp != st.stamp {
             *st = load_paired_index(&self.index_path)?;
         }
 
@@ -206,66 +257,40 @@ impl NodePairingStore {
                 cert_pem: pem,
             },
         );
-        let bytes = serde_json::to_vec_pretty(&next_index)?;
-        let parent = self
-            .index_path
-            .parent()
-            .context("missing node TLS directory")?;
-        let nonce = getrandom::u64().unwrap_or(0);
-        let tmp = parent.join(format!(".tmp-paired-{nonce:016x}.json"));
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        if let Err(e) = fs::rename(&tmp, &self.index_path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        st.mtime = fs::symlink_metadata(&self.index_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        write_paired_index_locked(&self.index_path, &next_index)?;
+        st.stamp = file_stamp(&self.index_path);
         st.index = next_index;
         st.by_der.insert(pair.cert_der.clone(), user.to_owned());
         Ok(fp)
     }
 }
 
-pub fn revoke_from_node_index(index_path: &Path, target: &str) -> Result<usize> {
+pub fn revoke_from_node_index(
+    index_path: &Path,
+    target: &str,
+    also_fingerprints: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut removed = BTreeSet::new();
     if !index_path.exists() {
-        return Ok(0);
+        return Ok(removed);
     }
     let needle = target.trim();
-    ensure!(!needle.is_empty(), "device fingerprint prefix required");
+    ensure!(
+        !needle.is_empty() || !also_fingerprints.is_empty(),
+        "device fingerprint prefix required"
+    );
+    let _flock = lock_index(index_path)?;
     let mut idx = load_paired_index(index_path)?.index;
-    let before = idx.devices.len();
-    idx.devices.retain(|fp, dev| {
-        let fp_match = fp == needle
-            || (needle.len() >= 8
-                && (fp.starts_with(needle) || fp["sha256:".len()..].starts_with(needle)));
-        let user_match = dev.user == needle;
-        !(fp_match || user_match)
-    });
-    let removed = before - idx.devices.len();
-    if removed > 0 {
-        let bytes = serde_json::to_vec_pretty(&idx)?;
-        let parent = index_path.parent().context("missing node TLS directory")?;
-        let nonce = getrandom::u64().unwrap_or(0);
-        let tmp = parent.join(format!(".tmp-paired-{nonce:016x}.json"));
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
+    idx.devices.retain(|fp, _| {
+        let matched = also_fingerprints.contains(fp)
+            || (!needle.is_empty() && fingerprint_matches(fp, needle));
+        if matched {
+            removed.insert(fp.clone());
         }
-        fs::rename(&tmp, index_path)?;
+        !matched
+    });
+    if !removed.is_empty() {
+        write_paired_index_locked(index_path, &idx)?;
     }
     Ok(removed)
 }
@@ -1071,17 +1096,23 @@ mod tests {
         assert_eq!(store.lookup(&d1.cert_der).as_deref(), Some("alice"));
         assert_eq!(store.lookup(&d2.cert_der).as_deref(), Some("bob"));
 
-        // External CLI revocation updates paired_clients.json; lookup hot-reloads!
+        // External CLI revocation updates paired_clients.json; lookup hot-reloads via (mtime, ino)!
         let idx_path = dir.join("paired_clients.json");
-        // Ensure filesystem mtime advances past creation timestamp
-        std::thread::sleep(Duration::from_millis(15));
-        assert_eq!(revoke_from_node_index(&idx_path, &fp1[..18])?, 1);
+        // Username must NOT implicitly match fingerprint revocation
+        assert!(revoke_from_node_index(&idx_path, "bob", &BTreeSet::new())?.is_empty());
+        assert_eq!(
+            revoke_from_node_index(&idx_path, &fp1[..18], &BTreeSet::new())?.len(),
+            1
+        );
         assert_eq!(store.lookup(&d1.cert_der), None);
         assert_eq!(store.lookup(&d2.cert_der).as_deref(), Some("bob"));
         assert!(!fp2.is_empty());
 
-        // Corrupted JSON must be rejected rather than silently wiped to empty
-        fs::write(&idx_path, b"{bad json")?;
+        // Corrupted JSON on disk must fail closed during live hot-reload AND on open!
+        let bad_tmp = dir.join(".bad.tmp");
+        fs::write(&bad_tmp, b"{bad json")?;
+        fs::rename(&bad_tmp, &idx_path)?;
+        assert_eq!(store.lookup(&d2.cert_der), None);
         assert!(NodePairingStore::open(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);

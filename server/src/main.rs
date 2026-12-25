@@ -1307,7 +1307,7 @@ fn run_devices(args: DevicesOptions) -> Result<()> {
             }
         }
         DeviceAction::Revoke { target } => {
-            let mut removed = revoke_paired_device(&dir, &target)?;
+            let mut revoked_fps = revoke_paired_device(&dir, &target)?;
             let node_idx = match args.node_tls_dir {
                 Some(d) => Some(d.join("paired_clients.json")),
                 None => default_user_config_dir()
@@ -1315,8 +1315,10 @@ fn run_devices(args: DevicesOptions) -> Result<()> {
                     .map(|d| d.join("node-tls/paired_clients.json")),
             };
             if let Some(idx_path) = node_idx {
-                removed += node::revoke_from_node_index(&idx_path, &target)?;
+                let from_node = node::revoke_from_node_index(&idx_path, &target, &revoked_fps)?;
+                revoked_fps.extend(from_node);
             }
+            let removed = revoked_fps.len();
             ensure!(removed > 0, "no paired device matching '{target}'");
             if args.json {
                 println!(

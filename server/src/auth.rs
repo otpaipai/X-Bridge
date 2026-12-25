@@ -755,16 +755,16 @@ pub fn list_paired_devices(dir: &Path) -> Result<Vec<PairedDeviceRecord>> {
     Ok(out)
 }
 
-pub fn revoke_paired_device(dir: &Path, target: &str) -> Result<usize> {
+pub fn revoke_paired_device(dir: &Path, target: &str) -> Result<BTreeSet<String>> {
     let needle = target.trim();
     ensure!(
         !needle.is_empty(),
         "device name or fingerprint prefix required"
     );
+    let mut removed = BTreeSet::new();
     if !dir.exists() {
-        return Ok(0);
+        return Ok(removed);
     }
-    let mut removed = 0;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -772,21 +772,34 @@ pub fn revoke_paired_device(dir: &Path, target: &str) -> Result<usize> {
             continue;
         }
         let fname = entry.file_name().to_string_lossy().into_owned();
-        let fp_match = fs::read(&path)
+        let cert_fp = fs::read(&path)
             .ok()
             .and_then(|b| parse_pem_cert(&b).ok())
-            .is_some_and(|der| {
-                let fp = fingerprint_sha256(&der);
-                fp == needle
-                    || (needle.len() >= 8
-                        && (fp.starts_with(needle) || fp["sha256:".len()..].starts_with(needle)))
-            });
+            .map(|der| fingerprint_sha256(&der));
+        let fp_match = cert_fp
+            .as_ref()
+            .is_some_and(|fp| fingerprint_matches(fp, needle));
         if fname == needle || fname.trim_end_matches(".pem") == needle || fp_match {
             fs::remove_file(&path)?;
-            removed += 1;
+            removed.insert(cert_fp.unwrap_or(fname));
         }
     }
     Ok(removed)
+}
+
+pub fn fingerprint_matches(fp: &str, needle: &str) -> bool {
+    if fp.eq_ignore_ascii_case(needle) {
+        return true;
+    }
+    let hex_needle = needle
+        .strip_prefix("sha256:")
+        .or_else(|| needle.strip_prefix("SHA256:"))
+        .unwrap_or(needle);
+    hex_needle.len() >= 8
+        && hex_needle.bytes().all(|b| b.is_ascii_hexdigit())
+        && fp
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| hex.starts_with(&hex_needle.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -887,7 +900,7 @@ mod tests {
         cache.invalidate(&auth_dir);
         assert!(cache.contains_in_dir(&auth_dir, Some(super::super::uid()), &dev.cert_der));
         assert_eq!(list_paired_devices(&auth_dir)?.len(), 1);
-        assert_eq!(revoke_paired_device(&auth_dir, &fp[..16])?, 1);
+        assert_eq!(revoke_paired_device(&auth_dir, &fp[..16])?.len(), 1);
         cache.invalidate(&auth_dir);
         assert!(!cache.contains_in_dir(&auth_dir, Some(super::super::uid()), &dev.cert_der));
 
