@@ -728,6 +728,40 @@ impl Display {
         self.server.exited() == Ok(true) || self.desktop.exited() == Ok(true)
     }
 
+    pub fn current_size(&self) -> Size {
+        self.slot.size
+    }
+
+    pub fn set_assistants_property(&mut self, text: &str) {
+        use x11rb::protocol::xproto::PropMode;
+        if self.finished() {
+            return;
+        }
+        let Ok(prop_cookie) = self.conn.intern_atom(false, b"_XBRIDGE_ASSISTANTS") else {
+            return;
+        };
+        let Ok(utf8_cookie) = self.conn.intern_atom(false, b"UTF8_STRING") else {
+            return;
+        };
+        let (Ok(prop), Ok(utf8)) = (prop_cookie.reply(), utf8_cookie.reply()) else {
+            return;
+        };
+        if text.is_empty() {
+            let _ = self.conn.delete_property(self.root, prop.atom);
+        } else {
+            let _ = self.conn.change_property(
+                PropMode::REPLACE,
+                self.root,
+                prop.atom,
+                utf8.atom,
+                8,
+                text.len() as u32,
+                text.as_bytes(),
+            );
+        }
+        let _ = self.conn.flush();
+    }
+
     pub fn resize(&mut self, size: Size) -> Result<Size> {
         if size != self.slot.size && size.w <= self.capacity.w && size.h <= self.capacity.h {
             self.release()?;

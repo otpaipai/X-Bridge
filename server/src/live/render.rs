@@ -2,7 +2,10 @@
 //! previous *ordered* update. An invalidation forces a fresh slot baseline
 //! and discards the speculative caches before sending another dependency.
 use super::{cache::ResidualCache, moves, stats};
-use crate::{display::Wake, sessions::Lease};
+use crate::{
+    display::Wake,
+    sessions::{Lease, MirrorHub, SampledCapture},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     path::Path,
@@ -13,14 +16,49 @@ use tokio::sync::oneshot;
 use xb_capture::{Capture, layers::Underlay, masks};
 use xb_protocol::{
     Frame, HEADER, MaskHistory, Packet, Stamp,
-    live::{Compression, CursorShape, Input, RateEstimator, encode_live_with_compression, idle},
+    live::{
+        AssistNotice, Compression, CursorShape, Input, RateEstimator, encode_live_with_compression,
+        idle,
+    },
 };
 use xb_raster::{DeltaStats, Desktop};
 use xb_transport::Writer;
 
+struct LeaseRef {
+    allows_input: bool,
+    hub: Arc<MirrorHub>,
+    shadow_id: Option<u64>,
+}
+
+impl LeaseRef {
+    #[allow(clippy::too_many_arguments)]
+    fn sample(
+        &self,
+        device: &mut crate::display::Display,
+        previous: Stamp,
+        resized: bool,
+        events: &[Input],
+        arm: bool,
+        last_mirror_gen: u64,
+        force_mirror_reset: bool,
+    ) -> Result<SampledCapture> {
+        self.hub.sample(
+            device,
+            self.allows_input,
+            previous,
+            resized,
+            events,
+            arm,
+            last_mirror_gen,
+            force_mirror_reset,
+        )
+    }
+}
+
 pub(super) struct Update {
     pub image: Packet,
     pub cursor: Option<Packet>,
+    pub assist: Option<Packet>,
     pub reset: bool,
     pub move_groups: usize,
 }
@@ -30,16 +68,23 @@ impl Update {
         Self {
             image: idle(previous),
             cursor: None,
+            assist: None,
             reset: false,
             move_groups: 0,
         }
     }
 
     pub fn bytes(&self) -> usize {
-        HEADER + self.image.body.len() + self.cursor.as_ref().map_or(0, |p| HEADER + p.body.len())
+        HEADER
+            + self.image.body.len()
+            + self.cursor.as_ref().map_or(0, |p| HEADER + p.body.len())
+            + self.assist.as_ref().map_or(0, |p| HEADER + p.body.len())
     }
 
     pub async fn send(&self, writer: &Writer) -> Result<()> {
+        if let Some(assist) = &self.assist {
+            writer.send(assist).await?;
+        }
         if let Some(cursor) = &self.cursor {
             writer.send(cursor).await?;
         }
@@ -118,6 +163,8 @@ pub(super) struct Renderer {
     stats: Option<stats::Observer>,
     pub wake: Option<Wake>,
     last_cursor: Option<CursorShape>,
+    last_assist: AssistNotice,
+    last_mirror_gen: u64,
     masks: Option<MaskHistory>,
     sequence: u64,
     audit: Desktop,
@@ -139,6 +186,8 @@ impl Renderer {
             stats: options.stats.as_ref().map(stats::Log::attach),
             wake: None,
             last_cursor: None,
+            last_assist: AssistNotice::default(),
+            last_mirror_gen: 0,
             masks: None,
             sequence: 0,
             audit: Desktop::new(epoch)?,
@@ -195,9 +244,22 @@ impl Renderer {
     ) -> Result<(Self, Update)> {
         let display = lease.display.clone().context("no live display")?;
         let active = lease.active.clone();
+        let hub = lease.hub.clone();
+        let shadow_id = lease.shadow_id();
+        let expected_size = lease.info.size;
+        let lease_for_sample = LeaseRef {
+            allows_input: lease.allows_input(),
+            hub,
+            shadow_id,
+        };
         tokio::task::spawn_blocking(move || {
             let started = self.stats.as_ref().map(|_| Instant::now());
-            let (mut capture, reference, cursor) = {
+            let need_shadow_init =
+                lease_for_sample.hub.total_viewers() > 1 && self.shadow.is_none();
+            if need_shadow_init {
+                self.shadow = Some(Desktop::new(previous.epoch)?);
+            }
+            let (mut capture, reference, cursor, current_assist) = {
                 let mut device = display.lock().unwrap();
                 // A disconnected reader can cancel this future while the
                 // worker is still waiting for the display lock.
@@ -208,12 +270,32 @@ impl Renderer {
                     self.masks = device.masks_enabled().then(MaskHistory::default);
                 }
                 let arm = matches!(sample, Sample::Window { arm: true, .. });
-                let (capture, reference) =
-                    device.update(previous.epoch, reset || resized, &events, arm)?;
-                (capture, reference, device.cursor(reset)?)
+                let sampled = lease_for_sample.sample(
+                    &mut device,
+                    previous,
+                    resized,
+                    &events,
+                    arm,
+                    self.last_mirror_gen,
+                    need_shadow_init,
+                )?;
+                if sampled.from_mirror {
+                    self.last_mirror_gen = sampled.mirror_gen;
+                } else {
+                    self.last_mirror_gen = 0;
+                }
+                let assist = lease_for_sample.hub.assist_for(lease_for_sample.shadow_id);
+                (sampled.capture, sampled.reference, sampled.cursor, assist)
             };
+            if lease_for_sample.shadow_id.is_some() && !capture.frame.ops.is_empty() {
+                ensure!(
+                    capture.frame.size == expected_size,
+                    "desktop geometry changed by primary session owner"
+                );
+            }
             let move_groups = capture.move_groups;
             let cursor = self.cursor_packet(cursor, previous)?;
+            let assist = self.assist_packet(current_assist, previous)?;
             let mut measurement = self
                 .stats
                 .as_ref()
@@ -250,6 +332,7 @@ impl Renderer {
             let update = Update {
                 image,
                 cursor,
+                assist,
                 reset,
                 move_groups,
             };
@@ -280,6 +363,18 @@ impl Renderer {
         let packet = shape.packet(previous)?;
         self.last_cursor = Some(shape);
         Ok(Some(packet))
+    }
+
+    fn assist_packet(&mut self, notice: AssistNotice, previous: Stamp) -> Result<Option<Packet>> {
+        if previous.frame == 0 && notice.viewers.is_empty() {
+            return Ok(None);
+        }
+        if previous.frame != 0 && notice == self.last_assist {
+            return Ok(None);
+        }
+        let pkt = notice.packet(previous)?;
+        self.last_assist = notice;
+        Ok(Some(pkt))
     }
 
     fn plan(

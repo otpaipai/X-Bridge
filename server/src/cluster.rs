@@ -1,0 +1,241 @@
+//! Shared-directory multi-node HPC session publication and discovery.
+//! Each user service running on an HPC compute node (`cad01..cad32`) periodically
+//! publishes a small private (`0600`) heartbeat snapshot into `$HOME/.config/xbridge/cluster/nodes/`
+//! (or an explicit `--cluster-dir`), allowing any peer node or login gateway to display
+//! the user's cluster-wide sessions and provide P2P direct endpoints without a central DB.
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use xb_protocol::{
+    Size,
+    control::{ClusterInfo, Id, Info, MAX_CLUSTER_SESSIONS},
+};
+
+pub const STALE_AFTER_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeSnapshot {
+    pub instance_id: String,
+    pub node: String,
+    pub endpoint: String,
+    pub owner: String,
+    pub uid: u32,
+    pub updated_ms: u64,
+    pub sessions: Vec<PublishedSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedSession {
+    pub id: String,
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    pub epoch: u64,
+    pub busy: bool,
+    pub live: bool,
+    pub viewers: u8,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+pub fn default_node_name() -> String {
+    if let Ok(h) = fs::read_to_string("/etc/hostname") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 64 && !trimmed.chars().any(char::is_control) {
+            return trimmed.to_owned();
+        }
+    }
+    "local".to_owned()
+}
+
+pub fn cluster_nodes_dir(home: &Path) -> PathBuf {
+    home.join(".config/xbridge/cluster/nodes")
+}
+
+pub struct NodePublisher {
+    file_path: PathBuf,
+    pub instance_id: String,
+    pub node: String,
+    pub endpoint: String,
+    pub owner: String,
+    pub uid: u32,
+}
+
+impl NodePublisher {
+    pub fn new(
+        dir: &Path,
+        node: String,
+        endpoint: String,
+        owner: String,
+        uid: u32,
+    ) -> Result<Self> {
+        if !dir.exists() {
+            if let Some(parent) = dir.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = DirBuilder::new().mode(0o700).create(dir);
+        }
+        let rand_id = getrandom::u64().unwrap_or(0);
+        let clean_node: String = node
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .take(32)
+            .collect();
+        let prefix = if clean_node.is_empty() {
+            "node"
+        } else {
+            &clean_node
+        };
+        let instance_id = format!("{prefix}-{rand_id:012x}");
+        let file_path = dir.join(format!("{instance_id}.json"));
+        Ok(Self {
+            file_path,
+            instance_id,
+            node,
+            endpoint,
+            owner,
+            uid,
+        })
+    }
+
+    pub fn publish(&self, items: &[(Info, u8)]) -> Result<()> {
+        let sessions = items
+            .iter()
+            .map(|(s, viewers)| PublishedSession {
+                id: s.id.to_string(),
+                name: s.name.clone(),
+                w: s.size.w,
+                h: s.size.h,
+                epoch: s.epoch,
+                busy: s.busy,
+                live: s.live,
+                viewers: *viewers,
+            })
+            .collect();
+        let snap = NodeSnapshot {
+            instance_id: self.instance_id.clone(),
+            node: self.node.clone(),
+            endpoint: self.endpoint.clone(),
+            owner: self.owner.clone(),
+            uid: self.uid,
+            updated_ms: now_ms(),
+            sessions,
+        };
+        let bytes = serde_json::to_vec(&snap)?;
+        let parent = self.file_path.parent().context("cluster dir parent")?;
+        let tmp = parent.join(format!(".tmp-{}.json", self.instance_id));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+        }
+        fs::rename(&tmp, &self.file_path)?;
+        Ok(())
+    }
+}
+
+impl Drop for NodePublisher {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file_path);
+    }
+}
+
+/// Read fresh peer node sessions from a user's `cluster/nodes/` directory,
+/// skipping `exclude_instance` (the caller's own in-memory local node).
+pub fn read_user_cluster_sessions(
+    dir: &Path,
+    expected_uid: Option<u32>,
+    exclude_instance: Option<&str>,
+) -> Vec<ClusterInfo> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let current = now_ms();
+    let mut out = Vec::new();
+    for entry in entries.flatten().take(128) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 256 * 1024 || meta.mode() & 0o022 != 0 {
+            continue;
+        }
+        if let Some(uid) = expected_uid
+            && meta.uid() != uid
+            && meta.uid() != 0
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(snap) = serde_json::from_slice::<NodeSnapshot>(&bytes) else {
+            continue;
+        };
+        if exclude_instance.is_some_and(|ex| ex == snap.instance_id) {
+            continue;
+        }
+        if current.saturating_sub(snap.updated_ms) > STALE_AFTER_MS {
+            continue;
+        }
+        for s in snap.sessions {
+            let Ok(id) = s.id.parse::<Id>() else {
+                continue;
+            };
+            let size = Size { w: s.w, h: s.h };
+            if xb_protocol::control::desktop_size(size).is_err() {
+                continue;
+            }
+            out.push(ClusterInfo {
+                info: Info {
+                    id,
+                    name: s.name,
+                    size,
+                    epoch: s.epoch,
+                    busy: s.busy,
+                    live: s.live,
+                },
+                owner: snap.owner.clone(),
+                node: snap.node.clone(),
+                endpoint: snap.endpoint.clone(),
+                viewers: s.viewers,
+            });
+            if out.len() >= MAX_CLUSTER_SESSIONS {
+                return out;
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.owner
+            .cmp(&b.owner)
+            .then_with(|| a.node.cmp(&b.node))
+            .then_with(|| a.info.name.cmp(&b.info.name))
+    });
+    out
+}

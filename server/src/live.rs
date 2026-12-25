@@ -11,7 +11,7 @@ use render::Renderer;
 use xb_protocol::window::{OPEN, Window};
 use xb_protocol::{
     Packet, Size, Stamp,
-    control::{Control, MAX_CONTROL},
+    control::{Control, Denial, MAX_CONTROL},
     live::{INPUT, InputStream, parse_poll},
     parse_applied,
 };
@@ -35,6 +35,9 @@ async fn receive(
         }
         ensure!(ready, "input before desktop baseline");
         let events = inputs.decode(&msg, size)?;
+        if !lease.allows_input() {
+            continue;
+        }
         let device = lease.display.clone().context("no live display")?;
         let active = lease.active.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -85,11 +88,32 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
             }
             Ok(Control::Authorize(stamp)) => {
                 ensure!(stamp == previous, "authorization out of sequence");
-                wire.control(Control::Granted(lease.ticket.clone())).await?;
+                if lease.is_shadow() {
+                    wire.control(Control::Denied(Denial::Forbidden)).await?;
+                } else {
+                    wire.control(Control::Granted(lease.ticket.clone())).await?;
+                }
+                continue;
+            }
+            Ok(Control::SetShadowAccess(stamp, access)) => {
+                ensure!(stamp == previous, "shadow access out of sequence");
+                match lease.set_shadow_access(access) {
+                    Ok(()) => {
+                        wire.control(Control::ShadowAccessChanged(previous, access))
+                            .await?;
+                    }
+                    Err(denied) => {
+                        wire.control(Control::Denied(denied)).await?;
+                    }
+                }
                 continue;
             }
             Ok(Control::Resize(stamp, requested)) => {
                 ensure!(stamp == previous, "resize out of sequence");
+                if lease.is_shadow() {
+                    wire.control(Control::Denied(Denial::Forbidden)).await?;
+                    continue;
+                }
                 let device = display.clone();
                 let actual =
                     tokio::task::spawn_blocking(move || device.lock().unwrap().resize(requested))

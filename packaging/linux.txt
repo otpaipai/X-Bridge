@@ -4,7 +4,9 @@ X-Bridge Ubuntu 26.04 x86_64 开发预览
 先核对发行包 SHA256SUMS，再在解压目录执行 sha256sum -c SHA256SUMS 和 ./check-runtime.sh。
 启动命令、入口配置、操作和卸载见 docs/deployment.md。核对配套 Windows 包 BUILD.txt 的源码摘要。
 运行环境需要 XFCE、D-Bus、xterm、X11 和软件渲染库。
-首次配置原生直连可用 ./xb-server init-tls，需 OpenSSL 3，详见 docs/deployment.md 第 1 节。
+首次配置原生直连推荐用 --auto-tls（配合 xb-server passwd 或系统 PAM 口令认证，支持临时登录与多客户端热配对），
+也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 3），详见 docs/deployment.md 第 1 节与第 4 节。
+多用户/HPC 集群节点可使用 ./xb-server node 对接 NIS/LDAP 用户组与模式 1 管理员协同同屏（自动隔离其他管理员桌面）。
 服务端本机可用 ./xb-server create / list / kill 直连本地 service.sock 预建或管理后台会话。
 默认启动调优版 XFCE，也可在 profiles/xstartup 放置可执行脚本或用 --desktop / --xstartup 指定桌面环境。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。

@@ -98,7 +98,7 @@ def files(platform):
     windows=platform==WIN
     suffix='.exe' if windows else ''
     release=(TARGET/platform if windows else TARGET)/'release'
-    programs=['xb-client','xb-replay','xb-viewer' if windows else 'xb-server']
+    programs=['xb-client','xb-replay','xb-viewer'] if windows else ['xb-client','xb-replay','xb-server','xb-pam-auth']
     entries={p+suffix:(release/(p+suffix)).read_bytes() for p in programs}
     for name,data in entries.items():
         if Path.home().as_posix().encode() in data:
@@ -159,7 +159,7 @@ def bundle(platform):
                 for name,data in sorted(content.items()):
                     info=tarfile.TarInfo(name)
                     info.size=len(data)
-                    info.mode=0o755 if Path(name).name in {'xb-server','xb-client','xb-replay','Xvfb','build.sh','check-runtime.sh'} else 0o644
+                    info.mode=0o755 if Path(name).name in {'xb-server','xb-pam-auth','xb-client','xb-replay','Xvfb','build.sh','check-runtime.sh'} else 0o644
                     archive.addfile(info,io.BytesIO(data))
         with tarfile.open(path) as archive:
             if {m.name:archive.extractfile(m).read() for m in archive}!=content:

@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 missing=0
-for name in xb-server xb-client xb-replay Xvfb; do
+for name in xb-server xb-pam-auth xb-client xb-replay Xvfb; do
     if [[ ! -x $name ]]; then
         echo "missing executable $name" >&2
         missing=1

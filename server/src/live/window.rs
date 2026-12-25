@@ -82,12 +82,16 @@ async fn await_sample(
     quiet: u8,
     signal: Option<&Wake>,
     activity: &Notify,
+    assist_watch: &mut tokio::sync::watch::Receiver<Vec<(u64, xb_protocol::live::AssistEntry)>>,
     queue: &Mutex<Queue>,
 ) -> Result<Instant> {
     let draining = || queue.lock().unwrap().draining;
     let Some(signal) = signal.filter(|_| !draining()) else {
         if due > Instant::now() {
-            sleep_until(due).await;
+            tokio::select! {
+                _ = sleep_until(due) => {}
+                _ = assist_watch.changed() => return Ok(Instant::now()),
+            }
         }
         return Ok(due);
     };
@@ -102,6 +106,7 @@ async fn await_sample(
     tokio::select! {
         biased;
         result = signal.changed() => result?,
+        _ = assist_watch.changed() => return Ok(Instant::now()),
         _ = activity.notified() => {
             if resting && !draining() {
                 // The input stream can be handled before the X application
@@ -316,6 +321,9 @@ impl Stream {
         let activity = Notify::new();
         let writer = wire.writer();
         let stats = renderer.has_stats();
+        let mut assist_watch = lease.hub.subscribe_assist();
+        // Clear initial unseen flag so only subsequent changes wake early.
+        let _ = assist_watch.borrow_and_update();
         let produce = async {
             let mut due = Instant::now();
             let period = Duration::from_millis(u64::from(self.config.period_ms));
@@ -361,7 +369,16 @@ impl Stream {
                     };
                     if available {
                         let signal = renderer.wake.as_ref().filter(|_| armed);
-                        due = await_sample(due, period, quiet, signal, &activity, &queue).await?;
+                        due = await_sample(
+                            due,
+                            period,
+                            quiet,
+                            signal,
+                            &activity,
+                            &mut assist_watch,
+                            &queue,
+                        )
+                        .await?;
                         // A receipt can lower the target during the timer.
                         // Check again before acquiring a new desktop sample.
                         paced = true;
@@ -410,7 +427,7 @@ impl Stream {
                 } else {
                     motion = MovePhase::default();
                 }
-                quiet = if flight.changed || update.cursor.is_some() {
+                quiet = if flight.changed || update.cursor.is_some() || update.assist.is_some() {
                     0
                 } else {
                     quiet.saturating_add(1)

@@ -1,35 +1,50 @@
 //! Per-user Linux service and fixed OpenSSH subsystem.
 #![forbid(unsafe_code)]
+mod auth;
 mod clipboard;
+mod cluster;
 mod display;
 mod files;
 mod ingress;
 mod live;
+mod node;
 mod provision;
 mod sessions;
 mod trace;
 
 use anyhow::{Context, Result, bail, ensure};
+use auth::{
+    AuthLimiter, AuthorizedCertCache, PasswordAuthMode, authorized_dir_for_home,
+    current_os_account, default_user_config_dir, ensure_auto_tls, list_paired_devices,
+    revoke_paired_device, save_paired_cert, set_passwd_entry, verify_secret,
+};
 use clap::{Args, Parser, Subcommand};
+use cluster::{NodePublisher, cluster_nodes_dir, default_node_name, read_user_cluster_sessions};
 use display::{DesktopMode, DesktopSession, Launch, NumaMode, NumaPolicy};
 use serde_json::json;
 use sessions::Registry;
 use std::{
+    collections::BTreeSet,
     fs,
-    io::Write,
-    net::SocketAddr,
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     net::{TcpListener, UnixListener, UnixStream},
     sync::Semaphore,
 };
 use trace::Trace;
-use xb_protocol::control::{Channel, Control, Denial};
+use xb_protocol::control::{
+    AuthState, Channel, ClusterInfo, Control, Denial, MAX_CLUSTER_SESSIONS, TlsBootstrap,
+};
 use xb_protocol::{MAX_PIXELS, Size};
-use xb_transport::{TlsGate, Wire};
+use xb_transport::{
+    DynamicTlsGate, TlsGate, Wire,
+    cert::{fingerprint_sha256, parse_pem_cert},
+};
 
 #[derive(Parser)]
 #[command(version)]
@@ -45,6 +60,12 @@ enum Action {
     Serve(Box<Serve>),
     /// Route authenticated native connections to existing user services.
     Ingress(ingress::Options),
+    /// Run a multi-user / multi-node HPC cluster gateway with NIS/LDAP admin shadow RBAC.
+    Node(Box<node::Options>),
+    /// Set or update an account password in a private PBKDF2 password file.
+    Passwd(PasswdOptions),
+    /// List or revoke paired client TLS device certificates.
+    Devices(DevicesOptions),
     /// Fixed stdio entry for the OpenSSH xbridge subsystem.
     Gateway {
         /// Defaults to /run/xbridge-<real UID>/service.sock for the systemd template.
@@ -100,6 +121,39 @@ struct LocalKill {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args)]
+struct PasswdOptions {
+    /// Account name (defaults to current OS username).
+    #[arg(long)]
+    user: Option<String>,
+    /// Target PBKDF2 password file (defaults to ~/.config/xbridge/passwd).
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// Read the password from a single line on stdin.
+    #[arg(long)]
+    stdin: bool,
+}
+
+#[derive(Args)]
+struct DevicesOptions {
+    #[command(subcommand)]
+    action: DeviceAction,
+    /// Authorized client certificates directory (defaults to ~/.config/xbridge/authorized_clients).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum DeviceAction {
+    /// List all paired device certificates and their SHA-256 fingerprints.
+    List,
+    /// Revoke a paired device certificate by filename or SHA-256 fingerprint prefix.
+    Revoke { target: String },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Profile {
@@ -212,8 +266,41 @@ struct Serve {
     /// Diagnostic only. Write local, per-sample counts and timings to a new CSV file.
     #[arg(long, requires = "xvfb")]
     capture_stats: Option<PathBuf>,
-    #[arg(long,requires_all=["ca","cert","key","allow_client"])]
+    #[arg(long)]
     listen: Option<SocketAddr>,
+    /// Automatically generate/load server TLS credentials and enable hot-reloaded device pairing.
+    #[arg(long, requires = "listen")]
+    auto_tls: bool,
+    /// Directory for --auto-tls server credentials (defaults to ~/.config/xbridge/tls).
+    #[arg(long, requires = "auto_tls")]
+    tls_dir: Option<PathBuf>,
+    /// Extra DNS/IP SubjectAltNames for --auto-tls server certificate generation.
+    #[arg(long, requires = "auto_tls")]
+    tls_host: Vec<String>,
+    /// Hot-reloaded directory of paired client .pem certificates.
+    #[arg(long)]
+    authorized_dir: Option<PathBuf>,
+    /// Password login mode on --listen: 'off', 'passwd', 'pam', or 'auto'.
+    #[arg(long)]
+    password_auth: Option<PasswordAuthMode>,
+    /// Linux PAM service name when password-auth uses PAM.
+    #[arg(long, default_value = "xbridge")]
+    pam_service: String,
+    /// Private PBKDF2 password file (defaults to ~/.config/xbridge/passwd).
+    #[arg(long)]
+    passwd_file: Option<PathBuf>,
+    /// Logical owner username (defaults to current OS account name).
+    #[arg(long)]
+    owner_user: Option<String>,
+    /// Logical node name for cluster session discovery (defaults to hostname).
+    #[arg(long)]
+    node_name: Option<String>,
+    /// Direct P2P host:port advertised for this node in cluster session discovery.
+    #[arg(long)]
+    advertise_endpoint: Option<String>,
+    /// Shared directory for multi-node cluster session discovery.
+    #[arg(long)]
+    cluster_dir: Option<PathBuf>,
     #[arg(long, requires = "listen")]
     ca: Option<PathBuf>,
     #[arg(long, requires = "listen")]
@@ -232,6 +319,27 @@ struct Serve {
 }
 
 #[derive(Clone)]
+struct ConnContext {
+    authenticated: bool,
+    paired_fp: Option<String>,
+    peer_ip: Option<IpAddr>,
+    from_ingress: bool,
+}
+
+#[derive(Clone)]
+struct TlsBootstrapInfo {
+    fingerprint: String,
+    cert_der: Vec<u8>,
+    port: u16,
+}
+
+#[derive(Clone)]
+enum NativeGate {
+    Strict(TlsGate<()>),
+    Dynamic(DynamicTlsGate<()>),
+}
+
+#[derive(Clone)]
 struct Service {
     registry: Registry,
     trace: Option<Arc<Trace>>,
@@ -239,10 +347,27 @@ struct Service {
     size: Size,
     launch_limit: Arc<Semaphore>,
     render: live::RenderOptions,
+    owner_user: String,
+    authorized_dir: PathBuf,
+    cert_cache: AuthorizedCertCache,
+    password_auth: PasswordAuthMode,
+    pam_service: String,
+    passwd_file: PathBuf,
+    limiter: AuthLimiter,
+    tls_info: Arc<Mutex<Option<TlsBootstrapInfo>>>,
+    node_name: String,
+    cluster_dir: Option<PathBuf>,
+    publisher: Option<Arc<NodePublisher>>,
 }
 
 impl Service {
-    fn local(&self, stream: UnixStream, owner: u32, limit: &Arc<Semaphore>) {
+    fn sync_cluster_snapshot(&self) {
+        if let Some(pub_node) = &self.publisher {
+            let _ = pub_node.publish(&self.registry.list_with_viewers());
+        }
+    }
+
+    fn local(&self, stream: UnixStream, owner: u32, from_ingress: bool, limit: &Arc<Semaphore>) {
         if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(owner) {
             return;
         }
@@ -250,15 +375,21 @@ impl Service {
             return;
         };
         let worker = self.clone();
+        let ctx = ConnContext {
+            authenticated: true,
+            paired_fp: None,
+            peer_ip: None,
+            from_ingress,
+        };
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = worker.handle(Wire::new(stream)).await {
+            if let Err(e) = worker.handle(Wire::new(stream), ctx).await {
                 eprintln!("local stream ended: {e}");
             }
         });
     }
 
-    async fn handle(&self, mut wire: Wire) -> Result<()> {
+    async fn handle(&self, mut wire: Wire, mut ctx: ConnContext) -> Result<()> {
         use Control::*;
         wire.accept_hello().await?;
         for _ in 0..64 {
@@ -272,8 +403,130 @@ impl Service {
                 }
                 Err(e) => return Err(e),
             };
+            if !ctx.authenticated {
+                match message {
+                    WhoAmI => {
+                        wire.control(Identity(AuthState {
+                            authenticated: false,
+                            user: String::new(),
+                            is_admin: false,
+                            paired_fingerprint: None,
+                        }))
+                        .await?;
+                    }
+                    Authenticate(req) => {
+                        if let Err(denied) = self.limiter.check_allowed(ctx.peer_ip, &req.user) {
+                            wire.control(Denied(denied)).await?;
+                            continue;
+                        }
+                        let ok = if req.user == self.owner_user {
+                            verify_secret(
+                                self.password_auth,
+                                Some(&self.passwd_file),
+                                None,
+                                &self.pam_service,
+                                &req.user,
+                                &req.password,
+                            )
+                            .await
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        self.limiter.record(ctx.peer_ip, &req.user, ok);
+                        if !ok {
+                            wire.control(Denied(Denial::Unauthorized)).await?;
+                            continue;
+                        }
+                        let fp = match &req.pair {
+                            Some(pair) => {
+                                let saved = save_paired_cert(&self.authorized_dir, pair)?;
+                                self.cert_cache.invalidate(&self.authorized_dir);
+                                Some(saved)
+                            }
+                            None => None,
+                        };
+                        ctx.authenticated = true;
+                        ctx.paired_fp = fp.clone();
+                        wire.control(Identity(AuthState {
+                            authenticated: true,
+                            user: self.owner_user.clone(),
+                            is_admin: false,
+                            paired_fingerprint: fp,
+                        }))
+                        .await?;
+                    }
+                    _ => {
+                        wire.control(Denied(Denial::Unauthorized)).await?;
+                    }
+                }
+                continue;
+            }
+
             let result = match message {
+                WhoAmI => Ok(Identity(AuthState {
+                    authenticated: true,
+                    user: self.owner_user.clone(),
+                    is_admin: false,
+                    paired_fingerprint: ctx.paired_fp.clone(),
+                })),
+                PairDevice(pair) => {
+                    let fp = save_paired_cert(&self.authorized_dir, &pair)?;
+                    self.cert_cache.invalidate(&self.authorized_dir);
+                    ctx.paired_fp = Some(fp);
+                    let boot = match self.tls_info.lock().unwrap().clone() {
+                        Some(info) => TlsBootstrap {
+                            fingerprint: info.fingerprint,
+                            server_cert_der: info.cert_der,
+                            tls_port: info.port,
+                        },
+                        None => TlsBootstrap {
+                            fingerprint: String::new(),
+                            server_cert_der: Vec::new(),
+                            tls_port: 0,
+                        },
+                    };
+                    Ok(Paired(boot))
+                }
                 List => Ok(Sessions(self.registry.list())),
+                ListCluster { all_users } => {
+                    if all_users {
+                        Err(Denial::Forbidden)
+                    } else {
+                        let mut out = Vec::new();
+                        for (info, viewers) in self.registry.list_with_viewers() {
+                            out.push(ClusterInfo {
+                                info,
+                                owner: self.owner_user.clone(),
+                                node: self.node_name.clone(),
+                                endpoint: String::new(),
+                                viewers,
+                            });
+                        }
+                        if let Some(cdir) = &self.cluster_dir {
+                            let ex = self.publisher.as_ref().map(|p| p.instance_id.as_str());
+                            for remote in read_user_cluster_sessions(cdir, Some(uid()), ex) {
+                                if remote.owner == self.owner_user
+                                    && out.len() < MAX_CLUSTER_SESSIONS
+                                {
+                                    out.push(remote);
+                                }
+                            }
+                        }
+                        Ok(ClusterSessions(out))
+                    }
+                }
+                RouteNode { node, target_user } => {
+                    let same_user = target_user.as_deref().is_none_or(|u| u == self.owner_user);
+                    let same_node = node.is_empty() || node == self.node_name;
+                    if same_user && same_node {
+                        Ok(Routed)
+                    } else if !same_user {
+                        Err(Denial::Forbidden)
+                    } else {
+                        Err(Denial::Unavailable)
+                    }
+                }
                 CreateSized(_, size)
                     if self
                         .live
@@ -293,7 +546,7 @@ impl Service {
                     if let Some(c) = &mut config {
                         c.size = size;
                     }
-                    match self.launch_limit.clone().try_acquire_owned() {
+                    let res = match self.launch_limit.clone().try_acquire_owned() {
                         Ok(ticket) => {
                             tokio::task::spawn_blocking(move || {
                                 let _ticket = ticket;
@@ -302,7 +555,11 @@ impl Service {
                             .await?
                         }
                         Err(_) => Err(Denial::Capacity),
+                    };
+                    if res.is_ok() {
+                        self.sync_cluster_snapshot();
                     }
+                    res
                 }
                 Get(id) => self.registry.get(id).map(Details),
                 Bind(ticket, channel) if self.live.is_some() => {
@@ -351,23 +608,52 @@ impl Service {
                 }
                 Terminate(id, expected) => {
                     let pool = self.registry.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let res = tokio::task::spawn_blocking(move || {
                         pool.terminate(id, expected).map(|()| Terminated(id))
                     })
-                    .await?
+                    .await?;
+                    if res.is_ok() {
+                        self.sync_cluster_snapshot();
+                    }
+                    res
                 }
                 Attach(id) => match self.registry.attach(id) {
                     Err(denied) => Err(denied),
                     Ok(lease) => {
+                        self.sync_cluster_snapshot();
                         wire.control(Attached(lease.info.clone())).await?;
                         let stamp = match &self.trace {
                             Some(trace) => trace.serve(&mut wire, lease.info.epoch).await?,
                             None => live::serve(&mut wire, &lease, &self.render).await?,
                         };
                         drop(lease);
+                        self.sync_cluster_snapshot();
                         Ok(Detached(stamp))
                     }
                 },
+                AttachShadow {
+                    id,
+                    access,
+                    assistant,
+                } => {
+                    let is_admin = ctx.from_ingress && assistant.contains("(管理员)");
+                    let label = if ctx.from_ingress && !assistant.trim().is_empty() {
+                        assistant
+                    } else {
+                        format!("{} (协同)", self.owner_user)
+                    };
+                    match self.registry.attach_shadow(id, access, label, is_admin) {
+                        Err(denied) => Err(denied),
+                        Ok(lease) => {
+                            self.sync_cluster_snapshot();
+                            wire.control(Attached(lease.info.clone())).await?;
+                            let stamp = live::serve(&mut wire, &lease, &self.render).await?;
+                            drop(lease);
+                            self.sync_cluster_snapshot();
+                            Ok(Detached(stamp))
+                        }
+                    }
+                }
                 _ => Err(Denial::Protocol),
             };
             wire.control(result.unwrap_or_else(Denied)).await?;
@@ -525,6 +811,131 @@ async fn serve(mut args: Serve) -> Result<()> {
     } else {
         None
     };
+    let os_acct = current_os_account().ok();
+    let owner_user = args
+        .owner_user
+        .clone()
+        .or_else(|| os_acct.as_ref().map(|a| a.user.clone()))
+        .unwrap_or_else(|| format!("uid-{}", uid()));
+    let owner_home = os_acct
+        .as_ref()
+        .map(|a| a.home.clone())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let cfg_root = default_user_config_dir().unwrap_or_else(|_| owner_home.join(".config/xbridge"));
+    let authorized_dir = args
+        .authorized_dir
+        .clone()
+        .unwrap_or_else(|| authorized_dir_for_home(&owner_home));
+    let passwd_file = args
+        .passwd_file
+        .clone()
+        .unwrap_or_else(|| cfg_root.join("passwd"));
+    let effective_pw_auth = args.password_auth.unwrap_or(if args.auto_tls {
+        PasswordAuthMode::Auto
+    } else {
+        PasswordAuthMode::Off
+    });
+    let node_name = args.node_name.clone().unwrap_or_else(default_node_name);
+    let cluster_dir = args.cluster_dir.clone().or_else(|| {
+        if live.is_some() {
+            Some(cluster_nodes_dir(&owner_home))
+        } else {
+            None
+        }
+    });
+    let cert_cache = AuthorizedCertCache::default();
+    let tls_info: Arc<Mutex<Option<TlsBootstrapInfo>>> = Arc::new(Mutex::new(None));
+
+    let use_dynamic_tls = args.auto_tls
+        || args.authorized_dir.is_some()
+        || effective_pw_auth != PasswordAuthMode::Off;
+    let native = if let Some(addr) = args.listen {
+        let tcp = TcpListener::bind(addr).await?;
+        let local_port = tcp.local_addr()?.port();
+        if use_dynamic_tls {
+            let (cert_path, key_path, srv_fp, srv_der) = if args.auto_tls {
+                let tls_dir = args.tls_dir.clone().unwrap_or_else(|| cfg_root.join("tls"));
+                let bundle = ensure_auto_tls(&tls_dir, &args.tls_host)?;
+                (
+                    bundle.cert_path,
+                    bundle.key_path,
+                    bundle.fingerprint,
+                    bundle.cert_der,
+                )
+            } else {
+                let c = args.cert.clone().context("--cert required with --listen")?;
+                let k = args.key.clone().context("--key required with --listen")?;
+                let der = parse_pem_cert(&fs::read(&c)?)?;
+                let fp = fingerprint_sha256(&der);
+                (c, k, fp, der)
+            };
+            let mut static_allowed = BTreeSet::new();
+            for p in &args.allow_client {
+                static_allowed.insert(parse_pem_cert(&fs::read(p)?)?);
+            }
+            let static_allowed = Arc::new(static_allowed);
+            let cache_for_gate = cert_cache.clone();
+            let dir_for_gate = authorized_dir.clone();
+            let my_uid = uid();
+            let gate = DynamicTlsGate::new(
+                args.ca.as_deref(),
+                &cert_path,
+                &key_path,
+                effective_pw_auth != PasswordAuthMode::Off,
+                move |der| {
+                    if static_allowed.contains(der)
+                        || cache_for_gate.contains_in_dir(&dir_for_gate, Some(my_uid), der)
+                    {
+                        Some(())
+                    } else {
+                        None
+                    }
+                },
+            )?;
+            *tls_info.lock().unwrap() = Some(TlsBootstrapInfo {
+                fingerprint: srv_fp,
+                cert_der: srv_der,
+                port: local_port,
+            });
+            Some((tcp, NativeGate::Dynamic(gate)))
+        } else {
+            let cert_p = args.cert.as_deref().context("server cert")?;
+            let der = parse_pem_cert(&fs::read(cert_p)?)?;
+            *tls_info.lock().unwrap() = Some(TlsBootstrapInfo {
+                fingerprint: fingerprint_sha256(&der),
+                cert_der: der,
+                port: local_port,
+            });
+            let gate = TlsGate::new(
+                args.ca.as_deref().context("CA")?,
+                cert_p,
+                args.key.as_deref().context("key")?,
+                args.allow_client.into_iter().map(|path| (path, ())),
+            )?;
+            Some((tcp, NativeGate::Strict(gate)))
+        }
+    } else {
+        None
+    };
+
+    let adv_ep = args.advertise_endpoint.clone().unwrap_or_else(|| {
+        native
+            .as_ref()
+            .and_then(|(l, _)| l.local_addr().ok())
+            .filter(|a| !a.ip().is_unspecified())
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+    });
+    let publisher = match &cluster_dir {
+        Some(cdir) => {
+            NodePublisher::new(cdir, node_name.clone(), adv_ep, owner_user.clone(), uid())
+                .ok()
+                .map(Arc::new)
+        }
+        None => None,
+    };
+
     let service = Service {
         registry: Registry::default(),
         trace,
@@ -541,18 +952,20 @@ async fn serve(mut args: Serve) -> Result<()> {
             args.merge_moves,
             args.capture_stats.as_deref(),
         )?,
+        owner_user,
+        authorized_dir,
+        cert_cache,
+        password_auth: effective_pw_auth,
+        pam_service: args.pam_service,
+        passwd_file,
+        limiter: AuthLimiter::default(),
+        tls_info: tls_info.clone(),
+        node_name,
+        cluster_dir,
+        publisher,
     };
-    let native = if let Some(addr) = args.listen {
-        let gate = TlsGate::new(
-            args.ca.as_deref().context("CA")?,
-            args.cert.as_deref().context("server cert")?,
-            args.key.as_deref().context("key")?,
-            args.allow_client.into_iter().map(|path| (path, ())),
-        )?;
-        Some((TcpListener::bind(addr).await?, gate))
-    } else {
-        None
-    };
+    service.sync_cluster_snapshot();
+
     let routed = match args.ingress_uid {
         Some(owner) => {
             ensure!(owner != 0 && owner != u32::MAX, "invalid ingress UID");
@@ -575,8 +988,13 @@ async fn serve(mut args: Serve) -> Result<()> {
     };
     println!("ready tls={tls_addr}");
     std::io::stdout().flush()?;
+    if args.auto_tls
+        && let Some(info) = tls_info.lock().unwrap().as_ref()
+    {
+        eprintln!("tls fingerprint={}", info.fingerprint);
+    }
     let auth = Arc::new(Semaphore::new(8));
-    let connections = Arc::new(Semaphore::new(16));
+    let connections = Arc::new(Semaphore::new(32));
     if service.live.is_some() {
         let registry = service.registry.clone();
         tokio::spawn(async move {
@@ -590,33 +1008,76 @@ async fn serve(mut args: Serve) -> Result<()> {
             }
         });
     }
+    if service.publisher.is_some() {
+        let bg = service.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                bg.sync_cluster_snapshot();
+            }
+        });
+    }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             _=tokio::signal::ctrl_c()=>break,
             _=term.recv()=>break,
-            local=listener.accept()=>service.local(local?.0, uid(), &connections),
+            local=listener.accept()=>service.local(local?.0, uid(), false, &connections),
             relay=async{routed.as_ref().unwrap().0.accept().await},if routed.is_some()=>{
-                service.local(relay?.0, routed.as_ref().unwrap().1, &connections)
+                service.local(relay?.0, routed.as_ref().unwrap().1, true, &connections)
             }
             socket=async{native.as_ref().unwrap().0.accept().await},if native.is_some()=>{
-                let (stream,_)=socket?;
+                let (stream, peer_addr)=socket?;
                 let Ok(ticket)=auth.clone().try_acquire_owned() else {continue;};
                 let gate=native.as_ref().unwrap().1.clone();
                 let worker=service.clone();
                 let connections=connections.clone();
                 tokio::spawn(async move{
-                    let wire=match gate.accept(stream).await{
-                        Ok((stream,()))=>Wire::new(stream),
-                        Err(_)=>{
-                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            return;
-                        }
+                    let (wire, ctx) = match gate {
+                        NativeGate::Strict(g) => match g.accept(stream).await {
+                            Ok((s, ())) => (
+                                Wire::new(s),
+                                ConnContext {
+                                    authenticated: true,
+                                    paired_fp: None,
+                                    peer_ip: Some(peer_addr.ip()),
+                                    from_ingress: false,
+                                },
+                            ),
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                return;
+                            }
+                        },
+                        NativeGate::Dynamic(g) => match g.accept(stream).await {
+                            Ok((s, Some(((), fp)))) => (
+                                Wire::new(s),
+                                ConnContext {
+                                    authenticated: true,
+                                    paired_fp: Some(fp),
+                                    peer_ip: Some(peer_addr.ip()),
+                                    from_ingress: false,
+                                },
+                            ),
+                            Ok((s, None)) => (
+                                Wire::new(s),
+                                ConnContext {
+                                    authenticated: false,
+                                    paired_fp: None,
+                                    peer_ip: Some(peer_addr.ip()),
+                                    from_ingress: false,
+                                },
+                            ),
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                return;
+                            }
+                        },
                     };
                     drop(ticket);
                     let Ok(permit)=connections.try_acquire_owned() else{return;};
                     let _permit=permit;
-                    if let Err(e)=worker.handle(wire).await{
+                    if let Err(e)=worker.handle(wire, ctx).await{
                         eprintln!("TLS stream ended: {e}");
                     }
                 });
@@ -803,6 +1264,61 @@ async fn local_kill(args: LocalKill) -> Result<()> {
     Ok(())
 }
 
+fn run_passwd(args: PasswdOptions) -> Result<()> {
+    let user = match args.user {
+        Some(u) => u,
+        None => current_os_account()?.user,
+    };
+    let file = match args.file {
+        Some(p) => p,
+        None => default_user_config_dir()?.join("passwd"),
+    };
+    ensure!(
+        args.stdin,
+        "pass --stdin and pipe the password on standard input (never pass passwords on CLI argv)"
+    );
+    let mut buf = String::new();
+    std::io::stdin().take(512).read_to_string(&mut buf)?;
+    let pw = buf.lines().next().unwrap_or("").trim_end_matches('\r');
+    set_passwd_entry(&file, &user, pw)?;
+    println!("Updated password for '{}' in {}", user, file.display());
+    Ok(())
+}
+
+fn run_devices(args: DevicesOptions) -> Result<()> {
+    let dir = match args.dir {
+        Some(d) => d,
+        None => authorized_dir_for_home(&current_os_account()?.home),
+    };
+    match args.action {
+        DeviceAction::List => {
+            let items = list_paired_devices(&dir)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("No paired client devices in {}", dir.display());
+            } else {
+                for item in items {
+                    println!("{}  {}", item.fingerprint, item.file);
+                }
+            }
+        }
+        DeviceAction::Revoke { target } => {
+            let removed = revoke_paired_device(&dir, &target)?;
+            ensure!(removed > 0, "no paired device matching '{target}'");
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"revoked": removed}))?
+                );
+            } else {
+                println!("Revoked {removed} device certificate(s).");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     ensure!(uid() != 0, "use an unprivileged desktop account");
@@ -810,6 +1326,9 @@ async fn main() -> Result<()> {
         Action::InitTls(args) => provision::create(args),
         Action::Serve(args) => serve(*args).await,
         Action::Ingress(args) => ingress::run(args).await,
+        Action::Node(args) => node::run(*args).await,
+        Action::Passwd(args) => run_passwd(args),
+        Action::Devices(args) => run_devices(args),
         Action::Gateway { socket } => {
             let path = resolve_local_socket(socket);
             gateway(&path).await

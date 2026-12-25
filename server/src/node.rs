@@ -1,0 +1,952 @@
+//! Multi-user & multi-node HPC cluster gateway (`xb-server node`).
+//! Provides single-port TLS 1.3 ingress with:
+//! - Automatic TLS bootstrap (`--auto-tls`) or enterprise PKI (`--ca/--cert/--key`);
+//! - Zero-password mTLS via hot-reloaded per-user `authorized_clients/` & node pairing index;
+//! - Option 2 encrypted password login (`Control::Authenticate` via PAM / PBKDF2) with
+//!   brute-force rate limiting, ephemeral login (`pair: None`), or 1-click device pairing;
+//! - OS NSS (`getent`/`id -Gn`) NIS/LDAP `admin_groups` RBAC enforcing:
+//!   `admin -> regular user ALLOWED (Mode 1 Shadow only)`, `admin A -> admin B / root DENIED`;
+//! - Multi-node cluster session aggregation (`ListCluster`) and P2P fallback relay (`RouteNode`).
+use crate::{
+    auth::{
+        AccountDirectory, AuthLimiter, AuthorizedCertCache, NssAccount, PasswordAuthMode,
+        check_admin_shadow_policy, default_user_config_dir, ensure_auto_tls, save_paired_cert,
+        verify_secret,
+    },
+    cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions},
+    ingress,
+};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    net::{IpAddr, SocketAddr},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, UnixStream},
+    sync::Semaphore,
+    time::timeout,
+};
+use xb_protocol::{
+    MAX_BODY,
+    control::{
+        AuthState, ClusterInfo, Control, Denial, DevicePair, MAX_CLUSTER_SESSIONS, TlsBootstrap,
+    },
+};
+use xb_transport::{
+    ClientEndpoint, ClientServerTrust, DynamicTlsGate, HANDSHAKE, Wire,
+    cert::{encode_pem_cert, fingerprint_sha256, parse_pem_cert},
+};
+
+#[derive(Args)]
+pub struct Options {
+    #[arg(long)]
+    pub listen: SocketAddr,
+    /// Automatically generate/load server TLS credentials under --tls-dir.
+    #[arg(long)]
+    pub auto_tls: bool,
+    /// Directory for auto-generated TLS credentials and node pairing index.
+    #[arg(long)]
+    pub tls_dir: Option<PathBuf>,
+    /// Additional DNS names or IPs to include in --auto-tls server certificate SANs.
+    #[arg(long)]
+    pub tls_host: Vec<String>,
+    #[arg(long)]
+    pub ca: Option<PathBuf>,
+    #[arg(long)]
+    pub cert: Option<PathBuf>,
+    #[arg(long)]
+    pub key: Option<PathBuf>,
+    /// Password authentication backend: 'auto' (passwd then PAM), 'pam', 'passwd', or 'off'.
+    #[arg(long, default_value = "auto")]
+    pub password_auth: PasswordAuthMode,
+    /// Linux PAM service name when using PAM authentication.
+    #[arg(long, default_value = "xbridge")]
+    pub pam_service: String,
+    /// Optional PBKDF2 password file for accounts.
+    #[arg(long)]
+    pub passwd_file: Option<PathBuf>,
+    /// Optional JSON account/group table (for rootless multi-user testing or static clusters).
+    #[arg(long)]
+    pub accounts_file: Option<PathBuf>,
+    /// NIS/LDAP group names granted Administrator Mode-1 Shadow assistance privileges.
+    #[arg(long = "admin-group")]
+    pub admin_groups: Vec<String>,
+    /// Logical node name in cluster listings (defaults to system hostname).
+    #[arg(long)]
+    pub node_name: Option<String>,
+    /// Direct P2P host:port advertised to clients for sessions on this node.
+    #[arg(long)]
+    pub advertise_endpoint: Option<String>,
+    /// Shared cluster nodes directory override (otherwise uses each user's ~/.config/xbridge/cluster/nodes).
+    #[arg(long)]
+    pub cluster_dir: Option<PathBuf>,
+    /// Allowed peer compute node endpoints (`name=host:port` or `host:port`) for RouteNode relay.
+    #[arg(long = "peer-node")]
+    pub peer_nodes: Vec<String>,
+    /// Optional CA certificate used when dialing peer nodes for RouteNode relay.
+    #[arg(long)]
+    pub peer_ca: Option<PathBuf>,
+    /// Optional client certificate presented by this gateway when relaying to peer nodes.
+    #[arg(long, requires = "peer_key")]
+    pub peer_cert: Option<PathBuf>,
+    /// Private key for --peer-cert.
+    #[arg(long, requires = "peer_cert")]
+    pub peer_key: Option<PathBuf>,
+    /// Trusted peer gateway client certificates allowed to forward already-authenticated RouteNode hops.
+    #[arg(long = "trusted-gateway-cert")]
+    pub trusted_gateway_certs: Vec<PathBuf>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PairedIndex {
+    /// Maps lowercase `sha256:<64-hex>` of paired client leaf cert -> username + PEM.
+    #[serde(default)]
+    devices: BTreeMap<String, IndexedDevice>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct IndexedDevice {
+    user: String,
+    cert_pem: String,
+}
+
+struct NodePairingStore {
+    index_path: PathBuf,
+    by_der: Mutex<BTreeMap<Vec<u8>, String>>,
+}
+
+impl NodePairingStore {
+    fn open(dir: &Path) -> Result<Self> {
+        let index_path = dir.join("paired_clients.json");
+        let mut map = BTreeMap::new();
+        if index_path.exists()
+            && let Ok(bytes) = fs::read(&index_path)
+            && let Ok(idx) = serde_json::from_slice::<PairedIndex>(&bytes)
+        {
+            for (_, dev) in idx.devices {
+                if let Ok(der) = parse_pem_cert(dev.cert_pem.as_bytes()) {
+                    map.insert(der, dev.user);
+                }
+            }
+        }
+        Ok(Self {
+            index_path,
+            by_der: Mutex::new(map),
+        })
+    }
+
+    fn lookup(&self, der: &[u8]) -> Option<String> {
+        self.by_der.lock().unwrap().get(der).cloned()
+    }
+
+    fn record(&self, user: &str, pair: &DevicePair) -> Result<String> {
+        let fp = fingerprint_sha256(&pair.cert_der);
+        let pem = encode_pem_cert(&pair.cert_der)?;
+        {
+            let mut guard = self.by_der.lock().unwrap();
+            guard.insert(pair.cert_der.clone(), user.to_owned());
+        }
+        let mut idx = if self.index_path.exists() {
+            serde_json::from_slice::<PairedIndex>(&fs::read(&self.index_path)?).unwrap_or_default()
+        } else {
+            PairedIndex::default()
+        };
+        idx.devices.insert(
+            fp.clone(),
+            IndexedDevice {
+                user: user.to_owned(),
+                cert_pem: pem,
+            },
+        );
+        let bytes = serde_json::to_vec_pretty(&idx)?;
+        let tmp = self.index_path.with_extension("json.tmp");
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+        }
+        fs::rename(&tmp, &self.index_path)?;
+        Ok(fp)
+    }
+}
+
+#[derive(Clone)]
+enum TlsPeerIdentity {
+    User(NssAccount),
+    TrustedGateway,
+}
+
+#[derive(Clone)]
+struct NodeGateway {
+    accounts: AccountDirectory,
+    admin_groups: Arc<BTreeSet<String>>,
+    password_auth: PasswordAuthMode,
+    pam_service: String,
+    passwd_file: Option<PathBuf>,
+    limiter: AuthLimiter,
+    cert_cache: AuthorizedCertCache,
+    pairing_store: Arc<NodePairingStore>,
+    node_name: String,
+    advertise_endpoint: String,
+    cluster_dir: Option<PathBuf>,
+    peers: Arc<BTreeMap<String, String>>,
+    peer_ca: Option<PathBuf>,
+    peer_identity: Option<(PathBuf, PathBuf)>,
+    server_cert_der: Vec<u8>,
+    server_fingerprint: String,
+    tls_port: u16,
+}
+
+fn parse_peers(specs: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for spec in specs {
+        let (name, endpoint) = match spec.split_once('=') {
+            Some((n, ep)) => (n.trim(), ep.trim()),
+            None => {
+                let host = spec.rsplit_once(':').map_or(spec.as_str(), |(h, _)| h);
+                (host.trim(), spec.trim())
+            }
+        };
+        ensure!(
+            !name.is_empty() && endpoint.contains(':'),
+            "expected --peer-node NAME=HOST:PORT or HOST:PORT, got '{spec}'"
+        );
+        map.insert(name.to_owned(), endpoint.to_owned());
+        map.insert(endpoint.to_owned(), endpoint.to_owned());
+    }
+    Ok(map)
+}
+
+pub async fn run(args: Options) -> Result<()> {
+    let tls_dir = match &args.tls_dir {
+        Some(p) => p.clone(),
+        None => default_user_config_dir()?.join("node-tls"),
+    };
+    let (cert_path, key_path) = match (&args.cert, &args.key) {
+        (Some(c), Some(k)) => {
+            fs::create_dir_all(&tls_dir)?;
+            (c.clone(), k.clone())
+        }
+        (None, None) if args.auto_tls => {
+            let bundle = ensure_auto_tls(&tls_dir, &args.tls_host)?;
+            (bundle.cert_path, bundle.key_path)
+        }
+        _ => bail!("supply --auto-tls or both --cert and --key for xb-server node"),
+    };
+
+    let accounts = AccountDirectory::new(args.accounts_file)?;
+    let cert_cache = AuthorizedCertCache::default();
+    let pairing_store = Arc::new(NodePairingStore::open(&tls_dir)?);
+
+    let mut trusted_gw_ders = BTreeSet::new();
+    for gw_cert in &args.trusted_gateway_certs {
+        let der = parse_pem_cert(&fs::read(gw_cert)?)?;
+        trusted_gw_ders.insert(der);
+    }
+    let trusted_gw_ders = Arc::new(trusted_gw_ders);
+
+    let accounts_for_tls = accounts.clone();
+    let cache_for_tls = cert_cache.clone();
+    let store_for_tls = pairing_store.clone();
+    let gw_for_tls = trusted_gw_ders.clone();
+    let allow_unauth = args.password_auth != PasswordAuthMode::Off;
+    let gate = DynamicTlsGate::new(
+        args.ca.as_deref(),
+        &cert_path,
+        &key_path,
+        allow_unauth,
+        move |der| {
+            if gw_for_tls.contains(der) {
+                return Some(TlsPeerIdentity::TrustedGateway);
+            }
+            if let Some(user) = store_for_tls.lookup(der)
+                && let Ok(acct) = accounts_for_tls.resolve_user(&user)
+            {
+                return Some(TlsPeerIdentity::User(acct));
+            }
+            if let Ok(known) = accounts_for_tls.list_known_accounts() {
+                for acct in known {
+                    if cache_for_tls.contains_in_dir(
+                        &acct.authorized_clients_dir(),
+                        Some(acct.uid),
+                        der,
+                    ) {
+                        return Some(TlsPeerIdentity::User(acct));
+                    }
+                }
+            }
+            None
+        },
+    )?;
+
+    let listener = TcpListener::bind(args.listen).await?;
+    let local_addr = listener.local_addr()?;
+    let node_name = args.node_name.unwrap_or_else(default_node_name);
+    let advertise_endpoint = args.advertise_endpoint.unwrap_or_default();
+    let peer_identity = match (args.peer_cert, args.peer_key) {
+        (Some(c), Some(k)) => Some((c, k)),
+        _ => None,
+    };
+    let gateway = NodeGateway {
+        accounts,
+        admin_groups: Arc::new(args.admin_groups.into_iter().collect()),
+        password_auth: args.password_auth,
+        pam_service: args.pam_service,
+        passwd_file: args.passwd_file,
+        limiter: AuthLimiter::default(),
+        cert_cache,
+        pairing_store,
+        node_name,
+        advertise_endpoint,
+        cluster_dir: args.cluster_dir,
+        peers: Arc::new(parse_peers(&args.peer_nodes)?),
+        peer_ca: args.peer_ca,
+        peer_identity,
+        server_cert_der: gate.server_cert_der().to_vec(),
+        server_fingerprint: gate.server_fingerprint().to_owned(),
+        tls_port: local_addr.port(),
+    };
+
+    println!("ready tls={local_addr}");
+    std::io::stdout().flush()?;
+    eprintln!(
+        "node={} fingerprint={}",
+        gateway.node_name, gateway.server_fingerprint
+    );
+
+    let handshakes = Arc::new(Semaphore::new(32));
+    let connections = Arc::new(Semaphore::new(256));
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+            accept = listener.accept() => {
+                let (stream, peer_addr) = accept?;
+                let Ok(ticket) = handshakes.clone().try_acquire_owned() else { continue; };
+                let gate = gate.clone();
+                let gw = gateway.clone();
+                let connections = connections.clone();
+                tokio::spawn(async move {
+                    let Ok((tls, initial_auth)) = gate.accept(stream).await else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        return;
+                    };
+                    drop(ticket);
+                    let Ok(_permit) = connections.try_acquire_owned() else { return; };
+                    if let Err(e) = gw.serve_client(Wire::new(tls), peer_addr.ip(), initial_auth).await {
+                        eprintln!("node client ended: {e}");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+impl NodeGateway {
+    async fn connect_user_backend(&self, acct: &NssAccount) -> Result<Wire> {
+        let addr = ingress::address(acct.uid, &acct.channel)?;
+        let socket = timeout(HANDSHAKE, UnixStream::connect(&addr))
+            .await
+            .context("user service connect timeout")?
+            .with_context(|| {
+                format!(
+                    "user '{}' has no active X-Bridge service on this node",
+                    acct.user
+                )
+            })?;
+        ensure!(
+            socket.peer_cred()?.uid() == acct.uid,
+            "unexpected backend UID on user socket"
+        );
+        let mut wire = Wire::new(socket);
+        wire.hello().await?;
+        Ok(wire)
+    }
+
+    async fn persist_device_pair(&self, acct: &NssAccount, pair: &DevicePair) -> Result<String> {
+        let fp = self.pairing_store.record(&acct.user, pair)?;
+        // Also best-effort write to user's $HOME/.config/xbridge/authorized_clients/
+        // directly (when accessible) or via the user's running backend daemon!
+        let auth_dir = acct.authorized_clients_dir();
+        if save_paired_cert(&auth_dir, pair).is_ok() {
+            self.cert_cache.invalidate(&auth_dir);
+        } else if let Ok(mut backend) = self.connect_user_backend(acct).await {
+            let _ = backend.request(Control::PairDevice(pair.clone())).await;
+            let _ = backend.finish().await;
+            self.cert_cache.invalidate(&auth_dir);
+        }
+        Ok(fp)
+    }
+
+    async fn collect_account_sessions(&self, acct: &NssAccount) -> Vec<ClusterInfo> {
+        let mut items = Vec::new();
+        let mut seen_local = BTreeSet::new();
+        // 1. Live query of local node backend for this user if running
+        if let Ok(mut backend) = self.connect_user_backend(acct).await {
+            if let Ok(Control::Sessions(local_list)) = backend.request(Control::List).await {
+                for info in local_list {
+                    seen_local.insert(info.id);
+                    let viewers = u8::from(info.busy);
+                    items.push(ClusterInfo {
+                        info,
+                        owner: acct.user.clone(),
+                        node: self.node_name.clone(),
+                        endpoint: self.advertise_endpoint.clone(),
+                        viewers,
+                    });
+                }
+            }
+            let _ = backend.finish().await;
+        }
+        // 2. Shared cluster directory snapshots for remote compute nodes
+        let cdir = self
+            .cluster_dir
+            .clone()
+            .unwrap_or_else(|| cluster_nodes_dir(&acct.home));
+        for remote in read_user_cluster_sessions(&cdir, Some(acct.uid), None) {
+            if remote.owner != acct.user {
+                continue;
+            }
+            if remote.node == self.node_name && seen_local.contains(&remote.info.id) {
+                continue;
+            }
+            items.push(remote);
+            if items.len() >= MAX_CLUSTER_SESSIONS {
+                break;
+            }
+        }
+        items
+    }
+
+    async fn serve_client(
+        &self,
+        mut wire: Wire,
+        peer_ip: IpAddr,
+        initial: Option<(TlsPeerIdentity, String)>,
+    ) -> Result<()> {
+        wire.accept_hello().await?;
+
+        if let Some((TlsPeerIdentity::TrustedGateway, _)) = initial {
+            return self.serve_trusted_peer_hop(wire).await;
+        }
+        let initial_user = match initial {
+            Some((TlsPeerIdentity::User(acct), fp)) => Some((acct, fp)),
+            _ => None,
+        };
+
+        let (caller, mut paired_fp) = match initial_user {
+            Some((acct, fp)) => (acct, Some(fp)),
+            None => {
+                // Pre-authentication phase: ONLY WhoAmI and Authenticate are permitted.
+                let mut authed = None;
+                for _ in 0..8 {
+                    let msg = match wire.recv().await {
+                        Ok(m) => m,
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
+                                ioe.kind() == std::io::ErrorKind::UnexpectedEof
+                            }) =>
+                        {
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    match msg {
+                        Control::WhoAmI => {
+                            wire.control(Control::Identity(AuthState {
+                                authenticated: false,
+                                user: String::new(),
+                                is_admin: false,
+                                paired_fingerprint: None,
+                            }))
+                            .await?;
+                        }
+                        Control::Authenticate(req) => {
+                            if let Err(denied) =
+                                self.limiter.check_allowed(Some(peer_ip), &req.user)
+                            {
+                                eprintln!("AUDIT RATE_LIMIT user={} peer={peer_ip}", req.user);
+                                wire.control(Control::Denied(denied)).await?;
+                                continue;
+                            }
+                            let acct_opt = self.accounts.resolve_user(&req.user).ok();
+                            let home_pw = acct_opt
+                                .as_ref()
+                                .map(|a| a.home.join(".config/xbridge/passwd"));
+                            let ok = if acct_opt.is_some() {
+                                verify_secret(
+                                    self.password_auth,
+                                    self.passwd_file.as_deref(),
+                                    home_pw.as_deref(),
+                                    &self.pam_service,
+                                    &req.user,
+                                    &req.password,
+                                )
+                                .await
+                                .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            self.limiter.record(Some(peer_ip), &req.user, ok);
+                            let Some(acct) = acct_opt.filter(|_| ok) else {
+                                eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", req.user);
+                                wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                continue;
+                            };
+                            let fp = match &req.pair {
+                                Some(pair) => Some(self.persist_device_pair(&acct, pair).await?),
+                                None => None,
+                            };
+                            let is_admin = acct.is_admin(&self.admin_groups);
+                            eprintln!(
+                                "AUDIT AUTH_OK user={} uid={} admin={} paired={} peer={peer_ip}",
+                                acct.user,
+                                acct.uid,
+                                is_admin,
+                                fp.is_some()
+                            );
+                            wire.control(Control::Identity(AuthState {
+                                authenticated: true,
+                                user: acct.user.clone(),
+                                is_admin,
+                                paired_fingerprint: fp.clone(),
+                            }))
+                            .await?;
+                            authed = Some((acct, fp));
+                            break;
+                        }
+                        _ => {
+                            wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                        }
+                    }
+                }
+                let Some(res) = authed else {
+                    bail!("unauthenticated connection closed after pre-auth limit");
+                };
+                res
+            }
+        };
+
+        let is_admin = caller.is_admin(&self.admin_groups);
+        let mut own_backend: Option<Wire> = None;
+
+        for _ in 0..64 {
+            let msg = match wire.recv().await {
+                Ok(m) => m,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::UnexpectedEof) =>
+                {
+                    if let Some(b) = own_backend {
+                        let _ = b.finish().await;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+
+            match msg {
+                Control::WhoAmI => {
+                    wire.control(Control::Identity(AuthState {
+                        authenticated: true,
+                        user: caller.user.clone(),
+                        is_admin,
+                        paired_fingerprint: paired_fp.clone(),
+                    }))
+                    .await?;
+                }
+                Control::PairDevice(pair) => {
+                    let _fp = self.persist_device_pair(&caller, &pair).await?;
+                    paired_fp = Some(fingerprint_sha256(&pair.cert_der));
+                    wire.control(Control::Paired(TlsBootstrap {
+                        fingerprint: self.server_fingerprint.clone(),
+                        server_cert_der: self.server_cert_der.clone(),
+                        tls_port: self.tls_port,
+                    }))
+                    .await?;
+                }
+                Control::ListCluster { all_users } => {
+                    if all_users && !is_admin {
+                        wire.control(Control::Denied(Denial::Forbidden)).await?;
+                        continue;
+                    }
+                    let mut all = Vec::new();
+                    if all_users {
+                        for acct in self.accounts.list_known_accounts()? {
+                            // Strictly enforce Admin A -/-> Admin B and Admin -/-> root!
+                            if check_admin_shadow_policy(&caller, &acct, &self.admin_groups)
+                                .is_err()
+                            {
+                                continue;
+                            }
+                            for item in self.collect_account_sessions(&acct).await {
+                                all.push(item);
+                                if all.len() >= MAX_CLUSTER_SESSIONS {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        all = self.collect_account_sessions(&caller).await;
+                    }
+                    wire.control(Control::ClusterSessions(all)).await?;
+                }
+                Control::RouteNode { node, target_user } => {
+                    let target_name = target_user.as_deref().unwrap_or(&caller.user);
+                    let cross_user = target_name != caller.user;
+                    let target_acct = if cross_user {
+                        let Ok(t) = self.accounts.resolve_user(target_name) else {
+                            wire.control(Control::Denied(Denial::Unavailable)).await?;
+                            continue;
+                        };
+                        if let Err(denied) =
+                            check_admin_shadow_policy(&caller, &t, &self.admin_groups)
+                        {
+                            wire.control(Control::Denied(denied)).await?;
+                            continue;
+                        }
+                        t
+                    } else {
+                        caller.clone()
+                    };
+
+                    let is_local_node = node.is_empty()
+                        || node == self.node_name
+                        || (!self.advertise_endpoint.is_empty() && node == self.advertise_endpoint);
+
+                    if is_local_node {
+                        let Ok(backend) = self.connect_user_backend(&target_acct).await else {
+                            wire.control(Control::Denied(Denial::Unavailable)).await?;
+                            continue;
+                        };
+                        wire.control(Control::Routed).await?;
+                        if cross_user {
+                            eprintln!(
+                                "AUDIT ALLOW admin={} target={} node={} action=route_local_shadow",
+                                caller.user, target_acct.user, self.node_name
+                            );
+                            return serve_admin_shadow_proxy(
+                                wire,
+                                backend,
+                                &caller.user,
+                                &target_acct.user,
+                            )
+                            .await;
+                        } else {
+                            return splice_packets(wire, backend, false).await;
+                        }
+                    } else {
+                        let Some(peer_ep) = self.resolve_allowed_peer(&node, &target_acct).await
+                        else {
+                            wire.control(Control::Denied(Denial::Unavailable)).await?;
+                            continue;
+                        };
+                        let trust = match &self.peer_ca {
+                            Some(ca) => ClientServerTrust::CaFile(ca.clone()),
+                            None => ClientServerTrust::Tofu,
+                        };
+                        let client_id = self
+                            .peer_identity
+                            .as_ref()
+                            .map(|(c, k)| (c.as_path(), k.as_path()));
+                        let has_gw_cert = client_id.is_some();
+                        let Ok((mut peer_wire, _, _)) =
+                            ClientEndpoint::connect_tls_custom(&peer_ep, trust, client_id).await
+                        else {
+                            wire.control(Control::Denied(Denial::Unavailable)).await?;
+                            continue;
+                        };
+                        if has_gw_cert {
+                            // Complete the peer hop selection using the authenticated caller->target pair.
+                            let hop_user = if cross_user {
+                                format!("{}:{}", caller.user, target_acct.user)
+                            } else {
+                                caller.user.clone()
+                            };
+                            let Ok(Control::Routed) = peer_wire
+                                .request(Control::RouteNode {
+                                    node: String::new(),
+                                    target_user: Some(hop_user),
+                                })
+                                .await
+                            else {
+                                wire.control(Control::Denied(Denial::Forbidden)).await?;
+                                continue;
+                            };
+                        }
+                        wire.control(Control::Routed).await?;
+                        eprintln!(
+                            "AUDIT RELAY caller={} target={} peer={}",
+                            caller.user, target_acct.user, peer_ep
+                        );
+                        return splice_packets(wire, peer_wire, cross_user).await;
+                    }
+                }
+                other => {
+                    if own_backend.is_none() {
+                        match self.connect_user_backend(&caller).await {
+                            Ok(b) => own_backend = Some(b),
+                            Err(_) => {
+                                wire.control(Control::Denied(Denial::Unavailable)).await?;
+                                continue;
+                            }
+                        }
+                    }
+                    let backend = own_backend.as_mut().unwrap();
+                    match other {
+                        Control::List
+                        | Control::Create(_)
+                        | Control::CreateSized(_, _)
+                        | Control::Get(_)
+                        | Control::Terminate(_, _) => {
+                            backend.control(other).await?;
+                            let reply = backend.read(MAX_BODY).await?;
+                            wire.send(&reply).await?;
+                        }
+                        Control::Attach(id) => {
+                            backend.control(Control::Attach(id)).await?;
+                            let reply = backend.read(MAX_BODY).await?;
+                            let attached =
+                                matches!(Control::decode(&reply), Ok(Control::Attached(_)));
+                            wire.send(&reply).await?;
+                            if attached {
+                                return splice_packets(wire, own_backend.take().unwrap(), false)
+                                    .await;
+                            }
+                        }
+                        Control::AttachShadow { id, access, .. } => {
+                            backend
+                                .control(Control::AttachShadow {
+                                    id,
+                                    access,
+                                    assistant: format!("{} (协同)", caller.user),
+                                })
+                                .await?;
+                            let reply = backend.read(MAX_BODY).await?;
+                            let attached =
+                                matches!(Control::decode(&reply), Ok(Control::Attached(_)));
+                            wire.send(&reply).await?;
+                            if attached {
+                                return splice_packets(wire, own_backend.take().unwrap(), false)
+                                    .await;
+                            }
+                        }
+                        Control::Bind(ticket, channel) => {
+                            backend.control(Control::Bind(ticket, channel)).await?;
+                            let reply = backend.read(MAX_BODY).await?;
+                            let bound = matches!(Control::decode(&reply), Ok(Control::Bound(..)));
+                            wire.send(&reply).await?;
+                            if bound {
+                                return splice_packets(wire, own_backend.take().unwrap(), false)
+                                    .await;
+                            }
+                        }
+                        _ => {
+                            wire.control(Control::Denied(Denial::Protocol)).await?;
+                        }
+                    }
+                }
+            }
+        }
+        bail!("too many gateway requests")
+    }
+
+    async fn resolve_allowed_peer(
+        &self,
+        requested: &str,
+        target_acct: &NssAccount,
+    ) -> Option<String> {
+        if let Some(ep) = self.peers.get(requested) {
+            return Some(ep.clone());
+        }
+        // Also permit endpoints explicitly advertised in the target user's trusted cluster directory
+        let cdir = self
+            .cluster_dir
+            .clone()
+            .unwrap_or_else(|| cluster_nodes_dir(&target_acct.home));
+        for item in read_user_cluster_sessions(&cdir, Some(target_acct.uid), None) {
+            if !item.endpoint.is_empty() && (item.node == requested || item.endpoint == requested) {
+                return Some(item.endpoint);
+            }
+        }
+        None
+    }
+
+    async fn serve_trusted_peer_hop(&self, mut wire: Wire) -> Result<()> {
+        let Control::RouteNode {
+            target_user: Some(spec),
+            ..
+        } = wire.recv().await?
+        else {
+            wire.control(Control::Denied(Denial::Protocol)).await?;
+            return Ok(());
+        };
+        let (caller_name, target_name) = spec.split_once(':').unwrap_or((&spec, &spec));
+        let Ok(caller_acct) = self.accounts.resolve_user(caller_name) else {
+            wire.control(Control::Denied(Denial::Unavailable)).await?;
+            return Ok(());
+        };
+        let Ok(target_acct) = self.accounts.resolve_user(target_name) else {
+            wire.control(Control::Denied(Denial::Unavailable)).await?;
+            return Ok(());
+        };
+        if let Err(denied) =
+            check_admin_shadow_policy(&caller_acct, &target_acct, &self.admin_groups)
+        {
+            wire.control(Control::Denied(denied)).await?;
+            return Ok(());
+        }
+        let Ok(backend) = self.connect_user_backend(&target_acct).await else {
+            wire.control(Control::Denied(Denial::Unavailable)).await?;
+            return Ok(());
+        };
+        wire.control(Control::Routed).await?;
+        if caller_acct.user != target_acct.user {
+            eprintln!(
+                "AUDIT ALLOW admin={} target={} node={} action=peer_hop_shadow",
+                caller_acct.user, target_acct.user, self.node_name
+            );
+            serve_admin_shadow_proxy(wire, backend, &caller_acct.user, &target_acct.user).await
+        } else {
+            splice_packets(wire, backend, false).await
+        }
+    }
+}
+
+/// Mediated Admin-to-Regular-User Shadow Proxy:
+/// - Rewrites `AttachShadow.assistant` to the gateway-authenticated `"<admin> (管理员)"`
+/// - Blocks `Create`, `Terminate`, exclusive `Attach`, `Authorize`, `Bind` (`Files`/`Clipboard`), and `Resize`!
+async fn serve_admin_shadow_proxy(
+    mut admin_wire: Wire,
+    mut user_backend: Wire,
+    admin_user: &str,
+    target_user: &str,
+) -> Result<()> {
+    for _ in 0..32 {
+        let pkt = match admin_wire.read(MAX_BODY).await {
+            Ok(p) => p,
+            Err(_) => return Ok(()),
+        };
+        let Ok(cmd) = Control::decode(&pkt) else {
+            admin_wire
+                .control(Control::Denied(Denial::Protocol))
+                .await?;
+            continue;
+        };
+        match cmd {
+            Control::WhoAmI => {
+                admin_wire
+                    .control(Control::Identity(AuthState {
+                        authenticated: true,
+                        user: admin_user.to_owned(),
+                        is_admin: true,
+                        paired_fingerprint: None,
+                    }))
+                    .await?;
+            }
+            Control::List | Control::Get(_) => {
+                user_backend.control(cmd).await?;
+                let reply = user_backend.read(MAX_BODY).await?;
+                admin_wire.send(&reply).await?;
+            }
+            Control::AttachShadow { id, access, .. } => {
+                let badge = format!("{admin_user} (管理员)");
+                user_backend
+                    .control(Control::AttachShadow {
+                        id,
+                        access,
+                        assistant: badge,
+                    })
+                    .await?;
+                let reply = user_backend.read(MAX_BODY).await?;
+                let attached = matches!(Control::decode(&reply), Ok(Control::Attached(_)));
+                admin_wire.send(&reply).await?;
+                if attached {
+                    eprintln!(
+                        "AUDIT ATTACH_SHADOW admin={admin_user} target={target_user} session={id} access={access:?}"
+                    );
+                    let res = splice_packets(admin_wire, user_backend, true).await;
+                    eprintln!(
+                        "AUDIT DETACH_SHADOW admin={admin_user} target={target_user} session={id}"
+                    );
+                    return res;
+                }
+            }
+            _ => {
+                eprintln!(
+                    "AUDIT DENY_OP admin={admin_user} target={target_user} reason=restricted_to_shadow"
+                );
+                admin_wire
+                    .control(Control::Denied(Denial::Forbidden))
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bidirectional packet bridge between two framed `Wire` streams.
+/// When `restrict_shadow_controls` is true, blocks `Resize`, `Authorize`, `Terminate`, and `Create`
+/// even mid-stream.
+async fn splice_packets(
+    mut client: Wire,
+    mut backend: Wire,
+    restrict_shadow_controls: bool,
+) -> Result<()> {
+    let to_backend = backend.writer();
+    let to_client = client.writer();
+    let upstream = async {
+        loop {
+            let pkt = match client.read(MAX_BODY).await {
+                Ok(p) => p,
+                Err(_) => return Ok::<_, anyhow::Error>(()),
+            };
+            if restrict_shadow_controls
+                && let Ok(ctrl) = Control::decode(&pkt)
+                && matches!(
+                    ctrl,
+                    Control::Resize(..)
+                        | Control::Authorize(_)
+                        | Control::Bind(..)
+                        | Control::Terminate(..)
+                        | Control::Create(_)
+                        | Control::CreateSized(..)
+                        | Control::Attach(_)
+                )
+            {
+                to_client
+                    .send(&Control::Denied(Denial::Forbidden).encode()?)
+                    .await?;
+                continue;
+            }
+            to_backend.send(&pkt).await?;
+        }
+    };
+    let downstream = async {
+        loop {
+            let pkt = match backend.read(MAX_BODY).await {
+                Ok(p) => p,
+                Err(_) => return Ok::<_, anyhow::Error>(()),
+            };
+            to_client.send(&pkt).await?;
+        }
+    };
+    tokio::select! {
+        r = upstream => r,
+        r = downstream => r,
+    }
+}

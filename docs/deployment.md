@@ -10,13 +10,34 @@
 
 ### 首次配置原生直连
 
-已有证书或只用 SSH 的用户可跳过本小节中的初始化命令。使用源码时先构建程序。
+0.5.0 起提供**免手动导证书（`--auto-tls`）**与**传统离线签发（`init-tls`）**两种配置方式。已有证书或只用 SSH 的用户可跳过本小节。使用源码时先构建程序。
 
 ~~~bash
 make all
 ~~~
 
-0.3.0 提供可选的 `init-tls`。它只在本机运行，依赖 `/usr/bin/openssl` 3，不监听端口，也不会注册系统信任。下面的回环示例限本机使用。要从另一台 Windows 机器访问，在**生成前**把 `--host` 替换或增加为实际输入的服务器名或 IP，如 `--host desktop.example --host 192.0.2.10`。不写端口或方括号。
+**推荐方式：自动自举 TLS + 账号口令临时登录 / 一键自动配对（单机多客户端与集群通用）**
+
+个人单台服务器可先设置登录口令（或安装为系统服务对接 Linux PAM），然后直接加 `--auto-tls` 启动监听，服务会自动在 `~/.config/xbridge/tls` 生成本机 P-256 服务端证书，并实时热加载 `~/.config/xbridge/authorized_clients/` 下的已配对设备证书，后续新增或吊销客户端均无需重启服务：
+
+~~~bash
+printf '%s\n' '请替换为强口令' | target/release/xb-server passwd --stdin
+run="$XDG_RUNTIME_DIR/xbridge"
+profiles="$HOME/.local/share/xbridge/desktops"
+install -d -m 700 "$run" "$profiles"
+target/release/xb-server serve \
+  --socket "$run/service.sock" --profiles "$profiles" \
+  --xvfb "$PWD/build/xserver/probe/Xvfb" \
+  --listen 0.0.0.0:14500 --auto-tls --profile eda
+~~~
+
+- 客户端首次连接时核对一次服务端 SHA-256 指纹（TOFU）：勾选“记住并配对此电脑”即在本机生成私钥并自动把公开证书写入服务端 `authorized_clients/`，下次免密直连；不勾选则为**临时登录**，客户端本机与服务端均不留任何设备证书。
+- 已连通 SSH 的客户端也可直接在启动器点击“一键配对 TLS”（或命令行 `xb-client ... pair-tls`），自动拉取服务端指纹并切换至原生直连。
+- 查看或即时吊销已配对设备：`target/release/xb-server devices list`、`target/release/xb-server devices revoke <设备名或指纹前缀>`。
+
+**保留方式：离线 `init-tls` 手动分发证书**
+
+`init-tls` 只在本机运行，依赖 `/usr/bin/openssl` 3，不监听端口，适合完全关闭口令登录（纯双向证书）的环境。要从另一台 Windows 机器访问，在**生成前**把 `--host` 替换或增加为实际输入的服务器名或 IP，如 `--host desktop.example --host 192.0.2.10`。不写端口或方括号。
 
 ~~~bash
 base="$HOME/.config/xbridge"
@@ -232,7 +253,22 @@ target/release/xb-client --ssh workstation --ssh-config ./ssh_config --jump jump
   --key /etc/xbridge/server.key --routes /etc/xbridge/routes.json
 ~~~
 
-更新路由及证书后需重启入口，已有 TLS 流会断开，用户服务维持会话。任何重新接入都要认证和获取新代次。删除映射会影响之后的原生连接，SSH 凭证由相应系统单独管理。尚未验证生产环境内的实际多账号部署、证书轮换流程与高并发负载。
+更新路由及证书后需重启 `ingress`，已有 TLS 流会断开，用户服务维持会话。
+
+### HPC 多节点集群与 NIS/LDAP 管理员协同网关（`xb-server node`）
+
+在 NIS/LDAP 统一认证与共享 `$HOME` 的多服务器 HPC 环境中，可在各节点运行 `xb-server node` 作为统一 `14500` 端口入口（兼容保留上面的静态 `ingress`）：
+
+~~~bash
+target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
+  --password-auth pam --pam-service xbridge \
+  --admin-group xbridge-admins --node-name cad01 \
+  --advertise-endpoint cad01.hpc.internal:14500
+~~~
+
+- **多节点发现与点对点（P2P）直连**：各计算节点的用户服务自动在 `~/.config/xbridge/cluster/nodes/` 维护活跃桌面快照；客户端连接任意节点即可查看自己在各台服务器上的会话，优先点对点直连目标节点，网络不直通时自动经当前网关 `RouteNode` 转发。
+- **NIS/LDAP 管理员角色与管理员间硬隔离**：网关实时查询系统 NSS（`getent` / `id -Gn`）用户组。属于 `--admin-group` 的管理员可跨用户协助任意普通用户的桌面，但**技术底层硬性屏蔽并拒绝管理员查看或连接另一位管理员及 `root` 的桌面**，所有跨用户操作均输出 `AUDIT` 审计日志。
+- **模式 1 协同同屏（Shadow / 远程协助）**：管理员协助或个人多设备同时打开同一桌面时，原用户不断线；支持在查看器“会话”菜单中实时切换“仅查看（只读）”与“协同键鼠控制”，并在被协助端窗口标题与全屏顶栏实时显示协助者身份提示。Shadow 连接禁止更改远端分辨率、终止会话或访问文件与剪贴板通道。
 
 ## 5. 预览包的安装、升级和移除
 
