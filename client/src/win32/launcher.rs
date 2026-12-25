@@ -761,18 +761,22 @@ impl Launcher {
         let depth = self.forced.unwrap_or_else(|| self.depth.get());
         let rate = self.file_mbps.get();
         let full = self.paint_full.get();
+        let inherited_unlimited = matches!(xb_client::files::inherited_rate(), Ok(None | Some(0)));
         if self.forced.is_none() {
             match (depth, rate, full) {
-                (DEFAULT_WINDOW, None, false) => {
+                (DEFAULT_WINDOW, None, false) if inherited_unlimited => {
                     return tr("Preset · Balanced (recommended)", "性能 · 自动均衡（推荐）").into();
                 }
                 (4, Some(6), false) => {
                     return tr("Preset · WAN / constrained", "性能 · 弱网 / 跨城办公").into();
                 }
-                (8, None, false) => {
+                (8, Some(0), false) => {
                     return tr("Preset · Fast LAN (8 frames)", "性能 · 局域网高刷（8 帧）").into();
                 }
-                (1, None, true) => {
+                (8, None, false) if inherited_unlimited => {
+                    return tr("Preset · Fast LAN (8 frames)", "性能 · 局域网高刷（8 帧）").into();
+                }
+                (1, None, true) if inherited_unlimited => {
                     return tr("Preset · Compatibility", "性能 · 保守兼容（单帧）").into();
                 }
                 _ => {}
@@ -785,10 +789,7 @@ impl Launcher {
         } else {
             format!("{depth} frames")
         };
-        let files = match rate {
-            None | Some(0) => tr("unlimited", "不限速").to_owned(),
-            Some(v) => format!("{v} Mbps"),
-        };
+        let files = Self::file_label(rate);
         let paint = if full {
             tr("full paint", "整屏")
         } else {
@@ -992,11 +993,16 @@ impl Launcher {
                     "保守兼容 · 单帧确认 + 整屏重绘",
                 ),
             )?;
+            let inherited_unlimited =
+                matches!(xb_client::files::inherited_rate(), Ok(None | Some(0)));
             match (depth, active_rate, full) {
-                (DEFAULT_WINDOW, None, false) => checked.push(PRESET_BALANCED as u32),
+                (DEFAULT_WINDOW, None, false) if inherited_unlimited => {
+                    checked.push(PRESET_BALANCED as u32);
+                }
                 (4, Some(6), false) => checked.push(PRESET_WAN as u32),
-                (8, None, false) => checked.push(PRESET_LAN as u32),
-                (1, None, true) => checked.push(PRESET_COMPAT as u32),
+                (8, Some(0), false) => checked.push(PRESET_LAN as u32),
+                (8, None, false) if inherited_unlimited => checked.push(PRESET_LAN as u32),
+                (1, None, true) if inherited_unlimited => checked.push(PRESET_COMPAT as u32),
                 _ => {}
             }
             menu.separator()?;
