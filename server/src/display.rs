@@ -173,22 +173,22 @@ impl DesktopSession {
         }
     }
 
-    fn launch_command(&self) -> Result<(&'static str, &'static str, Option<PathBuf>)> {
+    fn launch_command(&self) -> Result<(&'static str, PathBuf)> {
         match self {
             Self::Auto { profiles } => {
                 let candidate = profiles.join("xstartup");
                 if candidate.exists() {
-                    Ok(("X-Bridge", "/bin/sh", Some(validate_xstartup(&candidate)?)))
+                    Ok(("X-Bridge", validate_xstartup(&candidate)?))
                 } else {
-                    Ok(("XFCE", "/usr/bin/xfce4-session", None))
+                    Ok(("XFCE", PathBuf::from("/usr/bin/xfce4-session")))
                 }
             }
-            Self::Xfce => Ok(("XFCE", "/usr/bin/xfce4-session", None)),
-            Self::Mate => Ok(("MATE", "/usr/bin/mate-session", None)),
-            Self::Gnome => Ok(("GNOME", "/usr/bin/gnome-session", None)),
-            Self::Openbox => Ok(("Openbox", "/usr/bin/openbox-session", None)),
-            Self::Xterm => Ok(("X-Bridge", "/usr/bin/xterm", None)),
-            Self::Script(path) => Ok(("X-Bridge", "/bin/sh", Some(validate_xstartup(path)?))),
+            Self::Xfce => Ok(("XFCE", PathBuf::from("/usr/bin/xfce4-session"))),
+            Self::Mate => Ok(("MATE", PathBuf::from("/usr/bin/mate-session"))),
+            Self::Gnome => Ok(("GNOME", PathBuf::from("/usr/bin/gnome-session"))),
+            Self::Openbox => Ok(("Openbox", PathBuf::from("/usr/bin/openbox-session"))),
+            Self::Xterm => Ok(("X-Bridge", PathBuf::from("/usr/bin/xterm"))),
+            Self::Script(path) => Ok(("X-Bridge", validate_xstartup(path)?)),
         }
     }
 }
@@ -689,13 +689,10 @@ impl Display {
                 .env("GTK_IM_MODULE", "fcitx")
                 .env("QT_IM_MODULE", "fcitx");
         }
-        let (desktop_env, program, script_arg) = config.desktop.launch_command()?;
+        let (desktop_env, program) = config.desktop.launch_command()?;
         run.env("XDG_CURRENT_DESKTOP", desktop_env)
             .arg("--")
             .arg(program);
-        if let Some(script) = &script_arg {
-            run.arg(script);
-        }
         let desktop = Group::start(&mut run)?;
         fs::write(
             home.join(".run/status"),

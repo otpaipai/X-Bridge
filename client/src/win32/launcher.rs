@@ -1150,12 +1150,9 @@ impl Launcher {
 
     fn local_monitor_size() -> Option<Size> {
         // SAFETY: queries primary monitor dimensions without mutating state.
-        let (w, h) = unsafe {
-            (
-                GetSystemMetrics(SM_CXSCREEN).clamp(320, 4096) as u32,
-                GetSystemMetrics(SM_CYSCREEN).clamp(240, 2160) as u32,
-            )
-        };
+        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let w = u32::try_from(cx).ok()?;
+        let h = u32::try_from(cy).ok()?;
         desktop_size(Size { w, h }).ok()
     }
 

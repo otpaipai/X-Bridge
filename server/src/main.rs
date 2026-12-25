@@ -743,29 +743,32 @@ async fn local_create(args: LocalCreate) -> Result<()> {
 }
 
 async fn local_kill(args: LocalKill) -> Result<()> {
+    let raw = &args.target;
+    ensure!(
+        !raw.trim().is_empty(),
+        "specify a session ID, hex prefix, or name"
+    );
     let mut wire = local_wire(args.socket).await?;
     let Control::Sessions(sessions) = wire.request(Control::List).await? else {
         bail!("unexpected session list response");
     };
-    let q = args.target.trim();
-    ensure!(!q.is_empty(), "specify a session ID, hex prefix, or name");
-    let lower = q.to_ascii_lowercase();
-    let is_hex_prefix = q.len() >= 4 && q.bytes().all(|b| b.is_ascii_hexdigit());
+    let lower = raw.to_ascii_lowercase();
+    let is_hex_prefix = raw.len() >= 4 && raw.bytes().all(|b| b.is_ascii_hexdigit());
     let matches: Vec<_> = sessions
         .into_iter()
         .filter(|s| {
             let id_hex = s.id.to_string();
-            id_hex == lower || s.name == q || (is_hex_prefix && id_hex.starts_with(&lower))
+            id_hex == lower || s.name == *raw || (is_hex_prefix && id_hex.starts_with(&lower))
         })
         .collect();
     if matches.is_empty() {
         let _ = wire.finish().await;
-        bail!("no session matching '{q}'");
+        bail!("no session matching '{raw}'");
     }
     if matches.len() > 1 {
         let _ = wire.finish().await;
         bail!(
-            "'{q}' matches {} sessions; specify a longer ID prefix",
+            "'{raw}' matches {} sessions; specify a longer ID prefix",
             matches.len()
         );
     }

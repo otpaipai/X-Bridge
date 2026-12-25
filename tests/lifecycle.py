@@ -125,30 +125,51 @@ def main():
             cli(native,'terminate',c,'--epoch','1')
             require(not cli(secure,'list'), 'unexpected sessions')
 
-        # Exercise server-side local CLI (xb-server create/list/kill) and VNC-style xstartup.
+        # Exercise server-side local CLI (xb-server create/list/kill) and VNC-style xstartup
+        # with a non-/bin/sh shebang and exact trailing-space name disambiguation.
         custom_profiles = work/'custom_profiles'
         custom_profiles.mkdir(mode=0o700)
         xstartup = custom_profiles/'xstartup'
-        xstartup.write_text('#!/bin/sh\nprintf "%s" "$XDG_CURRENT_DESKTOP" > "$HOME/desktop-tag"\nexec /usr/bin/xterm\n')
+        xstartup.write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, pathlib\n'
+            'pathlib.Path(os.environ["HOME"], "desktop-tag").write_text(os.environ["XDG_CURRENT_DESKTOP"])\n'
+            'os.execv("/usr/bin/xterm", ["/usr/bin/xterm"])\n'
+        )
         xstartup.chmod(0o700)
         with service(work, source=source(custom_profiles)) as (sock, _):
             created = json.loads(sp.check_output(
-                [SERVER, 'create', 'ServerLocal', '--size', '1440x900',
+                [SERVER, 'create', 'Test', '--size', '1440x900',
                  '--socket', sock, '--profiles', custom_profiles, '--json'],
                 text=True, timeout=15))
             sid = created['id']
             require(created['width'] == 1440 and created['height'] == 900, created)
             require(created['display'].startswith(':'), created)
+            spaced = json.loads(sp.check_output(
+                [SERVER, 'create', 'Test ',
+                 '--socket', sock, '--profiles', custom_profiles, '--json'],
+                text=True, timeout=15))
+            spaced_id = spaced['id']
+            require(spaced_id != sid, spaced)
             listed = json.loads(sp.check_output(
                 [SERVER, 'list', '--socket', sock, '--profiles', custom_profiles, '--json'],
                 text=True, timeout=10))
-            require(len(listed) == 1 and listed[0]['id'] == sid and listed[0]['name'] == 'ServerLocal', listed)
+            require(len(listed) == 2, listed)
             tag_file = custom_profiles/sid/'desktop-tag'
             for _ in range(50):
                 if tag_file.exists():
                     break
                 time.sleep(.05)
-            require(tag_file.read_text() == 'X-Bridge', 'xstartup script did not execute')
+            require(tag_file.read_text() == 'X-Bridge', 'python3 xstartup shebang did not execute')
+            # Killing "Test " must terminate spaced_id and leave "Test" (sid) untouched.
+            killed_spaced = json.loads(sp.check_output(
+                [SERVER, 'kill', 'Test ', '--socket', sock, '--json'],
+                text=True, timeout=10))
+            require(killed_spaced['terminated'] == spaced_id, killed_spaced)
+            remaining = json.loads(sp.check_output(
+                [SERVER, 'list', '--socket', sock, '--json'],
+                text=True, timeout=10))
+            require(len(remaining) == 1 and remaining[0]['id'] == sid, remaining)
             killed = json.loads(sp.check_output(
                 [SERVER, 'kill', sid[:8], '--socket', sock, '--json'],
                 text=True, timeout=10))
