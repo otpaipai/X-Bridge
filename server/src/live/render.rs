@@ -10,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
-use xb_capture::{Capture, layers::Underlay};
+use xb_capture::{Capture, layers::Underlay, masks};
 use xb_protocol::{
-    Frame, HEADER, Packet, Stamp,
+    Frame, HEADER, MaskHistory, Packet, Stamp,
     live::{Compression, CursorShape, Input, RateEstimator, encode_live_with_compression, idle},
 };
 use xb_raster::{DeltaStats, Desktop};
@@ -114,6 +114,7 @@ pub(super) struct Renderer {
     stats: Option<stats::Observer>,
     pub wake: Option<Wake>,
     last_cursor: Option<CursorShape>,
+    masks: Option<MaskHistory>,
     sequence: u64,
     audit: Desktop,
     shadow: Option<Desktop>,
@@ -133,6 +134,7 @@ impl Renderer {
             stats: options.stats.as_ref().map(stats::Log::attach),
             wake: None,
             last_cursor: None,
+            masks: None,
             sequence: 0,
             audit: Desktop::new(epoch)?,
             shadow: options.delta.then(|| Desktop::new(epoch)).transpose()?,
@@ -197,6 +199,7 @@ impl Renderer {
                 let reset = previous.frame == 0;
                 if reset {
                     self.wake = device.wake();
+                    self.masks = device.masks_enabled().then(MaskHistory::default);
                 }
                 let arm = matches!(sample, Sample::Window { arm: true, .. });
                 let (capture, reference) =
@@ -312,6 +315,9 @@ impl Renderer {
             if let Some(cache) = &mut self.layer {
                 cache.plan(&mut frame, capture.scene)?;
             }
+            if let Some(history) = &self.masks {
+                masks::reuse(&mut frame, history)?;
+            }
             if let Some(replica) = &mut self.shadow {
                 delta = if self.scroll {
                     replica.compact_motion(&mut frame)?
@@ -326,6 +332,9 @@ impl Renderer {
                 }
             }
             if changed {
+                if let Some(history) = &mut self.masks {
+                    masks::commit(history, &frame)?;
+                }
                 self.sequence = n;
             }
         }

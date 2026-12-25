@@ -8,6 +8,8 @@ pub use xb_image_codec::is_opaque;
 pub mod control;
 pub mod exchange;
 pub mod live;
+mod masks;
+pub use masks::MaskHistory;
 pub mod window;
 pub use codec::{
     HEADER, MAX_BODY, Packet, Reader, applied, decode_frame, encode_frame, parse_applied,
@@ -206,8 +208,7 @@ impl Segment {
     }
 }
 
-/// The first bit in each row is the leftmost pixel. A mask's index is local
-/// to one frame, in definition order, starting at zero. Padding must be zero.
+/// The first bit in each row is the leftmost pixel. Padding must be zero.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Bitmap {
     pub width: u32,
@@ -249,7 +250,9 @@ pub enum Op {
         logic: Logic,
     },
     DefineMask(Bitmap),
-    /// Repeat the referenced mask from rect's upper-left corner.
+    /// Repeat from the upper-left corner. Indices below MAX_MASKS refer to
+    /// earlier definitions in this frame. The next MAX_MASKS indices read
+    /// the immutable history at the frame's base.
     Mask {
         dst: Handle,
         rect: Rect,

@@ -190,18 +190,19 @@ pub struct Desktop {
     stamp: Stamp,
     max_generation: u32,
     surfaces: BTreeMap<u32, Surface>,
+    masks: MaskHistory,
     needs_reset: bool,
 }
 
-struct Prepared {
+struct Prepared<'a> {
     catalog: BTreeMap<u32, Info>,
     generation: u32,
     new: Vec<Surface>,
     scratch: Vec<u8>,
-    masks: Vec<usize>,
+    masks: Vec<&'a Bitmap>,
 }
 
-impl Prepared {
+impl Prepared<'_> {
     fn lookup(&self, id: Handle) -> Result<Size> {
         let info = self.catalog.get(&id.id).ok_or(Error::Missing)?;
         if info.id != id {
@@ -220,6 +221,7 @@ impl Desktop {
             stamp: Stamp { epoch, frame: 0 },
             max_generation: 1,
             surfaces: BTreeMap::new(),
+            masks: MaskHistory::default(),
             needs_reset: true,
         })
     }
@@ -228,6 +230,9 @@ impl Desktop {
     }
     pub fn needs_reset(&self) -> bool {
         self.needs_reset
+    }
+    pub fn mask_history(&self) -> &MaskHistory {
+        &self.masks
     }
     pub fn image(&self) -> Option<(Size, &[u8])> {
         self.surfaces
@@ -266,7 +271,7 @@ impl Desktop {
 
     // Dry run against metadata only. Check the entire dependency chain, then
     // reserve all image/snapshot allocations before changing the first pixel.
-    fn validate(&self, f: &Frame) -> Result<Prepared> {
+    fn validate<'a>(&self, f: &'a Frame) -> Result<Prepared<'a>> {
         if f.stamp.epoch != self.stamp.epoch || f.stamp.frame <= self.stamp.frame {
             return Err(Error::Sequence);
         }
@@ -316,7 +321,7 @@ impl Desktop {
         let mut scratch = 0;
         let mut ops = f.ops.len();
         let mut rows = 0;
-        for (position, op) in f.ops.iter().enumerate() {
+        for op in &f.ops {
             match op {
                 Op::DefineMask(bitmap) => {
                     bitmap.check()?;
@@ -324,7 +329,7 @@ impl Desktop {
                     if rows > MAX_MASK_ROWS || tx.masks.len() >= MAX_MASKS {
                         return Err(Error::Limit);
                     }
-                    tx.masks.push(position);
+                    tx.masks.push(bitmap);
                 }
                 Op::Mask {
                     dst,
@@ -333,10 +338,10 @@ impl Desktop {
                     fg,
                     bg,
                 } => {
-                    let position = *tx.masks.get(*index as usize).ok_or(Error::Missing)?;
-                    let Op::DefineMask(bitmap) = &f.ops[position] else {
-                        unreachable!()
-                    };
+                    let bitmap = self
+                        .masks
+                        .resolve(&tx.masks, *index)
+                        .ok_or(Error::Missing)?;
                     if rect.size.w < bitmap.width || (rect.size.h as usize) < bitmap.rows.len() {
                         return Err(Error::Bounds);
                     }
@@ -488,6 +493,7 @@ impl Desktop {
             }
             self.surfaces.clear();
             self.surfaces.insert(0, root);
+            self.masks = MaskHistory::default();
         } else {
             let mut created = tx.new.into_iter();
             for (position, op) in f.ops.iter().enumerate() {
@@ -500,9 +506,7 @@ impl Desktop {
                         fg,
                         bg,
                     } => {
-                        let Op::DefineMask(bitmap) = &f.ops[tx.masks[*index as usize]] else {
-                            unreachable!()
-                        };
+                        let bitmap = self.masks.resolve(&tx.masks, *index).unwrap();
                         self.surfaces
                             .get_mut(&dst.id)
                             .unwrap()
@@ -576,6 +580,11 @@ impl Desktop {
                     }
                 }
             }
+        }
+        // An old slot can still be read by the last command in this frame.
+        // Validation already checked every definition and its row budget.
+        for bitmap in tx.masks {
+            self.masks.remember(bitmap).expect("validated bitmap");
         }
         self.max_generation = tx.generation;
         self.needs_reset = false;

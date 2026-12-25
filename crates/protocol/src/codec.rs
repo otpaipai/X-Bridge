@@ -177,6 +177,9 @@ pub(crate) fn encode_frame_options(
                 fg,
                 bg,
             } => {
+                if *index as usize >= 2 * MAX_MASKS {
+                    return Err(Error::Bounds);
+                }
                 if *fg > 0xffffff || bg.is_some_and(|value| value > 0xffffff) {
                     return Err(Error::Pixels);
                 }
@@ -349,6 +352,9 @@ pub(crate) fn decode_frame_options(p: &Packet, row_delta: bool) -> Result<Frame>
             9 => {
                 let rect = r.rect()?;
                 let index = r.u32()?;
+                if index as usize >= 2 * MAX_MASKS {
+                    return Err(Error::Bounds);
+                }
                 let fg = r.u32()?;
                 let bg = r.u32()?;
                 if fg > 0xffffff || (bg > 0xffffff && bg != TRANSPARENT) {

@@ -245,6 +245,8 @@ fn mask_fields_are_bounded_and_bit_order_is_preserved() {
         (8, 33),
         (9, 0),
         (9, 65),
+        (18, 2 * MAX_MASKS as u32),
+        (18, u32::MAX),
         (19, 0x1000000),
         (20, 0x1000000),
     ] {
