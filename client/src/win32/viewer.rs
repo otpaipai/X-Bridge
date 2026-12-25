@@ -32,7 +32,7 @@ const SIZE_SETTLED: usize = 62;
 #[derive(Default)]
 struct Shared {
     log: Option<timing::Log>,
-    damage: Option<Arc<Mutex<Damage>>>,
+    damage: Arc<Mutex<Damage>>,
     updates: Option<UpdateWindowConfig>,
     inputs: Mutex<InputQueue>,
     input_ready: tokio::sync::Notify,
@@ -57,6 +57,8 @@ struct Window {
     cursor: cursor::Pointer,
     actions: exchange::Actions,
     layout: layout::Layout,
+    bar: menu::Capsule,
+    dirty: Cell<bool>,
     shortcuts: Cell<u128>,
 }
 
@@ -129,7 +131,6 @@ impl Window {
     }
     fn follow(&self, hwnd: HWND, yes: bool) {
         self.follow.set(yes);
-        self.layout.check_follow(hwnd, yes);
         if yes {
             self.layout.fit(hwnd, self.size.get());
             self.match_window(hwnd);
@@ -200,6 +201,23 @@ impl Window {
             }
         }
     }
+    fn update_bar(&self, hwnd: HWND) {
+        if self.layout.fullscreen() && !self.shared.minimized.load(Ordering::Acquire) {
+            self.bar.progress(hwnd, self.actions.percent());
+        } else {
+            self.bar.hide();
+        }
+    }
+    fn update_controls(&self, hwnd: HWND) {
+        let menu = self.layout.menu(hwnd);
+        if !menu.is_null() {
+            self.layout.update_menu(menu);
+            menu::check(menu, exchange::FOLLOW, self.follow.get());
+            menu::check(menu, exchange::DIRTY, self.dirty.get());
+            self.actions.update_menu(menu);
+        }
+        self.update_bar(hwnd);
+    }
     fn command(&self, hwnd: HWND, id: usize) {
         self.release();
         // SAFETY: commands here always run on the active window's UI thread.
@@ -240,9 +258,30 @@ impl Window {
                     [(1280, 800), (1920, 1080), (2560, 1440), (3840, 2160)][id - exchange::HD];
                 self.resize(hwnd, Size { w, h });
             }
-            exchange::FULLSCREEN | exchange::SPAN => self.layout.toggle(hwnd, id == exchange::SPAN),
+            exchange::DIRTY => {
+                self.dirty.set(!self.dirty.get());
+                // A mode change always starts with a complete exposure. The
+                // streaming thread can keep accumulating damage concurrently.
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                self.actions.status(
+                    hwnd,
+                    if self.dirty.get() {
+                        launcher::tr("Repainting changed regions", "局部脏区重绘")
+                    } else {
+                        launcher::tr("Full repaint", "整屏重绘")
+                    },
+                );
+            }
+            exchange::FULLSCREEN | exchange::SPAN => {
+                self.bar.hide();
+                self.layout.toggle(hwnd, id == exchange::SPAN);
+            }
+            exchange::EXIT_FULLSCREEN => self.layout.exit_fullscreen(hwnd),
             other => self.actions.start(hwnd, other),
         }
+        self.update_controls(hwnd);
     }
     fn point(&self, hwnd: HWND, lp: LPARAM, screen: bool) -> bool {
         let mut pt = POINT {
@@ -269,10 +308,14 @@ impl Window {
     fn invalidate_updates(&self, hwnd: HWND) {
         // Release the accumulator before calling user32. The next committed
         // frame can immediately start a new batch, even during a repaint.
-        let partial = self.shared.damage.as_ref().and_then(|damage| {
-            let batch = std::mem::take(&mut *damage.lock().ok()?);
-            batch.take(self.viewport(hwnd)?)
-        });
+        let partial = self
+            .dirty
+            .get()
+            .then(|| {
+                let batch = std::mem::take(&mut *self.shared.damage.lock().ok()?);
+                batch.take(self.viewport(hwnd)?)
+            })
+            .flatten();
         // SAFETY: these are client coordinates, copied during InvalidateRect.
         unsafe {
             if let Some(rects) = partial {
@@ -344,7 +387,7 @@ impl Window {
                     SetStretchBltMode(dc, COLORONCOLOR);
                     let mut sampled = 0;
                     let mut lines = 0;
-                    let partial = self.shared.damage.is_some() && unscaled(v);
+                    let partial = self.dirty.get() && unscaled(v);
                     let clip = source_clip(v, p.left, p.top, p.right, p.bottom);
                     if partial && let Some(rect) = clip {
                         // Keep the original stride. Rebase the top-down DIB
@@ -431,10 +474,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             exchange::READY => {
                 w.actions.finish(hwnd);
+                w.update_controls(hwnd);
                 0
             }
             WM_TIMER if wp == exchange::PROGRESS => {
                 w.actions.progress(hwnd);
+                w.update_bar(hwnd);
                 0
             }
             SIZE_READY => {
@@ -453,7 +498,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_DISPLAYCHANGE => {
+                w.bar.hide();
                 w.layout.reframe(hwnd);
+                w.update_bar(hwnd);
                 0
             }
             WM_PAINT => {
@@ -482,6 +529,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SIZE => {
                 if wp == SIZE_MINIMIZED as usize {
+                    w.bar.hide();
                     w.release();
                     ReleaseCapture();
                 } else {
@@ -497,7 +545,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_DPICHANGED => {
+                w.bar.hide();
                 if w.layout.reframe(hwnd) {
+                    w.update_bar(hwnd);
                     return 0;
                 }
                 let r = &*(lp as *const RECT);
@@ -513,6 +563,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_MOUSEMOVE => {
+                if w.held.get() == 0
+                    && let Some(p) = w.layout.top_edge(hwnd, lp)
+                {
+                    w.bar.reveal(hwnd, Some(p));
+                }
                 w.point(hwnd, lp, false);
                 0
             }
@@ -808,9 +863,10 @@ pub fn open(
         Ok("dirty") => true,
         _ => !paint_full,
     };
-    if dirty_paint {
-        view.damage = Some(Arc::default());
-    }
+    // Keep the same bounded accumulator across live mode changes. In full
+    // mode it saturates at a full repaint until the next dirty-mode drain.
+    let damage = Arc::default();
+    view.damage = Some(Arc::clone(&damage));
     let w = Box::new(Window {
         desktop: view.desktop.clone(),
         size: Cell::new(size),
@@ -819,7 +875,7 @@ pub fn open(
         pending: Cell::new(None),
         shared: Arc::new(Shared {
             log,
-            damage: view.damage.clone(),
+            damage,
             updates: (depth > 1).then_some(UpdateWindowConfig {
                 depth,
                 period_ms: 16,
@@ -832,6 +888,8 @@ pub fn open(
         cursor: cursor::Pointer::default(),
         actions: exchange::Actions::new(runtime.handle().clone(), endpoint, ticket, caption),
         layout: layout::Layout::default(),
+        bar: menu::Capsule::default(),
+        dirty: Cell::new(dirty_paint),
         shortcuts: Cell::new(0),
     });
     // SAFETY: all arguments remain valid until CreateWindowExW returns.
@@ -861,10 +919,11 @@ pub fn open(
             (&*w as *const Window).cast(),
         );
         ensure!(!h.is_null(), "viewer window could not be created");
-        if let Err(e) = exchange::install(h, &w.actions.labels) {
+        if let Err(e) = exchange::install(h, &w.actions).and_then(|_| w.bar.install(h)) {
             DestroyWindow(h);
             return Err(e);
         }
+        w.update_controls(h);
         // Physical key forwarding uses the remote input method. Do not
         // simultaneously compose a second string in the local IME.
         windows_sys::Win32::UI::Input::Ime::ImmAssociateContextEx(h, null_mut(), 0);

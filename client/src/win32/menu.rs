@@ -2,11 +2,22 @@
 //! itself has an appropriate font. Keep native command routing and selection.
 //! Store numeric indexes only in itemData. One table belongs to each UI owner.
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT,
     ODS_SELECTED, ODT_MENU,
 };
+
+pub(super) fn check(root: HMENU, id: usize, active: bool) {
+    // SAFETY: command IDs are unique across the entire menu tree.
+    unsafe {
+        CheckMenuItem(
+            root,
+            id as u32,
+            MF_BYCOMMAND | if active { MF_CHECKED } else { MF_UNCHECKED },
+        );
+    }
+}
 
 struct Caption {
     title: Vec<u16>,
@@ -231,11 +242,19 @@ impl Labels {
             let mut r = d.rcItem;
             if !entry.bar {
                 if d.itemState & ODS_CHECKED != 0 {
-                    let mut check = RECT {
-                        right: r.left + self.px(24),
-                        ..r
-                    };
-                    DrawTextW(dc, wide("●").as_ptr(), -1, &mut check, flags | DT_CENTER);
+                    // Draw a check even if the CJK fallback lacks the glyph.
+                    let pen = CreatePen(PS_SOLID, self.px(2), GetSysColor(ink));
+                    if !pen.is_null() {
+                        let old = SelectObject(dc, pen);
+                        let middle = (r.top + r.bottom) / 2;
+                        let points = [(7, 0), (11, 4), (19, -4)].map(|(x, y)| POINT {
+                            x: r.left + self.px(x),
+                            y: middle + self.px(y),
+                        });
+                        Polyline(dc, points.as_ptr(), points.len() as i32);
+                        SelectObject(dc, old);
+                        DeleteObject(pen);
+                    }
                 }
                 r.left += self.px(27);
                 r.right -= self.px(14);
@@ -271,5 +290,461 @@ impl Drop for Labels {
                 DeleteObject(self.font);
             }
         }
+    }
+}
+
+// Fullscreen uses the same three popup menus as the detached menu bar. This
+// owned, nonactivating window never draws into the remote desktop's DIB.
+const SLIDE: usize = 1;
+const LEAVE: usize = 2;
+const WIDTH: i32 = 416;
+const EXIT: usize = 3;
+const CANCEL: usize = 4;
+
+#[derive(Default)]
+pub(super) struct Capsule {
+    window: Cell<HWND>,
+    menu: Cell<HMENU>,
+    dpi: Cell<i32>,
+    hover: Cell<Option<usize>>,
+    pressed: Cell<Option<usize>>,
+    tracking: Cell<bool>,
+    percent: Cell<Option<u8>>,
+    offset: Cell<i32>,
+}
+
+impl Capsule {
+    /// The viewer must keep this object at a stable address through destruction
+    /// of its owned popup, including nested menu and file-dialog loops.
+    pub(super) unsafe fn install(&self, owner: HWND) -> Result<()> {
+        let class = wide("XBridge.Fullscreen");
+        register(&class, Some(capsule_proc))?;
+        // SAFETY: the boxed viewer owns this field and outlives both HWNDs.
+        unsafe {
+            self.menu.set(GetMenu(owner));
+            let h = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                wide("X-Bridge").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                owner,
+                null_mut(),
+                instance(),
+                (self as *const Self).cast(),
+            );
+            ensure!(!h.is_null(), "cannot create full screen controls");
+            self.window.set(h);
+        }
+        Ok(())
+    }
+
+    fn px(&self, n: i32) -> i32 {
+        (n * self.dpi.get() + 48) / 96
+    }
+    fn height(&self) -> i32 {
+        self.px(if self.percent.get().is_some() { 76 } else { 44 })
+    }
+    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.px(x),
+            top: self.px(y),
+            right: self.px(x + w),
+            bottom: self.px(y + h),
+        }
+    }
+    fn button(&self, index: usize) -> RECT {
+        match index {
+            EXIT => self.rect(294, 6, 114, 32),
+            CANCEL => self.rect(316, 42, 84, 28),
+            _ => self.rect(8 + index as i32 * 94, 6, 92, 32),
+        }
+    }
+    fn hit(&self, lp: LPARAM) -> Option<usize> {
+        let x = lp as i16 as i32;
+        let y = (lp >> 16) as i16 as i32 - self.offset.get();
+        (0..=if self.percent.get().is_some() {
+            CANCEL
+        } else {
+            EXIT
+        })
+            .find(|&i| {
+                let r = self.button(i);
+                x >= r.left && x < r.right && y >= r.top && y < r.bottom
+            })
+    }
+    pub(super) fn hide(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        let h = self.window.get();
+        if h.is_null() || self.dpi.replace(0) == 0 {
+            return;
+        }
+        self.hover.set(None);
+        self.pressed.set(None);
+        // SAFETY: no timers or visible pixels are needed while hidden.
+        unsafe {
+            if GetCapture() == h {
+                ReleaseCapture();
+            }
+            KillTimer(h, SLIDE);
+            KillTimer(h, LEAVE);
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+
+    /// Reveal an idle bar only in the middle of the top four rows. Do not
+    /// follow the pointer mid-transfer.
+    pub(super) fn reveal(&self, owner: HWND, pointer: Option<POINT>) {
+        let h = self.window.get();
+        if h.is_null() || self.dpi.get() != 0 {
+            return;
+        }
+        // SAFETY: monitor rectangles and the pointer are in desktop
+        // coordinates, including negative origins on secondary monitors.
+        unsafe {
+            let monitor = match pointer {
+                Some(p) => MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
+                None => MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST),
+            };
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of_val(&info) as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            let r = info.rcMonitor;
+            let width = r.right - r.left;
+            let center = r.left + width / 2;
+            let dpi = (GetDpiForWindow(owner) as i32)
+                .max(96)
+                .min(width * 96 / WIDTH);
+            if dpi <= 0 {
+                return;
+            }
+            if let Some(p) = pointer
+                && (p.y - r.top > 3
+                    || (p.x - center).abs() > (width / 6).min(128 * dpi / 96)
+                    || WindowFromPoint(p) != owner)
+            {
+                return;
+            }
+            self.dpi.set(dpi);
+            let w = self.px(WIDTH);
+            let height = self.height();
+            if SetTimer(h, LEAVE, 125, None) == 0 {
+                self.dpi.set(0);
+                return;
+            }
+            // Timer-driven reveal keeps the input and frame loop responsive.
+            self.offset.set(if SetTimer(h, SLIDE, 16, None) == 0 {
+                0
+            } else {
+                -height
+            });
+            self.shape(h, w, height);
+            if SetWindowPos(
+                h,
+                HWND_TOP,
+                center - w / 2,
+                r.top + self.px(6),
+                w,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) == 0
+            {
+                self.hide();
+            }
+        }
+    }
+
+    fn shape(&self, h: HWND, w: i32, height: i32) {
+        // SAFETY: a successful SetWindowRgn transfers ownership to USER32.
+        unsafe {
+            let y = self.offset.get();
+            let d = self.px(40);
+            let region = CreateRoundRectRgn(0, y, w + 1, y + height + 1, d, d);
+            if !region.is_null() && SetWindowRgn(h, region, 1) == 0 {
+                DeleteObject(region);
+            }
+            InvalidateRect(h, null(), 0);
+        }
+    }
+
+    pub(super) fn progress(&self, owner: HWND, percent: Option<u8>) {
+        let previous = self.percent.replace(percent);
+        let h = self.window.get();
+        if h.is_null() || self.dpi.get() == 0 {
+            if percent.is_some() {
+                self.reveal(owner, None);
+            }
+            return;
+        }
+        if previous == percent {
+            return;
+        }
+        // SAFETY: keep an open menu anchored when progress starts or ends.
+        // The leave timer hides the bar only after the user has moved away.
+        unsafe {
+            if previous.is_some() != percent.is_some() {
+                KillTimer(h, SLIDE);
+                self.offset.set(0);
+                let w = self.px(WIDTH);
+                let height = self.height();
+                SetWindowPos(
+                    h,
+                    null_mut(),
+                    0,
+                    0,
+                    w,
+                    height,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                self.shape(h, w, height);
+            } else {
+                InvalidateRect(h, null(), 0);
+            }
+        }
+    }
+
+    fn tick(&self, h: HWND, id: usize) {
+        if self.dpi.get() == 0 {
+            return;
+        }
+        // SAFETY: this timer only runs on the popup's thread.
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) == 0 {
+                return;
+            }
+            if id == SLIDE {
+                let height = r.bottom - r.top;
+                self.offset
+                    .set((self.offset.get() + (height + 3) / 4).min(0));
+                if self.offset.get() == 0 {
+                    KillTimer(h, SLIDE);
+                }
+                self.shape(h, r.right - r.left, height);
+            } else if !self.tracking.get() && self.pressed.get().is_none() {
+                let mut p = POINT { x: 0, y: 0 };
+                r.top -= self.px(6); // include the gap back to the trigger
+                if GetCursorPos(&mut p) == 0 || PtInRect(&r, p) == 0 {
+                    if self.percent.get().is_none() {
+                        self.hide();
+                    } else if self.hover.take().is_some() {
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn click(&self, h: HWND, index: usize) {
+        // SAFETY: TrackPopupMenu enters a nested loop. Keep the anchor visible
+        // during tracking, and dispatch via the owner's ordinary command path.
+        unsafe {
+            let owner = GetWindow(h, GW_OWNER);
+            let command = match index {
+                EXIT => exchange::EXIT_FULLSCREEN,
+                CANCEL => exchange::CANCEL,
+                _ => {
+                    let popup = GetSubMenu(self.menu.get(), index as i32);
+                    let mut r = std::mem::zeroed();
+                    if popup.is_null() || GetWindowRect(h, &mut r) == 0 {
+                        return;
+                    }
+                    self.tracking.set(true);
+                    let id = TrackPopupMenu(
+                        popup,
+                        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+                        r.left + self.button(index).left,
+                        r.bottom,
+                        0,
+                        owner,
+                        null(),
+                    );
+                    self.tracking.set(false);
+                    id as usize
+                }
+            };
+            if command != 0 && IsWindow(owner) != 0 {
+                PostMessageW(owner, WM_COMMAND, command, 0);
+            }
+        }
+    }
+
+    fn paint(&self, h: HWND) {
+        let [session, transfer, display] = exchange::tabs();
+        let labels = [
+            session,
+            transfer,
+            display,
+            launcher::tr("Exit full screen", "退出全屏"),
+            launcher::tr("Cancel", "取消"),
+        ];
+        let face = if launcher::zh() {
+            launcher::chinese_face().unwrap_or("Segoe UI")
+        } else {
+            "Segoe UI"
+        };
+        // COLORREF values (BGR) match the launcher's navy and mint palette.
+        const NAVY: COLORREF = 0x372312;
+        const MINT: COLORREF = 0xc7dd57;
+        const HOT: COLORREF = 0x59432a;
+        // SAFETY: paint only in the popup. Restore all selected GDI objects
+        // before releasing our font and ending the paint transaction.
+        unsafe {
+            let mut ps = std::mem::zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            if !dc.is_null() && self.dpi.get() > 0 {
+                let saved = SaveDC(dc);
+                if saved != 0 {
+                    let font = CreateFontW(
+                        -self.px(15),
+                        0,
+                        0,
+                        0,
+                        500,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET.into(),
+                        0,
+                        0,
+                        CLEARTYPE_QUALITY.into(),
+                        0,
+                        wide(face).as_ptr(),
+                    );
+                    SelectObject(dc, font);
+                    SelectObject(dc, GetStockObject(DC_BRUSH));
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    SetViewportOrgEx(dc, 0, self.offset.get(), null_mut());
+                    let fill = |r: RECT, color, corner| {
+                        SetDCBrushColor(dc, color);
+                        let d = self.px(corner);
+                        RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+                    };
+                    let label = |mut r: RECT, name: &str, color| {
+                        SetTextColor(dc, color);
+                        DrawTextW(
+                            dc,
+                            wide(name).as_ptr(),
+                            -1,
+                            &mut r,
+                            DT_NOPREFIX | DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                        );
+                    };
+                    // Keep the silhouette visible over dark remote panels.
+                    SelectObject(dc, GetStockObject(DC_PEN));
+                    SetDCPenColor(dc, 0x806650);
+                    SetDCBrushColor(dc, NAVY);
+                    let d = self.px(40);
+                    RoundRect(dc, 0, 0, self.px(WIDTH), self.height(), d, d);
+                    SelectObject(dc, GetStockObject(NULL_PEN));
+                    for (i, name) in labels.into_iter().enumerate() {
+                        if i == CANCEL && self.percent.get().is_none() {
+                            break;
+                        }
+                        let mut r = self.button(i);
+                        let active = self.hover.get() == Some(i);
+                        if i == EXIT {
+                            fill(r, if active { 0xe2f28a } else { MINT }, 28);
+                        } else if active {
+                            fill(r, HOT, 28);
+                        }
+                        if i < EXIT {
+                            let x = r.right - self.px(13);
+                            let y = self.px(21);
+                            let pts = [
+                                POINT {
+                                    x: x - self.px(4),
+                                    y,
+                                },
+                                POINT {
+                                    x: x + self.px(4),
+                                    y,
+                                },
+                                POINT {
+                                    x,
+                                    y: y + self.px(4),
+                                },
+                            ];
+                            SetDCBrushColor(dc, MINT);
+                            Polygon(dc, pts.as_ptr(), 3);
+                            r.right -= self.px(12);
+                        }
+                        label(r, name, if i == EXIT { NAVY } else { 0xffffff });
+                    }
+                    if let Some(p) = self.percent.get() {
+                        label(
+                            self.rect(10, 42, 134, 28),
+                            &format!("{}  {p}%", launcher::tr("Transfer", "传输进度")),
+                            MINT,
+                        );
+                        fill(self.rect(148, 54, 160, 5), HOT, 5);
+                        if p > 0 {
+                            fill(self.rect(148, 54, 160 * i32::from(p) / 100, 5), MINT, 5);
+                        }
+                    }
+                    RestoreDC(dc, saved);
+                    if !font.is_null() {
+                        DeleteObject(font);
+                    }
+                }
+            }
+            EndPaint(h, &ps);
+        }
+    }
+}
+
+unsafe extern "system" fn capsule_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+    // SAFETY: install passes a field of the boxed viewer. Windows destroys
+    // owned popups before the owning window and the box outlives both.
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = &*(lp as *const CREATESTRUCTW);
+            SetWindowLongPtrW(h, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Capsule;
+        if ptr.is_null() {
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        let bar = &*ptr;
+        match msg {
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => bar.paint(h),
+            WM_TIMER => bar.tick(h, wp),
+            WM_MOUSEMOVE => {
+                let next = bar.hit(lp);
+                if bar.hover.replace(next) != next {
+                    InvalidateRect(h, null(), 0);
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if let Some(i) = bar.hit(lp) {
+                    bar.pressed.set(Some(i));
+                    SetCapture(h);
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(i) = bar.pressed.take() {
+                    ReleaseCapture();
+                    if bar.hit(lp) == Some(i) {
+                        bar.click(h, i);
+                    }
+                }
+            }
+            WM_CAPTURECHANGED => bar.pressed.set(None),
+            WM_NCDESTROY => {
+                bar.window.set(null_mut());
+                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            _ => return DefWindowProcW(h, msg, wp, lp),
+        }
+        0
     }
 }

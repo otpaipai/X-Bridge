@@ -32,6 +32,8 @@ pub const SPAN: usize = 304;
 pub const NATIVE: usize = 305;
 pub const FOLLOW: usize = 306;
 pub const RESIZE: usize = 307;
+pub const DIRTY: usize = 308;
+pub const EXIT_FULLSCREEN: usize = 309;
 pub const HD: usize = 320;
 pub const FHD: usize = 321;
 pub const QHD: usize = 322;
@@ -40,7 +42,9 @@ const COPY: usize = 310;
 const SEND: usize = 311;
 const UPLOAD: usize = 312;
 const DOWNLOAD: usize = 313;
-const CANCEL: usize = 314;
+pub const CANCEL: usize = 314;
+const RATE: usize = 330;
+const RATES: [u16; 8] = [1, 2, 4, 6, 10, 20, 50, 100];
 
 pub(super) struct Menu<'a>(HMENU, &'a menu::Labels, usize);
 impl<'a> Menu<'a> {
@@ -66,21 +70,8 @@ impl<'a> Menu<'a> {
         );
         Ok(())
     }
-    pub(super) fn submenu(&self, name: &str, child: Self) -> Result<()> {
-        // SAFETY: the parent popup menu takes ownership of the child submenu.
-        ensure!(
-            unsafe { AppendMenuW(self.0, MF_POPUP, child.0 as usize, wide(name).as_ptr()) } != 0,
-            "cannot add submenu"
-        );
-        std::mem::forget(child);
-        self.1.style(self.0, name, false)
-    }
     pub(super) fn below(&self, owner: HWND, anchor: HWND, current: Option<u32>) -> Result<usize> {
-        let ids: &[u32] = match &current {
-            Some(id) => std::slice::from_ref(id),
-            None => &[],
-        };
-        self.below_checked(owner, anchor, ids)
+        self.below_checked(owner, anchor, current.as_slice())
     }
     pub(super) fn below_checked(
         &self,
@@ -107,18 +98,18 @@ impl<'a> Menu<'a> {
             ) as usize)
         }
     }
-    fn tab(&self, name: &str, items: &[(usize, &str)]) -> Result<()> {
-        let child = Self::popup(self.1)?;
-        for &(id, label) in items {
-            child.item(id, label)?;
-        }
+    pub(super) fn submenu(&self, name: &str, child: Self) -> Result<()> {
+        self.append(name, child, false)
+    }
+    fn append(&self, name: &str, child: Self, bar: bool) -> Result<()> {
+        ensure!(std::ptr::eq(self.1, child.1), "different menu owners");
         // SAFETY: the parent takes ownership of the complete child menu.
         ensure!(
             unsafe { AppendMenuW(self.0, MF_POPUP, child.0 as usize, wide(name).as_ptr()) } != 0,
             "cannot add menu"
         );
         std::mem::forget(child);
-        self.1.style(self.0, name, true)
+        self.1.style(self.0, name, bar)
     }
 }
 impl Drop for Menu<'_> {
@@ -131,107 +122,149 @@ impl Drop for Menu<'_> {
     }
 }
 
-pub fn install(hwnd: HWND, labels: &menu::Labels) -> Result<()> {
+pub fn tabs() -> [&'static str; 3] {
+    [
+        tr("Session", "会话"),
+        tr("Transfer", "传输"),
+        tr("Display", "显示"),
+    ]
+}
+
+fn rate_label(rate: Option<u16>) -> String {
+    let label = |n| match n {
+        0 => tr("No limit", "不限速").to_owned(),
+        _ => format!("{n} Mbps"),
+    };
+    if let Some(n) = rate {
+        return label(n);
+    }
+    let value = match files::inherited_rate() {
+        Ok(rate) => label(rate.unwrap_or(0)),
+        Err(_) => tr("Invalid setting", "设置无效").into(),
+    };
+    format!("{} · {value}", tr("Default", "默认"))
+}
+
+pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
+    let labels = &actions.labels;
+    let [session, transfer, display] = tabs();
     // SAFETY: the owner installs one standard non-client menu.
     let root = Menu(unsafe { CreateMenu() }, labels, labels.len());
     ensure!(!root.0.is_null(), "cannot create menu bar");
-    root.tab(
-        tr("Session", "会话"),
-        &[
-            (
-                PINYIN,
-                tr(
-                    "Switch remote input method\tCtrl+Alt+I",
-                    "切换远端输入法\tCtrl+Alt+I",
-                ),
-            ),
-            (REMOTE_F4, tr("Send Alt+F4", "发送 Alt+F4")),
-            (
-                DISCONNECT,
-                tr(
-                    "Disconnect and keep desktop\tAlt+F4",
-                    "断开并保留桌面\tAlt+F4",
-                ),
-            ),
-        ],
+
+    let menu = Menu::popup(labels)?;
+    menu.item(
+        PINYIN,
+        tr(
+            "Switch remote input method\tCtrl+Alt+I",
+            "切换远端输入法\tCtrl+Alt+I",
+        ),
     )?;
-    root.tab(
-        tr("Clipboard", "剪贴板"),
-        &[
-            (
-                COPY,
-                tr(
-                    "Copy remote text to this PC\tCtrl+Alt+C",
-                    "取回远端剪贴板文本\tCtrl+Alt+C",
-                ),
-            ),
-            (
-                SEND,
-                tr(
-                    "Send local text to remote clipboard\tCtrl+Alt+V",
-                    "发送本机剪贴板文本\tCtrl+Alt+V",
-                ),
-            ),
-        ],
+    menu.item(
+        DISCONNECT,
+        tr(
+            "Disconnect and keep desktop\tAlt+F4",
+            "断开并保留桌面\tAlt+F4",
+        ),
     )?;
-    root.tab(
-        tr("Files", "文件"),
-        &[
-            (
-                UPLOAD,
-                tr(
-                    "Send to Inbox…\tCtrl+Alt+U",
-                    "发送到远端 Inbox…\tCtrl+Alt+U",
-                ),
-            ),
-            (
-                DOWNLOAD,
-                tr(
-                    "Save from Outbox…\tCtrl+Alt+D",
-                    "从远端 Outbox 保存…\tCtrl+Alt+D",
-                ),
-            ),
-            (
-                CANCEL,
-                tr("Cancel transfer\tCtrl+Alt+X", "取消传输\tCtrl+Alt+X"),
-            ),
-        ],
+    menu.separator()?;
+    let advanced = Menu::popup(labels)?;
+    advanced.item(REMOTE_F4, tr("Send Alt+F4", "发送 Alt+F4"))?;
+    menu.submenu(tr("Advanced actions", "高级操作"), advanced)?;
+    root.append(session, menu, true)?;
+
+    let menu = Menu::popup(labels)?;
+    menu.item(
+        COPY,
+        tr(
+            "Copy remote text to this PC\tCtrl+Alt+C",
+            "取回远端剪贴板文本\tCtrl+Alt+C",
+        ),
     )?;
-    root.tab(
-        tr("Display", "显示"),
-        &[
-            (
-                NATIVE,
-                tr("Actual size\tCtrl+Alt+1", "原始尺寸\tCtrl+Alt+1"),
-            ),
-            (
-                FULLSCREEN,
-                tr("Full screen\tCtrl+Alt+F", "全屏\tCtrl+Alt+F"),
-            ),
-            (
-                SPAN,
-                tr("All monitors\tCtrl+Alt+M", "所有显示器\tCtrl+Alt+M"),
-            ),
-            (
-                RESIZE,
-                tr(
-                    "Resize desktop to window\tCtrl+Alt+R",
-                    "将远端尺寸调整为当前窗口\tCtrl+Alt+R",
-                ),
-            ),
-            (
-                FOLLOW,
-                tr(
-                    "Follow window size\tCtrl+Alt+A",
-                    "远端尺寸跟随窗口\tCtrl+Alt+A",
-                ),
-            ),
-            (HD, "1280 × 800"),
-            (FHD, "1920 × 1080"),
-            (QHD, "2560 × 1440"),
-            (UHD, "3840 × 2160"),
-        ],
+    menu.item(
+        SEND,
+        tr(
+            "Send local text to remote clipboard\tCtrl+Alt+V",
+            "发送本机剪贴板文本\tCtrl+Alt+V",
+        ),
     )?;
+    menu.separator()?;
+    menu.item(
+        UPLOAD,
+        tr(
+            "Send to Inbox…\tCtrl+Alt+U",
+            "发送到远端 Inbox…\tCtrl+Alt+U",
+        ),
+    )?;
+    menu.item(
+        DOWNLOAD,
+        tr(
+            "Save from Outbox…\tCtrl+Alt+D",
+            "从远端 Outbox 保存…\tCtrl+Alt+D",
+        ),
+    )?;
+    menu.item(
+        CANCEL,
+        tr("Cancel transfer\tCtrl+Alt+X", "取消传输\tCtrl+Alt+X"),
+    )?;
+    menu.separator()?;
+    let limits = Menu::popup(labels)?;
+    for (i, &rate) in actions.rates.iter().enumerate() {
+        limits.item(RATE + i, &rate_label(rate))?;
+        if i == 0 {
+            limits.separator()?;
+        }
+    }
+    menu.submenu(tr("File transfer limit", "文件传输限速"), limits)?;
+    root.append(transfer, menu, true)?;
+
+    let menu = Menu::popup(labels)?;
+    menu.item(
+        NATIVE,
+        tr(
+            "Actual size (1:1)\tCtrl+Alt+1",
+            "原始尺寸 (1:1)\tCtrl+Alt+1",
+        ),
+    )?;
+    menu.item(
+        FULLSCREEN,
+        tr("Full screen\tCtrl+Alt+F", "全屏显示\tCtrl+Alt+F"),
+    )?;
+    menu.item(
+        FOLLOW,
+        tr(
+            "Follow window size\tCtrl+Alt+A",
+            "远端尺寸跟随窗口\tCtrl+Alt+A",
+        ),
+    )?;
+    menu.separator()?;
+    let sizes = Menu::popup(labels)?;
+    sizes.item(
+        RESIZE,
+        tr(
+            "Match current window\tCtrl+Alt+R",
+            "匹配当前窗口\tCtrl+Alt+R",
+        ),
+    )?;
+    sizes.separator()?;
+    for (id, label) in [
+        (HD, "1280 × 800"),
+        (FHD, "1920 × 1080   (1080p)"),
+        (QHD, "2560 × 1440   (2K)"),
+        (UHD, "3840 × 2160   (4K)"),
+    ] {
+        sizes.item(id, label)?;
+    }
+    menu.submenu(tr("Remote resolution", "更改远端分辨率"), sizes)?;
+    let advanced = Menu::popup(labels)?;
+    advanced.item(
+        SPAN,
+        tr("All monitors\tCtrl+Alt+M", "跨所有显示器\tCtrl+Alt+M"),
+    )?;
+    advanced.item(DIRTY, tr("Repaint changed regions", "局部脏区重绘"))?;
+    menu.submenu(tr("Advanced display options", "高级显示选项"), advanced)?;
+    root.append(display, menu, true)?;
+
     // SAFETY: SetMenu transfers ownership only on success.
     ensure!(
         unsafe { SetMenu(hwnd, root.0) } != 0,
@@ -358,6 +391,13 @@ enum Reply {
     File(Option<Result<files::Outcome>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileActivity {
+    Idle,
+    Listing,
+    Transferring,
+}
+
 #[derive(Default)]
 struct Progress {
     done: AtomicU64,
@@ -368,10 +408,12 @@ pub struct Actions {
     pub labels: menu::Labels,
     handle: Handle,
     endpoint: ClientEndpoint,
+    rates: Vec<Option<u16>>,
+    rate: Cell<Option<u16>>,
     ticket: Ticket,
     title: String,
     sending: Cell<bool>,
-    file_busy: Cell<bool>,
+    activity: Cell<FileActivity>,
     cancel: RefCell<Option<oneshot::Sender<()>>>,
     progress: Arc<Progress>,
     tx: mpsc::Sender<Reply>,
@@ -388,18 +430,47 @@ fn notify(window: usize, tx: mpsc::Sender<Reply>, value: Reply) {
 impl Actions {
     pub fn new(handle: Handle, endpoint: ClientEndpoint, ticket: Ticket, title: String) -> Self {
         let (tx, rx) = mpsc::channel();
+        // Keep inheritance distinct from explicitly overriding a process cap.
+        let rate = endpoint.file_mbps;
+        let mut rates = vec![None];
+        if !matches!(files::inherited_rate(), Ok(None | Some(0))) || rate == Some(0) {
+            rates.push(Some(0));
+        }
+        rates.extend(RATES.map(Some));
+        if !rates.contains(&rate) {
+            rates.push(rate);
+        }
         Self {
             labels: menu::Labels::new(),
             handle,
             endpoint,
+            rates,
+            rate: Cell::new(rate),
             ticket,
             title,
             sending: Cell::new(false),
-            file_busy: Cell::new(false),
+            activity: Cell::new(FileActivity::Idle),
             cancel: RefCell::new(None),
             progress: Arc::default(),
             tx,
             rx,
+        }
+    }
+    pub fn update_menu(&self, root: HMENU) {
+        for (i, &rate) in self.rates.iter().enumerate() {
+            menu::check(root, RATE + i, self.rate.get() == rate);
+        }
+        let idle = self.activity.get() == FileActivity::Idle;
+        let cancellable = self.cancel.borrow().is_some();
+        // SAFETY: the menu tree remains owned by the viewer in both modes.
+        unsafe {
+            for (id, enabled) in [(CANCEL, cancellable), (UPLOAD, idle), (DOWNLOAD, idle)] {
+                EnableMenuItem(
+                    root,
+                    id as u32,
+                    MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED },
+                );
+            }
         }
     }
     pub fn status(&self, hwnd: HWND, value: &str) {
@@ -412,6 +483,15 @@ impl Actions {
         unsafe {
             SetWindowTextW(hwnd, wide(&title).as_ptr());
         }
+    }
+    pub fn percent(&self) -> Option<u8> {
+        if self.activity.get() != FileActivity::Transferring {
+            return None;
+        }
+        self.cancel.borrow().as_ref()?;
+        let total = self.progress.total.load(Ordering::Relaxed);
+        let done = self.progress.done.load(Ordering::Relaxed);
+        Some((100 * done / total.max(1)).min(100) as u8)
     }
     pub fn progress(&self, hwnd: HWND) {
         let total = self.progress.total.load(Ordering::Relaxed);
@@ -473,7 +553,7 @@ impl Actions {
                 });
             }
             UPLOAD | DOWNLOAD => {
-                if self.file_busy.get() {
+                if self.activity.get() != FileActivity::Idle {
                     self.status(
                         hwnd,
                         tr("Another transfer is in progress", "已有文件正在传输"),
@@ -489,21 +569,37 @@ impl Actions {
                     let _ = cancel.send(());
                 }
             }
+            RATE.. => {
+                if let Some(&rate) = self.rates.get(action - RATE) {
+                    self.rate.set(rate);
+                    self.status(
+                        hwnd,
+                        &format!("{} · {}", tr("Next file", "下次文件传输"), rate_label(rate)),
+                    );
+                }
+            }
             _ => {}
         }
         Ok(())
     }
     fn file(&self, hwnd: HWND, req: files::Request) {
-        if self.file_busy.replace(true) {
+        if self.activity.get() != FileActivity::Idle {
             return;
         }
+        self.activity.set(match req {
+            files::Request::List => FileActivity::Listing,
+            _ => FileActivity::Transferring,
+        });
         let (cancel, mut stop) = oneshot::channel();
         self.cancel.replace(Some(cancel));
         self.progress.done.store(0, Ordering::Relaxed);
         self.progress.total.store(0, Ordering::Relaxed);
         let progress = self.progress.clone();
         let tx = self.tx.clone();
-        let ep = self.endpoint.clone();
+        // File streams negotiate pacing once. Snapshot the current selection
+        // for this request without changing the launcher or other sessions.
+        let mut ep = self.endpoint.clone();
+        ep.file_mbps = self.rate.get();
         let ticket = self.ticket.clone();
         let window = hwnd as usize;
         self.status(hwnd, tr("Contacting remote folder…", "正在访问远端文件夹…"));
@@ -554,7 +650,7 @@ impl Actions {
                 }
                 Reply::File(result) => {
                     self.cancel.take();
-                    self.file_busy.set(false);
+                    self.activity.set(FileActivity::Idle);
                     // SAFETY: stop progress messages on our own window.
                     unsafe {
                         KillTimer(hwnd, PROGRESS);

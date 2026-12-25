@@ -39,17 +39,39 @@ fn position(hwnd: HWND, bar: i32) -> i32 {
     si.nPos
 }
 impl Layout {
-    pub fn check_follow(&self, hwnd: HWND, follow: bool) {
-        // SAFETY: the menu belongs to this window, even while hidden.
-        unsafe {
-            let menu = self.restore.get().map_or_else(|| GetMenu(hwnd), |s| s.menu);
-            if !menu.is_null() {
-                CheckMenuItem(
-                    menu,
-                    exchange::FOLLOW as u32,
-                    MF_BYCOMMAND | if follow { MF_CHECKED } else { MF_UNCHECKED },
-                );
-            }
+    pub fn fullscreen(&self) -> bool {
+        self.restore.get().is_some()
+    }
+    pub fn top_edge(&self, hwnd: HWND, lp: LPARAM) -> Option<POINT> {
+        let mut p = POINT {
+            x: lp as i16 as i32,
+            y: (lp >> 16) as i16 as i32,
+        };
+        // A spanned desktop can have monitor tops at different heights.
+        if !self.fullscreen() || (!self.span.get() && p.y > 3) {
+            return None;
+        }
+        // SAFETY: this is a client-coordinate mouse move from the viewer.
+        (unsafe { ClientToScreen(hwnd, &mut p) } != 0).then_some(p)
+    }
+    pub fn menu(&self, hwnd: HWND) -> HMENU {
+        // SAFETY: The detached menu stays alive until restore or Layout::drop.
+        self.restore
+            .get()
+            .map_or_else(|| unsafe { GetMenu(hwnd) }, |s| s.menu)
+    }
+    pub fn update_menu(&self, root: HMENU) {
+        menu::check(root, exchange::NATIVE, self.native.get());
+        menu::check(
+            root,
+            exchange::FULLSCREEN,
+            self.fullscreen() && !self.span.get(),
+        );
+        menu::check(root, exchange::SPAN, self.fullscreen() && self.span.get());
+    }
+    pub fn exit_fullscreen(&self, hwnd: HWND) {
+        if self.fullscreen() {
+            self.toggle(hwnd, self.span.get());
         }
     }
     pub fn fit(&self, hwnd: HWND, size: Size) {
@@ -101,19 +123,6 @@ impl Layout {
                         SetScrollInfo(hwnd, bar, &si, 1);
                     }
                 }
-            }
-            let menu = self.restore.get().map_or_else(|| GetMenu(hwnd), |s| s.menu);
-            if !menu.is_null() {
-                CheckMenuItem(
-                    menu,
-                    exchange::NATIVE as u32,
-                    MF_BYCOMMAND
-                        | if self.native.get() {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        },
-                );
             }
             InvalidateRect(hwnd, null(), 0);
         }
