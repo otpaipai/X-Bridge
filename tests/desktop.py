@@ -235,6 +235,9 @@ def main():
     parser.add_argument('--delta',action='store_true')
     parser.add_argument('--scroll',action='store_true')
     parser.add_argument('--xeda',action='store_true')
+    parser.add_argument('--image-cache',action='store_true')
+    parser.add_argument('--compression',choices=['lz4','zstd1','zstd4','auto'])
+    parser.add_argument('--numa')
     args=parser.parse_args()
     if args.layers and args.pixels:
         parser.error('--layers conflicts with --pixels')
@@ -256,6 +259,12 @@ def main():
                 options.append('--delta')
             if args.xeda:
                 options.append('--xeda')
+            if args.image_cache:
+                options.append('--image-cache')
+            if args.compression:
+                options.extend(['--compression',args.compression])
+            if args.numa:
+                options.extend(['--numa',args.numa])
             records=execute(work,profiles,args.pixels,options)
             for r in records:
                 r.pop('id')
