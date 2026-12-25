@@ -77,7 +77,7 @@ Win32 的输入与图形走同一条双向主连接。发送端只在写一条�
 
 离线核对可用 `python3 -B tests/capture.py --case windows --modes stock unified` 采集，再用 `target/release/xb-replay build/traces/windows unified` 对照原版 Xvfb。场景名还可选 `resources`、`raster` 和 `text`。实时核对用 `python3 -B tests/desktop.py --layers --masks`，该脚本的 `--masks` 会一并传入 `--pixmaps --raster`。
 
-发送端另有四个可独立启用的选项。`--delta` 维护一份按指令顺序更新的回放副本，比较行内短段并合并相邻变化。没有变化时可回复 Idle。`--image-cache` 在命令回放与前帧差分之后，使用至多 64 个专用离屏槽位和 16 MiB 预算缓存重复出现的残余图像矩形，摘要命中后经逐字节核对改为本地复制。`--xeda` 对较大的根屏幕补图尝试 64×64 索引色块，未缩小时保留原像素。`--compression` 选择整帧无损压缩策略（默认 `lz4`，可选 `zstd1`、`zstd4` 或按已确认帧有效带宽自动切换的 `auto`；Zstd 档位在采样检测到连续色调或抗锯齿渐变时对剩余原始补图启用可逆行内字节差分）。另外，`--numa`（默认 `auto`）在多路服务器上按会话轮询绑定 NUMA 节点并在启动前预检 `/dev/shm` 可用容量。
+发送端另有四个可独立启用的选项。`--delta` 维护一份按指令顺序更新的回放副本，比较行内短段并合并相邻变化。没有变化时可回复 Idle。`--image-cache` 在命令回放与前帧差分之后，使用至多 64 个专用离屏槽位和 16 MiB 预算缓存重复出现的残余图像矩形，摘要命中后经逐字节核对改为本地复制。`--xeda` 对较大的根屏幕补图尝试 64×64 索引色块，未缩小时保留原像素。`--compression` 选择整帧无损压缩策略（默认 `lz4`，可选 `zstd1`、`zstd4` 或按已确认帧有效带宽自动切换的 `auto`；Zstd 档位在采样检测到连续色调或抗锯齿渐变时对剩余原始补图启用可逆行内字节差分）。另外，`--numa`（默认 `auto`）在多路服务器上按会话轮询绑定 NUMA 节点并在启动前预检 `/dev/shm` 可用容量。`--profile eda` 一键启用上述无损图形复用、跨帧掩码、残余图像缓存、平移、XEDA、唤醒、自适应窗口与 `auto` 帧压缩。
 
 ### 同一帧内连续移动
 

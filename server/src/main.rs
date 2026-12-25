@@ -51,6 +51,25 @@ enum Action {
         socket: Option<PathBuf>,
     },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Profile {
+    #[default]
+    Default,
+    Eda,
+}
+
+impl std::str::FromStr for Profile {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim() {
+            "default" => Ok(Self::Default),
+            "eda" => Ok(Self::Eda),
+            other => Err(format!("expected 'default' or 'eda', got '{other}'")),
+        }
+    }
+}
+
 #[derive(Args)]
 struct Serve {
     /// Unix socket in a private directory owned by the current user.
@@ -75,6 +94,14 @@ struct Serve {
     /// Enable offline Fcitx5 Pinyin in new desktop profiles (Ctrl+Space).
     #[arg(long, requires = "xvfb")]
     pinyin: bool,
+    /// Preset optimization bundle: 'default' (conservative) or 'eda' (full lossless pipeline).
+    #[arg(
+        long,
+        requires = "xvfb",
+        conflicts_with = "pixels",
+        default_value = "default"
+    )]
+    profile: Profile,
     /// Disable drawing commands and send only lossless images.
     #[arg(long, requires = "xvfb")]
     pixels: bool,
@@ -109,8 +136,8 @@ struct Serve {
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     image_cache: bool,
     /// Frame lossless compression policy: 'lz4', 'zstd1', 'zstd4', or 'auto' (rate-based).
-    #[arg(long, default_value = "lz4")]
-    compression: live::CompressionMode,
+    #[arg(long)]
+    compression: Option<live::CompressionMode>,
     /// Test only. Grab the isolated X server and compare every tick to GetImage.
     #[arg(long, requires = "xvfb")]
     audit: bool,
@@ -361,7 +388,25 @@ impl Drop for OwnedSocket {
     }
 }
 
-async fn serve(args: Serve) -> Result<()> {
+async fn serve(mut args: Serve) -> Result<()> {
+    if args.profile == Profile::Eda {
+        args.split = true;
+        args.merge_moves = true;
+        args.layers = true;
+        args.pixmaps = true;
+        args.raster = true;
+        args.masks = true;
+        args.delta = true;
+        args.scroll = true;
+        args.xeda = true;
+        args.image_cache = true;
+        args.idle_wake = true;
+        args.adaptive_window = true;
+    }
+    let compression = args.compression.unwrap_or(match args.profile {
+        Profile::Default => live::CompressionMode::Lz4,
+        Profile::Eda => live::CompressionMode::Auto,
+    });
     private_dir(&args.socket)?;
     let trace = args
         .trace
@@ -433,7 +478,7 @@ async fn serve(args: Serve) -> Result<()> {
             args.scroll,
             args.xeda,
             args.image_cache,
-            args.compression,
+            compression,
             args.adaptive_window,
             args.merge_moves,
             args.capture_stats.as_deref(),

@@ -238,6 +238,7 @@ def main():
     parser.add_argument('--image-cache',action='store_true')
     parser.add_argument('--compression',choices=['lz4','zstd1','zstd4','auto'])
     parser.add_argument('--numa')
+    parser.add_argument('--profile',choices=['default','eda'])
     args=parser.parse_args()
     if args.layers and args.pixels:
         parser.error('--layers conflicts with --pixels')
@@ -265,6 +266,8 @@ def main():
                 options.extend(['--compression',args.compression])
             if args.numa:
                 options.extend(['--numa',args.numa])
+            if args.profile:
+                options.extend(['--profile',args.profile])
             records=execute(work,profiles,args.pixels,options)
             for r in records:
                 r.pop('id')

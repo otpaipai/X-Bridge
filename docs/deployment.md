@@ -89,9 +89,10 @@ target/release/xb-server serve \
 | 场景 | 服务端可试 | 查看器可试 |
 |---|---|---|
 | 首次接入或排查画面差异 | 保持默认，必要时单独用 `--pixels` 取得纯像素对照 | 单帧、完整重绘 |
-| 经常拖动带遮挡的大窗口 | `--split --idle-wake`，输入频繁时可加 `--merge-moves` | 六帧、局部重绘，优先 1∶1 |
-| 密集版图平移、滚动网页 | `--pixmaps --masks --raster --xeda --delta --scroll --idle-wake` | 六帧、局部重绘 |
-| 带宽波动、长队列 | 在试用配置上加 `--adaptive-window`，同时传文件可设文件限速 | 六至八帧，比较恢复时的画面年龄和松键 |
+| 通用 EDA 与多窗口桌面（推荐组合） | `--profile eda`（一键启用四路图形复用、跨帧掩码、残余图像缓存、平移、XEDA、自适应压缩与唤醒） | 六帧、局部重绘，优先 1∶1 |
+| 经常拖动带遮挡的大窗口 | `--split --layers --idle-wake`，输入频繁时可加 `--merge-moves` | 六帧、局部重绘，优先 1∶1 |
+| 密集版图平移、滚动网页 | `--pixmaps --masks --raster --xeda --delta --scroll --image-cache --idle-wake` | 六帧、局部重绘 |
+| 带宽波动、跨网跳板或长队列 | 在试用配置上加 `--adaptive-window --compression auto`，同时传文件可设文件限速 | 六至八帧，比较恢复时的画面年龄和松键 |
 
 当输入速度高于画面采样速度时，同一窗口可能在一次采样里被搬动多次。服务端的 `--merge-moves` 可[合并同一帧的重复复制](architecture.md#同一帧内连续移动)，减少查看器的内存搬运量。默认关闭，不与 `--pixels` 同用。若每帧只有一次窗口位移，或移动的是应用窗口内部的版图，通常无此收益。可用 `xb-server serve --help` 核对当前构建是否有此选项。
 
