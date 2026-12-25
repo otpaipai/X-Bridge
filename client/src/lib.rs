@@ -5,11 +5,14 @@ use serde_json::{Value, json};
 use std::io::Write;
 use xb_protocol::control::Info;
 pub mod clipboard;
+pub mod connection;
 pub mod damage;
 pub mod files;
 pub mod interaction;
 pub mod live;
+pub mod pairing;
 pub mod profiles;
+pub mod site;
 
 pub fn info(item: &Info) -> Value {
     json!({"id":item.id.to_string(),"name":item.name,"epoch":item.epoch,

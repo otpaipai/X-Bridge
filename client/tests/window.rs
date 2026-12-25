@@ -154,3 +154,113 @@ async fn recovery_drains_without_partial_commit_or_serial_reuse() -> Result<()> 
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn interleaved_assist_shadow_access_and_remote_resize() -> Result<()> {
+    use xb_protocol::{
+        control::ShadowAccess::{SharedInput, ViewOnly},
+        live::{AssistEntry, AssistNotice, CursorShape, Input},
+    };
+    let (a, b) = tokio::io::duplex(8192);
+    let mut wire = Wire::new(a);
+    let mut peer = Wire::new(b);
+    let notice = AssistNotice {
+        viewers: vec![AssistEntry {
+            name: "alice".into(),
+            access: SharedInput,
+            is_admin: true,
+        }],
+    };
+    let motion = Input::Motion { x: 5, y: 7 };
+    let size = Size { w: 400, h: 300 };
+    let server = async {
+        assert_eq!(
+            peer.recv().await?,
+            Control::AttachShadow {
+                id: ID,
+                access: ViewOnly,
+                assistant: String::new()
+            }
+        );
+        peer.control(Control::Attached(Info {
+            id: ID,
+            name: "desktop".into(),
+            size: SIZE,
+            epoch: 2,
+            busy: true,
+            live: true,
+        }))
+        .await?;
+        assert_eq!(peer.read(8192).await?, poll(stamp(0), &[])?);
+        peer.send(&notice.packet(stamp(0))?).await?;
+        peer.send(&CursorShape::default().packet(stamp(0))?).await?;
+        peer.send(&encode_live(&full(1, 15))?).await?;
+        assert_eq!(peer.read(8192).await?, applied(stamp(1), true));
+        // No input, resize, or authorization packets may escape view-only mode.
+        assert_eq!(
+            peer.recv().await?,
+            Control::SetShadowAccess(stamp(1), SharedInput)
+        );
+        peer.control(Control::Denied(xb_protocol::control::Denial::Forbidden))
+            .await?;
+        assert_eq!(
+            peer.recv().await?,
+            Control::SetShadowAccess(stamp(1), SharedInput)
+        );
+        peer.control(Control::ShadowAccessChanged(stamp(1), SharedInput))
+            .await?;
+        assert_eq!(peer.read(8192).await?, poll(stamp(1), &[motion])?);
+        peer.send(&CursorShape::default().packet(stamp(1))?).await?;
+        peer.send(&AssistNotice::default().packet(stamp(1))?)
+            .await?;
+        peer.send(&idle(stamp(1))).await?;
+        assert_eq!(
+            peer.recv().await?,
+            Control::SetShadowAccess(stamp(1), ViewOnly)
+        );
+        peer.control(Control::ShadowAccessChanged(stamp(1), ViewOnly))
+            .await?;
+        assert_eq!(peer.read(8192).await?, poll(stamp(1), &[])?);
+        let reset = Frame {
+            stamp: stamp(2),
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: [1, 2, 3, 255].repeat(size.pixels()?),
+            }],
+        };
+        peer.send(&encode_live(&reset)?).await?;
+        assert_eq!(peer.read(8192).await?, applied(stamp(2), true));
+        assert_eq!(peer.recv().await?, Control::Detach(stamp(2)));
+        peer.control(Control::Detached(stamp(2))).await
+    };
+    let client = async {
+        let mut view = View::attach_shadow(&mut wire, ID, ViewOnly).await?;
+        assert!(view.step(&mut wire, &[]).await?);
+        assert_eq!(view.assist, notice);
+        assert_eq!(view.cursor_changes, 1);
+        assert!(view.step(&mut wire, &[motion]).await.is_err());
+        assert!(!view.resize(&mut wire, size).await?);
+        assert!(view.authorize(&mut wire).await.is_err());
+        assert!(!view.set_shadow_access(&mut wire, SharedInput).await?);
+        assert!(view.step(&mut wire, &[motion]).await.is_err());
+        assert!(view.set_shadow_access(&mut wire, SharedInput).await?);
+        assert_eq!(view.shadow_access, Some(SharedInput));
+        assert!(!view.step(&mut wire, &[motion]).await?);
+        assert_eq!(view.cursor_changes, 2);
+        assert!(view.assist.viewers.is_empty());
+        assert!(!view.resize(&mut wire, size).await?);
+        view.set_shadow_access(&mut wire, ViewOnly).await?;
+        assert!(view.step(&mut wire, &[]).await?);
+        assert_eq!(view.session.size, size);
+        assert!(view.step(&mut wire, &[motion]).await.is_err());
+        view.detach(&mut wire).await
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    Ok(())
+}

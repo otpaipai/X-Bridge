@@ -19,6 +19,12 @@ pub struct Profile {
     /// False uses dirty-region GDI repaint (recommended); true forces full-frame GDI repaint.
     pub paint_full: bool,
     pub last: Option<Id>,
+    pub server_fp: Option<String>,
+    pub ssh_host_fp: Option<String>,
+    pub user: String,
+    pub remember_device: bool,
+    /// Hex digest of our own client certificate, never a path from a peer.
+    pub device_id: Option<String>,
 }
 
 impl Profile {
@@ -36,6 +42,11 @@ impl Profile {
             file_mbps: None,
             paint_full: false,
             last: None,
+            server_fp: None,
+            ssh_host_fp: None,
+            user: String::new(),
+            remember_device: true,
+            device_id: None,
         }
     }
 
@@ -64,6 +75,25 @@ impl Profile {
             (text.encode_utf16().count() <= 1024 && !text.chars().any(char::is_control))
                 .then(|| text.trim().to_string())
         };
+        let optional = |name: &str| match v.get(name) {
+            Some(value) if !value.is_null() => field(name, "").map(Some),
+            _ => Some(None),
+        };
+        let server_fp = optional("server_fp")?
+            .map(|s| xb_transport::cert::normalize_fingerprint(&s))
+            .transpose()
+            .ok()?;
+        let ssh_host_fp = optional("ssh_host_fp")?;
+        if ssh_host_fp
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 128)
+        {
+            return None;
+        }
+        let device_id = optional("device_id")?;
+        if device_id.as_ref().is_some_and(|id| !valid_id(id)) {
+            return None;
+        }
         let host = field("host", "")?;
         if host.is_empty() {
             return None;
@@ -85,15 +115,26 @@ impl Profile {
             } else {
                 String::new()
             },
+            server_fp,
+            ssh_host_fp,
+            user: field("user", "")?,
+            remember_device: v["remember_device"].as_bool().unwrap_or(true),
+            device_id,
             last: v["last"].as_str().and_then(|s| s.parse().ok()),
         })
     }
 
     fn encode(&self) -> Value {
         json!({"ssh":self.ssh,"host":self.host,"config":self.config,
+            "user":self.user,"server_fp":self.server_fp,"ssh_host_fp":self.ssh_host_fp,
+            "remember_device":self.remember_device,"device_id":self.device_id,
             "jump":self.jump,"window":self.window,"file_mbps":self.file_mbps,
             "paint_full":self.paint_full,"last":self.last.map(|id|id.to_string())})
     }
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Default)]
@@ -148,7 +189,8 @@ impl History {
     }
 
     pub fn remember(&mut self, p: Profile) {
-        self.entries.retain(|e| !e.matches(&p));
+        self.entries
+            .retain(|e| !e.matches(&p) || (!e.user.is_empty() && e.user != p.user));
         self.entries.insert(0, p);
         self.entries.truncate(LIMIT);
     }

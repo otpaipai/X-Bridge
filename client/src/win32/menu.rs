@@ -310,6 +310,7 @@ pub(super) struct Capsule {
     pressed: Cell<Option<usize>>,
     tracking: Cell<bool>,
     percent: Cell<Option<u8>>,
+    notice: RefCell<String>,
     offset: Cell<i32>,
 }
 
@@ -346,7 +347,9 @@ impl Capsule {
         (n * self.dpi.get() + 48) / 96
     }
     fn height(&self) -> i32 {
-        self.px(if self.percent.get().is_some() { 76 } else { 44 })
+        self.px(44
+            + 32 * i32::from(self.percent.get().is_some())
+            + 32 * i32::from(!self.notice.borrow().is_empty()))
     }
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
@@ -472,22 +475,27 @@ impl Capsule {
         }
     }
 
-    pub(super) fn progress(&self, owner: HWND, percent: Option<u8>) {
+    pub(super) fn progress(&self, owner: HWND, percent: Option<u8>, notice: &str) {
+        let was_empty = self.notice.borrow().is_empty();
+        let updated = self.notice.borrow().as_str() != notice;
+        if updated {
+            self.notice.replace(notice.into());
+        }
         let previous = self.percent.replace(percent);
         let h = self.window.get();
         if h.is_null() || self.dpi.get() == 0 {
-            if percent.is_some() {
+            if percent.is_some() || !notice.is_empty() {
                 self.reveal(owner, None);
             }
             return;
         }
-        if previous == percent {
+        if previous == percent && !updated {
             return;
         }
         // SAFETY: keep an open menu anchored when progress starts or ends.
         // The leave timer hides the bar only after the user has moved away.
         unsafe {
-            if previous.is_some() != percent.is_some() {
+            if previous.is_some() != percent.is_some() || was_empty != notice.is_empty() {
                 KillTimer(h, SLIDE);
                 self.offset.set(0);
                 let w = self.px(WIDTH);
@@ -530,7 +538,7 @@ impl Capsule {
                 let mut p = POINT { x: 0, y: 0 };
                 r.top -= self.px(6); // include the gap back to the trigger
                 if GetCursorPos(&mut p) == 0 || PtInRect(&r, p) == 0 {
-                    if self.percent.get().is_none() {
+                    if self.percent.get().is_none() && self.notice.borrow().is_empty() {
                         self.hide();
                     } else if self.hover.take().is_some() {
                         InvalidateRect(h, null(), 0);
@@ -549,6 +557,12 @@ impl Capsule {
                 EXIT => exchange::WINDOWED,
                 CANCEL => exchange::CANCEL,
                 _ => {
+                    if GetMenuState(self.menu.get(), index as u32, MF_BYPOSITION)
+                        & (MF_GRAYED | MF_DISABLED)
+                        != 0
+                    {
+                        return;
+                    }
                     let popup = GetSubMenu(self.menu.get(), index as i32);
                     let mut r = std::mem::zeroed();
                     if popup.is_null() || GetWindowRect(h, &mut r) == 0 {
@@ -632,7 +646,7 @@ impl Capsule {
                             wide(name).as_ptr(),
                             -1,
                             &mut r,
-                            DT_NOPREFIX | DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                            DT_NOPREFIX | DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS,
                         );
                     };
                     // Keep the silhouette visible over dark remote panels.
@@ -675,6 +689,16 @@ impl Capsule {
                             r.right -= self.px(12);
                         }
                         label(r, name, if i == EXIT { NAVY } else { 0xffffff });
+                    }
+                    if !self.notice.borrow().is_empty() {
+                        let y = if self.percent.get().is_some() { 74 } else { 42 };
+                        let warning = self.rect(14, y, WIDTH - 28, 28);
+                        fill(warning, 0x18478b, 20);
+                        label(
+                            self.rect(23, y, WIDTH - 46, 28),
+                            &self.notice.borrow(),
+                            0xffffff,
+                        );
                     }
                     if let Some(p) = self.percent.get() {
                         label(

@@ -27,6 +27,9 @@ struct Direct {
     /// Directly attach to this session. Without arguments open the launcher.
     #[arg(long)]
     open: Id,
+    /// Join an active desktop without taking over its controller lease.
+    #[arg(long, value_parser=xb_client::live::parse_shadow, value_name="view|input")]
+    shadow: Option<xb_protocol::control::ShadowAccess>,
     /// Write a new bounded CSV of receive, replay, ACK and GDI durations.
     #[arg(long)]
     presentation_log: Option<std::path::PathBuf>,
@@ -109,8 +112,8 @@ pub fn run() -> Result<()> {
     } else {
         let args = Direct::try_parse()?;
         viewer::open(
-            args.endpoint,
-            args.open,
+            args.endpoint.into(),
+            viewer::Target::Direct(args.open, args.shadow),
             args.presentation_log,
             args.window,
             false,

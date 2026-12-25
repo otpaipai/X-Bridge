@@ -88,7 +88,14 @@ fn fallback(owner: HWND, title: &str, body: &str, action: Option<&str>) -> Optio
     t.dword(WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_CENTER | DS_MODALFRAME | DS_SETFONT) as u32);
     t.dword(0);
     let (count, height) = if action.is_some() {
-        (4, 94u16)
+        (
+            4,
+            if body.lines().count() > 2 {
+                174u16
+            } else {
+                94u16
+            },
+        )
     } else {
         (3, 150u16)
     };
@@ -100,7 +107,19 @@ fn fallback(owner: HWND, title: &str, body: &str, action: Option<&str>) -> Optio
     t.control(STATIC, -1, [12, 10, 234, 15], NO_PREFIX, title);
     let y = height - 28;
     if let Some(action) = action {
-        t.control(STATIC, BODY, [12, 27, 234, 36], NO_PREFIX, body);
+        if height > 94 {
+            // A complete fingerprint must remain readable and selectable,
+            // even in the fallback font on a localized Windows installation.
+            t.control(
+                EDIT,
+                BODY,
+                [12, 27, 234, height - 61],
+                WS_VSCROLL | WS_TABSTOP | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+                body,
+            );
+        } else {
+            t.control(STATIC, BODY, [12, 27, 234, 36], NO_PREFIX, body);
+        }
         t.control(
             BUTTON,
             IDYES,

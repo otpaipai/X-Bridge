@@ -21,11 +21,17 @@ use windows_sys::Win32::{
         },
     },
 };
-use xb_client::profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile};
+use xb_client::{
+    connection::{self, Connection},
+    pairing::Pairing,
+    profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile},
+    site::{self, Login, certs_ready},
+};
 use xb_protocol::{
     Size,
-    control::{Control, Info, desktop_size},
+    control::{ClusterInfo, Control, desktop_size},
 };
+use xb_transport::{UntrustedServerCert, portable::UntrustedSshHostKey};
 
 const W: i32 = 944;
 const H: i32 = 606;
@@ -45,6 +51,11 @@ const RECENT: i32 = 113;
 const ADVANCED: i32 = 114;
 const PRESET: i32 = 115;
 const NEW_SIZE: i32 = 116;
+const USER: i32 = 117;
+const PASSWORD: i32 = 118;
+const REMEMBER: i32 = 119;
+const SWITCH: i32 = 120;
+const PAIR: i32 = 121;
 const FINISHED: u32 = WM_APP + 20;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
@@ -100,14 +111,8 @@ fn default_dir() -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn certs_ready(dir: &str) -> bool {
-    if dir.is_empty() {
-        return false;
-    }
-    let base = Path::new(dir);
-    ["ca.pem", "client.pem", "client.key"]
-        .into_iter()
-        .all(|name| base.join(name).is_file())
+fn devices() -> Option<PathBuf> {
+    Some(profile()?.parent()?.join("devices"))
 }
 fn load(dir: &str) -> History {
     use std::io::Read;
@@ -143,59 +148,197 @@ fn save(history: &History) -> Result<()> {
 
 enum Action {
     List,
+    Pair,
     Create(String, Option<Size>),
-    Open(Id),
-    Terminate(Id, u64),
+    Open(ClusterInfo),
+    Terminate(ClusterInfo),
 }
-struct Reply {
-    sessions: Vec<Info>,
-    selected: Option<Id>,
-}
-type ResultSlot = Arc<Mutex<Option<std::result::Result<Reply, String>>>>;
 
-fn work(endpoint: ClientEndpoint, action: Action, depth: u8, paint_full: bool) -> Result<Reply> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let mut selected = None;
-    let open = match action {
-        Action::Open(id) => Some(id),
-        Action::Create(name, initial_size) => Some(rt.block_on(async {
-            let mut wire = endpoint.connect().await?;
-            let req = match initial_size {
-                Some(sz) => Control::CreateSized(name, sz),
-                None => Control::Create(name),
+struct Job {
+    connection: Connection,
+    peer: Option<Connection>,
+    site: Profile,
+    mode: Login,
+    action: Action,
+    depth: u8,
+    fresh: bool,
+}
+
+struct Reply {
+    sessions: Vec<ClusterInfo>,
+    selected: Option<Id>,
+    paired: Option<Profile>,
+}
+
+type ResultSlot = Arc<Mutex<Option<(Job, Result<Reply>)>>>;
+
+impl Job {
+    fn work(&mut self) -> Result<Reply> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut selected = None;
+        match &self.action {
+            Action::Open(row) => {
+                viewer::open(
+                    self.connection.clone(),
+                    viewer::Target::Session(row, &self.site.user, self.peer.as_ref()),
+                    None,
+                    Some(self.depth),
+                    self.site.paint_full,
+                )?;
+                selected = Some(row.info.id);
+            }
+            Action::Create(name, size) => {
+                let id = rt.block_on(async {
+                    let mut wire = self.connection.login(None).await?;
+                    let req = match size {
+                        Some(sz) => Control::CreateSized(name.clone(), *sz),
+                        None => Control::Create(name.clone()),
+                    };
+                    let Control::Details(s) = wire.request(req).await? else {
+                        bail!("missing session details")
+                    };
+                    wire.finish().await?;
+                    Ok::<_, anyhow::Error>(s.id)
+                })?;
+                viewer::open(
+                    self.connection.clone(),
+                    viewer::Target::Direct(id, None),
+                    None,
+                    Some(self.depth),
+                    self.site.paint_full,
+                )?;
+                selected = Some(id);
+            }
+            Action::Terminate(row) => {
+                ensure!(
+                    !row.info.busy && (row.owner.is_empty() || row.owner == self.site.user),
+                    "cannot end a shared desktop"
+                );
+                rt.block_on(async {
+                    let (_, mut wire) = self
+                        .connection
+                        .for_session(row, &self.site.user, self.peer.as_ref())
+                        .await?;
+                    ensure!(
+                        wire.request(Control::Terminate(row.info.id, row.info.epoch))
+                            .await?
+                            == Control::Terminated(row.info.id)
+                    );
+                    wire.finish().await
+                })?;
+            }
+            Action::List | Action::Pair => {}
+        }
+        rt.block_on(async {
+            let device = if self.fresh && self.mode == Login::Password && self.site.remember_device
+            {
+                Some(Pairing::new(
+                    "X-Bridge Windows",
+                    &devices().context("LOCALAPPDATA")?,
+                    true,
+                )?)
+            } else {
+                None
             };
-            let Control::Details(s) = wire.request(req).await? else {
-                bail!("missing session details")
+            let mut wire = self.connection.login(device.as_ref()).await?;
+            self.fresh = false;
+            self.site
+                .ssh_host_fp
+                .clone_from(&self.connection.ssh_host_fp);
+            if let Some(fp) = &self.connection.endpoint.server_fingerprint {
+                self.site.server_fp = Some(fp.clone());
+            }
+            if let Some(device) = device {
+                self.site.device_id = Some(device.id().into());
+            }
+            let mut admin = false;
+            if let Some(identity) = connection::whoami(&mut wire).await? {
+                ensure!(
+                    identity.authenticated,
+                    "{}",
+                    tr("Please sign in again.", "请重新登录。")
+                );
+                if self.mode == Login::Device && !self.site.user.is_empty() {
+                    ensure!(self.site.user == identity.user, "device account changed");
+                }
+                self.site.user = identity.user;
+                admin = identity.is_admin;
+            }
+            let (sessions, paired) = if matches!(self.action, Action::Pair) {
+                let device = Pairing::new(
+                    "X-Bridge Windows",
+                    &devices().context("LOCALAPPDATA")?,
+                    true,
+                )?;
+                let boot = device.pair(&mut wire).await?;
+                let profile = site::paired_profile(
+                    &self.site,
+                    boot.tls_port,
+                    boot.fingerprint,
+                    device.id(),
+                    &default_dir(),
+                )?;
+                (vec![], Some(profile))
+            } else {
+                (connection::cluster(&mut wire, admin).await?, None)
             };
             wire.finish().await?;
-            Ok::<_, anyhow::Error>(s.id)
-        })?),
-        Action::Terminate(id, epoch) => {
-            rt.block_on(async {
-                let mut wire = endpoint.connect().await?;
-                ensure!(
-                    wire.request(Control::Terminate(id, epoch)).await? == Control::Terminated(id)
-                );
-                wire.finish().await
-            })?;
-            None
-        }
-        Action::List => None,
-    };
-    if let Some(id) = open {
-        viewer::open(endpoint.clone(), id, None, Some(depth), paint_full)?;
-        selected = Some(id);
+            Ok(Reply {
+                sessions,
+                selected,
+                paired,
+            })
+        })
     }
-    rt.block_on(async {
-        let mut wire = endpoint.connect().await?;
-        let Control::Sessions(sessions) = wire.request(Control::List).await? else {
-            bail!("invalid session listing")
+
+    /// Prompt only on a first contact. Pinned key changes are errors, never
+    /// a second chance to enter a password against a different server.
+    fn confirm_trust(&mut self, h: HWND, error: &anyhow::Error) -> Option<bool> {
+        if !self.fresh {
+            return None;
+        }
+        let (kind, host, fp) = if let Some(e) = error.downcast_ref::<UntrustedServerCert>() {
+            if e.mismatch_expected.is_some()
+                || self.connection.endpoint.server_fingerprint.is_some()
+            {
+                return None;
+            }
+            ("TLS", e.endpoint.clone(), e.fingerprint.clone())
+        } else {
+            let e = error.downcast_ref::<UntrustedSshHostKey>()?;
+            if e.mismatch_expected.is_some() || self.connection.ssh_host_fp.is_some() {
+                return None;
+            }
+            (
+                "SSH",
+                connection::address(&e.host, e.port),
+                e.fingerprint.clone(),
+            )
         };
-        wire.finish().await?;
-        Ok(Reply { sessions, selected })
-    })
+        let body = format!(
+            "{kind}  {host}\r\n\r\n{fp}\r\n\r\n{}",
+            tr(
+                "Verify the fingerprint with the administrator before trusting this host.",
+                "请与管理员核对完整指纹。确认一致后再信任此服务器。"
+            )
+        );
+        if !dialog::confirm(
+            h,
+            tr("Trust this server?", "信任此服务器？"),
+            &body,
+            "信任并连接",
+        ) {
+            return Some(false);
+        }
+        if self.site.ssh {
+            self.connection.ssh_host_fp = Some(fp);
+        } else {
+            self.connection.endpoint.server_fingerprint = Some(fp);
+        }
+        Some(true)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -475,7 +618,10 @@ struct Launcher {
     paint_full: Cell<bool>,
     new_size: Cell<Option<Size>>,
     forced: Option<u8>,
-    sessions: RefCell<Vec<Info>>,
+    sessions: RefCell<Vec<ClusterInfo>>,
+    active: RefCell<Option<Connection>>,
+    remember: Cell<bool>,
+    force_password: Cell<bool>,
     result: ResultSlot,
     status: RefCell<String>,
 }
@@ -485,12 +631,13 @@ fn item(h: HWND, id: i32) -> HWND {
     unsafe { GetDlgItem(h, id) }
 }
 fn text_of(h: HWND, id: i32) -> String {
+    raw_text(h, id).trim().to_string()
+}
+fn raw_text(h: HWND, id: i32) -> String {
     let mut v = [0; 2049];
     // SAFETY: writable buffer size matches the maximum number of UTF-16 units.
     let len = unsafe { GetWindowTextW(item(h, id), v.as_mut_ptr(), v.len() as i32) };
     String::from_utf16_lossy(&v[..len as usize])
-        .trim()
-        .to_string()
 }
 fn set(h: HWND, id: i32, s: &str) {
     // SAFETY: the edit copies the temporary text synchronously.
@@ -546,7 +693,8 @@ impl Launcher {
         button(TLS, 30, 148, 144, 38)?;
         button(SSH, 184, 148, 144, 38)?;
         let edit = |id, x, y, w, height| -> Result<()> {
-            let box_ = add(id, "EDIT", ES_AUTOHSCROLL as u32, x, y, w, height)?;
+            let style = ES_AUTOHSCROLL | if id == PASSWORD { ES_PASSWORD } else { 0 };
+            let box_ = add(id, "EDIT", style as u32, x, y, w, height)?;
             // SAFETY: edit messages have numeric parameters only.
             unsafe {
                 SendMessageW(box_, EM_LIMITTEXT, if id == NAME { 64 } else { 1024 }, 0);
@@ -554,6 +702,11 @@ impl Launcher {
             Ok(())
         };
         edit(HOST, 41, 234, 276, 24)?;
+        edit(USER, 110, 280, 207, 22)?;
+        edit(PASSWORD, 110, 322, 207, 22)?;
+        button(REMEMBER, 30, 359, 298, 34)?;
+        button(SWITCH, 30, 350, 298, 36)?;
+        button(PAIR, 30, 443, 298, 36)?;
         button(ADVANCED, 30, 400, 298, 36)?;
         edit(CONFIG, 41, 333, 226, 22)?;
         button(BROWSE, 286, 325, 42, 38)?;
@@ -589,6 +742,8 @@ impl Launcher {
     fn layout_advanced(&self, h: HWND) {
         let open = self.advanced_open.get();
         let ssh = self.ssh.get();
+        let login = self.mode(h);
+        let form = !self.linked.get() && matches!(login, Login::Password | Login::Ssh);
         let adv_rect = if open {
             self.s.rect(30, 274, 298, 28)
         } else {
@@ -605,6 +760,18 @@ impl Launcher {
                 adv_rect.bottom - adv_rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            for (id, visible) in [
+                (USER, form),
+                (PASSWORD, form),
+                (REMEMBER, form && !ssh),
+                (SWITCH, !form),
+                (PAIR, ssh),
+            ] {
+                ShowWindow(
+                    item(h, id),
+                    if !open && visible { SW_SHOW } else { SW_HIDE },
+                );
+            }
             let show_adv = if open { SW_SHOW } else { SW_HIDE };
             ShowWindow(item(h, CONFIG), show_adv);
             ShowWindow(item(h, BROWSE), show_adv);
@@ -616,25 +783,57 @@ impl Launcher {
     fn settings(&self, h: HWND) -> Profile {
         let ssh = self.ssh.get();
         let mut site = Profile {
-            ssh,
             host: text_of(h, HOST),
             config: text_of(h, CONFIG),
             jump: if ssh { text_of(h, JUMP) } else { String::new() },
             window: self.depth.get(),
             file_mbps: self.file_mbps.get(),
             paint_full: self.paint_full.get(),
-            last: self.selected(h).map(|s| s.id),
+            user: text_of(h, USER),
+            remember_device: self.remember.get(),
+            last: self.selected(h).map(|s| s.info.id),
+            ..Profile::blank(ssh, &self.native_dir)
         };
-        if site.last.is_none() {
-            site.last = self
-                .history
-                .borrow()
-                .entries()
-                .iter()
-                .find(|e| e.matches(&site))
-                .and_then(|e| e.last);
+        let history = self.history.borrow();
+        let same = |e: &&Profile| e.matches(&site) && e.user == site.user;
+        if let Some(entry) = history.entries().iter().find(same) {
+            site.last = site.last.or(entry.last);
+            site.device_id.clone_from(&entry.device_id);
+        }
+        // Trust follows a server address across users, never a tab or a
+        // partially edited address. Only carry the relevant transport's pin.
+        for entry in history
+            .entries()
+            .iter()
+            .filter(|e| e.ssh == ssh && e.host.eq_ignore_ascii_case(&site.host))
+        {
+            if ssh && entry.ssh_host_fp.is_some() {
+                site.ssh_host_fp.clone_from(&entry.ssh_host_fp);
+                break;
+            }
+            if !ssh && entry.server_fp.is_some() {
+                site.server_fp.clone_from(&entry.server_fp);
+                break;
+            }
         }
         site
+    }
+
+    fn mode(&self, h: HWND) -> Login {
+        site::login_kind(
+            &self.settings(h),
+            devices().as_deref(),
+            self.force_password.get(),
+        )
+    }
+
+    fn fill_user(&self, h: HWND, known: Option<&Profile>) {
+        let switching = self.switching.replace(true);
+        set(h, PASSWORD, "");
+        set(h, USER, known.map_or("", |entry| entry.user.as_str()));
+        self.remember.set(known.is_none_or(|p| p.remember_device));
+        self.force_password.set(false);
+        self.switching.set(switching);
     }
 
     fn switch(&self, h: HWND, ssh: bool) {
@@ -644,6 +843,7 @@ impl Launcher {
         self.depth.set(site.window);
         self.file_mbps.set(site.file_mbps);
         self.paint_full.set(site.paint_full);
+        self.fill_user(h, Some(&site));
         set(h, HOST, &site.host);
         set(h, CONFIG, &site.config);
         set(h, JUMP, &site.jump);
@@ -656,65 +856,7 @@ impl Launcher {
         self.clear(h);
     }
 
-    fn endpoint(&self, h: HWND) -> Result<ClientEndpoint> {
-        let mut host = text_of(h, HOST);
-        ensure!(
-            !host.is_empty(),
-            "{}",
-            tr("Enter a server address.", "请输入服务器地址。")
-        );
-        let config = text_of(h, CONFIG);
-        if self.ssh.get() {
-            let jump = text_of(h, JUMP);
-            let portable = config.to_ascii_lowercase().ends_with(".json");
-            Ok(ClientEndpoint {
-                file_mbps: self.file_mbps.get(),
-                tls: None,
-                ca: None,
-                server_fingerprint: None,
-                tofu: false,
-                cert: None,
-                key: None,
-                ssh: Some(host),
-                ssh_config: (!portable && !config.is_empty()).then(|| PathBuf::from(&config)),
-                ssh_profile: portable.then(|| config.into()),
-                jump: (!jump.is_empty()).then_some(jump),
-            })
-        } else {
-            if !host.contains(':') || host.ends_with(']') {
-                host.push_str(":14500");
-            }
-            let folder = PathBuf::from(config);
-            let (ca, cert, key) = (
-                folder.join("ca.pem"),
-                folder.join("client.pem"),
-                folder.join("client.key"),
-            );
-            ensure!(
-                ca.is_file() && cert.is_file() && key.is_file(),
-                "{}",
-                tr(
-                    "Select a folder containing ca.pem, client.pem and client.key in Advanced settings.",
-                    "请展开“高级设置”，选择包含 ca.pem、client.pem 和 client.key 的证书目录。"
-                )
-            );
-            Ok(ClientEndpoint {
-                file_mbps: self.file_mbps.get(),
-                tls: Some(host),
-                ca: Some(ca),
-                server_fingerprint: None,
-                tofu: false,
-                cert: Some(cert),
-                key: Some(key),
-                ssh: None,
-                ssh_config: None,
-                ssh_profile: None,
-                jump: None,
-            })
-        }
-    }
-
-    fn selected(&self, h: HWND) -> Option<Info> {
+    fn selected(&self, h: HWND) -> Option<ClusterInfo> {
         // SAFETY: LB_GETCURSEL returns -1 on no selection.
         let index = unsafe { SendMessageW(item(h, LIST), LB_GETCURSEL, 0, 0) };
         self.sessions.borrow().get(index as usize).cloned()
@@ -722,6 +864,7 @@ impl Launcher {
 
     fn clear(&self, h: HWND) {
         self.linked.set(false);
+        self.active.take();
         self.sessions.borrow_mut().clear();
         self.status.replace(tr("Not connected", "未连接").into());
         // SAFETY: the list stores copies of its strings.
@@ -734,18 +877,25 @@ impl Launcher {
     fn update(&self, h: HWND) {
         let ready = !self.pending.get();
         let selected = self.selected(h);
-        let idle = ready && selected.as_ref().is_some_and(|s| !s.busy);
+        let idle = ready
+            && selected.as_ref().is_some_and(|s| {
+                !s.info.busy && (s.owner.is_empty() || s.owner == text_of(h, USER))
+            });
+        self.layout_advanced(h);
         let linked = ready && self.linked.get();
         // SAFETY: all HWNDs below are direct children.
         unsafe {
-            for id in [TLS, SSH, HOST, CONFIG, JUMP, REFRESH, BROWSE, ADVANCED] {
+            for id in [
+                TLS, SSH, HOST, CONFIG, JUMP, REFRESH, BROWSE, ADVANCED, USER, PASSWORD, REMEMBER,
+                SWITCH, PAIR,
+            ] {
                 EnableWindow(item(h, id), i32::from(ready));
             }
             for (id, state) in [
                 (RECENT, ready && !self.history.borrow().entries().is_empty()),
                 (PRESET, ready),
                 (LIST, linked),
-                (ATTACH, idle && selected.is_some_and(|s| s.live)),
+                (ATTACH, linked && selected.is_some_and(|s| s.info.live)),
                 (TERMINATE, idle),
                 (NAME, linked),
                 (NEW_SIZE, linked),
@@ -764,7 +914,7 @@ impl Launcher {
         }
         for id in [
             TLS, SSH, REFRESH, LIST, ATTACH, TERMINATE, CREATE, RECENT, ADVANCED, PRESET, BROWSE,
-            NEW_SIZE,
+            NEW_SIZE, REMEMBER, SWITCH, PAIR,
         ] {
             repaint(item(h, id));
         }
@@ -816,6 +966,18 @@ impl Launcher {
 
     fn route_summary(&self, h: HWND) -> (u32, String) {
         let config = text_of(h, CONFIG);
+        if self.mode(h) == Login::Device {
+            return (
+                TEAL,
+                tr("This device is paired", "已绑定本机设备证书").into(),
+            );
+        }
+        if self.linked.get() && self.mode(h) == Login::Password {
+            return (
+                TEAL,
+                tr("Temporary sign-in", "临时登录 · 未保存密码或证书").into(),
+            );
+        }
         if self.ssh.get() {
             let jump = text_of(h, JUMP);
             let mut parts = Vec::new();
@@ -830,10 +992,7 @@ impl Launcher {
                 parts.push(format!("{} {name}", tr("Config", "配置")));
             }
             if parts.is_empty() {
-                (
-                    TEAL,
-                    tr("System OpenSSH route ready", "默认系统 OpenSSH 通道已就绪").into(),
-                )
+                (TEAL, tr("SSH connected", "SSH 已连接").into())
             } else {
                 (TEAL, parts.join("  ·  "))
             }
@@ -886,6 +1045,9 @@ impl Launcher {
                 format!("  ·  {} {}", tr("via", "经跳板"), site.jump)
             };
             let mut caption = format!("{protocol}   {}{jump}", site.host);
+            if !site.user.is_empty() {
+                caption.push_str(&format!("   ·   {}", site.user));
+            }
             if entries.iter().any(|p| {
                 p.ssh == site.ssh
                     && p.host == site.host
@@ -900,7 +1062,7 @@ impl Launcher {
                 caption.push_str(&format!("   ·   {config}"));
             }
             menu.item(i + 1, &caption.replace('&', "&&"))?;
-            if site.matches(&selected) {
+            if site.matches(&selected) && site.user == selected.user {
                 current = Some(i as u32 + 1);
             }
         }
@@ -1270,6 +1432,24 @@ impl Launcher {
                 self.browse(h);
                 return Ok(());
             }
+            SWITCH => {
+                self.force_password.set(true);
+                self.remember.set(false);
+                set(h, PASSWORD, "");
+                self.clear(h);
+                // SAFETY: focus is moved to a visible edit on our own thread.
+                unsafe {
+                    SetFocus(item(h, USER));
+                }
+                return Ok(());
+            }
+            REMEMBER => {
+                self.remember.set(!self.remember.get());
+                repaint(item(h, REMEMBER));
+                repaint(h);
+                return Ok(());
+            }
+            PAIR if self.ssh.get() => Action::Pair,
             REFRESH => Action::List,
             CREATE if self.linked.get() => {
                 let name = text_of(h, NAME);
@@ -1287,86 +1467,172 @@ impl Launcher {
                 let Some(s) = self.selected(h) else {
                     return Ok(());
                 };
-                if s.busy {
-                    return Ok(());
-                }
                 if id == ATTACH {
-                    if !s.live {
+                    if !s.info.live {
                         return Ok(());
                     }
-                    Action::Open(s.id)
+                    Action::Open(s)
                 } else {
+                    if s.info.busy || (!s.owner.is_empty() && s.owner != text_of(h, USER)) {
+                        return Ok(());
+                    }
                     let warning = if zh() {
                         format!(
                             "会话 “{}”\r\n注销会关闭桌面和所有应用，未保存的内容可能丢失。",
-                            s.name
+                            s.info.name
                         )
                     } else {
                         format!(
                             "End “{}” and close all of its applications? Unsaved work may be lost.",
-                            s.name
+                            s.info.name
                         )
                     };
                     if !dialog::confirm(h, tr("End session", "注销会话"), &warning, "注销会话")
                     {
                         return Ok(());
                     }
-                    Action::Terminate(s.id, s.epoch)
+                    Action::Terminate(s)
                 }
             }
             _ => return Ok(()),
         };
-        let endpoint = self.endpoint(h)?;
         let site = self.settings(h);
+        ensure!(
+            !site.host.is_empty(),
+            "{}",
+            tr("Enter a server address.", "请输入服务器地址。")
+        );
+        let mode = self.mode(h);
+        let active = self.active.borrow().clone();
+        let fresh = active.is_none();
+        let mut connection = if let Some(active) = active {
+            active
+        } else {
+            let password = raw_text(h, PASSWORD);
+            if mode == Login::Password || (site.ssh && !password.is_empty()) {
+                ensure!(
+                    !site.user.is_empty() && !password.is_empty(),
+                    "{}",
+                    tr("Enter a username and password.", "请输入用户名和密码。")
+                );
+            }
+            site::connection(&site, mode, devices().as_deref(), password)?
+        };
+        connection.endpoint.file_mbps = site.file_mbps;
+        let peer = match &action {
+            Action::Open(row) | Action::Terminate(row) => site::known_peer(
+                &self.history.borrow(),
+                &row.endpoint,
+                &site.user,
+                devices().as_deref(),
+            ),
+            _ => None,
+        };
         let depth = self.forced.unwrap_or(site.window);
-        let paint_full = site.paint_full;
-        self.drafts.borrow_mut()[usize::from(self.ssh.get())] = site;
+        self.drafts.borrow_mut()[usize::from(self.ssh.get())] = site.clone();
+        set(h, PASSWORD, "");
+        self.dispatch(
+            h,
+            Job {
+                peer,
+                site,
+                connection,
+                mode,
+                action,
+                depth,
+                fresh,
+            },
+        );
+        Ok(())
+    }
+
+    fn dispatch(&self, h: HWND, mut job: Job) {
         self.pending.set(true);
         self.status.replace(tr("Working…", "处理中…").into());
         self.update(h);
         let mailbox = self.result.clone();
         let window = h as usize;
         thread::spawn(move || {
-            let result = work(endpoint, action, depth, paint_full).map_err(|e| format!("{e:#}"));
+            let result = job.work();
             if let Ok(mut slot) = mailbox.lock() {
-                *slot = Some(result);
+                *slot = Some((job, result));
             }
-            // SAFETY: the window receives a wakeup only. The owned result
-            // never crosses an untrusted Win32 message as a raw pointer.
+            // SAFETY: no secret, application data or pointer in the message.
             unsafe {
                 PostMessageW(window as HWND, FINISHED, 0, 0);
             }
         });
-        Ok(())
     }
 
     fn complete(&self, h: HWND) {
-        let Some(result) = self.result.lock().ok().and_then(|mut s| s.take()) else {
+        let Some((mut job, result)) = self.result.lock().ok().and_then(|mut s| s.take()) else {
             return;
         };
         self.pending.set(false);
         match result {
             Err(e) => {
+                if let Some(accepted) = job.confirm_trust(h, &e) {
+                    if accepted {
+                        self.dispatch(h, job);
+                    } else {
+                        self.clear(h);
+                    }
+                    return;
+                }
+                if job.mode == Login::Device && matches!(job.action, Action::List) {
+                    self.force_password.set(true);
+                    self.remember.set(false);
+                }
+                self.advanced_open.set(false);
                 self.clear(h);
                 self.status.replace(tr("Request failed", "请求失败").into());
                 repaint(h);
-                show_error(&e);
+                show_error(&format!("{e:#}"));
             }
             Ok(reply) => {
                 let list = item(h, LIST);
-                let mut site = self.drafts.borrow()[usize::from(self.ssh.get())].clone();
+                let mut site = job.site;
+                if let Some(direct) = reply.paired {
+                    self.history.borrow_mut().remember(site.clone());
+                    self.history.borrow_mut().remember(direct.clone());
+                    self.drafts.replace([direct, site]);
+                    self.advanced_open.set(false);
+                    self.switch(h, false);
+                    self.status.replace(
+                        if save(&self.history.borrow()).is_ok() {
+                            tr(
+                                "Device paired · load TLS sessions",
+                                "已绑定本机设备证书 · 请加载会话",
+                            )
+                        } else {
+                            tr(
+                                "Device paired · preferences not saved",
+                                "已配对 · 未保存偏好",
+                            )
+                        }
+                        .into(),
+                    );
+                    repaint(h);
+                    return;
+                }
+                self.switching.set(true);
+                set(h, USER, &site.user);
+                self.switching.set(false);
+                self.active.replace(Some(job.connection));
+                self.force_password
+                    .set(job.mode == Login::Password && !site.remember_device);
                 let selected = reply.selected.or(site.last);
                 let index = reply
                     .sessions
                     .iter()
-                    .position(|s| Some(s.id) == selected)
+                    .position(|s| Some(s.info.id) == selected)
                     .unwrap_or(0);
                 // SAFETY: reset before replacing the backing catalog. LB_ADDSTRING
                 // copies each label; no pointers are retained after the call.
                 unsafe {
                     SendMessageW(list, LB_RESETCONTENT, 0, 0);
                 }
-                let labels: Vec<_> = reply.sessions.iter().map(|s| wide(&s.name)).collect();
+                let labels: Vec<_> = reply.sessions.iter().map(|s| wide(&s.info.name)).collect();
                 self.sessions.replace(reply.sessions);
                 unsafe {
                     for label in &labels {
@@ -1377,7 +1643,8 @@ impl Launcher {
                     }
                 }
                 self.linked.set(true);
-                site.last = self.selected(h).map(|s| s.id);
+                site.last = self.selected(h).map(|s| s.info.id);
+                self.drafts.borrow_mut()[usize::from(site.ssh)] = site.clone();
                 self.history.borrow_mut().remember(site);
                 self.status.replace(
                     if save(&self.history.borrow()).is_err() {
@@ -1540,29 +1807,39 @@ impl Launcher {
                 );
             }
         } else {
-            // Calm, balanced readiness card showing credentials, active preset,
-            // and server-side session workflow.
-            g.block(s.rect(30, 281, 298, 105), SUBTLE_CARD, LINE);
-            let (badge_color, route_line) = self.route_summary(h);
-            g.dot(45, 303, 4, badge_color);
-            g.label(
-                (57, 292, 260, 22),
-                f.small_strong,
-                if badge_color == AMBER { AMBER } else { INK },
-                &route_line,
-            );
-            g.dot(45, 329, 3, TEAL);
-            g.label((57, 318, 260, 22), f.small, MUTED, &self.preset_summary());
-            g.fill(s.rect(44, 348, 270, 1), LINE);
-            g.label(
-                (44, 355, 270, 22),
-                f.small,
-                MUTED,
-                tr(
-                    "Tip: xb-server create pre-starts sessions on host",
-                    "支持服务端 xb-server create 预建后台会话",
-                ),
-            );
+            let form = !self.linked.get() && matches!(self.mode(h), Login::Password | Login::Ssh);
+            if form {
+                for (id, y, label) in [
+                    (USER, 273, tr("User", "用户名")),
+                    (PASSWORD, 315, tr("Password", "密码")),
+                ] {
+                    g.label((30, y, 69, 36), f.small_strong, INK, label);
+                    g.input_card(s.rect(100, y, 228, 36), focused == id);
+                }
+                if ssh {
+                    g.label(
+                        (30, 355, 298, 36),
+                        f.small,
+                        MUTED,
+                        tr(
+                            "Leave both blank for SSH config / OpenSSH",
+                            "账号密码留空则使用 SSH 配置或 OpenSSH",
+                        ),
+                    );
+                }
+            } else {
+                g.block(s.rect(30, 277, 298, 66), SUBTLE_CARD, LINE);
+                let (badge_color, route_line) = self.route_summary(h);
+                g.dot(45, 296, 4, badge_color);
+                g.label((57, 285, 258, 22), f.small_strong, INK, &route_line);
+                let user = text_of(h, USER);
+                let detail = if user.is_empty() {
+                    self.preset_summary()
+                } else {
+                    user
+                };
+                g.label((57, 311, 258, 22), f.small, MUTED, &detail);
+            }
         }
 
         g.label(
@@ -1571,18 +1848,30 @@ impl Launcher {
             MUTED,
             if ssh {
                 tr(
-                    "Built-in SSH (.json) or system OpenSSH",
-                    "支持内置便携 SSH (.json) 或系统 OpenSSH",
+                    "Pair over SSH to use TLS next time",
+                    "可通过 SSH 为本机配对原生直连证书",
                 )
+            } else if self.mode(h) == Login::Password {
+                if self.remember.get() {
+                    tr(
+                        "Uncheck to sign in without saving a key",
+                        "取消勾选即可临时登录，不留证书或密钥",
+                    )
+                } else {
+                    tr(
+                        "Temporary sign-in · no key saved",
+                        "临时登录 · 不保存证书或密钥",
+                    )
+                }
             } else {
-                tr("TLS 1.3 · mutual authentication", "TLS 1.3 · 双向证书认证")
+                tr("TLS 1.3 · device certificate", "TLS 1.3 · 设备证书")
             },
         );
         g.label(
             (390, 95, 316, 38),
             f.title,
             INK,
-            tr("My desktops", "我的桌面"),
+            tr("Remote desktops", "远程桌面会话"),
         );
         let n = self.sessions.borrow().len();
         if self.linked.get() {
@@ -1622,21 +1911,15 @@ impl Launcher {
             g.text(s.rect(402, 310, 500, 27), f.small, MUTED, detail, DT_CENTER);
         }
         let hint = if let Some(sel) = self.selected(h) {
-            if !sel.live {
+            if !sel.info.live {
                 tr("Offline recording trace", "当前选中为离线录制轨迹")
-            } else if sel.busy {
-                tr("Active in another viewer", "该桌面已在另一窗口打开")
+            } else if sel.info.busy || (!sel.owner.is_empty() && sel.owner != text_of(h, USER)) {
+                tr("Starts in view-only mode", "协助接入 · 默认只读")
             } else {
-                tr(
-                    "Double-click to open · closing keeps apps",
-                    "双击可直接接入 · 关窗保留后台",
-                )
+                tr("Double-click to connect", "双击可直接接入 · 关窗保留后台")
             }
         } else if self.linked.get() {
-            tr(
-                "Sessions stay alive on server after disconnect",
-                "断开连接不会关闭远端正在运行的程序",
-            )
+            tr("Disconnect keeps apps open", "断开后应用仍在后台运行")
         } else {
             ""
         };
@@ -1689,6 +1972,13 @@ impl Launcher {
             let Some(row) = rows.get(d.itemID as usize) else {
                 return;
             };
+            let location = match (row.owner.is_empty(), row.node.is_empty()) {
+                (false, false) => format!("{} @ {}    ·    ", row.owner, row.node),
+                (false, true) => format!("{}    ·    ", row.owner),
+                (true, false) => format!("{}    ·    ", row.node),
+                _ => String::new(),
+            };
+            let row = &row.info;
             let title = &row.name;
             let bg = if selected { ACTIVE } else { WHITE };
             g.fill(r, bg);
@@ -1713,7 +2003,7 @@ impl Launcher {
                 f.small,
                 MUTED,
                 &format!(
-                    "{} × {}    ·    {}",
+                    "{location}{} × {}    ·    {}",
                     row.size.w,
                     row.size.h,
                     &row.id.to_string()[..8]
@@ -1790,7 +2080,12 @@ impl Launcher {
         }
         g.fill(
             r,
-            if id <= REFRESH || matches!(id, BROWSE | RECENT | ADVANCED | PRESET) {
+            if id <= REFRESH
+                || matches!(
+                    id,
+                    BROWSE | RECENT | ADVANCED | PRESET | PAIR | SWITCH | REMEMBER
+                )
+            {
                 PANEL
             } else if id == NEW_SIZE || id == CREATE {
                 SUBTLE_CARD
@@ -1808,6 +2103,30 @@ impl Launcher {
             g.block(halo, FOCUS_HALO, FOCUS_HALO);
         }
         g.block(r, fill, edge);
+        if id == REMEMBER {
+            let checked = self.remember.get();
+            let c = if checked { TEAL } else { FIELD_EDGE };
+            g.block(s.rect(11, 8, 18, 18), if checked { c } else { WHITE }, c);
+            if checked {
+                // SAFETY: local drawing context; restore before deleting the pen.
+                unsafe {
+                    let pen = CreatePen(PS_SOLID, s.px(2), color(WHITE));
+                    let old = SelectObject(g.dc, pen);
+                    MoveToEx(g.dc, s.px(15), s.px(17), null_mut());
+                    LineTo(g.dc, s.px(19), s.px(21));
+                    LineTo(g.dc, s.px(25), s.px(13));
+                    SelectObject(g.dc, old);
+                    DeleteObject(pen);
+                }
+            }
+            g.label(
+                (39, 0, 251, 34),
+                f.small_strong,
+                ink,
+                tr("Remember and pair this PC", "记住并配对此电脑"),
+            );
+            return;
+        }
 
         let customized = self.settings(h).has_custom_advanced(&self.native_dir);
         let adv_label = if self.advanced_open.get() {
@@ -1839,6 +2158,21 @@ impl Launcher {
                 } else {
                     tr("Load sessions", "加载会话")
                 }
+            }
+            SWITCH => {
+                if self.ssh.get() {
+                    tr("Switch SSH account", "切换 SSH 账号")
+                } else {
+                    tr("Switch account / temporary login", "切换账号 / 临时登录")
+                }
+            }
+            PAIR => tr("Pair TLS with this PC", "一键配对 TLS"),
+            ATTACH
+                if self.selected(h).is_some_and(|s| {
+                    s.info.busy || !s.owner.is_empty() && s.owner != text_of(h, USER)
+                }) =>
+            {
+                tr("Join as viewer", "只读协助")
             }
             ATTACH => tr("Connect", "连接"),
             TERMINATE => tr("End session", "注销会话"),
@@ -1884,7 +2218,17 @@ impl Launcher {
                 );
             }
         } else {
-            g.text(r, f.strong, ink, label, DT_CENTER);
+            g.text(
+                r,
+                if id == SWITCH {
+                    f.small_strong
+                } else {
+                    f.strong
+                },
+                ink,
+                label,
+                DT_CENTER,
+            );
         }
     }
 }
@@ -1944,7 +2288,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_COMMAND => {
                 let id = (wp & 0xffff) as i32;
                 let event = (wp >> 16) as u32;
-                if matches!(id, HOST | CONFIG | JUMP | NAME) {
+                if matches!(id, HOST | CONFIG | JUMP | NAME | USER | PASSWORD) {
                     if event == EN_SETFOCUS && ui.focused_edit.replace(id) != id {
                         repaint(h);
                     } else if event == EN_KILLFOCUS && ui.focused_edit.get() == id {
@@ -1955,7 +2299,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if ui.switching.get() {
                     return 0;
                 }
-                if matches!(id, HOST | CONFIG | JUMP) && event == EN_CHANGE {
+                if id == USER && event == EN_CHANGE && !ui.ssh.get() {
+                    // Editing the login form must never silently activate a stored account.
+                    ui.force_password.set(true);
+                    set(h, PASSWORD, "");
+                } else if matches!(id, HOST | CONFIG | JUMP) && event == EN_CHANGE {
                     let draft = ui.settings(h);
                     let known = ui
                         .history
@@ -1963,8 +2311,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .entries()
                         .iter()
                         .find(|e| e.matches(&draft))
-                        .map(|e| (e.window, e.file_mbps, e.paint_full));
-                    let (depth, rate, full) = known.unwrap_or((DEFAULT_WINDOW, None, false));
+                        .cloned();
+                    ui.fill_user(h, known.as_ref());
+                    let (depth, rate, full) = known.map_or((DEFAULT_WINDOW, None, false), |e| {
+                        (e.window, e.file_mbps, e.paint_full)
+                    });
                     ui.depth.set(depth);
                     ui.file_mbps.set(rate);
                     ui.paint_full.set(full);
@@ -1973,6 +2324,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     repaint(h);
                     if ui.linked.get() {
                         ui.clear(h);
+                    } else {
+                        ui.layout_advanced(h);
+                        repaint(item(h, REMEMBER));
                     }
                 } else if (id == NAME && event == EN_CHANGE)
                     || (id == LIST && event == LBN_SELCHANGE)
@@ -2075,6 +2429,9 @@ pub fn run() -> Result<()> {
         new_size: Cell::new(None),
         forced,
         sessions: RefCell::new(Vec::new()),
+        active: RefCell::new(None),
+        remember: Cell::new(true),
+        force_password: Cell::new(false),
         result: Arc::new(Mutex::new(None)),
         status: RefCell::new(String::new()),
     });
@@ -2123,7 +2480,7 @@ pub fn run() -> Result<()> {
                 let target = match id {
                     LIST => ATTACH,
                     NAME => CREATE,
-                    HOST | CONFIG | JUMP => REFRESH,
+                    HOST | CONFIG | JUMP | USER | PASSWORD => REFRESH,
                     _ => id,
                 };
                 if let Err(e) = ui.start(h, target) {

@@ -11,13 +11,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, VK_F4,
 };
 use xb_client::{
+    connection::Connection,
     damage::{Damage, source_clip, unscaled},
     interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button},
     live::View,
 };
 use xb_protocol::{
     Size,
-    live::{CursorShape, Input, InputStream},
+    control::{ClusterInfo, ShadowAccess},
+    live::{AssistNotice, CursorShape, Input, InputStream},
     window::Window as UpdateWindowConfig,
 };
 use xb_raster::Desktop;
@@ -27,6 +29,7 @@ const FRAME_READY: u32 = WM_APP + 1;
 const LINK_ENDED: u32 = WM_APP + 2;
 const CURSOR_READY: u32 = WM_APP + 3;
 const SIZE_READY: u32 = WM_APP + 5;
+const ASSIST_READY: u32 = WM_APP + 6;
 const SIZE_SETTLED: usize = 62;
 
 #[derive(Default)]
@@ -40,6 +43,9 @@ struct Shared {
     resize: Mutex<Option<Size>>,
     result: Mutex<Option<(Size, bool)>>,
     cursor: Mutex<Option<CursorShape>>,
+    notice: Mutex<AssistNotice>,
+    change_access: Mutex<Option<ShadowAccess>>,
+    confirmed: Mutex<Option<(ShadowAccess, bool)>>,
     stopped: AtomicBool,
     wake_pending: AtomicBool,
     minimized: AtomicBool,
@@ -59,9 +65,57 @@ struct Window {
     bar: menu::Capsule,
     dirty: Cell<bool>,
     shortcuts: Cell<u128>,
+    access: Cell<Option<ShadowAccess>>,
+    switching: Cell<bool>,
 }
 
 impl Window {
+    fn read_only(&self) -> bool {
+        self.switching.get() || self.access.get() == Some(ShadowAccess::ViewOnly)
+    }
+
+    fn assistance(&self, hwnd: HWND) {
+        let changed = self.shared.confirmed.lock().unwrap().take();
+        if let Some((access, allowed)) = changed {
+            if allowed {
+                self.access.set(Some(access));
+                self.actions.status(hwnd, "");
+            } else {
+                self.actions.status(
+                    hwnd,
+                    launcher::tr("Access change denied", "无权切换协助权限"),
+                );
+            }
+            self.switching.set(false);
+        }
+        let notice = self.shared.notice.lock().unwrap().clone();
+        let mut viewers = notice.viewers.iter().collect::<Vec<_>>();
+        viewers.sort_by_key(|entry| entry.access == ShadowAccess::ViewOnly);
+        let mut banner = String::new();
+        for entry in viewers {
+            if !banner.is_empty() {
+                banner.push_str("  ·  ");
+            }
+            let action = match entry.access {
+                ShadowAccess::SharedInput => launcher::tr("Sharing control", "正在协同控制"),
+                ShadowAccess::ViewOnly => launcher::tr("Viewing", "正在查看"),
+            };
+            let role = if entry.is_admin {
+                launcher::tr("Admin ", "管理员 ")
+            } else {
+                ""
+            };
+            let name = if entry.is_admin {
+                entry.name.strip_suffix(" (管理员)").unwrap_or(&entry.name)
+            } else {
+                entry.name.strip_suffix(" (协同)").unwrap_or(&entry.name)
+            };
+            banner.push_str(&format!("{action}  {role}{name}"));
+        }
+        self.actions.assistance(hwnd, self.access.get(), banner);
+        self.update_controls(hwnd);
+    }
+
     fn show_cursor_here(&self, hwnd: HWND) -> bool {
         // SAFETY: point is a local initialized value. Only change the
         // cursor over this viewer's visible remote content.
@@ -82,7 +136,7 @@ impl Window {
         false
     }
     fn event(&self, e: Input) {
-        if self.resizing.get() && e != Input::ReleaseAll {
+        if self.read_only() || (self.resizing.get() && e != Input::ReleaseAll) {
             return;
         }
         if let Ok(mut q) = self.shared.inputs.lock() {
@@ -97,7 +151,7 @@ impl Window {
         self.event(Input::ReleaseAll);
     }
     fn button(&self, hwnd: HWND, button: u8, down: bool) {
-        if self.resizing.get() {
+        if self.read_only() || self.resizing.get() {
             return;
         }
         let old = self.held.get();
@@ -159,6 +213,9 @@ impl Window {
         }
     }
     fn resize(&self, hwnd: HWND, size: Size) {
+        if self.access.get().is_some() {
+            return;
+        }
         if xb_protocol::control::desktop_size(size).is_err() {
             self.actions.status(
                 hwnd,
@@ -210,7 +267,8 @@ impl Window {
     }
     fn update_bar(&self, hwnd: HWND) {
         if self.layout.fullscreen() && !self.shared.minimized.load(Ordering::Acquire) {
-            self.bar.progress(hwnd, self.actions.percent());
+            self.bar
+                .progress(hwnd, self.actions.percent(), &self.actions.banner.borrow());
         } else {
             self.bar.hide();
         }
@@ -220,7 +278,7 @@ impl Window {
         if !menu.is_null() {
             self.layout.update_menu(menu);
             menu::check(menu, exchange::DIRTY, self.dirty.get());
-            self.actions.update_menu(menu);
+            self.actions.update_menu(menu, self.switching.get());
         }
         self.update_bar(hwnd);
     }
@@ -243,6 +301,22 @@ impl Window {
             ReleaseCapture();
         }
         match id {
+            exchange::READ_ONLY | exchange::SHARE_INPUT => {
+                let next = if id == exchange::READ_ONLY {
+                    ShadowAccess::ViewOnly
+                } else {
+                    ShadowAccess::SharedInput
+                };
+                if self.access.get().is_some_and(|old| old != next) && !self.switching.replace(true)
+                {
+                    *self.shared.change_access.lock().unwrap() = Some(next);
+                }
+            }
+            exchange::FOLLOW | exchange::RESIZE | exchange::HD..=exchange::UHD
+                if self.access.get().is_some() =>
+            {
+                return;
+            }
             exchange::DISCONNECT => unsafe {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             },
@@ -513,6 +587,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.update_bar(hwnd);
                 0
             }
+            ASSIST_READY => {
+                w.assistance(hwnd);
+                0
+            }
             SIZE_READY => {
                 w.resized(hwnd);
                 0
@@ -572,6 +650,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.shared
                     .minimized
                     .store(wp == SIZE_MINIMIZED as usize, Ordering::Release);
+                w.update_bar(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
@@ -751,6 +830,10 @@ async fn frames(
         None => None,
     };
     while !shared.stopped.load(Ordering::Acquire) {
+        // Shadows use inline polls so input, release and access changes
+        // share one ordered stream. Stop accepting events until the reply.
+        let access = shared.change_access.lock().unwrap().take();
+        let previous_size = view.session.size;
         let resize = shared.resize.lock().unwrap().take();
         let input = if lane.is_none() {
             shared.inputs.lock().unwrap().take()
@@ -797,6 +880,32 @@ async fn frames(
             }
             changed = true;
         }
+        if view.shadow_access.is_some() && previous_size != view.session.size {
+            *shared.result.lock().unwrap() = Some((view.session.size, true));
+            *shared.inputs.lock().unwrap() = InputQueue::default();
+            // SAFETY: the geometry lives in the shared result slot.
+            unsafe {
+                PostMessageW(window as HWND, SIZE_READY, 0, 0);
+            }
+        }
+        if let Some(next) = access {
+            let allowed = view.set_shadow_access(wire, next).await?;
+            *shared.confirmed.lock().unwrap() = Some((next, allowed));
+        }
+        let notice_changed = {
+            let mut current = shared.notice.lock().unwrap();
+            let updated = *current != view.assist;
+            if updated {
+                current.clone_from(&view.assist);
+            }
+            updated
+        };
+        if notice_changed || access.is_some() {
+            // SAFETY: the receiver reads owned data, including on idle frames.
+            unsafe {
+                PostMessageW(window as HWND, ASSIST_READY, 0, 0);
+            }
+        }
         if let Some(next) = view.cursor.take()
             && shared.cursor.lock().unwrap().replace(next).is_none()
             && !shared.stopped.load(Ordering::Acquire)
@@ -836,7 +945,7 @@ async fn frames(
 }
 
 async fn stream(mut wire: Wire, mut view: View, shared: Arc<Shared>, window: usize) -> Result<()> {
-    if std::env::var("XBRIDGE_INPUT").as_deref() == Ok("inline") {
+    if view.shadow_access.is_some() || std::env::var("XBRIDGE_INPUT").as_deref() == Ok("inline") {
         frames(&mut wire, &mut view, &shared, window, None).await?;
     } else {
         let lane = Lane::new(InputStream::new(view.session.epoch));
@@ -851,9 +960,14 @@ async fn stream(mut wire: Wire, mut view: View, shared: Arc<Shared>, window: usi
     wire.finish().await
 }
 
+pub enum Target<'a> {
+    Direct(Id, Option<ShadowAccess>),
+    Session(&'a ClusterInfo, &'a str, Option<&'a Connection>),
+}
+
 pub fn open(
-    endpoint: ClientEndpoint,
-    id: Id,
+    mut endpoint: Connection,
+    target: Target<'_>,
     log_path: Option<std::path::PathBuf>,
     depth: Option<u8>,
     paint_full: bool,
@@ -879,9 +993,25 @@ pub fn open(
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let mut wire = runtime.block_on(endpoint.connect())?;
-    let mut view = runtime.block_on(View::attach(&mut wire, id))?;
-    let ticket = runtime.block_on(view.authorize(&mut wire))?;
+    let (mut wire, id, access) = match target {
+        Target::Direct(id, access) => (runtime.block_on(endpoint.login(None))?, id, access),
+        Target::Session(item, user, peer) => {
+            let (route, wire) = runtime.block_on(endpoint.for_session(item, user, peer))?;
+            endpoint = route;
+            let shadow = item.info.busy || !item.owner.is_empty() && item.owner != user;
+            (wire, item.info.id, shadow.then_some(ShadowAccess::ViewOnly))
+        }
+    };
+    let (mut view, ticket) = if let Some(access) = access {
+        (
+            runtime.block_on(View::attach_shadow(&mut wire, id, access))?,
+            None,
+        )
+    } else {
+        let view = runtime.block_on(View::attach(&mut wire, id))?;
+        let ticket = runtime.block_on(view.authorize(&mut wire))?;
+        (view, Some(ticket))
+    };
     let size = view.session.size;
     let class = wide("XBridge.Desktop");
     register(&class, Some(wndproc))?;
@@ -906,7 +1036,7 @@ pub fn open(
         shared: Arc::new(Shared {
             log,
             damage,
-            updates: (depth > 1).then_some(UpdateWindowConfig {
+            updates: (depth > 1 && access.is_none()).then_some(UpdateWindowConfig {
                 depth,
                 period_ms: 16,
             }),
@@ -921,6 +1051,8 @@ pub fn open(
         bar: menu::Capsule::default(),
         dirty: Cell::new(dirty_paint),
         shortcuts: Cell::new(0),
+        access: Cell::new(access),
+        switching: Cell::new(false),
     });
     // SAFETY: all arguments remain valid until CreateWindowExW returns.
     // The window's context stays allocated through destruction.
@@ -953,11 +1085,13 @@ pub fn open(
             DestroyWindow(h);
             return Err(e);
         }
-        w.update_controls(h);
+        w.assistance(h);
         // Physical key forwarding uses the remote input method. Do not
         // simultaneously compose a second string in the local IME.
         windows_sys::Win32::UI::Input::Ime::ImmAssociateContextEx(h, null_mut(), 0);
         ShowWindow(h, SW_SHOWNORMAL);
+        SetForegroundWindow(h);
+        SetFocus(h);
         UpdateWindow(h);
         h
     };
