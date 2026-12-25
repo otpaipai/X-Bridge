@@ -194,7 +194,7 @@ fn check_batch(frame: &Frame) -> Result<Cost> {
             } => cost.work += segment.points(size)?.len(),
             _ => return Err(Error::Unsupported),
         }
-        if cost.ops > MAX_OPS || cost.work > MAX_WORK || cost.allocated > MAX_RESOURCES {
+        if cost.ops > MAX_OPS || cost.work > MAX_WORK || cost.allocated > MAX_CAPTURE_RESOURCES {
             return Err(Error::Limit);
         }
     }
@@ -268,7 +268,7 @@ impl Underlay {
             // and any higher-generation Create. Never defer it to a later frame.
             if cost.ops + 2 > MAX_OPS
                 || cost.work + pixels > MAX_WORK
-                || cost.allocated + pixels * 4 > MAX_RESOURCES
+                || cost.allocated + pixels * 4 > MAX_CAPTURE_RESOURCES
             {
                 self.image.clear();
                 return Ok(stats);

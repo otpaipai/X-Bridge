@@ -5,12 +5,12 @@
 //! hash matches, requiring zero new wire opcodes and inheriting full frame
 //! transaction / baseline reset recovery.
 use xb_protocol::{
-    Blit, Error, Frame, Handle, MAX_CAPTURE_SURFACES, MAX_OPS, MAX_RESOURCES, MAX_SURFACES,
-    MAX_WORK, Op, ROOT, Result, Size,
+    Blit, Error, Frame, Handle, MAX_CACHE_RESOURCES, MAX_CAPTURE_SURFACES, MAX_OPS, MAX_RESOURCES,
+    MAX_SURFACES, MAX_WORK, Op, ROOT, Result, Size,
 };
 
 const CACHE_SLOTS: usize = MAX_SURFACES - MAX_CAPTURE_SURFACES; // 64 slots (129..=192)
-const CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap within 64 MiB MAX_RESOURCES
+const CACHE_BUDGET_BYTES: usize = MAX_CACHE_RESOURCES; // Dedicated 16 MiB pool above 64 MiB capture budget
 const MIN_CACHE_PATCH_BYTES: usize = 4096; // >= 1024 px (e.g. 32x32)
 const MAX_CACHE_PATCH_BYTES: usize = 4 * 1024 * 1024; // <= 1M px per single entry
 
@@ -275,6 +275,9 @@ impl ResidualCache {
 
                     // Cache miss: emit the authoritative root patch first, then
                     // optionally populate a cache slot via local ROOT -> slot Copy.
+                    // Dedicated 16 MiB cache budget sits above MAX_CAPTURE_RESOURCES,
+                    // so prior cached entries never collide with a full 64 MiB capture
+                    // allocation even when a 4096-op frame leaves zero Drop headroom.
                     let bytes = bgra.len();
                     let pixels = bytes / 4;
                     let max_cache_here = CACHE_BUDGET_BYTES
@@ -645,6 +648,72 @@ mod tests {
         assert_eq!(cache.plan(&mut post_reset)?.hits, 0);
         client.apply(&post_reset)?;
         assert_eq!(oracle.image(), client.image());
+        Ok(())
+    }
+
+    #[test]
+    fn full_capture_allocation_and_max_ops_succeed_with_warm_cache() -> Result<()> {
+        let canvas = Size { w: 1024, h: 1024 };
+        let mut cache = ResidualCache::new();
+        let mut client = Desktop::new(3)?;
+
+        let mut f1 = Frame {
+            stamp: Stamp { epoch: 3, frame: 1 },
+            base: 0,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 1024, 1024, 1)],
+        };
+        cache.plan(&mut f1)?;
+        client.apply(&f1)?;
+
+        // Warm 16 MiB in the residual cache (four 1024x1024 patches = 4 * 4 MiB = 16 MiB).
+        for i in 0..4u8 {
+            let mut f = Frame {
+                stamp: Stamp {
+                    epoch: 3,
+                    frame: 2 + u64::from(i),
+                },
+                base: 1 + u64::from(i),
+                size: canvas,
+                ops: vec![textured_patch(0, 0, 1024, 1024, 10 + i)],
+            };
+            assert_eq!(cache.plan(&mut f)?.stores, 1);
+            client.apply(&f)?;
+        }
+
+        // Next frame creates a full 64 MiB capture pixmap AND fills all 4096 MAX_OPS slots
+        // (leaving zero op budget for any preemptive Drop), plus a cache hit!
+        let big = Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut ops = Vec::with_capacity(MAX_OPS);
+        ops.push(Op::Create {
+            dst: big,
+            size: Size { w: 4096, h: 4096 },
+        });
+        ops.push(textured_patch(0, 0, 1024, 1024, 10)); // hits warm cache (1 op)
+        while ops.len() < MAX_OPS {
+            ops.push(Op::Fill {
+                dst: ROOT,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 1, h: 1 },
+                },
+                rgb: 0x112233,
+            });
+        }
+        let mut full_frame = Frame {
+            stamp: Stamp { epoch: 3, frame: 6 },
+            base: 5,
+            size: canvas,
+            ops,
+        };
+        let stats = cache.plan(&mut full_frame)?;
+        assert_eq!(stats.hits, 1);
+        assert_eq!(full_frame.ops.len(), MAX_OPS);
+        client.apply(&full_frame)?;
         Ok(())
     }
 }
