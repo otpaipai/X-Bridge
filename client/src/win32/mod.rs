@@ -108,6 +108,12 @@ pub fn run() -> Result<()> {
         launcher::run()
     } else {
         let args = Direct::try_parse()?;
-        viewer::open(args.endpoint, args.open, args.presentation_log, args.window)
+        viewer::open(
+            args.endpoint,
+            args.open,
+            args.presentation_log,
+            args.window,
+            false,
+        )
     }
 }

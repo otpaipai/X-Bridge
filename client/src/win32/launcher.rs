@@ -5,18 +5,23 @@ use anyhow::{Context, bail};
 use std::{
     cell::{Cell, RefCell},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     thread,
 };
 use windows_sys::Win32::{
     Globalization::GetUserDefaultUILanguage,
     UI::{
-        Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
-        Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, VK_RETURN},
+        Controls::{
+            DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE,
+        },
+        Input::KeyboardAndMouse::{
+            EnableWindow, GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            VK_RETURN,
+        },
     },
 };
-use xb_client::profiles::{History, MAX_BYTES, Profile};
+use xb_client::profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile};
 use xb_protocol::control::{Control, Info};
 
 const W: i32 = 944;
@@ -34,20 +39,33 @@ const NAME: i32 = 110;
 const CREATE: i32 = 111;
 const BROWSE: i32 = 112;
 const RECENT: i32 = 113;
-const PACE: i32 = 114;
-const RATE: i32 = 115;
+const ADVANCED: i32 = 114;
+const PRESET: i32 = 115;
 const FINISHED: u32 = WM_APP + 20;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+
 const NAVY: u32 = 0x122337;
+const NAVY_EDGE: u32 = 0x194952;
 const INK: u32 = 0x16273d;
 const MUTED: u32 = 0x50637b;
 const LINE: u32 = 0xd9e2eb;
+const FIELD_EDGE: u32 = 0xbfcddc;
 const PANEL: u32 = 0xf3f6fa;
+const SUBTLE_CARD: u32 = 0xf9fbfd;
 const WHITE: u32 = 0xffffff;
 const TEAL: u32 = 0x006f69;
+const TEAL_HOVER: u32 = 0x00847d;
+const TEAL_DARK: u32 = 0x074946;
+const FOCUS_HALO: u32 = 0xb9e3dd;
 const ACTIVE: u32 = 0xe1f3f0;
+const ACTIVE_HOVER: u32 = 0xd2ece7;
+const HOVER_BG: u32 = 0xeef4fa;
+const HOVER_EDGE: u32 = 0x9cb3c9;
 const AQUA: u32 = 0x57ddc7;
 const RED: u32 = 0xb23e39;
+const RED_HOVER_BG: u32 = 0xfdf1f0;
+const RED_HOVER_EDGE: u32 = 0xd9908c;
+const AMBER: u32 = 0x9c5700;
 
 pub(super) fn zh() -> bool {
     static ZH: OnceLock<bool> = OnceLock::new();
@@ -77,6 +95,15 @@ fn default_dir() -> String {
         .join(".xbridge")
         .to_string_lossy()
         .into_owned()
+}
+fn certs_ready(dir: &str) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    let base = Path::new(dir);
+    ["ca.pem", "client.pem", "client.key"]
+        .into_iter()
+        .all(|name| base.join(name).is_file())
 }
 fn load(dir: &str) -> History {
     use std::io::Read;
@@ -122,7 +149,7 @@ struct Reply {
 }
 type ResultSlot = Arc<Mutex<Option<std::result::Result<Reply, String>>>>;
 
-fn work(endpoint: ClientEndpoint, action: Action, depth: u8) -> Result<Reply> {
+fn work(endpoint: ClientEndpoint, action: Action, depth: u8, paint_full: bool) -> Result<Reply> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -150,7 +177,7 @@ fn work(endpoint: ClientEndpoint, action: Action, depth: u8) -> Result<Reply> {
         Action::List => None,
     };
     if let Some(id) = open {
-        viewer::open(endpoint.clone(), id, None, Some(depth))?;
+        viewer::open(endpoint.clone(), id, None, Some(depth), paint_full)?;
         selected = Some(id);
     }
     rt.block_on(async {
@@ -184,6 +211,7 @@ struct Fonts {
     normal: HFONT,
     strong: HFONT,
     small: HFONT,
+    small_strong: HFONT,
 }
 // GDI silently substitutes unavailable faces. Check actual glyphs before
 // choosing a translation, including on systems without the Chinese pack.
@@ -282,13 +310,21 @@ impl Fonts {
             title: font(21, 650),
             normal: font(16, 400),
             strong: font(16, 600),
-            small: font(14, 400),
+            small: font(13, 400),
+            small_strong: font(13, 600),
         }
     }
 }
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.brand, self.title, self.normal, self.strong, self.small] {
+        for f in [
+            self.brand,
+            self.title,
+            self.normal,
+            self.strong,
+            self.small,
+            self.small_strong,
+        ] {
             // SAFETY: all controls using these fonts have been destroyed.
             unsafe {
                 DeleteObject(f);
@@ -337,9 +373,37 @@ impl Canvas {
                 r.top,
                 r.right,
                 r.bottom,
-                self.s.px(10),
-                self.s.px(10),
+                self.s.px(8),
+                self.s.px(8),
             );
+            SelectObject(self.dc, old_brush);
+            SelectObject(self.dc, old_pen);
+            DeleteObject(pen);
+        }
+    }
+    fn input_card(&self, r: RECT, focused: bool) {
+        if focused {
+            let outer = RECT {
+                left: r.left - 1,
+                top: r.top - 1,
+                right: r.right + 1,
+                bottom: r.bottom + 1,
+            };
+            self.block(outer, FOCUS_HALO, FOCUS_HALO);
+            self.block(r, WHITE, TEAL);
+        } else {
+            self.block(r, WHITE, FIELD_EDGE);
+        }
+    }
+    fn dot(&self, cx: i32, cy: i32, radius: i32, c: u32) {
+        let brush = Brush::new(c);
+        // SAFETY: local pen/brush handles are restored and deleted immediately.
+        unsafe {
+            let pen = CreatePen(PS_SOLID, 1, color(c));
+            let old_pen = SelectObject(self.dc, pen);
+            let old_brush = SelectObject(self.dc, brush.0);
+            let (x, y, rad) = (self.s.px(cx), self.s.px(cy), self.s.px(radius));
+            Ellipse(self.dc, x - rad, y - rad, x + rad, y + rad);
             SelectObject(self.dc, old_brush);
             SelectObject(self.dc, old_pen);
             DeleteObject(pen);
@@ -387,7 +451,12 @@ struct Launcher {
     s: Scale,
     fonts: Fonts,
     field: Brush,
+    native_dir: String,
     ssh: Cell<bool>,
+    advanced_open: Cell<bool>,
+    hover: Cell<i32>,
+    focused_edit: Cell<i32>,
+    tracking_leave: Cell<bool>,
     switching: Cell<bool>,
     pending: Cell<bool>,
     linked: Cell<bool>,
@@ -395,6 +464,7 @@ struct Launcher {
     drafts: RefCell<[Profile; 2]>,
     depth: Cell<u8>,
     file_mbps: Cell<Option<u16>>,
+    paint_full: Cell<bool>,
     forced: Option<u8>,
     sessions: RefCell<Vec<Info>>,
     result: ResultSlot,
@@ -420,9 +490,11 @@ fn set(h: HWND, id: i32, s: &str) {
     }
 }
 fn repaint(h: HWND) {
-    // SAFETY: no borrowed data is posted.
-    unsafe {
-        InvalidateRect(h, null(), 0);
+    if !h.is_null() {
+        // SAFETY: no borrowed data is posted.
+        unsafe {
+            InvalidateRect(h, null(), 0);
+        }
     }
 }
 
@@ -464,20 +536,20 @@ impl Launcher {
         button(RECENT, 206, 98, 122, 34)?;
         button(TLS, 30, 148, 144, 38)?;
         button(SSH, 184, 148, 144, 38)?;
-        let edit = |id, x, y, w| -> Result<()> {
-            let box_ = add(id, "EDIT", ES_AUTOHSCROLL as u32, x, y, w, 24)?;
+        let edit = |id, x, y, w, height| -> Result<()> {
+            let box_ = add(id, "EDIT", ES_AUTOHSCROLL as u32, x, y, w, height)?;
             // SAFETY: edit messages have numeric parameters only.
             unsafe {
                 SendMessageW(box_, EM_LIMITTEXT, if id == NAME { 64 } else { 1024 }, 0);
             }
             Ok(())
         };
-        edit(HOST, 41, 239, 276)?;
-        edit(CONFIG, 41, 324, 226)?;
-        button(BROWSE, 286, 315, 42, 42)?;
-        edit(JUMP, 41, 409, 276)?;
-        button(RATE, 30, 451, 155, 31)?;
-        button(PACE, 194, 451, 134, 31)?;
+        edit(HOST, 41, 234, 276, 24)?;
+        button(ADVANCED, 30, 368, 298, 34)?;
+        edit(CONFIG, 41, 333, 226, 22)?;
+        button(BROWSE, 286, 325, 42, 38)?;
+        edit(JUMP, 41, 395, 276, 22)?;
+        button(PRESET, 30, 438, 298, 36)?;
         button(REFRESH, 30, 490, 298, 45)?;
         let list = add(
             LIST,
@@ -495,12 +567,40 @@ impl Launcher {
         }
         button(TERMINATE, 390, 425, 142, 43)?;
         button(ATTACH, 744, 425, 170, 43)?;
-        edit(NAME, 401, 539, 313)?;
+        edit(NAME, 401, 539, 313, 24)?;
         button(CREATE, 744, 528, 170, 44)?;
         self.switch(h, self.ssh.get());
         set(h, NAME, tr("My desktop", "我的桌面"));
+        self.layout_advanced(h);
         self.update(h);
         Ok(())
+    }
+
+    fn layout_advanced(&self, h: HWND) {
+        let open = self.advanced_open.get();
+        let ssh = self.ssh.get();
+        let adv_rect = if open {
+            self.s.rect(30, 274, 298, 28)
+        } else {
+            self.s.rect(30, 368, 298, 34)
+        };
+        // SAFETY: all child HWNDs belong to this window on the UI thread.
+        unsafe {
+            SetWindowPos(
+                item(h, ADVANCED),
+                null_mut(),
+                adv_rect.left,
+                adv_rect.top,
+                adv_rect.right - adv_rect.left,
+                adv_rect.bottom - adv_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let show_adv = if open { SW_SHOW } else { SW_HIDE };
+            ShowWindow(item(h, CONFIG), show_adv);
+            ShowWindow(item(h, BROWSE), show_adv);
+            ShowWindow(item(h, PRESET), show_adv);
+            ShowWindow(item(h, JUMP), if open && ssh { SW_SHOW } else { SW_HIDE });
+        }
     }
 
     fn settings(&self, h: HWND) -> Profile {
@@ -512,6 +612,7 @@ impl Launcher {
             jump: if ssh { text_of(h, JUMP) } else { String::new() },
             window: self.depth.get(),
             file_mbps: self.file_mbps.get(),
+            paint_full: self.paint_full.get(),
             last: self.selected(h).map(|s| s.id),
         };
         if site.last.is_none() {
@@ -532,12 +633,13 @@ impl Launcher {
         let site = self.drafts.borrow()[usize::from(ssh)].clone();
         self.depth.set(site.window);
         self.file_mbps.set(site.file_mbps);
+        self.paint_full.set(site.paint_full);
         set(h, HOST, &site.host);
         set(h, CONFIG, &site.config);
         set(h, JUMP, &site.jump);
+        self.layout_advanced(h);
         // SAFETY: owner thread updates its own controls.
         unsafe {
-            ShowWindow(item(h, JUMP), if ssh { SW_SHOW } else { SW_HIDE });
             SetFocus(item(h, HOST));
         }
         self.switching.set(false);
@@ -580,8 +682,8 @@ impl Launcher {
                 ca.is_file() && cert.is_file() && key.is_file(),
                 "{}",
                 tr(
-                    "Select a folder containing ca.pem, client.pem and client.key.",
-                    "请检查证书目录中的 ca.pem、client.pem 和 client.key。"
+                    "Select a folder containing ca.pem, client.pem and client.key in Advanced settings.",
+                    "请展开“高级设置”，选择包含 ca.pem、client.pem 和 client.key 的证书目录。"
                 )
             );
             Ok(ClientEndpoint {
@@ -622,13 +724,12 @@ impl Launcher {
         let linked = ready && self.linked.get();
         // SAFETY: all HWNDs below are direct children.
         unsafe {
-            for id in [TLS, SSH, HOST, CONFIG, JUMP, REFRESH, BROWSE] {
+            for id in [TLS, SSH, HOST, CONFIG, JUMP, REFRESH, BROWSE, ADVANCED] {
                 EnableWindow(item(h, id), i32::from(ready));
             }
             for (id, state) in [
                 (RECENT, ready && !self.history.borrow().entries().is_empty()),
-                (PACE, ready && self.forced.is_none()),
-                (RATE, ready),
+                (PRESET, ready),
                 (LIST, linked),
                 (ATTACH, idle && selected.is_some_and(|s| s.live)),
                 (TERMINATE, idle),
@@ -647,7 +748,7 @@ impl Launcher {
             );
         }
         for id in [
-            TLS, SSH, REFRESH, LIST, ATTACH, TERMINATE, CREATE, RECENT, PACE, RATE,
+            TLS, SSH, REFRESH, LIST, ATTACH, TERMINATE, CREATE, RECENT, ADVANCED, PRESET, BROWSE,
         ] {
             repaint(item(h, id));
         }
@@ -656,6 +757,101 @@ impl Launcher {
 }
 
 impl Launcher {
+    fn preset_summary(&self) -> String {
+        let depth = self.forced.unwrap_or_else(|| self.depth.get());
+        let rate = self.file_mbps.get();
+        let full = self.paint_full.get();
+        if self.forced.is_none() {
+            match (depth, rate, full) {
+                (DEFAULT_WINDOW, None, false) => {
+                    return tr("Preset · Balanced (recommended)", "性能 · 自动均衡（推荐）").into();
+                }
+                (4, Some(6), false) => {
+                    return tr("Preset · WAN / constrained", "性能 · 弱网 / 跨城办公").into();
+                }
+                (8, None, false) => {
+                    return tr("Preset · Fast LAN (8 frames)", "性能 · 局域网高刷（8 帧）").into();
+                }
+                (1, None, true) => {
+                    return tr("Preset · Compatibility", "性能 · 保守兼容（单帧）").into();
+                }
+                _ => {}
+            }
+        }
+        let frames = if depth == 1 {
+            tr("1 frame", "单帧").to_owned()
+        } else if zh() {
+            format!("{depth} 帧")
+        } else {
+            format!("{depth} frames")
+        };
+        let files = match rate {
+            None | Some(0) => tr("unlimited", "不限速").to_owned(),
+            Some(v) => format!("{v} Mbps"),
+        };
+        let paint = if full {
+            tr("full paint", "整屏")
+        } else {
+            tr("dirty paint", "局部")
+        };
+        format!("{} · {frames} · {files} · {paint}", tr("Custom", "自定义"))
+    }
+
+    fn route_summary(&self, h: HWND) -> (u32, String) {
+        let config = text_of(h, CONFIG);
+        if self.ssh.get() {
+            let jump = text_of(h, JUMP);
+            let mut parts = Vec::new();
+            if !jump.is_empty() {
+                parts.push(format!("{} {jump}", tr("Via jump", "经跳板")));
+            }
+            if !config.is_empty() {
+                let name = Path::new(&config)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&config);
+                parts.push(format!("{} {name}", tr("Config", "配置")));
+            }
+            if parts.is_empty() {
+                (
+                    TEAL,
+                    tr("System OpenSSH route ready", "默认系统 OpenSSH 通道已就绪").into(),
+                )
+            } else {
+                (TEAL, parts.join("  ·  "))
+            }
+        } else if certs_ready(&config) {
+            if config.eq_ignore_ascii_case(&self.native_dir) {
+                (
+                    TEAL,
+                    tr(
+                        "Default certificates ready (.xbridge)",
+                        "默认证书已就绪 (.xbridge)",
+                    )
+                    .into(),
+                )
+            } else {
+                let name = Path::new(&config)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&config);
+                (
+                    TEAL,
+                    format!("{} · {name}", tr("Certificates ready", "证书已就绪")),
+                )
+            }
+        } else {
+            (
+                AMBER,
+                tr(
+                    "Certificates not found · open Advanced settings",
+                    "未检测到证书 · 请点下方高级设置指定目录",
+                )
+                .into(),
+            )
+        }
+    }
+
     fn recent(&self, h: HWND) -> Result<()> {
         const CLEAR: usize = 100;
         let entries = self.history.borrow().entries().to_vec();
@@ -707,7 +903,7 @@ impl Launcher {
                 ) {
                     let empty = History::default();
                     save(&empty)?;
-                    self.drafts.replace(empty.drafts(&default_dir()));
+                    self.drafts.replace(empty.drafts(&self.native_dir));
                     self.history.replace(empty);
                     self.switch(h, false);
                 }
@@ -723,8 +919,10 @@ impl Launcher {
         Ok(())
     }
 
-    fn save_preference(&self, h: HWND, id: i32) -> Result<()> {
-        repaint(item(h, id));
+    fn save_preference(&self, h: HWND) -> Result<()> {
+        repaint(item(h, PRESET));
+        repaint(item(h, ADVANCED));
+        repaint(h);
         if self.linked.get() {
             let site = self.settings(h);
             self.history.borrow_mut().remember(site);
@@ -743,70 +941,184 @@ impl Launcher {
             },
         };
         if limit == 0 {
-            tr("Files · No limit", "文件 · 不限速").into()
+            tr("Unlimited", "不限速").into()
         } else {
             format!("{files} · {limit} Mbps")
         }
     }
 
-    fn rate(&self, h: HWND) -> Result<()> {
-        // A per-site choice takes precedence over the inherited environment.
-        // Suppress the duplicate unlimited entry if the default is unlimited.
+    fn preset_menu(&self, h: HWND) -> Result<()> {
+        const PRESET_BALANCED: usize = 10;
+        const PRESET_WAN: usize = 11;
+        const PRESET_LAN: usize = 12;
+        const PRESET_COMPAT: usize = 13;
+        const PACE_BASE: usize = 100;
+        const RATE_BASE: usize = 200;
+        const PAINT_DIRTY: usize = 300;
+        const PAINT_FULL: usize = 301;
+
         let menu = exchange::Menu::popup(&self.labels)?;
+        let mut checked = Vec::new();
+        let depth = self.forced.unwrap_or_else(|| self.depth.get());
+        let active_rate = self.file_mbps.get();
+        let full = self.paint_full.get();
+
+        if self.forced.is_none() {
+            menu.item(
+                PRESET_BALANCED,
+                tr(
+                    "Balanced (recommended) · 6 frames + dirty paint",
+                    "自动均衡（推荐） · 6 帧流水 + 局部重绘",
+                ),
+            )?;
+            menu.item(
+                PRESET_WAN,
+                tr(
+                    "WAN / constrained link · 4 frames + 6 Mbps file cap",
+                    "弱网 / 跨城办公 · 4 帧流水 + 文件限速 6 Mbps",
+                ),
+            )?;
+            menu.item(
+                PRESET_LAN,
+                tr(
+                    "Fast LAN · 8 frames + unlimited files",
+                    "局域网高刷 · 8 帧流水 + 文件不限速",
+                ),
+            )?;
+            menu.item(
+                PRESET_COMPAT,
+                tr(
+                    "Compatibility · single frame + full repaint",
+                    "保守兼容 · 单帧确认 + 整屏重绘",
+                ),
+            )?;
+            match (depth, active_rate, full) {
+                (DEFAULT_WINDOW, None, false) => checked.push(PRESET_BALANCED as u32),
+                (4, Some(6), false) => checked.push(PRESET_WAN as u32),
+                (8, None, false) => checked.push(PRESET_LAN as u32),
+                (1, None, true) => checked.push(PRESET_COMPAT as u32),
+                _ => {}
+            }
+            menu.separator()?;
+
+            let pace_sub = exchange::Menu::popup(&self.labels)?;
+            pace_sub.item(
+                PACE_BASE + 1,
+                tr("Single frame · one at a time", "单帧 · 每次确认一帧"),
+            )?;
+            pace_sub.separator()?;
+            pace_sub.item(PACE_BASE + 2, tr("2 frames · short delay", "2 帧 · 短延迟"))?;
+            pace_sub.item(
+                PACE_BASE + 4,
+                tr("4 frames · medium delay", "4 帧 · 中等延迟"),
+            )?;
+            pace_sub.item(
+                PACE_BASE + 6,
+                tr(
+                    "6 frames · recommended default",
+                    "6 帧 · 推荐默认（兼顾高延迟）",
+                ),
+            )?;
+            pace_sub.item(
+                PACE_BASE + 8,
+                tr("8 frames · longest queue", "8 帧 · 高吞吐长队列"),
+            )?;
+            checked.push((PACE_BASE + usize::from(depth)) as u32);
+            menu.submenu(tr("Custom frame pipeline", "自定义画面流水"), pace_sub)?;
+        }
+
+        let rate_sub = exchange::Menu::popup(&self.labels)?;
         let mut rates = vec![None];
-        let active = self.file_mbps.get();
-        if !matches!(xb_client::files::inherited_rate(), Ok(None | Some(0))) || active == Some(0) {
+        if !matches!(xb_client::files::inherited_rate(), Ok(None | Some(0)))
+            || active_rate == Some(0)
+        {
             rates.push(Some(0));
         }
         rates.extend([1, 2, 4, 6, 10, 20, 50, 100].into_iter().map(Some));
-        if !rates.contains(&active) {
-            rates.push(active);
+        if !rates.contains(&active_rate) {
+            rates.push(active_rate);
         }
-        let mut selected = None;
         for (i, &rate) in rates.iter().enumerate() {
+            let id = RATE_BASE + i;
             let label = Self::file_label(rate);
             if i == 0 {
-                menu.item(i + 1, &format!("{}   ({})", label, tr("Default", "默认")))?;
-                menu.separator()?;
+                rate_sub.item(id, &format!("{label}   ({})", tr("Default", "默认")))?;
+                rate_sub.separator()?;
             } else {
-                menu.item(i + 1, &label)?;
+                rate_sub.item(id, &label)?;
             }
-            if rate == active {
-                selected = Some(i as u32 + 1);
+            if rate == active_rate {
+                checked.push(id as u32);
             }
         }
-        let choice = menu.below(h, item(h, RATE), selected)?;
-        if let Some(&rate) = choice.checked_sub(1).and_then(|n| rates.get(n)) {
-            self.file_mbps.set(rate);
-            self.save_preference(h, RATE)?;
-        }
-        Ok(())
-    }
-
-    fn pace(&self, h: HWND) -> Result<()> {
-        if self.forced.is_some() {
-            return Ok(());
-        }
-        let menu = exchange::Menu::popup(&self.labels)?;
-        menu.item(
-            1,
-            tr("Standard · one frame at a time", "标准 · 每次确认一帧"),
+        menu.submenu(
+            tr("Custom file transfer limit", "自定义文件传输限速"),
+            rate_sub,
         )?;
-        menu.separator()?;
-        menu.item(2, tr("2 frames · short delay", "2 帧 · 短延迟"))?;
-        menu.item(4, tr("4 frames · medium delay", "4 帧 · 中等延迟"))?;
-        menu.item(
-            6,
+
+        let paint_sub = exchange::Menu::popup(&self.labels)?;
+        paint_sub.item(
+            PAINT_DIRTY,
             tr(
-                "6 frames · high delay, more bandwidth",
-                "6 帧 · 高延迟，需更多带宽",
+                "Dirty-region repaint (recommended · low CPU)",
+                "局部脏区重绘（推荐 · 低 CPU 占用）",
             ),
         )?;
-        menu.item(8, tr("8 frames · longest queue", "8 帧 · 较长队列"))?;
-        let choice = menu.below(h, item(h, PACE), Some(self.depth.get().into()))?;
-        if matches!(choice, 1 | 2 | 4 | 6 | 8) {
-            self.depth.set(choice as u8);
-            self.save_preference(h, PACE)?;
+        paint_sub.item(
+            PAINT_FULL,
+            tr(
+                "Full-frame repaint (compatibility fallback)",
+                "整屏完整重绘（显卡兼容排障）",
+            ),
+        )?;
+        checked.push(if full { PAINT_FULL } else { PAINT_DIRTY } as u32);
+        menu.submenu(tr("Local rendering mode", "本地渲染方式"), paint_sub)?;
+
+        let choice = menu.below_checked(h, item(h, PRESET), &checked)?;
+        match choice {
+            PRESET_BALANCED if self.forced.is_none() => {
+                self.depth.set(DEFAULT_WINDOW);
+                self.file_mbps.set(None);
+                self.paint_full.set(false);
+                self.save_preference(h)?;
+            }
+            PRESET_WAN if self.forced.is_none() => {
+                self.depth.set(4);
+                self.file_mbps.set(Some(6));
+                self.paint_full.set(false);
+                self.save_preference(h)?;
+            }
+            PRESET_LAN if self.forced.is_none() => {
+                self.depth.set(8);
+                self.file_mbps.set(None);
+                self.paint_full.set(false);
+                self.save_preference(h)?;
+            }
+            PRESET_COMPAT if self.forced.is_none() => {
+                self.depth.set(1);
+                self.file_mbps.set(None);
+                self.paint_full.set(true);
+                self.save_preference(h)?;
+            }
+            id if self.forced.is_none()
+                && matches!(id.checked_sub(PACE_BASE), Some(1 | 2 | 4 | 6 | 8)) =>
+            {
+                self.depth.set((id - PACE_BASE) as u8);
+                self.save_preference(h)?;
+            }
+            id if id >= RATE_BASE && id < RATE_BASE + rates.len() => {
+                self.file_mbps.set(rates[id - RATE_BASE]);
+                self.save_preference(h)?;
+            }
+            PAINT_DIRTY => {
+                self.paint_full.set(false);
+                self.save_preference(h)?;
+            }
+            PAINT_FULL => {
+                self.paint_full.set(true);
+                self.save_preference(h)?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -861,9 +1173,14 @@ impl Launcher {
                 self.switch(h, id == SSH);
                 return Ok(());
             }
+            ADVANCED => {
+                self.advanced_open.set(!self.advanced_open.get());
+                self.layout_advanced(h);
+                self.update(h);
+                return Ok(());
+            }
             RECENT => return self.recent(h),
-            PACE => return self.pace(h),
-            RATE => return self.rate(h),
+            PRESET => return self.preset_menu(h),
             BROWSE => {
                 self.browse(h);
                 return Ok(());
@@ -917,6 +1234,7 @@ impl Launcher {
         let endpoint = self.endpoint(h)?;
         let site = self.settings(h);
         let depth = self.forced.unwrap_or(site.window);
+        let paint_full = site.paint_full;
         self.drafts.borrow_mut()[usize::from(self.ssh.get())] = site;
         self.pending.set(true);
         self.status.replace(tr("Working…", "处理中…").into());
@@ -924,7 +1242,7 @@ impl Launcher {
         let mailbox = self.result.clone();
         let window = h as usize;
         thread::spawn(move || {
-            let result = work(endpoint, action, depth).map_err(|e| format!("{e:#}"));
+            let result = work(endpoint, action, depth, paint_full).map_err(|e| format!("{e:#}"));
             if let Ok(mut slot) = mailbox.lock() {
                 *slot = Some(result);
             }
@@ -994,12 +1312,36 @@ impl Launcher {
         }
     }
 
-    fn draw(&self, dc: HDC) {
+    fn draw(&self, h: HWND, target_dc: HDC) {
         let s = self.s;
+        let full = s.rect(0, 0, W, H);
+        let (pw, ph) = (full.right, full.bottom);
+        // Offscreen double-buffer so collapsible drawer transitions and focus
+        // rings never flicker.
+        // SAFETY: compatible memory DC/bitmap are paired and restored before return.
+        let (mem_dc, bmp, old_bmp) = unsafe {
+            let mdc = CreateCompatibleDC(target_dc);
+            if mdc.is_null() {
+                (null_mut(), null_mut(), null_mut())
+            } else {
+                let bm = CreateCompatibleBitmap(target_dc, pw, ph);
+                if bm.is_null() {
+                    DeleteDC(mdc);
+                    (null_mut(), null_mut(), null_mut())
+                } else {
+                    let prev = SelectObject(mdc, bm);
+                    (mdc, bm, prev)
+                }
+            }
+        };
+        let dc = if mem_dc.is_null() { target_dc } else { mem_dc };
+
         let f = &self.fonts;
         let g = Canvas { dc, s };
-        g.fill(s.rect(0, 0, W, H), WHITE);
-        g.fill(s.rect(0, 0, W, 76), NAVY);
+        let focused = self.focused_edit.get();
+        g.fill(full, WHITE);
+        g.fill(s.rect(0, 0, W, 74), NAVY);
+        g.fill(s.rect(0, 74, W, 2), NAVY_EDGE);
         g.fill(s.rect(0, 76, 358, H - 76), PANEL);
         g.fill(s.rect(357, 76, 1, H - 76), LINE);
         g.logo();
@@ -1011,13 +1353,41 @@ impl Launcher {
             0xc6d6e3,
             tr("Remote desktop", "远程桌面"),
         );
+
+        let status_text = self.status.borrow();
+        let dot_color = if self.pending.get() {
+            0xf0c674
+        } else if self.linked.get() {
+            AQUA
+        } else {
+            0x6e849c
+        };
+        let status_rect = s.rect(560, 20, 354, 36);
+        // Place the status indicator dot snugly to the left of the right-aligned text.
+        // SAFETY: local extent query on our memory DC restores the previous font.
+        let text_px = unsafe {
+            let prev = SelectObject(dc, f.small_strong);
+            let wtext = wide(&status_text);
+            let mut ext = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(
+                dc,
+                wtext.as_ptr(),
+                (wtext.len().saturating_sub(1)) as i32,
+                &mut ext,
+            );
+            SelectObject(dc, prev);
+            ext.cx
+        };
+        let dot_cx = (status_rect.right - text_px) * 96 / s.0.max(96) - 12;
+        g.dot(dot_cx.max(548), 38, 4, dot_color);
         g.text(
-            s.rect(560, 20, 354, 36),
-            f.small,
+            status_rect,
+            f.small_strong,
             if self.linked.get() { AQUA } else { 0xd1dde7 },
-            &self.status.borrow(),
+            &status_text,
             DT_RIGHT,
         );
+
         g.label(
             (30, 95, 168, 38),
             f.title,
@@ -1026,57 +1396,86 @@ impl Launcher {
         );
         let ssh = self.ssh.get();
         g.label(
-            (30, 201, 300, 26),
+            (30, 198, 300, 24),
             f.small,
             MUTED,
             if ssh {
                 tr("SSH host or alias", "SSH 主机或别名")
             } else {
-                tr("Server · default port 14500", "服务器 · 默认端口 14500")
+                tr("Server · default port 14500", "服务器地址 · 默认端口 14500")
             },
         );
-        g.label(
-            (30, 286, 300, 26),
-            f.small,
-            MUTED,
+        g.input_card(s.rect(30, 225, 298, 42), focused == HOST);
+
+        if self.advanced_open.get() {
+            g.label(
+                (30, 304, 300, 20),
+                f.small,
+                MUTED,
+                if ssh {
+                    tr("SSH config file (optional)", "SSH 配置文件（可选）")
+                } else {
+                    tr("Certificate folder", "证书目录")
+                },
+            );
+            g.input_card(s.rect(30, 325, 248, 38), focused == CONFIG);
             if ssh {
-                tr("SSH config file (optional)", "SSH 配置文件（可选）")
+                g.label(
+                    (30, 366, 300, 20),
+                    f.small,
+                    MUTED,
+                    tr("Jump host (optional)", "跳板主机（可选）"),
+                );
+                g.input_card(s.rect(30, 387, 298, 38), focused == JUMP);
             } else {
-                tr("Certificate folder", "证书目录")
-            },
-        );
-        g.block(s.rect(30, 230, 298, 42), WHITE, 0xbfcddc);
-        g.block(s.rect(30, 315, 248, 42), WHITE, 0xbfcddc);
-        if ssh {
-            g.label(
-                (30, 371, 300, 26),
-                f.small,
-                MUTED,
-                tr("Jump host (optional)", "跳板主机（可选）"),
-            );
-            g.block(s.rect(30, 400, 298, 42), WHITE, 0xbfcddc);
+                let cfg = text_of(h, CONFIG);
+                let ok = certs_ready(&cfg);
+                g.dot(38, 383, 4, if ok { TEAL } else { AMBER });
+                g.label(
+                    (48, 372, 280, 22),
+                    f.small_strong,
+                    if ok { TEAL } else { AMBER },
+                    if ok {
+                        tr(
+                            "ca.pem, client.pem and client.key verified",
+                            "已检测到 ca.pem / client.pem / client.key",
+                        )
+                    } else {
+                        tr(
+                            "Missing ca.pem, client.pem or client.key",
+                            "当前目录未找齐以下三个证书文件：",
+                        )
+                    },
+                );
+                g.label(
+                    (48, 394, 280, 22),
+                    f.small,
+                    MUTED,
+                    "ca.pem   client.pem   client.key",
+                );
+            }
         } else {
+            // Calm, clutter-free summary card showing pre-configured readiness & preset.
+            g.block(s.rect(30, 281, 298, 74), SUBTLE_CARD, LINE);
+            let (badge_color, route_line) = self.route_summary(h);
+            g.dot(45, 304, 4, badge_color);
             g.label(
-                (30, 374, 300, 23),
-                f.small,
-                MUTED,
-                tr("Required in this folder", "该目录需要包含以下三个文件"),
+                (57, 293, 260, 22),
+                f.small_strong,
+                if badge_color == AMBER { AMBER } else { INK },
+                &route_line,
             );
-            g.label(
-                (30, 399, 300, 23),
-                f.small,
-                INK,
-                "ca.pem   client.pem   client.key",
-            );
+            g.label((57, 321, 260, 22), f.small, MUTED, &self.preset_summary());
         }
+
         g.label(
             (30, 549, 300, 27),
             f.small,
             MUTED,
             if ssh {
                 tr(
-                    "JSON for built-in SSH, or OpenSSH",
-                    "内置 SSH 选 JSON，或用系统 OpenSSH",
+                    "Built-in SSH (.json) or system OpenSSH",
+                    "支持内置便携 SSH (.json) 或系统 OpenSSH",
                 )
             } else {
                 tr("TLS 1.3 · mutual authentication", "TLS 1.3 · 双向证书认证")
@@ -1132,15 +1531,27 @@ impl Launcher {
             MUTED,
             tr("New session name", "新会话名称"),
         );
-        g.block(s.rect(390, 529, 335, 42), WHITE, LINE);
+        g.input_card(s.rect(390, 529, 335, 42), focused == NAME);
+
+        if !mem_dc.is_null() {
+            // SAFETY: copy completed backbuffer to paint DC and release owned GDI objects.
+            unsafe {
+                BitBlt(target_dc, 0, 0, pw, ph, mem_dc, 0, 0, SRCCOPY);
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+            }
+        }
     }
-    fn draw_control(&self, d: &DRAWITEMSTRUCT) {
+
+    fn draw_control(&self, h: HWND, d: &DRAWITEMSTRUCT) {
         let s = self.s;
         let f = &self.fonts;
         let g = Canvas { dc: d.hDC, s };
         let r = d.rcItem;
         let id = d.CtlID as i32;
         let selected = d.itemState & ODS_SELECTED != 0;
+        let hovered = self.hover.get() == id;
         if id == LIST {
             let rows = self.sessions.borrow();
             let Some(row) = rows.get(d.itemID as usize) else {
@@ -1190,7 +1601,7 @@ impl Launcher {
                     right: r.right - s.px(18),
                     ..r
                 },
-                f.small,
+                f.small_strong,
                 if row.busy { MUTED } else { TEAL },
                 state,
                 DT_RIGHT,
@@ -1207,47 +1618,79 @@ impl Launcher {
         let tab = matches!(id, TLS | SSH);
         let active = tab && ((id == SSH) == self.ssh.get());
         let disabled = d.itemState & ODS_DISABLED != 0;
+        let has_focus = !disabled && (d.itemState & ODS_FOCUS != 0);
         let accent = matches!(id, REFRESH | ATTACH | CREATE);
-        let (fill, edge, ink) = if disabled {
+        let (fill, mut edge, ink) = if disabled {
             (0xe8edf2, 0xe2e8f0, 0x7a899b)
         } else if selected {
-            (0x074946, 0x074946, WHITE)
+            (TEAL_DARK, TEAL_DARK, WHITE)
         } else if active {
-            (ACTIVE, TEAL, TEAL)
+            if hovered {
+                (ACTIVE_HOVER, TEAL, TEAL)
+            } else {
+                (ACTIVE, TEAL, TEAL)
+            }
         } else if accent {
-            (TEAL, TEAL, WHITE)
+            if hovered {
+                (TEAL_HOVER, TEAL_HOVER, WHITE)
+            } else {
+                (TEAL, TEAL, WHITE)
+            }
         } else if id == TERMINATE {
-            (WHITE, LINE, RED)
+            if hovered {
+                (RED_HOVER_BG, RED_HOVER_EDGE, RED)
+            } else {
+                (WHITE, LINE, RED)
+            }
+        } else if id == ADVANCED && !self.advanced_open.get() {
+            if hovered {
+                (HOVER_BG, HOVER_EDGE, INK)
+            } else {
+                (SUBTLE_CARD, LINE, INK)
+            }
+        } else if hovered {
+            (HOVER_BG, HOVER_EDGE, INK)
         } else {
             (WHITE, LINE, INK)
         };
+        if has_focus && !accent && id != TERMINATE {
+            edge = TEAL;
+        }
         g.fill(
             r,
-            if id <= REFRESH || matches!(id, BROWSE | RECENT | PACE | RATE) {
+            if id <= REFRESH || matches!(id, BROWSE | RECENT | ADVANCED | PRESET) {
                 PANEL
             } else {
                 WHITE
             },
         );
+        if has_focus && accent {
+            let halo = RECT {
+                left: r.left - 1,
+                top: r.top - 1,
+                right: r.right + 1,
+                bottom: r.bottom + 1,
+            };
+            g.block(halo, FOCUS_HALO, FOCUS_HALO);
+        }
         g.block(r, fill, edge);
-        let depth = self.forced.unwrap_or_else(|| self.depth.get());
-        let mode = if self.forced.is_some() {
-            format!("{} · {depth}", tr("External", "外部设置"))
-        } else if depth == 1 {
-            tr("Single frame", "画面 · 单帧").to_owned()
-        } else if zh() {
-            format!("流水 · {depth} 帧")
+
+        let customized = self.settings(h).has_custom_advanced(&self.native_dir);
+        let adv_label = if self.advanced_open.get() {
+            tr("Hide advanced settings", "收起高级设置")
+        } else if customized {
+            tr("Advanced settings (customized)", "高级设置（已自定义）")
         } else {
-            format!("Pipeline · {depth}")
+            tr("Advanced settings", "高级设置")
         };
-        let file_label;
+        let preset_label;
         let label = match id {
-            RATE => {
-                file_label = Self::file_label(self.file_mbps.get());
-                &file_label
-            }
             RECENT => tr("Recent", "最近连接"),
-            PACE => &mode,
+            ADVANCED => adv_label,
+            PRESET => {
+                preset_label = self.preset_summary();
+                &preset_label
+            }
             TLS => tr("Direct TLS", "原生直连"),
             SSH => "SSH",
             BROWSE => "…",
@@ -1263,48 +1706,46 @@ impl Launcher {
             CREATE => tr("Create & open", "新建并连接"),
             _ => "",
         };
-        if matches!(id, RECENT | PACE | RATE) {
+
+        if matches!(id, RECENT | ADVANCED | PRESET) {
+            if id == ADVANCED && customized && !self.advanced_open.get() {
+                let cx = 18;
+                let cy = (r.bottom - r.top) * 96 / (2 * s.0.max(96));
+                g.dot(cx, cy, 3, TEAL);
+            }
             g.text(
                 RECT {
-                    right: r.right - s.px(14),
+                    left: r.left + s.px(if id == PRESET { 14 } else { 8 }),
+                    right: r.right - s.px(26),
                     ..r
                 },
-                f.small,
+                if id == PRESET {
+                    f.small_strong
+                } else {
+                    f.small
+                },
                 ink,
                 label,
-                DT_CENTER,
+                if id == PRESET { DT_LEFT } else { DT_CENTER },
             );
-            let right = r.right - s.px(17);
-            let top = (r.top + r.bottom) / 2 - s.px(2);
+            let right = r.right - s.px(16);
+            let upward = id == ADVANCED && self.advanced_open.get();
+            let mid = (r.top + r.bottom) / 2;
             for i in 0..4 {
-                let half = s.px(4 - i);
+                let half = s.px(if upward { i + 1 } else { 4 - i });
+                let y = mid + s.px(i - 2);
                 g.fill(
                     RECT {
                         left: right - half,
                         right: right + half,
-                        top: top + s.px(i),
-                        bottom: top + s.px(i + 1),
+                        top: y,
+                        bottom: y + s.px(1).max(1),
                     },
                     ink,
                 );
             }
         } else {
             g.text(r, f.strong, ink, label, DT_CENTER);
-        }
-        if d.itemState & ODS_FOCUS != 0 {
-            let p = s.px(4);
-            // SAFETY: focus rectangle is contained in the owner-draw item.
-            unsafe {
-                DrawFocusRect(
-                    d.hDC,
-                    &RECT {
-                        left: r.left + p,
-                        top: r.top + p,
-                        right: r.right - p,
-                        bottom: r.bottom - p,
-                    },
-                );
-            }
         }
     }
 }
@@ -1326,9 +1767,52 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 1;
         }
         match msg {
+            WM_SETCURSOR => {
+                let child = wp as HWND;
+                let hovered = if child.is_null() || child == h {
+                    0
+                } else {
+                    GetDlgCtrlID(child)
+                };
+                let old = ui.hover.replace(hovered);
+                if old != hovered {
+                    if old != 0 {
+                        repaint(item(h, old));
+                    }
+                    if hovered != 0 {
+                        repaint(item(h, hovered));
+                    }
+                }
+                if !ui.tracking_leave.replace(true) {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: h,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                DefWindowProcW(h, msg, wp, lp)
+            }
+            WM_MOUSELEAVE => {
+                ui.tracking_leave.set(false);
+                let old = ui.hover.replace(0);
+                if old != 0 {
+                    repaint(item(h, old));
+                }
+                0
+            }
             WM_COMMAND => {
                 let id = (wp & 0xffff) as i32;
                 let event = (wp >> 16) as u32;
+                if matches!(id, HOST | CONFIG | JUMP | NAME) {
+                    if event == EN_SETFOCUS && ui.focused_edit.replace(id) != id {
+                        repaint(h);
+                    } else if event == EN_KILLFOCUS && ui.focused_edit.get() == id {
+                        ui.focused_edit.set(0);
+                        repaint(h);
+                    }
+                }
                 if ui.switching.get() {
                     return 0;
                 }
@@ -1340,12 +1824,14 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .entries()
                         .iter()
                         .find(|e| e.matches(&draft))
-                        .map(|e| (e.window, e.file_mbps));
-                    let (depth, rate) = known.unwrap_or((1, None));
+                        .map(|e| (e.window, e.file_mbps, e.paint_full));
+                    let (depth, rate, full) = known.unwrap_or((DEFAULT_WINDOW, None, false));
                     ui.depth.set(depth);
                     ui.file_mbps.set(rate);
-                    repaint(item(h, PACE));
-                    repaint(item(h, RATE));
+                    ui.paint_full.set(full);
+                    repaint(item(h, PRESET));
+                    repaint(item(h, ADVANCED));
+                    repaint(h);
                     if ui.linked.get() {
                         ui.clear(h);
                     }
@@ -1367,13 +1853,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DRAWITEM => {
                 if lp != 0 {
-                    ui.draw_control(&*(lp as *const DRAWITEMSTRUCT));
+                    ui.draw_control(h, &*(lp as *const DRAWITEMSTRUCT));
                 }
                 1
             }
-            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
                 let dc = wp as HDC;
-                SetTextColor(dc, color(INK));
+                let ctrl = lp as HWND;
+                let enabled = ctrl.is_null()
+                    || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(ctrl) != 0;
+                SetTextColor(dc, color(if enabled { INK } else { MUTED }));
                 SetBkColor(dc, color(WHITE));
                 ui.field.0 as LRESULT
             }
@@ -1381,7 +1870,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut ps = std::mem::zeroed();
                 let dc = BeginPaint(h, &mut ps);
                 if !dc.is_null() {
-                    ui.draw(dc);
+                    ui.draw(h, dc);
                 }
                 EndPaint(h, &ps);
                 0
@@ -1430,14 +1919,20 @@ pub fn run() -> Result<()> {
         s,
         fonts: Fonts::new(s),
         field: Brush::new(WHITE),
+        native_dir: dir,
         ssh: Cell::new(ssh),
+        advanced_open: Cell::new(false),
+        hover: Cell::new(0),
+        focused_edit: Cell::new(0),
+        tracking_leave: Cell::new(false),
         switching: Cell::new(true),
         pending: Cell::new(false),
         linked: Cell::new(false),
         history: RefCell::new(history),
         drafts: RefCell::new(drafts),
-        depth: Cell::new(1),
+        depth: Cell::new(DEFAULT_WINDOW),
         file_mbps: Cell::new(None),
+        paint_full: Cell::new(false),
         forced,
         sessions: RefCell::new(Vec::new()),
         result: Arc::new(Mutex::new(None)),

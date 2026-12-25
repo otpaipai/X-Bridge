@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the actual Win32 recent menu, per-site pace and private preferences."""
+"""Exercise the Win32 recent menu, collapsible Advanced presets, submenus and private preferences."""
 from pathlib import Path
 import json
 import shutil
@@ -46,14 +46,18 @@ def run(work,env):
 
         def click(dx,dy):
             send(env,f'm {x+dx} {y+dy}\nb 1 1\nb 1 0\n')
-            time.sleep(.18)
+            time.sleep(.2)
 
         def keys_down(*codes):
             send(env,''.join(f'k {k} 1\nk {k} 0\n' for k in codes))
-            time.sleep(.18)
+            time.sleep(.2)
 
         def choose(index):
-            keys_down(110,*([116]*index),36)  # Home, Down, Enter
+            keys_down(110,*([116]*index),36)  # Home, Down*index, Enter
+
+        def choose_submenu(top_index, sub_index):
+            # Home, Down*top_index, Right arrow (open submenu), Down*sub_index, Enter
+            keys_down(110,*([116]*top_index),114,*([116]*sub_index),36)
 
         def save(name):
             (BUILD/f'profiles-{name}.bgra').write_bytes(screen(env))
@@ -62,10 +66,11 @@ def run(work,env):
             send(env,'k 64 1\nk 70 1\nk 70 0\nk 64 0\n')
             require(window.wait(timeout=7)==0,'launcher exit')
 
-        def check(site,depth,limit=None):
+        def check(site,depth,limit=None,paint_full=False):
             sites=data().get('recent',[])
             return (len(sites)==2 and sites[0]['host']==site and sites[0]['window']==depth
-                    and sites[0]['file_mbps']==limit)
+                    and sites[0]['file_mbps']==limit
+                    and sites[0].get('paint_full',False)==paint_full)
 
         try:
             for lang in ['zh','en']:
@@ -73,58 +78,78 @@ def run(work,env):
                 with process([WINE,winpath(BIN/'xb-viewer.exe')],env=env) as window:
                     x,y=wait_for(lambda:position(env))
                     time.sleep(.4)
-                    save(lang)
+                    save(f'{lang}-collapsed')
                     if lang=='zh':
+                        # Optimal preset out of the box: window=6, file_mbps=None, paint_full=False
                         click(168,512)
-                        wait_for(lambda:check(host,1))
-                        click(236,466)
+                        wait_for(lambda:check(host,6,None,False))
+
+                        # Expand Advanced settings drawer (x=30..328, y=368..402 -> center 179,385)
+                        click(179,385)
+                        save('zh-expanded')
+
+                        # Open hierarchical Preset menu (x=30..328, y=438..474 -> center 179,456)
+                        # Select index 1: WAN / constrained link (4 frames + 6 Mbps file cap)
+                        click(179,456)
                         save('menu-zh')
-                        choose(3)
-                        wait_for(lambda:check(host,6))
-                        click(99,466)
-                        save('rate-zh')
-                        choose(4)   # inherited, 1, 2, 4, 6
-                        wait_for(lambda:check(host,6,6))
+                        choose(1)
+                        wait_for(lambda:check(host,4,6,False))
+
+                        # Test 2nd-level Custom Frame Pipeline submenu (top index 4 -> sub index 3 = 6 frames)
+                        click(179,456)
+                        choose_submenu(4,3)
+                        wait_for(lambda:check(host,6,6,False))
                         save('limited-zh')
+
+                        # Collapse Advanced drawer (x=30..328, y=274..302 -> center 179,288)
+                        click(179,288)
+                        save('zh-customized-collapsed')
+
+                        # Switch to SSH tab & load sessions (default window=6 preserved with jump='jump')
                         click(256,168)
                         click(148,510)
-                        wait_for(lambda:check('target',1))
+                        wait_for(lambda:check('target',6,None,False))
                         save('jump-zh')
+
+                        # Recent connections menu
                         click(260,114)
                         save('recent-zh')
                         choose(1)
-                        require(check('target',1),'selection should not connect without consent')
+                        require(check('target',6,None,False),'selection should not connect without consent')
                         save('restored-zh')
                         click(160,512)
-                        wait_for(lambda:check(host,6,6))
+                        wait_for(lambda:check(host,6,6,False))
                         require(data()['recent'][1]['jump']=='jump' and
                                 data()['recent'][1]['file_mbps'] is None,'jump preference')
                         click(253,113)
                         choose(2)
                         save('confirm-zh')
                         keys_down(9)
-                        require(check(host,6,6),'cancelled clear changed history')
+                        require(check(host,6,6,False),'cancelled clear changed history')
                         click(253,113)
                         choose(2)
                         keys_down(36)
-                        require(check(host,6,6),'default choice cleared preferences')
+                        require(check(host,6,6,False),'default choice cleared preferences')
                         require('do-not-keep' not in config.read_text(),'serialized unknown field')
                     else:
+                        # English UI: verify persisted (6, 6, False), expand Advanced, reset via Balanced preset
                         click(157,510)
-                        wait_for(lambda:check(host,6,6))
-                        click(91,466)
+                        wait_for(lambda:check(host,6,6,False))
+                        click(179,385)
+                        save('en-expanded')
+                        click(179,456)
                         save('rate-en')
                         keys_down(9)
-                        require(check(host,6,6),'cancelled rate reset')
-                        click(91,466)
-                        choose(0)
-                        wait_for(lambda:check(host,6))
+                        require(check(host,6,6,False),'cancelled preset change')
+                        click(179,456)
+                        choose(0)  # Balanced preset resets rate limit back to None
+                        wait_for(lambda:check(host,6,None,False))
                         click(254,115)
                         save('recent-en')
                         choose(2)
                         save('confirm-en')
                         keys_down(9)  # cancel clear
-                        require(check(host,6),'cancelled clear changed history')
+                        require(check(host,6,None,False),'cancelled clear changed history')
                         click(255,116)
                         choose(2)
                         keys_down(113,36)
@@ -133,7 +158,7 @@ def run(work,env):
                                 'cleared credentials')
                         require(not cli(tls(work,port),'list'),'unexpected desktop')
                     close()
-            print('Launcher history: TLS and jump, per-site delivery and file rate, restart, cancel and clear passed')
+            print('Launcher history: TLS and jump, collapsible advanced presets, submenus, restart, cancel and clear passed')
         except BaseException:
             save('failure')
             print('configuration fields',list(data()),flush=True)

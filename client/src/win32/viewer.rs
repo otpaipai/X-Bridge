@@ -770,14 +770,23 @@ pub fn open(
     id: Id,
     log_path: Option<std::path::PathBuf>,
     depth: Option<u8>,
+    paint_full: bool,
 ) -> Result<()> {
+    let inline = std::env::var("XBRIDGE_INPUT").as_deref() == Ok("inline");
     let depth = match depth {
         Some(n) => n,
-        None => std::env::var("XBRIDGE_WINDOW").map_or(Ok(1), |value| value.parse::<u8>())?,
+        None => std::env::var("XBRIDGE_WINDOW").map_or(
+            Ok(if inline {
+                1
+            } else {
+                xb_client::profiles::DEFAULT_WINDOW
+            }),
+            |value| value.parse::<u8>(),
+        )?,
     };
     ensure!((1..=8).contains(&depth), "invalid update window");
     ensure!(
-        depth == 1 || std::env::var("XBRIDGE_INPUT").as_deref() != Ok("inline"),
+        depth == 1 || !inline,
         "windowed updates require independent input"
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -794,7 +803,12 @@ pub fn open(
     let title = wide(&caption);
     let log = log_path.map(timing::Log::create).transpose()?;
     view.measure = log.is_some();
-    if std::env::var("XBRIDGE_PAINT").as_deref() == Ok("dirty") {
+    let dirty_paint = match std::env::var("XBRIDGE_PAINT").as_deref() {
+        Ok("full") => false,
+        Ok("dirty") => true,
+        _ => !paint_full,
+    };
+    if dirty_paint {
         view.damage = Some(Arc::default());
     }
     let w = Box::new(Window {

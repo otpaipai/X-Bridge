@@ -66,13 +66,34 @@ impl<'a> Menu<'a> {
         );
         Ok(())
     }
+    pub(super) fn submenu(&self, name: &str, child: Self) -> Result<()> {
+        // SAFETY: the parent popup menu takes ownership of the child submenu.
+        ensure!(
+            unsafe { AppendMenuW(self.0, MF_POPUP, child.0 as usize, wide(name).as_ptr()) } != 0,
+            "cannot add submenu"
+        );
+        std::mem::forget(child);
+        self.1.style(self.0, name, false)
+    }
     pub(super) fn below(&self, owner: HWND, anchor: HWND, current: Option<u32>) -> Result<usize> {
+        let ids: &[u32] = match &current {
+            Some(id) => std::slice::from_ref(id),
+            None => &[],
+        };
+        self.below_checked(owner, anchor, ids)
+    }
+    pub(super) fn below_checked(
+        &self,
+        owner: HWND,
+        anchor: HWND,
+        checked: &[u32],
+    ) -> Result<usize> {
         // SAFETY: owner and anchor are live on the menu's UI thread. The menu
         // returns an integer command synchronously and owns no caller data.
         unsafe {
             let mut r: RECT = std::mem::zeroed();
             ensure!(GetWindowRect(anchor, &mut r) != 0, "missing menu anchor");
-            if let Some(id) = current {
+            for &id in checked {
                 CheckMenuItem(self.0, id, MF_BYCOMMAND | MF_CHECKED);
             }
             Ok(TrackPopupMenu(

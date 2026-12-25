@@ -5,6 +5,7 @@ use xb_protocol::{control::Id, window::MAX_DEPTH};
 
 const LIMIT: usize = 8;
 pub const MAX_BYTES: usize = 512 * 1024;
+pub const DEFAULT_WINDOW: u8 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -15,6 +16,8 @@ pub struct Profile {
     pub window: u8,
     /// None inherits the process preference, Some(0) explicitly disables the limit.
     pub file_mbps: Option<u16>,
+    /// False uses dirty-region GDI repaint (recommended); true forces full-frame GDI repaint.
+    pub paint_full: bool,
     pub last: Option<Id>,
 }
 
@@ -29,10 +32,20 @@ impl Profile {
                 native_dir.to_owned()
             },
             jump: String::new(),
-            window: 1,
+            window: DEFAULT_WINDOW,
             file_mbps: None,
+            paint_full: false,
             last: None,
         }
+    }
+
+    pub fn has_custom_advanced(&self, native_dir: &str) -> bool {
+        let custom_route = if self.ssh {
+            !self.config.is_empty() || !self.jump.is_empty()
+        } else {
+            !self.config.is_empty() && !self.config.eq_ignore_ascii_case(native_dir)
+        };
+        custom_route || self.window != DEFAULT_WINDOW || self.file_mbps.is_some() || self.paint_full
     }
 
     pub fn matches(&self, other: &Self) -> bool {
@@ -59,12 +72,13 @@ impl Profile {
             .as_u64()
             .and_then(|n| u8::try_from(n).ok())
             .filter(|n| (1..=MAX_DEPTH).contains(n))
-            .unwrap_or(1);
+            .unwrap_or(DEFAULT_WINDOW);
         Some(Self {
             ssh,
             host,
             window,
             file_mbps: v["file_mbps"].as_u64().and_then(|n| u16::try_from(n).ok()),
+            paint_full: v["paint_full"].as_bool().unwrap_or(false),
             config: field("config", if ssh { "" } else { native_dir })?,
             jump: if ssh {
                 field("jump", "")?
@@ -77,7 +91,8 @@ impl Profile {
 
     fn encode(&self) -> Value {
         json!({"ssh":self.ssh,"host":self.host,"config":self.config,
-            "jump":self.jump,"window":self.window,"file_mbps":self.file_mbps,"last":self.last.map(|id|id.to_string())})
+            "jump":self.jump,"window":self.window,"file_mbps":self.file_mbps,
+            "paint_full":self.paint_full,"last":self.last.map(|id|id.to_string())})
     }
 }
 
@@ -227,10 +242,11 @@ mod tests {
     fn rejects_malformed_labels_and_limits_local_preferences() {
         let bad = json!({"recent":[{"ssh":true,"host":"a\tb"},
             {"ssh":false,"host":"ok","config":"\0hidden"},
-            {"ssh":true,"host":"good","window":300,"last":"?"}]});
+            {"ssh":true,"host":"good","window":300,"paint_full":true,"last":"?"}]});
         let h = History::decode(bad.to_string().as_bytes(), "");
         assert_eq!(h.entries().len(), 1);
-        assert_eq!(h.entries()[0].window, 1);
+        assert_eq!(h.entries()[0].window, DEFAULT_WINDOW);
+        assert!(h.entries()[0].paint_full);
         assert!(h.entries()[0].last.is_none());
         assert!(History::decode(b"{", "").entries().is_empty());
         assert!(
