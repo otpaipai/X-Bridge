@@ -2100,6 +2100,10 @@ fn build_real_user_session_scripts(
                    esac\n\
                  fi\n\
                  if [ {ds_q} != 'xterm' ] && [ -r /etc/X11/Xsession ]; then\n\
+                   if [ -w \"$XDG_RUNTIME_DIR\" ] && command -v sed >/dev/null 2>&1 \\\n\
+                      && sed 's|^[[:space:]]*ERRFILE=\\$HOME/\\.xsession-errors$|ERRFILE=\"${{ERRFILE:-$HOME/.xsession-errors}}\"|' /etc/X11/Xsession > \"$XDG_RUNTIME_DIR/Xsession\" 2>/dev/null; then\n\
+                     exec /bin/sh \"$XDG_RUNTIME_DIR/Xsession\" {quoted_debian_exec}\n\
+                   fi\n\
                    exec /bin/sh /etc/X11/Xsession {quoted_debian_exec}\n\
                  elif [ {ds_q} != 'xterm' ] && [ -x /etc/X11/xinit/Xsession ]; then\n\
                    exec /etc/X11/xinit/Xsession {quoted_tokens}\n\

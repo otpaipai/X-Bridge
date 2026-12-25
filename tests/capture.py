@@ -18,7 +18,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / 'build'
+BUILD = Path(os.environ.get('XBRIDGE_BUILD_DIR', ROOT / 'build'))
 WIDTH, HEIGHT = 1920, 1080
 HEADER, OPS, OP = 128, 4096, 48
 IMAGE_OFFSET = HEADER + OPS * OP

@@ -314,6 +314,9 @@ struct Serve {
     /// Logical owner username (defaults to current OS account name).
     #[arg(long)]
     owner_user: Option<String>,
+    /// Logical owner HOME directory override (defaults to current OS account HOME).
+    #[arg(long)]
+    owner_home: Option<PathBuf>,
     /// Logical node name for cluster session discovery (defaults to hostname).
     #[arg(long)]
     node_name: Option<String>,
@@ -393,8 +396,20 @@ impl Service {
     }
 
     fn service_profiles(&self) -> Vec<DesktopProfile> {
-        let _ = &self.live;
-        // WIRE_PROFILE: map Launch::available_profiles() -> DesktopProfile when self.live.is_some()
+        if let Some(live) = &self.live {
+            let mapped: Vec<DesktopProfile> = live
+                .available_profiles()
+                .into_iter()
+                .take(xb_protocol::control::MAX_PROFILES)
+                .map(|p| DesktopProfile {
+                    id: p.id,
+                    label: p.label,
+                })
+                .collect();
+            if !mapped.is_empty() {
+                return mapped;
+            }
+        }
         vec![DesktopProfile {
             id: "auto".into(),
             label: "Default Desktop (Auto)".into(),
@@ -614,9 +629,13 @@ impl Service {
                             Ok(ticket) => {
                                 tokio::task::spawn_blocking(move || {
                                     let _ticket = ticket;
-                                    let _ = &profile;
-                                    // WIRE_PROFILE: create_with_profile(name, target_size, config.as_ref(), profile.as_deref())
-                                    pool.create(name, target_size, config.as_ref()).map(Details)
+                                    pool.create_with_profile(
+                                        name,
+                                        target_size,
+                                        config.as_ref(),
+                                        profile.as_deref(),
+                                    )
+                                    .map(Details)
                                 })
                                 .await?
                             }
@@ -875,7 +894,9 @@ async fn serve(mut args: Serve) -> Result<()> {
         .or_else(|| os_acct.as_ref().map(|a| a.user.clone()))
         .unwrap_or_else(|| format!("uid-{}", uid()));
     let owner_home = resolve_owner_home(
-        os_acct.as_ref().map(|a| a.home.clone()),
+        args.owner_home
+            .clone()
+            .or_else(|| os_acct.as_ref().map(|a| a.home.clone())),
         std::env::var_os("HOME").map(PathBuf::from),
         args.xvfb.is_some(),
         &args.socket,
@@ -948,7 +969,11 @@ async fn serve(mut args: Serve) -> Result<()> {
     } else {
         None
     };
-    let cfg_root = default_user_config_dir().unwrap_or_else(|_| owner_home.join(".config/xbridge"));
+    let cfg_root = if args.owner_home.is_some() {
+        owner_home.join(".config/xbridge")
+    } else {
+        default_user_config_dir().unwrap_or_else(|_| owner_home.join(".config/xbridge"))
+    };
     let authorized_dir = args
         .authorized_dir
         .clone()
