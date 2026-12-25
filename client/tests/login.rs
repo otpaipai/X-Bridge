@@ -4,12 +4,14 @@ use anyhow::{Result, bail};
 use std::{fs, path::PathBuf, time::Duration};
 use tokio::net::TcpListener;
 use xb_client::{
-    connection::{Connection, cluster, host_port, whoami},
+    connection::{Connection, catalog, cluster, create_desktop, host_port, whoami},
     pairing::Pairing,
     profiles::{History, Profile},
     site::{self, Login},
 };
-use xb_protocol::control::{AuthState, Control, Denial, TlsBootstrap};
+use xb_protocol::control::{
+    AuthState, Control, Denial, DesktopProfile, LaunchCatalog, TlsBootstrap,
+};
 use xb_transport::{
     ClientEndpoint, DynamicTlsGate, UntrustedServerCert, Wire,
     cert::{fingerprint_sha256, generate_server_identity, parse_pem_cert},
@@ -354,5 +356,96 @@ async fn trusted_direct_then_gateway_fallback_preserves_shadow_owner() -> Result
         tokio::try_join!(server, client)
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_and_create_desktop_preserve_legacy_auto_and_profile_routing() -> Result<()> {
+    use xb_protocol::{
+        Size,
+        control::{Id, Info},
+    };
+    let (a, b) = tokio::io::duplex(4096);
+    let mut client = Wire::new(a);
+    let mut server = Wire::new(b);
+    let sample = Info {
+        id: Id([0x22; 16]),
+        name: "eda".into(),
+        size: Size { w: 1920, h: 1080 },
+        epoch: 1,
+        busy: false,
+        live: true,
+    };
+    let expected_catalog = LaunchCatalog {
+        profiles: vec![
+            DesktopProfile {
+                id: "auto".into(),
+                label: "Default Desktop (Auto)".into(),
+            },
+            DesktopProfile {
+                id: "light-eda".into(),
+                label: "Light EDA (xfwm4 + terminal)".into(),
+            },
+        ],
+        nodes: vec!["node-a".into(), "node-b".into()],
+    };
+    let server_cat = expected_catalog.clone();
+    let server_info = sample.clone();
+    let server_task = async move {
+        assert_eq!(server.recv().await?, Control::ListCatalog);
+        server.control(Control::Catalog(server_cat)).await?;
+
+        assert_eq!(server.recv().await?, Control::Create("plain".into()));
+        server
+            .control(Control::Details(server_info.clone()))
+            .await?;
+
+        assert_eq!(
+            server.recv().await?,
+            Control::CreateSized("sized-auto".into(), Size { w: 1920, h: 1080 })
+        );
+        server
+            .control(Control::Details(server_info.clone()))
+            .await?;
+
+        assert_eq!(
+            server.recv().await?,
+            Control::CreateDesktop {
+                name: "eda".into(),
+                size: Some(Size { w: 2560, h: 1440 }),
+                profile: Some("light-eda".into()),
+            }
+        );
+        server.control(Control::Details(server_info)).await
+    };
+    let client_task = async {
+        assert_eq!(catalog(&mut client).await?, expected_catalog);
+        assert_eq!(
+            create_desktop(&mut client, "plain".into(), None, None).await?,
+            sample
+        );
+        assert_eq!(
+            create_desktop(
+                &mut client,
+                "sized-auto".into(),
+                Some(Size { w: 1920, h: 1080 }),
+                Some("auto".into()),
+            )
+            .await?,
+            sample
+        );
+        assert_eq!(
+            create_desktop(
+                &mut client,
+                "eda".into(),
+                Some(Size { w: 2560, h: 1440 }),
+                Some("light-eda".into()),
+            )
+            .await?,
+            sample
+        );
+        Ok(())
+    };
+    tokio::try_join!(server_task, client_task)?;
     Ok(())
 }

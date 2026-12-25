@@ -3,8 +3,12 @@
 use crate::pairing::Pairing;
 use anyhow::{Context, Result, bail, ensure};
 use std::{sync::Arc, time::Duration};
-use xb_protocol::control::{
-    AuthState, Channel, ClusterInfo, Control, Denial, LoginRequest, MAX_CONTROL, Ticket,
+use xb_protocol::{
+    Size,
+    control::{
+        AuthState, Channel, ClusterInfo, Control, Denial, Info, LaunchCatalog, LoginRequest,
+        MAX_CONTROL, Ticket,
+    },
 };
 use xb_transport::{
     ClientEndpoint, Wire,
@@ -304,4 +308,33 @@ pub async fn cluster(wire: &mut Wire, all_users: bool) -> Result<Vec<ClusterInfo
         }
         _ => bail!("expected cluster session list"),
     }
+}
+
+pub async fn catalog(wire: &mut Wire) -> Result<LaunchCatalog> {
+    let Control::Catalog(cat) = wire.request(Control::ListCatalog).await? else {
+        bail!("expected launch catalog");
+    };
+    Ok(cat)
+}
+
+pub async fn create_desktop(
+    wire: &mut Wire,
+    name: String,
+    size: Option<Size>,
+    profile: Option<String>,
+) -> Result<Info> {
+    let profile = profile.filter(|p| !p.is_empty() && p != "auto");
+    let request = match (profile, size) {
+        (Some(p), size) => Control::CreateDesktop {
+            name,
+            size,
+            profile: Some(p),
+        },
+        (None, Some(sz)) => Control::CreateSized(name, sz),
+        (None, None) => Control::Create(name),
+    };
+    let Control::Details(s) = wire.request(request).await? else {
+        bail!("expected new session");
+    };
+    Ok(s)
 }
