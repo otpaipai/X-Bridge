@@ -13,8 +13,14 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef XB_TEST_PATH_CHANGE
+/* Keep the button beside the ticker. Use the same button at each time. */
+enum { X=940,Y=180,W=192,H=144, MAGIC=0xa00000 };
+static const unsigned buttons[]={1,1,1};
+#else
 enum { X=220,Y=170,W=640,H=420, MAGIC=0xa00000 };
 static const unsigned buttons[]={1,8,9};
+#endif
 
 /* Alternate Shift with plain clicks so a missed key-up is observable. */
 static int shift(unsigned seq)
@@ -123,7 +129,20 @@ static int seen(Display *d,int x,int y,unsigned id)
 
 static int probe(Display *d,int x,int y,unsigned cycles)
 {
+#ifdef XB_TEST_PATH_CHANGE
+    /* Absolute offsets from 1.5 s before the final switch, in ms. */
+    static const unsigned offsets[]={0,1500,2000,3000};
+    uint64_t cut;
+    char extra;
+    const char *stamp=getenv("XB_BRIDGE_TEST_CUT");
+    if (cycles!=1 || !stamp || sscanf(stamp,"%"SCNu64"%c",&cut,&extra)!=1 ||
+        cut<now()+4000000 || cut>now()+180000000) return 2;
+    wait_until(cut-3000000);
+    const unsigned trials=sizeof(offsets)/sizeof(offsets[0]);
+#else
     static const unsigned gaps[]={7,48,205,22,103,312};
+    const unsigned trials=18*cycles;
+#endif
     if (x<0 || y<0 || x+W>DisplayWidth(d,0) || y+H>DisplayHeight(d,0) ||
         !seen(d,x,y,marker(0,0))) return 8;
     XTestFakeMotionEvent(d,0,x+W/2,y+H/2,0);
@@ -131,9 +150,15 @@ static int probe(Display *d,int x,int y,unsigned cycles)
     wait_until(now()+300000);
     puts("seq,button,gap_ms,sent_us,flushed_us,previous_us,seen_us,samples");
     unsigned previous=marker(0,0);
-    for (unsigned seq=1;seq<=18*cycles;++seq) {
-        unsigned b=buttons[(seq-1)%3], gap=gaps[((seq-1)/3)%6];
+    for (unsigned seq=1;seq<=trials;++seq) {
+        unsigned b=buttons[(seq-1)%3];
+#ifdef XB_TEST_PATH_CHANGE
+        unsigned gap=seq==1?0:offsets[seq-1]-offsets[seq-2];
+        wait_until(cut-1500000+1000*offsets[seq-1]);
+#else
+        unsigned gap=gaps[((seq-1)/3)%6];
         wait_until(now()+1000*gap);
+#endif
         if (!seen(d,x,y,previous)) return 9;
         uint64_t sent=now();
         if ((shift(seq) && !XTestFakeKeyEvent(d,50,True,0)) ||

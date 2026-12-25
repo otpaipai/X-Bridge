@@ -65,6 +65,8 @@ def run(work,out,env,config):
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
     flags=['--idle-wake'] if config.idle_wake else []
+    if config.adaptive:
+        flags.append('--adaptive-window')
     with service(work,source=source(profiles,audit=config.audit)+flags) as (sock,port),ssh_pair(work,sock):
         native=tls(work,port)
         sid=cli(native,'create','Button Clock')['id']
@@ -102,6 +104,7 @@ def main():
     p.add_argument('--depths',type=int,nargs='+',default=[1,6])
     p.add_argument('--paint',choices=['dirty','full'],default='dirty')
     p.add_argument('--idle-wake',action='store_true')
+    p.add_argument('--adaptive',action='store_true')
     p.add_argument('--audit',action='store_true')
     p.add_argument('--local-only',action='store_true')
     args=p.parse_args()

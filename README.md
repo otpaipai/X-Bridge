@@ -16,6 +16,8 @@
 
 0.3.0 预览需配套升级两端，[核对包摘要与兼容性](docs/benchmarks/p9.md)。首选保持默认设置。在往返时间较长的链路可按连接试用多帧和局部重绘，再按实际场景启用 `--idle-wake`、`--adaptive-window`、`--scroll` 或 `--merge-moves`。启动参数和约束见[部署说明](docs/deployment.md)。
 
+源码版的服务端可以在带宽恢复、往返时间同时上升时逐步放开在途限制。见 [rise4 对照与回归验证](docs/benchmarks/p7-rise4.md)。该行为仅影响开启 `--adaptive-window` 且协商深度至少为 3 的连接。
+
 ## 从源码验证
 
 已在 Ubuntu 26.04 x86_64、Rust 1.100.1 上验证。以普通用户运行，不安装 X Server，不使用当前 DISPLAY。`xserver/build.sh` 需要 Ubuntu `xorg-server-source 2:21.1.22-1ubuntu1.3` 的归档，默认路径 `/usr/src/xorg-server.tar.xz`。可以用 `XORG_ARCHIVE` 指向相同摘要的备份。不同发行版先审阅差异、检查补丁并重新跑无补丁与增强版的对照，再更新固定摘要。

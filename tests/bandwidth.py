@@ -2,6 +2,7 @@
 Serialization capacity is shared in each direction even for new TCP connections.
 Neither the operating system network nor the contents of a packet are changed.
 """
+from bisect import bisect_right
 import socket
 import threading
 import time
@@ -16,23 +17,42 @@ class RatePlan:
     The time origin is the first measured phase. Warmup uses the initial
     rate. A chunk spanning a transition is charged at both rates.
     """
-    def __init__(self,origin,seconds,rates):
+    def __init__(self,origin,seconds,rates,pulse_ms=(),pulse_period_ms=100):
+        # Optional modulation after warmup. Serve half of each cycle's
+        # budget in the first N ms and the rest in the remaining time.
+        # Phase one and the time after the last phase are unmodulated.
+        require(pulse_period_ms in (100,200),'invalid pulse period')
+        require(not pulse_ms or (len(pulse_ms)==len(rates)-1 and
+                all(0<n<pulse_period_ms for n in pulse_ms)),'invalid pulse durations')
+        cycles=1000//pulse_period_ms
+        uniform=pulse_period_ms//2
         self.segments=[]
         total=0
         for i,rate in enumerate(rates):
-            self.segments.append((origin+i*seconds,total,rate))
+            start=origin+i*seconds
+            pulse=pulse_ms[i-1] if pulse_ms and i else uniform
+            if pulse==uniform:
+                self.segments.append((start,total,rate))
+            else:
+                first=pulse/1000
+                half=rate/(2*cycles)
+                for j in range(seconds*cycles):
+                    t=start+j/cycles
+                    b=total+j*2*half
+                    self.segments.append((t,b,half/first))
+                    self.segments.append((t+first,b+half,half/(1/cycles-first)))
             total+=seconds*rate
+        if pulse_ms and pulse_ms[-1]!=uniform:
+            self.segments.append((origin+len(rates)*seconds,total,rates[-1]))
+        self.times=[s[0] for s in self.segments]
+        self.volumes=[s[1] for s in self.segments]
 
     def capacity(self,at):
-        for t,b,rate in reversed(self.segments):
-            if at>=t:
-                break
+        t,b,rate=self.segments[max(0,bisect_right(self.times,at)-1)]
         return b+(at-t)*rate
 
     def instant(self,volume):
-        for t,b,rate in reversed(self.segments):
-            if volume>=b:
-                break
+        t,b,rate=self.segments[max(0,bisect_right(self.volumes,volume)-1)]
         return t+(volume-b)/rate
 
 
@@ -49,11 +69,12 @@ class SharedLink(Delayed):
         self.served=[]
         self.lock=threading.Lock()
 
-    def vary(self,origin_us,period_s,mbps):
+    def vary(self,origin_us,period_s,mbps,pulse_ms=(),pulse_period_ms=100):
         with self.lock:
             origin=origin_us/1e6
             require(origin>max(time.monotonic(),*self.tail) and self.plan is None,'late bandwidth plan')
-            self.plan=RatePlan(origin,period_s,[self.rate]+[r*125000 for r in mbps])
+            self.plan=RatePlan(origin,period_s,[self.rate]+[r*125000 for r in mbps],
+                               pulse_ms,pulse_period_ms)
 
     def schedule(self,downstream,length):
         # A connection reserves one chunk in arrival order, with no priority
@@ -192,9 +213,9 @@ class PathSteps(SharedLink):
         self.reserved=[[],[]]
         self.samples=[[],[]]
 
-    def vary(self,origin_us,period_s,mbps):
+    def vary(self,origin_us,period_s,mbps,pulse_ms=(),pulse_period_ms=100):
         require(len(mbps)+1==len(self.delays),'rate and RTT phase counts differ')
-        super().vary(origin_us,period_s,mbps)
+        super().vary(origin_us,period_s,mbps,pulse_ms,pulse_period_ms)
         self.phases=(origin_us/1e6,period_s)
 
     def schedule(self,downstream,length):
@@ -221,6 +242,19 @@ class PathSteps(SharedLink):
         # SharedLink checks the serialization stage without the propagation
         # delay. The additional per-phase data below include both stages.
         super().delivered(src,downstream,length,received,end)
+
+    def crossing(self,cut_us):
+        """Signed times relative to the switch. Older chunks retain their delay."""
+        fields={}
+        for label,samples in zip(('up','down'),self.samples,strict=True):
+            index=next((i for i,s in enumerate(samples) if s[1]>=cut_us/1e6),len(samples))
+            require(0<index<len(samples),'no traffic around path change')
+            _,arrived,end,due,actual=samples[index-1]
+            for key,ts in [('old_arrived',arrived),('old_finish',end),('old_due',due),
+                           ('old_actual',actual),('after_due',samples[index][3])]:
+                fields[f'{label}_{key}_us']=round(ts*1e6)-cut_us
+            fields[f'{label}_previous_chunks']=sum(s[3]>=cut_us/1e6 for s in samples[:index])
+        return fields
 
     def stats(self):
         stats=super().stats()

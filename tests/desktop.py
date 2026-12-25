@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Exercise isolated, real XFCE sessions across TLS, SSH and SSH ProxyJump."""
+from contextlib import contextmanager
+import errno
 import json
 import os
 import re
@@ -203,6 +205,24 @@ def execute(work,profiles,pixels,options=()):
     return results
 
 
+@contextmanager
+def desktop_directory():
+    temp=tempfile.TemporaryDirectory(dir=BUILD,prefix='xf-')
+    try:
+        yield Path(temp.name)
+    finally:
+        # Mousepad can save accels.scm just after the desktop exits.
+        # Retry only that cleanup race. Still fail on a persistent writer.
+        for attempt in range(11):
+            try:
+                temp.cleanup()
+                break
+            except OSError as error:
+                if error.errno!=errno.ENOTEMPTY or attempt==10:
+                    raise
+                time.sleep(.05)
+
+
 def main():
     import argparse
     parser=argparse.ArgumentParser()
@@ -214,8 +234,7 @@ def main():
     parser.add_argument('--scroll',action='store_true')
     parser.add_argument('--xeda',action='store_true')
     args=parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=BUILD,prefix='xf-') as folder:
-        work=Path(folder)
+    with desktop_directory() as work:
         certificates(work)
         profiles=work/'profiles'
         profiles.mkdir(mode=0o700)

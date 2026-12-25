@@ -100,6 +100,21 @@ def stats():
     return net
 
 
+def drained_stats(loss):
+    # A lost segment can leave a retransmitted FIN in flight after close.
+    # Wait only for a transient backlog. Never accept a non-empty qdisc,
+    # missing traffic, FIFO overflow or unrequested drops.
+    s=stats()
+    for _ in range(20):
+        if not s['backlog']:
+            break
+        time.sleep(.05)
+        s=stats()
+    require(s['packets']>0 and not s['backlog'] and (loss or not s['drops']),
+            ('netem did not drain cleanly',s))
+    return s
+
+
 def channel(fd,one_way,jitter,loss,seed):
     # Only this short-lived helper has capabilities in the new network
     # namespace. It accepts no target address or interface name.
@@ -127,9 +142,7 @@ def channel(fd,one_way,jitter,loss,seed):
             return
         # Both endpoints are closed before the parent asks for counters.
         time.sleep(.12+2*(one_way/1e6+jitter/1000))
-        s=stats()
-        require(s['packets']>0 and not s['backlog'] and (loss or not s['drops']),
-                ('netem did not drain cleanly',s))
+        s=drained_stats(loss)
         result=dict(net_packets=s['packets'],net_bytes=s['bytes'],net_drops=s['drops'],
                     net_retrans=retransmitted()-start,net_mtu=1500)
         control.sendall(json.dumps(result).encode())
@@ -212,8 +225,12 @@ class KernelLink(Delayed):
                 for s in self.pair:
                     s.close()
                 self.control.sendall(b'Q')
-                result=json.loads(self.control.recv(4096))
+                message=self.control.recv(4096)
+                # Collect a failing helper's own diagnostic before unwinding
+                # the process context. EOF isn't a JSON document.
                 require(self.helper.wait(timeout=10)==0,'private network did not stop')
+                require(message,'missing private network counters')
+                result=json.loads(message)
                 rtts=sorted(self.rtts)
                 require(rtts,'missing TCP timing')
                 self.result=dict(seed=self.seed,jitter_ms=self.jitter,loss_ppm=self.loss,

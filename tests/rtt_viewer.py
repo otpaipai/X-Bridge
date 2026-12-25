@@ -21,6 +21,7 @@ from drag import cpu
 from files import wait_detach
 from links import CLIENT,SERVER,BIN_DIR,certificates,cli,require,service,ssh_pair,tls
 from rtt import Delayed,TICKER,align
+from rtt_report import numeric
 from slow_link import endpoint
 from viewer import compare,send
 from wine import BIN,WINE,wine_display,winpath
@@ -58,6 +59,40 @@ def measure(base,env,home,pos,viewer,config):
         return dict(client_ms=used,final_marker=int(marker[1]),final_diff=0,**calibration)
 
 
+def measure_clicks(base,env,home,pos,viewer,config,cut):
+    """Click a separate target while the original ticker keeps running."""
+    clock=BUILD/'turn_clock'
+    with base.with_suffix('.press').open('x') as tx, base.with_suffix('.click').open('x') as rx, \
+            process([clock,'target'],env=xenv(home),stdout=tx,stderr=sp.PIPE) as app:
+        require(select.select([app.stderr],[],[],1)[0] and app.stderr.readline()==b'ready\n',
+                'button target did not map')
+        x,y=pos
+        command=[clock,'probe',str(x+940),str(y+180),'1']
+        with process(command,env=dict(env,XB_BRIDGE_TEST_CUT=str(cut)),stdout=rx) as probe:
+            result=measure(base,env,home,pos,viewer,config)
+            require(probe.wait(timeout=1)==0 and app.poll() is None,'button probe failed')
+    presses=numeric(base.with_suffix('.press'))
+    clicks=numeric(base.with_suffix('.click'))
+    result.update(check_clicks(presses,clicks,cut))
+    return result
+
+
+def check_clicks(presses,clicks,cut):
+    require(len(presses)==5 and len(clicks)==4 and presses[0]['seq']==0,'missing button event')
+    fields={}
+    for i,(a,b,offset) in enumerate(zip(presses[1:],clicks,(-1500,0,500,1500),strict=True),1):
+        require(a['seq']==b['seq']==i and a['button']==b['button']==1,'button event order')
+        start=b['sent_us']
+        require(cut+offset*1000<=start<=a['received_us']<=a['submitted_us']<=b['seen_us']
+                and a['submitted_us']<=a['synced_us']<=a['released_us']
+                and start<=b['flushed_us']<=b['seen_us'] and start<=b['previous_us']<=b['seen_us'],
+                'button timestamps')
+        fields[f'click_{i}_late_us']=start-cut-offset*1000
+        fields[f'click_{i}_input_us']=a['received_us']-start
+        fields[f'click_{i}_visible_us']=b['seen_us']-start
+    return fields
+
+
 def trial(work,out,env,config,port,sid,epoch,route,rtt,depth,block,extra,measure_fn=measure,relay_type=Delayed):
     native=tls(work,port)
     home=work/'profiles'/sid
@@ -88,15 +123,24 @@ def trial(work,out,env,config,port,sid,epoch,route,rtt,depth,block,extra,measure
             steps=getattr(config,'switch_mbps',None) or getattr(config,'switch_rtt',None)
             if steps:
                 origin=time.monotonic_ns()//1000+config.warm*1000000
-                link.vary(origin,config.seconds//(1+len(steps)),steps)
+                shape={}
+                if getattr(config,'pulse_ms',None):
+                    shape=dict(pulse_ms=config.pulse_ms,pulse_period_ms=config.pulse_period_ms)
+                link.vary(origin,config.seconds//(1+len(steps)),steps,**shape)
                 record['switch_origin_us']=origin
-            record.update(measure_fn(base,env,home,pos,viewer,config))
+            if getattr(config,'return_clicks',False):
+                cut=origin+config.seconds*1000000//(1+len(steps))*len(steps)
+                record.update(measure_clicks(base,env,home,pos,viewer,config,cut))
+            else:
+                record.update(measure_fn(base,env,home,pos,viewer,config))
             record['host_pressure_pct']=host_pressure.elapsed(pressure)
             closing=time.monotonic_ns()
             send(env,'k 64 1\nk 70 1\nk 70 0\nk 64 0\n')
             require(viewer.wait(timeout=10)==0,'viewer detach failed')
             record['close_us']=(time.monotonic_ns()-closing)//1000
     record.update(link.stats())
+    if getattr(config,'return_clicks',False):
+        record.update(link.crossing(cut))
     wait_detach(native,sid)
     require(cli(native,'info',sid)['epoch']==epoch and state(home)[2:]==(0,0),'session state')
     return record
@@ -108,6 +152,8 @@ def run(work,out,env,config):
     profiles.mkdir(mode=0o700)
     xvfb=BIN_DIR/'Xvfb' if (BIN_DIR/'Xvfb').is_file() else BUILD/'xserver/probe/Xvfb'
     programs=[CLIENT,SERVER,xvfb,TICKER,BUILD/'marker_probe',BIN/'xb-viewer.exe']
+    if getattr(config,'return_clicks',False):
+        programs.append(BUILD/'turn_clock')
     (out/'sha256.txt').write_text(''.join(f'{sha(p)}  {p.name}\n' for p in programs))
     launch=source(profiles,audit=config.audit)
     if config.capture_stats:
@@ -162,9 +208,15 @@ def main():
     p.add_argument('--queue-kib',type=int,default=64)
     p.add_argument('--switch-mbps',type=int,nargs='+',default=[],
                    help='rates after --mbps, equal phases within --seconds on a single connection')
+    p.add_argument('--pulse-ms',type=int,nargs='+',default=[],
+                   help='ms serving the first half of each cycle budget, one per --switch-mbps')
+    p.add_argument('--pulse-period-ms',type=int,choices=[100,200],default=100,
+                   help='modulation cycle (half the period in --pulse-ms gives a uniform rate)')
     p.add_argument('--switch-rtt',type=int,nargs='+',default=[],
                    help='RTT steps after --rtt, one per phase after the initial rate if shaping')
     p.add_argument('--scroll',action='store_true')
+    p.add_argument('--return-clicks',action='store_true',
+                   help='time four synthetic clicks around the final RTT and bandwidth switch')
     p.add_argument('--adaptive',action='store_true')
     p.add_argument('--capture-stats',action='store_true')
     p.add_argument('--tick-us',type=int,default=16000,
@@ -184,6 +236,13 @@ def main():
     require(not args.switch_mbps or (args.mbps and not args.seconds%(len(args.switch_mbps)+1) and
             args.seconds//(1+len(args.switch_mbps))>=4 and all(2<=i<=200 for i in args.switch_mbps)),
             'switches require an initial rate and equal phases of at least 4 s')
+    require((not args.pulse_ms and args.pulse_period_ms==100) or
+            (args.pulse_ms and len(args.pulse_ms)==len(args.switch_mbps) and
+             all(0<n<args.pulse_period_ms for n in args.pulse_ms)),
+            'need a duration inside the pulse period for every rate switch')
+    require(not args.return_clicks or (args.switch_rtt and args.switch_mbps and args.warm>=2
+            and (BUILD/'turn_clock').is_file()),
+            'return clicks require RTT and bandwidth switches, --warm >=2 and make build/turn_clock')
     require(args.align_us is None or (args.capture_stats and args.tick_us==16000 and
             args.warm>=2 and min(args.depths)>1 and -8000<=args.align_us<8000),
             'alignment needs --capture-stats, --tick-us 16000, --warm >=2 and an open window')

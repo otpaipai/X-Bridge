@@ -148,6 +148,10 @@ resize: all build/inspect_x11
 build/eda_probe: tests/eda_motion.h
 build/eda_probe: TEST_XI := xi
 build/eda_probe: CFLAGS += -pthread
+build/turn_clock: tests/button_clock.c
+	mkdir -p build
+	$(CC) -std=c11 $(CFLAGS) -DXB_TEST_PATH_CHANGE $< -o $@ $$(pkg-config --cflags --libs x11 xtst)
+
 build/wine_input build/button_clock build/eda_probe: build/%: tests/%.c
 	mkdir -p build
 	$(CC) -std=c11 $(CFLAGS) $< -o $@ $$(pkg-config --cflags --libs x11 xtst $(TEST_XI))

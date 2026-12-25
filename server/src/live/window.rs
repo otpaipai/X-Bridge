@@ -326,6 +326,16 @@ impl Stream {
                             }
                             break (q.tail, q.invalid, q.draining);
                         }
+                        // Apply probe timing before capture. Keep the reader
+                        // running and recheck admission after the wait.
+                        if ready
+                            && !q.draining
+                            && let Some(f) = &q.feedback
+                            && let Some(at) =
+                                f.paced_until(q.inflight.back().and_then(|p| p.issued))
+                        {
+                            due = due.max(at);
+                        }
                         if !ready && stats {
                             flow.deferred |= q.blocked();
                         }
