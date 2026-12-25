@@ -1627,8 +1627,8 @@ impl Launcher {
                 tr("Active in another viewer", "该桌面已在另一窗口打开")
             } else {
                 tr(
-                    "Double-click to open · closing keeps apps running",
-                    "双击卡片即可进入 · 关窗仍保留后台运行",
+                    "Double-click to open · closing keeps apps",
+                    "双击可直接接入 · 关窗保留后台",
                 )
             }
         } else if self.linked.get() {
