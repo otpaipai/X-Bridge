@@ -1,10 +1,13 @@
 use crate::display::{Display, Launch};
 use std::{
     collections::BTreeMap,
+    fs,
+    path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -40,12 +43,33 @@ impl Default for Registry {
 
 pub type SharedDisplay = Arc<Mutex<Display>>;
 
+struct ProfileCleanup(Option<PathBuf>);
+
+impl Drop for ProfileCleanup {
+    fn drop(&mut self) {
+        let Some(dir) = &self.0 else {
+            return;
+        };
+        for attempt in 0..5 {
+            if fs::remove_dir_all(dir).is_ok() || fs::symlink_metadata(dir).is_err() {
+                break;
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 struct Entry {
     info: Info,
     primary_busy: bool,
     shadows: BTreeMap<u64, ShadowSlot>,
     hub: Arc<MirrorHub>,
+    // Field order guarantees `Display` drops (stopping desktop & Xvfb processes)
+    // before `_cleanup` removes `<profiles>/<id>` in `--real-home` mode.
     display: Option<SharedDisplay>,
+    _cleanup: ProfileCleanup,
     grant: Option<Grant>,
     _permit: OwnedSemaphorePermit,
 }
@@ -380,7 +404,17 @@ impl Registry {
             .ok_or(Denial::Unavailable)
     }
 
-    pub fn create(&self, name: String, size: Size, config: Option<&Launch>) -> Result<Info> {
+    pub fn create(&self, name: String, size: Size, live: Option<&Launch>) -> Result<Info> {
+        self.create_with_profile(name, size, live, None)
+    }
+
+    pub fn create_with_profile(
+        &self,
+        name: String,
+        size: Size,
+        live: Option<&Launch>,
+        profile: Option<&str>,
+    ) -> Result<Info> {
         // Reserve before starting any external processes. Failed launches
         // release the slot without putting a partial entry into the list.
         let permit = self
@@ -391,14 +425,42 @@ impl Registry {
         let mut buf = [0; 16];
         getrandom::fill(&mut buf).map_err(|_| Denial::Unavailable)?;
         let id = Id(buf);
-        let display = match config {
-            None => None,
-            Some(cfg) => Some(Arc::new(Mutex::new(Display::launch(cfg, id).map_err(
-                |e| {
-                    eprintln!("desktop setup failed: {e:#}");
+        let (display, cleanup_dir) = match live {
+            None => {
+                if let Some(pid) = profile.map(str::trim)
+                    && !pid.is_empty()
+                    && pid != "auto"
+                {
+                    return Err(Denial::Unavailable);
+                }
+                (None, None)
+            }
+            Some(cfg) => {
+                xb_protocol::control::desktop_size(size).map_err(|_| Denial::Geometry)?;
+                if size.w > cfg.capacity.w || size.h > cfg.capacity.h {
+                    return Err(Denial::Geometry);
+                }
+                let mut effective = cfg.with_profile(profile).map_err(|e| {
+                    eprintln!("desktop profile unavailable: {e:#}");
                     Denial::Unavailable
-                },
-            )?))),
+                })?;
+                effective.size = size;
+                let cleanup = effective
+                    .real_home
+                    .is_some()
+                    .then(|| effective.profiles.join(id.to_string()));
+                let launched = match Display::launch(&effective, id) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        if let Some(dir) = &cleanup {
+                            let _ = fs::remove_dir_all(dir);
+                        }
+                        eprintln!("desktop setup failed: {e:#}");
+                        return Err(Denial::Unavailable);
+                    }
+                };
+                (Some(Arc::new(Mutex::new(launched))), cleanup)
+            }
         };
         let mut sessions = self.entries.lock().unwrap();
         if sessions.contains_key(&id) {
@@ -420,6 +482,7 @@ impl Registry {
                 shadows: BTreeMap::new(),
                 hub: Arc::new(MirrorHub::default()),
                 display,
+                _cleanup: ProfileCleanup(cleanup_dir),
                 grant: None,
                 _permit: permit,
             },
@@ -844,5 +907,38 @@ mod tests {
         drop(admin);
         assert!(reclaimed.hub.assist_for(None).viewers.is_empty());
         assert_eq!(reclaimed.hub.total_viewers(), 1);
+    }
+
+    #[test]
+    fn create_with_profile_and_real_home_profile_cleanup_preserve_symlink_targets() {
+        let r = Registry::default();
+        let sz = Size { w: 800, h: 600 };
+        let auto_info = r
+            .create_with_profile("auto-ok".into(), sz, None, Some("auto"))
+            .unwrap();
+        r.terminate(auto_info.id, 0).unwrap();
+        assert_eq!(
+            r.create_with_profile("nonlive-prof".into(), sz, None, Some("xterm")),
+            Err(Denial::Unavailable)
+        );
+
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!("xb-sess-cleanup-{hex}"));
+        let real_app = base.join("real-home/.config/my-app");
+        let session_dir = base.join("profiles/0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(&real_app).unwrap();
+        fs::write(real_app.join("precious.conf"), "keep=1\n").unwrap();
+        fs::create_dir_all(session_dir.join(".config")).unwrap();
+        std::os::unix::fs::symlink(&real_app, session_dir.join(".config/my-app")).unwrap();
+
+        drop(ProfileCleanup(Some(session_dir.clone())));
+        assert!(!session_dir.exists());
+        assert_eq!(
+            fs::read_to_string(real_app.join("precious.conf")).unwrap(),
+            "keep=1\n"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

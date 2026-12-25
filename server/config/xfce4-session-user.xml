@@ -14,6 +14,13 @@
     <property name="ssh-agent" type="empty"><property name="enabled" type="bool" value="false"/></property>
     <property name="gpg-agent" type="empty"><property name="enabled" type="bool" value="false"/></property>
   </property>
+  <property name="shutdown" type="empty">
+    <property name="ShowSuspend" type="bool" value="false"/>
+    <property name="ShowHibernate" type="bool" value="false"/>
+    <property name="ShowHybridSleep" type="bool" value="false"/>
+    <property name="ShowSwitchUser" type="bool" value="false"/>
+    <property name="LockScreen" type="bool" value="false"/>
+  </property>
   <property name="sessions" type="empty">
     <property name="Bridge" type="empty">
       <property name="IsFailsafe" type="bool" value="true"/>

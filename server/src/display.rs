@@ -6,16 +6,19 @@ use anyhow::{Context, Result, ensure};
 pub use numa::{NumaMode, NumaPolicy};
 use rustix::{
     fs::{AtFlags, MemfdFlags, SealFlags, fcntl_add_seals, memfd_create, unlinkat},
-    io::retry_on_intr,
+    io::{Errno, retry_on_intr},
     net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt::socket_peercred},
-    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
+    process::{
+        Pid, Signal, WaitId, WaitIdOptions, getgid, getuid, kill_process_group,
+        test_kill_process_group, waitid,
+    },
 };
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
+        fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
         process::CommandExt,
     },
@@ -47,6 +50,33 @@ use xb_protocol::{
 };
 
 const WAIT: Duration = Duration::from_secs(4);
+#[allow(dead_code)]
+const MAX_PROFILE_OPTIONS: usize = 32;
+const MAX_PROFILE_ID_BYTES: usize = 32;
+const MAX_PROFILE_LABEL_BYTES: usize = 64;
+const MAX_COPY_DEPTH: usize = 8;
+
+const REAL_HOME_BLOCKED_AUTOSTARTS: &[&str] = &[
+    "light-locker.desktop",
+    "xfce4-screensaver.desktop",
+    "xscreensaver.desktop",
+    "gnome-screensaver.desktop",
+    "mate-screensaver.desktop",
+    "org.gnome.SettingsDaemon.ScreensaverProxy.desktop",
+    "xfce4-power-manager.desktop",
+    "mate-power-manager.desktop",
+    "localsearch-3.desktop",
+    "tracker-miner-fs-3.desktop",
+    "tracker-miner-fs.desktop",
+    "baloo_file.desktop",
+];
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileOption {
+    pub id: String,
+    pub label: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DesktopMode {
@@ -81,9 +111,11 @@ impl std::str::FromStr for DesktopMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XsessionSpec {
+    pub name: String,
     pub desktop_session: String,
     pub xdg_current_desktop: String,
     pub exec_cmd: String,
+    pub exec_args: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +126,12 @@ pub enum DesktopSession {
     },
     Mode(DesktopMode),
     Script(PathBuf),
+    Xsession(XsessionSpec),
+    InlineScript {
+        label: String,
+        desktop_session: String,
+        shell_body: String,
+    },
 }
 
 fn find_in_std_path(prog: &str) -> Option<PathBuf> {
@@ -108,12 +146,24 @@ fn find_in_std_path(prog: &str) -> Option<PathBuf> {
         "/usr/local/bin",
         "/usr/bin",
         "/bin",
+        "/snap/bin",
         "/usr/libexec",
         "/usr/lib/xorg",
     ] {
         let candidate = Path::new(dir).join(prog);
         if candidate.is_file() && is_executable_file(&candidate) {
             return Some(candidate);
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(prog);
+            if candidate.is_file() && is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -123,9 +173,237 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.mode() & 0o111 != 0))
 }
 
+fn is_excluded_xsession_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower.contains("wayland")
+        || lower.contains("compiz")
+        || matches!(lower.as_str(), "default" | "custom")
+}
+
+fn unescape_desktop_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn strip_exec_field_codes(token: &str) -> Option<String> {
+    let mut out = String::with_capacity(token.len());
+    let mut stripped_code = false;
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some(
+                    'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm',
+                ) => {
+                    stripped_code = true;
+                }
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() && stripped_code {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn tokenize_desktop_exec(raw: &str) -> Option<Vec<String>> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    // First apply Desktop Entry `string` escapes while preserving `\s`/`\t` inside
+    // unquoted tokens so `Exec=/opt/my\sapp/bin` stays a single argument, and
+    // handling both single-escaped `\"` and double-escaped `\\\"` inside quotes.
+    let mut pre = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                pre.push('"');
+            }
+            '\\' => match chars.next() {
+                Some('s') => {
+                    if in_quotes {
+                        pre.push(' ');
+                    } else {
+                        pre.push_str("\\ ");
+                    }
+                }
+                Some('n') => pre.push('\n'),
+                Some('t') => {
+                    if in_quotes {
+                        pre.push('\t');
+                    } else {
+                        pre.push_str("\\\t");
+                    }
+                }
+                Some('r') => pre.push('\r'),
+                Some('\\') => pre.push('\\'),
+                Some(other) => {
+                    pre.push('\\');
+                    pre.push(other);
+                }
+                None => return None,
+            },
+            other => pre.push(other),
+        }
+    }
+
+    let mut raw_tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_tok = false;
+    let mut quoted = false;
+    let mut it = pre.chars();
+    while let Some(c) = it.next() {
+        if quoted {
+            match c {
+                '"' => quoted = false,
+                '\\' => {
+                    let escaped = it.next()?;
+                    cur.push(escaped);
+                }
+                other => cur.push(other),
+            }
+        } else {
+            match c {
+                ' ' | '\t' => {
+                    if has_tok {
+                        raw_tokens.push(std::mem::take(&mut cur));
+                        has_tok = false;
+                    }
+                }
+                '"' => {
+                    quoted = true;
+                    has_tok = true;
+                }
+                '\\' => {
+                    let escaped = it.next()?;
+                    cur.push(escaped);
+                    has_tok = true;
+                }
+                other => {
+                    cur.push(other);
+                    has_tok = true;
+                }
+            }
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if has_tok {
+        raw_tokens.push(cur);
+    }
+
+    let mut tokens = Vec::with_capacity(raw_tokens.len());
+    for tok in raw_tokens {
+        if tok.contains('\0') {
+            return None;
+        }
+        if let Some(cleaned) = strip_exec_field_codes(&tok) {
+            tokens.push(cleaned);
+        }
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((key, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut bytes = key.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn resolve_exec_target_binary(tokens: &[String]) -> Option<PathBuf> {
+    let mut idx = 0;
+    while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+        idx += 1;
+    }
+    let first = tokens.get(idx)?;
+    let is_env_cmd = first == "env"
+        || Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == "env");
+    if is_env_cmd {
+        find_in_std_path(first)?;
+        idx += 1;
+        while idx < tokens.len() {
+            let arg = tokens[idx].as_str();
+            if arg == "--" {
+                idx += 1;
+                break;
+            }
+            if matches!(arg, "-i" | "--ignore-environment" | "-0" | "--null") {
+                idx += 1;
+                continue;
+            }
+            if matches!(arg, "-u" | "--unset" | "-C" | "--chdir" | "-S") {
+                idx += 2;
+                continue;
+            }
+            if arg.starts_with("-u")
+                || arg.starts_with("--unset=")
+                || arg.starts_with("--chdir=")
+                || arg.starts_with("-C")
+                || arg.starts_with("-S")
+            {
+                idx += 1;
+                continue;
+            }
+            if is_env_assignment(arg) {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+            idx += 1;
+        }
+        let target = tokens.get(idx)?;
+        find_in_std_path(target)
+    } else {
+        find_in_std_path(first)
+    }
+}
+
 fn parse_xsession_desktop_text(stem: &str, text: &str) -> Option<XsessionSpec> {
     let mut in_entry = false;
     let mut hidden = false;
+    let mut name_raw: Option<String> = None;
     let mut exec_raw: Option<String> = None;
     let mut try_exec: Option<String> = None;
     let mut desktop_names: Option<String> = None;
@@ -147,9 +425,17 @@ fn parse_xsession_desktop_text(stem: &str, text: &str) -> Option<XsessionSpec> {
             let val = v.trim();
             match key {
                 "Hidden" | "NoDisplay" if val.eq_ignore_ascii_case("true") => hidden = true,
+                "Name" if !val.is_empty() => name_raw = Some(unescape_desktop_string(val)),
                 "Exec" if !val.is_empty() => exec_raw = Some(val.to_owned()),
-                "TryExec" if !val.is_empty() => try_exec = Some(val.to_owned()),
-                "DesktopNames" if !val.is_empty() => desktop_names = Some(val.to_owned()),
+                "TryExec" if !val.is_empty() => {
+                    if val.chars().any(char::is_control) {
+                        return None;
+                    }
+                    try_exec = Some(unescape_desktop_string(val));
+                }
+                "DesktopNames" if !val.is_empty() => {
+                    desktop_names = Some(unescape_desktop_string(val));
+                }
                 _ => {}
             }
         }
@@ -157,16 +443,20 @@ fn parse_xsession_desktop_text(stem: &str, text: &str) -> Option<XsessionSpec> {
     if hidden {
         return None;
     }
-    let exec_cmd = exec_raw?;
-    if matches!(exec_cmd.as_str(), "default" | "custom") || exec_cmd.chars().any(|c| c.is_control())
-    {
+    let exec_str = exec_raw?;
+    let mut exec_args = tokenize_desktop_exec(&exec_str)?;
+    if exec_args.len() == 1 && matches!(exec_args[0].as_str(), "default" | "custom") {
         return None;
     }
     if let Some(te) = &try_exec {
-        find_in_std_path(te)?;
+        find_in_std_path(te.trim())?;
     }
-    let first_tok = exec_cmd.split_whitespace().next()?;
-    find_in_std_path(first_tok)?;
+    resolve_exec_target_binary(&exec_args)?;
+    if is_env_assignment(&exec_args[0]) {
+        let env_bin = find_in_std_path("env")?;
+        exec_args.insert(0, env_bin.to_string_lossy().into_owned());
+    }
+    let exec_cmd = exec_args.join(" ");
 
     let xdg_current_desktop = desktop_names
         .map(|dn| {
@@ -179,11 +469,33 @@ fn parse_xsession_desktop_text(stem: &str, text: &str) -> Option<XsessionSpec> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| stem.to_ascii_uppercase());
 
+    let name = name_raw
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| stem.to_owned());
+
     Some(XsessionSpec {
+        name,
         desktop_session: stem.to_owned(),
         xdg_current_desktop,
         exec_cmd,
+        exec_args,
     })
+}
+
+fn make_builtin_spec(
+    name: &str,
+    desktop_session: &str,
+    xdg_current_desktop: &str,
+    prog: &str,
+) -> XsessionSpec {
+    XsessionSpec {
+        name: name.to_owned(),
+        desktop_session: desktop_session.to_owned(),
+        xdg_current_desktop: xdg_current_desktop.to_owned(),
+        exec_cmd: prog.to_owned(),
+        exec_args: vec![prog.to_owned()],
+    }
 }
 
 fn load_xsession_by_stems(xsessions_dir: &Path, stems: &[&str]) -> Option<XsessionSpec> {
@@ -210,11 +522,7 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
                 ("/usr/bin/xfce4-session", "/usr/bin/xfce4-session"),
             ] {
                 if is_executable_file(Path::new(bin)) {
-                    return Ok(XsessionSpec {
-                        desktop_session: "xfce".into(),
-                        xdg_current_desktop: "XFCE".into(),
-                        exec_cmd: cmd.into(),
-                    });
+                    return Ok(make_builtin_spec("Xfce Session", "xfce", "XFCE", cmd));
                 }
             }
             anyhow::bail!("--desktop xfce requires xfce4-session / startxfce4 to be installed")
@@ -224,11 +532,12 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
                 return Ok(s);
             }
             if is_executable_file(Path::new("/usr/bin/mate-session")) {
-                return Ok(XsessionSpec {
-                    desktop_session: "mate".into(),
-                    xdg_current_desktop: "MATE".into(),
-                    exec_cmd: "/usr/bin/mate-session".into(),
-                });
+                return Ok(make_builtin_spec(
+                    "MATE",
+                    "mate",
+                    "MATE",
+                    "/usr/bin/mate-session",
+                ));
             }
             anyhow::bail!("--desktop mate requires /usr/bin/mate-session to be installed")
         }
@@ -247,11 +556,12 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
                 return Ok(s);
             }
             if is_executable_file(Path::new("/usr/bin/gnome-session")) {
-                return Ok(XsessionSpec {
-                    desktop_session: "gnome".into(),
-                    xdg_current_desktop: "GNOME".into(),
-                    exec_cmd: "/usr/bin/gnome-session".into(),
-                });
+                return Ok(make_builtin_spec(
+                    "GNOME",
+                    "gnome",
+                    "GNOME",
+                    "/usr/bin/gnome-session",
+                ));
             }
             anyhow::bail!("--desktop gnome requires /usr/bin/gnome-session to be installed")
         }
@@ -260,11 +570,12 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
                 return Ok(s);
             }
             if is_executable_file(Path::new("/usr/bin/openbox-session")) {
-                return Ok(XsessionSpec {
-                    desktop_session: "openbox".into(),
-                    xdg_current_desktop: "OPENBOX".into(),
-                    exec_cmd: "/usr/bin/openbox-session".into(),
-                });
+                return Ok(make_builtin_spec(
+                    "Openbox",
+                    "openbox",
+                    "OPENBOX",
+                    "/usr/bin/openbox-session",
+                ));
             }
             anyhow::bail!("--desktop openbox requires /usr/bin/openbox-session to be installed")
         }
@@ -273,11 +584,12 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
                 is_executable_file(Path::new("/usr/bin/xterm")),
                 "--desktop xterm requires /usr/bin/xterm to be installed"
             );
-            Ok(XsessionSpec {
-                desktop_session: "xterm".into(),
-                xdg_current_desktop: "X-Bridge".into(),
-                exec_cmd: "/usr/bin/xterm".into(),
-            })
+            Ok(make_builtin_spec(
+                "Terminal Only (XTerm)",
+                "xterm",
+                "X-Bridge",
+                "/usr/bin/xterm",
+            ))
         }
         DesktopMode::Auto => {
             if let Some(s) = load_xsession_by_stems(
@@ -308,7 +620,7 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
                 for p in paths {
                     if p.extension().is_some_and(|e| e == "desktop")
                         && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                        && !stem.contains("wayland")
+                        && !is_excluded_xsession_stem(stem)
                         && let Ok(text) = fs::read_to_string(&p)
                         && let Some(spec) = parse_xsession_desktop_text(stem, &text)
                     {
@@ -335,19 +647,18 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
     }
 }
 
-fn validate_xstartup(path: &Path) -> Result<PathBuf> {
+fn validate_xstartup_for_ids(path: &Path, current_uid: u32, current_gid: u32) -> Result<PathBuf> {
     let canonical = path
         .canonicalize()
         .with_context(|| format!("xstartup script {}", path.display()))?;
     let m = fs::metadata(&canonical)?;
-    let me = rustix::process::getuid().as_raw();
     ensure!(
         m.is_file(),
         "xstartup must be a regular file: {}",
         canonical.display()
     );
     ensure!(
-        m.uid() == me || m.uid() == 0,
+        m.uid() == current_uid || m.uid() == 0,
         "xstartup must be owned by current user or root: {}",
         canonical.display()
     );
@@ -357,35 +668,309 @@ fn validate_xstartup(path: &Path) -> Result<PathBuf> {
         canonical.display()
     );
     ensure!(
-        m.mode() & 0o022 == 0,
-        "xstartup must not be group/world-writable (chmod 700 {})",
+        m.mode() & 0o002 == 0,
+        "xstartup must not be world-writable (chmod o-w {})",
         canonical.display()
     );
+    if m.mode() & 0o020 != 0 {
+        ensure!(
+            m.gid() == current_gid || m.gid() == 0,
+            "xstartup must not be group-writable by another group (chmod g-w {})",
+            canonical.display()
+        );
+    }
+    if let Some(parent) = canonical.parent() {
+        let pm = fs::metadata(parent)
+            .with_context(|| format!("xstartup parent directory {}", parent.display()))?;
+        ensure!(
+            pm.uid() == current_uid || pm.uid() == 0,
+            "xstartup parent directory must be owned by current user or root: {}",
+            parent.display()
+        );
+        ensure!(
+            (pm.mode() & 0o002 == 0) || (pm.mode() & 0o1000 != 0),
+            "xstartup parent directory must not be world-writable without sticky bit: {}",
+            parent.display()
+        );
+    }
     Ok(canonical)
 }
 
-fn find_auto_xstartup(profiles: &Path, user_home: Option<&Path>) -> Result<Option<PathBuf>> {
+fn validate_xstartup(path: &Path) -> Result<PathBuf> {
+    validate_xstartup_for_ids(path, getuid().as_raw(), getgid().as_raw())
+}
+
+fn xstartup_candidates(profiles: &Path, user_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut cands = Vec::with_capacity(3);
     if let Some(h) = user_home {
-        let user_script = h.join(".config/xbridge/xstartup");
-        if user_script.exists() {
-            return Ok(Some(validate_xstartup(&user_script)?));
-        }
+        cands.push(h.join(".config/xbridge/xstartup"));
     }
-    let profile_script = profiles.join("xstartup");
-    if profile_script.exists() {
-        return Ok(Some(validate_xstartup(&profile_script)?));
-    }
+    cands.push(profiles.join("xstartup"));
     if user_home.is_some() {
-        let global_script = Path::new("/etc/xbridge/xstartup");
-        if global_script.exists() {
-            return Ok(Some(validate_xstartup(global_script)?));
+        cands.push(PathBuf::from("/etc/xbridge/xstartup"));
+    }
+    cands
+}
+
+fn find_auto_xstartup(
+    profiles: &Path,
+    user_home: Option<&Path>,
+    warn_on_invalid: bool,
+) -> Option<PathBuf> {
+    for candidate in xstartup_candidates(profiles, user_home) {
+        if fs::symlink_metadata(&candidate).is_ok() {
+            match validate_xstartup(&candidate) {
+                Ok(valid) => return Some(valid),
+                Err(err) => {
+                    if warn_on_invalid {
+                        eprintln!(
+                            "warning: skipping invalid xstartup {}: {err:#}",
+                            candidate.display()
+                        );
+                    }
+                }
+            }
         }
     }
-    Ok(None)
+    None
+}
+
+fn find_explicit_xstartup(profiles: &Path, user_home: Option<&Path>) -> Result<PathBuf> {
+    for candidate in xstartup_candidates(profiles, user_home) {
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return validate_xstartup(&candidate);
+        }
+    }
+    validate_xstartup(&profiles.join("xstartup"))
+}
+
+fn is_valid_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_PROFILE_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn sanitize_profile_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let truncated = truncate_utf8_bytes(trimmed, MAX_PROFILE_LABEL_BYTES).trim_end();
+    (!truncated.is_empty()).then(|| truncated.to_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdminProfileAction {
+    Exec(String),
+    Desktop(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdminProfileConf {
+    id: String,
+    label: String,
+    action: AdminProfileAction,
+}
+
+fn strip_matching_quotes(val: &str) -> &str {
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        &val[1..val.len() - 1]
+    } else {
+        val
+    }
+}
+
+fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminProfileConf> {
+    let mut id: Option<String> = None;
+    let mut label: Option<String> = None;
+    let mut exec_cmd: Option<String> = None;
+    let mut desktop_ref: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || (line.starts_with('[') && line.ends_with(']'))
+        {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = strip_matching_quotes(v.trim()).trim();
+        if val.is_empty() || val.contains('\0') {
+            continue;
+        }
+        match key {
+            "id" => id = Some(val.to_owned()),
+            "label" => label = Some(val.to_owned()),
+            "exec" => exec_cmd = Some(val.to_owned()),
+            "desktop" => desktop_ref = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+
+    let resolved_id = id.unwrap_or_else(|| default_id.to_owned());
+    if !is_valid_profile_id(&resolved_id) || resolved_id == "auto" {
+        return None;
+    }
+    let raw_label = label.unwrap_or_else(|| resolved_id.clone());
+    let resolved_label = sanitize_profile_label(&raw_label)?;
+    let action = if let Some(cmd) = exec_cmd {
+        if cmd.chars().any(char::is_control) {
+            return None;
+        }
+        AdminProfileAction::Exec(cmd)
+    } else {
+        let desk = desktop_ref?;
+        if !is_valid_profile_id(&desk) {
+            return None;
+        }
+        AdminProfileAction::Desktop(desk)
+    };
+    Some(AdminProfileConf {
+        id: resolved_id,
+        label: resolved_label,
+        action,
+    })
+}
+
+fn is_valid_root_owned_file_meta(uid: u32, mode: u32, is_file: bool) -> bool {
+    is_file && uid == 0 && (mode & 0o022 == 0)
+}
+
+fn load_admin_profiles_from_dir(dir: &Path, require_root: bool) -> Vec<AdminProfileConf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for p in paths {
+        if !p.extension().is_some_and(|e| e == "conf") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if require_root && !is_valid_root_owned_file_meta(meta.uid(), meta.mode(), meta.is_file()) {
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&p)
+            && let Some(conf) = parse_admin_profile_conf_text(stem, &text)
+        {
+            out.push(conf);
+        }
+    }
+    out
+}
+
+fn light_eda_script_body() -> Option<String> {
+    if !is_executable_file(Path::new("/usr/bin/xfwm4")) {
+        return None;
+    }
+    let term = if is_executable_file(Path::new("/usr/bin/xfce4-terminal")) {
+        "/usr/bin/xfce4-terminal"
+    } else if is_executable_file(Path::new("/usr/bin/xterm")) {
+        "/usr/bin/xterm"
+    } else {
+        return None;
+    };
+    Some(format!("/usr/bin/xfwm4 --compositor=off &\nexec {term}"))
+}
+
+#[allow(dead_code)]
+fn scan_installed_xsession_specs(xsessions_dir: &Path) -> Vec<(String, XsessionSpec)> {
+    let Ok(entries) = fs::read_dir(xsessions_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for p in paths {
+        if !p.extension().is_some_and(|e| e == "desktop") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_profile_id(stem) || is_excluded_xsession_stem(stem) {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&p)
+            && let Some(spec) = parse_xsession_desktop_text(stem, &text)
+        {
+            out.push((stem.to_owned(), spec));
+        }
+    }
+    out
+}
+
+fn resolve_named_xsession_or_mode(xsessions_dir: &Path, id: &str) -> Result<DesktopSession> {
+    ensure!(
+        !is_excluded_xsession_stem(id),
+        "desktop session '{id}' is excluded on virtual X11 displays"
+    );
+    match id {
+        "xfce" => {
+            let _ = resolve_xsession_spec(DesktopMode::Xfce)?;
+            return Ok(DesktopSession::Mode(DesktopMode::Xfce));
+        }
+        "mate" => {
+            let _ = resolve_xsession_spec(DesktopMode::Mate)?;
+            return Ok(DesktopSession::Mode(DesktopMode::Mate));
+        }
+        "gnome" => {
+            let _ = resolve_xsession_spec(DesktopMode::Gnome)?;
+            return Ok(DesktopSession::Mode(DesktopMode::Gnome));
+        }
+        "openbox" => {
+            let _ = resolve_xsession_spec(DesktopMode::Openbox)?;
+            return Ok(DesktopSession::Mode(DesktopMode::Openbox));
+        }
+        "xterm" => {
+            let _ = resolve_xsession_spec(DesktopMode::Xterm)?;
+            return Ok(DesktopSession::Mode(DesktopMode::Xterm));
+        }
+        _ => {}
+    }
+    let desktop_file = xsessions_dir.join(format!("{id}.desktop"));
+    if let Ok(text) = fs::read_to_string(&desktop_file)
+        && let Some(spec) = parse_xsession_desktop_text(id, &text)
+    {
+        return Ok(DesktopSession::Xsession(spec));
+    }
+    anyhow::bail!("unknown or unavailable desktop profile '{id}'")
 }
 
 enum LaunchTarget {
-    Script(PathBuf),
+    Script {
+        label: String,
+        desktop_session: String,
+        path: PathBuf,
+    },
     Xsession(XsessionSpec),
 }
 
@@ -405,7 +990,7 @@ impl DesktopSession {
         }
         match mode {
             DesktopMode::Auto => {
-                if find_auto_xstartup(profiles, user_home)?.is_none() {
+                if find_auto_xstartup(profiles, user_home, true).is_none() {
                     let _ = resolve_xsession_spec(DesktopMode::Auto)?;
                 }
                 Ok(Self::Auto {
@@ -413,13 +998,7 @@ impl DesktopSession {
                     user_home: user_home.map(Path::to_path_buf),
                 })
             }
-            DesktopMode::Xstartup => {
-                if let Some(found) = find_auto_xstartup(profiles, user_home)? {
-                    Ok(Self::Script(found))
-                } else {
-                    Ok(Self::Script(validate_xstartup(&profiles.join("xstartup"))?))
-                }
-            }
+            DesktopMode::Xstartup => Ok(Self::Script(find_explicit_xstartup(profiles, user_home)?)),
             other => {
                 let _ = resolve_xsession_spec(other)?;
                 Ok(Self::Mode(other))
@@ -427,9 +1006,40 @@ impl DesktopSession {
         }
     }
 
-    fn resolve_target(&self, sandbox_only: bool) -> Result<LaunchTarget> {
+    fn resolve_target(&self, run_dir: &Path, sandbox_only: bool) -> Result<LaunchTarget> {
         match self {
-            Self::Script(path) => Ok(LaunchTarget::Script(validate_xstartup(path)?)),
+            Self::Script(path) => Ok(LaunchTarget::Script {
+                label: "X-Bridge".to_owned(),
+                desktop_session: "xbridge".to_owned(),
+                path: validate_xstartup(path)?,
+            }),
+            Self::InlineScript {
+                label,
+                desktop_session,
+                shell_body,
+            } => {
+                let script_path = run_dir.join("xbridge-profile.sh");
+                write_executable_script(&script_path, &format!("#!/bin/sh\n{shell_body}\n"))?;
+                Ok(LaunchTarget::Script {
+                    label: label.clone(),
+                    desktop_session: desktop_session.clone(),
+                    path: script_path,
+                })
+            }
+            Self::Xsession(spec) => {
+                if sandbox_only
+                    && spec.desktop_session == "xfce"
+                    && is_executable_file(Path::new("/usr/bin/xfce4-session"))
+                {
+                    return Ok(LaunchTarget::Xsession(make_builtin_spec(
+                        &spec.name,
+                        "xfce",
+                        "XFCE",
+                        "/usr/bin/xfce4-session",
+                    )));
+                }
+                Ok(LaunchTarget::Xsession(spec.clone()))
+            }
             Self::Auto {
                 profiles,
                 user_home,
@@ -439,15 +1049,20 @@ impl DesktopSession {
                 } else {
                     user_home.as_deref()
                 };
-                if let Some(script) = find_auto_xstartup(profiles, home_opt)? {
-                    return Ok(LaunchTarget::Script(script));
+                if let Some(script) = find_auto_xstartup(profiles, home_opt, true) {
+                    return Ok(LaunchTarget::Script {
+                        label: "X-Bridge".to_owned(),
+                        desktop_session: "xbridge".to_owned(),
+                        path: script,
+                    });
                 }
                 if sandbox_only && is_executable_file(Path::new("/usr/bin/xfce4-session")) {
-                    return Ok(LaunchTarget::Xsession(XsessionSpec {
-                        desktop_session: "xfce".into(),
-                        xdg_current_desktop: "XFCE".into(),
-                        exec_cmd: "/usr/bin/xfce4-session".into(),
-                    }));
+                    return Ok(LaunchTarget::Xsession(make_builtin_spec(
+                        "Xfce Session",
+                        "xfce",
+                        "XFCE",
+                        "/usr/bin/xfce4-session",
+                    )));
                 }
                 Ok(LaunchTarget::Xsession(resolve_xsession_spec(
                     DesktopMode::Auto,
@@ -458,11 +1073,12 @@ impl DesktopSession {
                     is_executable_file(Path::new("/usr/bin/xfce4-session")),
                     "--desktop xfce requires /usr/bin/xfce4-session"
                 );
-                Ok(LaunchTarget::Xsession(XsessionSpec {
-                    desktop_session: "xfce".into(),
-                    xdg_current_desktop: "XFCE".into(),
-                    exec_cmd: "/usr/bin/xfce4-session".into(),
-                }))
+                Ok(LaunchTarget::Xsession(make_builtin_spec(
+                    "Xfce Session",
+                    "xfce",
+                    "XFCE",
+                    "/usr/bin/xfce4-session",
+                )))
             }
             Self::Mode(m) => Ok(LaunchTarget::Xsession(resolve_xsession_spec(*m)?)),
         }
@@ -499,6 +1115,166 @@ pub struct Launch {
     pub numa: NumaPolicy,
 }
 
+impl Launch {
+    #[allow(dead_code)]
+    pub fn available_profiles(&self) -> Vec<ProfileOption> {
+        self.available_profiles_in(
+            Path::new("/etc/xbridge/profiles.d"),
+            Path::new("/usr/share/xsessions"),
+            true,
+        )
+    }
+
+    #[allow(dead_code)]
+    fn available_profiles_in(
+        &self,
+        profiles_d: &Path,
+        xsessions_dir: &Path,
+        require_root_conf: bool,
+    ) -> Vec<ProfileOption> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push = |id: String, raw_label: &str| {
+            if out.len() >= MAX_PROFILE_OPTIONS || !is_valid_profile_id(&id) {
+                return;
+            }
+            let Some(label) = sanitize_profile_label(raw_label) else {
+                return;
+            };
+            if seen.insert(id.clone()) {
+                out.push(ProfileOption { id, label });
+            }
+        };
+
+        // 1) Default auto profile
+        push("auto".to_owned(), "Default Desktop (Auto)");
+
+        // 2) Admin profiles in /etc/xbridge/profiles.d/*.conf
+        for conf in load_admin_profiles_from_dir(profiles_d, require_root_conf) {
+            let usable = match &conf.action {
+                AdminProfileAction::Exec(cmd) => !cmd.trim().is_empty(),
+                AdminProfileAction::Desktop(desk) => {
+                    resolve_named_xsession_or_mode(xsessions_dir, desk).is_ok()
+                }
+            };
+            if usable {
+                push(conf.id, &conf.label);
+            }
+        }
+
+        // 3) Installed /usr/share/xsessions/*.desktop entries
+        for (stem, spec) in scan_installed_xsession_specs(xsessions_dir) {
+            push(stem, &spec.name);
+        }
+
+        // 4) Lightweight EDA (xfwm4 + terminal)
+        if light_eda_script_body().is_some() {
+            push("light-eda".to_owned(), "Lightweight EDA (xfwm4 + terminal)");
+        }
+
+        // 5) Terminal Only (XTerm)
+        if is_executable_file(Path::new("/usr/bin/xterm")) {
+            push("xterm".to_owned(), "Terminal Only (XTerm)");
+        }
+
+        // 6) Custom Script (xstartup)
+        let has_xstartup = match &self.desktop {
+            DesktopSession::Script(p) => validate_xstartup(p).is_ok(),
+            _ => find_auto_xstartup(
+                &self.profiles,
+                self.real_home.as_ref().map(|u| u.home.as_path()),
+                false,
+            )
+            .is_some(),
+        };
+        if has_xstartup {
+            push("xstartup".to_owned(), "Custom Script (xstartup)");
+        }
+
+        out
+    }
+
+    pub fn with_profile(&self, profile_id: Option<&str>) -> Result<Self> {
+        self.with_profile_in(
+            profile_id,
+            Path::new("/etc/xbridge/profiles.d"),
+            Path::new("/usr/share/xsessions"),
+            true,
+        )
+    }
+
+    fn with_profile_in(
+        &self,
+        profile_id: Option<&str>,
+        profiles_d: &Path,
+        xsessions_dir: &Path,
+        require_root_conf: bool,
+    ) -> Result<Self> {
+        let pid = profile_id.map(str::trim).unwrap_or("");
+        if pid.is_empty() || pid == "auto" {
+            return Ok(self.clone());
+        }
+        ensure!(
+            is_valid_profile_id(pid),
+            "invalid desktop profile id '{pid}'"
+        );
+
+        let mut cloned = self.clone();
+
+        for conf in load_admin_profiles_from_dir(profiles_d, require_root_conf) {
+            if conf.id == pid {
+                cloned.desktop = match conf.action {
+                    AdminProfileAction::Exec(shell_body) => DesktopSession::InlineScript {
+                        label: "X-Bridge".to_owned(),
+                        desktop_session: conf.id,
+                        shell_body,
+                    },
+                    AdminProfileAction::Desktop(desk) => {
+                        resolve_named_xsession_or_mode(xsessions_dir, &desk)?
+                    }
+                };
+                return Ok(cloned);
+            }
+        }
+
+        match pid {
+            "light-eda" => {
+                let shell_body = light_eda_script_body().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "desktop profile 'light-eda' requires /usr/bin/xfwm4 and xfce4-terminal or xterm"
+                    )
+                })?;
+                cloned.desktop = DesktopSession::InlineScript {
+                    label: "X-Bridge".to_owned(),
+                    desktop_session: "light-eda".to_owned(),
+                    shell_body,
+                };
+                return Ok(cloned);
+            }
+            "xterm" => {
+                let _ = resolve_xsession_spec(DesktopMode::Xterm)?;
+                cloned.desktop = DesktopSession::Mode(DesktopMode::Xterm);
+                return Ok(cloned);
+            }
+            "xstartup" => {
+                let script = match &self.desktop {
+                    DesktopSession::Script(existing) => validate_xstartup(existing)?,
+                    _ => find_explicit_xstartup(
+                        &self.profiles,
+                        self.real_home.as_ref().map(|u| u.home.as_path()),
+                    )?,
+                };
+                cloned.desktop = DesktopSession::Script(script);
+                return Ok(cloned);
+            }
+            _ => {}
+        }
+
+        cloned.desktop = resolve_named_xsession_or_mode(xsessions_dir, pid)?;
+        Ok(cloned)
+    }
+}
+
 struct Group(Child);
 impl Group {
     fn start(cmd: &mut Command) -> Result<Self> {
@@ -525,11 +1301,20 @@ impl Drop for Group {
         let pid = Pid::from_child(&self.0);
         let _ = kill_process_group(pid, Signal::TERM);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && self.exited() == Ok(false) {
+        while Instant::now() < deadline {
+            // Reap the leader zombie once it exits so `test_kill_process_group`
+            // reflects remaining live processes in the group; Linux holds the
+            // PGID reference in the kernel until every group member exits.
+            let _ = self.0.try_wait();
+            if test_kill_process_group(pid) == Err(Errno::SRCH) {
+                break;
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        // dbus-run-session can exit before the other members of its group.
-        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = self.0.try_wait();
+        if test_kill_process_group(pid) != Err(Errno::SRCH) {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
         let _ = self.0.wait();
     }
 }
@@ -544,8 +1329,12 @@ impl Drop for RuntimeFiles {
             "numa",
             "desktop",
             "Xauthority",
+            "ICEauthority",
+            "xsession-errors",
             "xbridge-login.sh",
             "xbridge-xsession.sh",
+            "xbridge-exec.sh",
+            "xbridge-profile.sh",
         ] {
             let _ = unlinkat(&self.0, name, AtFlags::empty());
         }
@@ -735,40 +1524,145 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
 }
 
 fn copy_tree_bounded(src: &Path, dst: &Path, budget: &mut usize) -> Result<()> {
-    if !src.is_dir() || *budget == 0 {
+    copy_tree_bounded_inner(src, dst, budget, 0)
+}
+
+fn ensure_owner_writable_file(path: &Path, base_mode: u32) {
+    let mode = (base_mode & 0o777) | 0o600;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+fn copy_tree_bounded_inner(src: &Path, dst: &Path, budget: &mut usize, depth: usize) -> Result<()> {
+    if depth > MAX_COPY_DEPTH || *budget == 0 {
+        return Ok(());
+    }
+    let Ok(src_meta) = fs::metadata(src) else {
+        return Ok(());
+    };
+    if !src_meta.is_dir() {
         return Ok(());
     }
     fs::create_dir_all(dst)?;
+    if let Ok(dm) = fs::metadata(dst) {
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode((dm.mode() & 0o777) | 0o700));
+    }
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let ty = entry.file_type()?;
         let from = entry.path();
+        let Ok(meta) = fs::metadata(&from) else {
+            continue;
+        };
         let to = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_tree_bounded(&from, &to, budget)?;
-        } else if ty.is_file() {
-            let len = entry.metadata()?.len() as usize;
+        if meta.is_dir() {
+            if depth < MAX_COPY_DEPTH {
+                copy_tree_bounded_inner(&from, &to, budget, depth + 1)?;
+            }
+        } else if meta.is_file() {
+            let len = meta.len() as usize;
             if len <= 2 * 1024 * 1024 && len <= *budget {
                 *budget -= len;
-                let _ = fs::copy(&from, &to);
+                if let Ok(existing) = fs::symlink_metadata(&to)
+                    && (existing.mode() & 0o200 == 0)
+                {
+                    let _ = fs::remove_file(&to);
+                }
+                if fs::copy(&from, &to).is_ok() {
+                    ensure_owner_writable_file(&to, meta.mode());
+                }
             }
         }
     }
     Ok(())
 }
 
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn xml_escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&apos;")
+}
+
+fn find_property_span(xml: &str, prop_name: &str) -> Option<(usize, usize)> {
+    let needle_dq = format!("name=\"{prop_name}\"");
+    let mut search_from = 0;
+    while let Some(rel) = xml[search_from..].find(&needle_dq) {
+        let attr_pos = search_from + rel;
+        let Some(tag_start) = xml[..attr_pos].rfind("<property") else {
+            search_from = attr_pos + needle_dq.len();
+            continue;
+        };
+        let tag_end_rel = xml[attr_pos..].find('>')?;
+        let tag_end = attr_pos + tag_end_rel;
+        if xml[tag_start..tag_end].contains('>') {
+            search_from = attr_pos + needle_dq.len();
+            continue;
+        }
+        if xml[..tag_end].trim_end().ends_with('/') {
+            let mut end = tag_end + 1;
+            if xml[end..].starts_with('\n') {
+                end += 1;
+            }
+            return Some((tag_start, end));
+        }
+        let mut depth = 1usize;
+        let mut cursor = tag_end + 1;
+        while cursor < xml.len() {
+            let next_open = xml[cursor..].find("<property");
+            let next_close = xml[cursor..].find("</property>");
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    let open_pos = cursor + o;
+                    let open_end_rel = xml[open_pos..].find('>')?;
+                    let open_end = open_pos + open_end_rel;
+                    if !xml[..open_end].trim_end().ends_with('/') {
+                        depth += 1;
+                    }
+                    cursor = open_end + 1;
+                }
+                (_, Some(c)) => {
+                    let close_end = cursor + c + "</property>".len();
+                    depth -= 1;
+                    if depth == 0 {
+                        let mut end = close_end;
+                        if xml[end..].starts_with('\n') {
+                            end += 1;
+                        }
+                        return Some((tag_start, end));
+                    }
+                    cursor = close_end;
+                }
+                _ => return None,
+            }
+        }
+        return None;
+    }
+    None
+}
+
 fn monitorscreen_has_valid_image(xml: &str) -> bool {
-    let Some(pos) = xml.find("name=\"monitorscreen\"") else {
+    let Some((start, end)) = find_property_span(xml, "monitorscreen") else {
         return false;
     };
-    let tail = &xml[pos..];
-    for line in tail.lines().take(24) {
+    let block = &xml[start..end];
+    for line in block.lines() {
         if line.contains("last-image")
             && let Some(idx) = line.find("value=\"")
         {
             let rest = &line[idx + 7..];
-            if let Some(end) = rest.find('"') {
-                return Path::new(&rest[..end]).is_file();
+            if let Some(q) = rest.find('"') {
+                let path = xml_unescape(&rest[..q]);
+                if !path.contains('\0') && Path::new(&path).is_file() {
+                    return true;
+                }
             }
         }
     }
@@ -794,7 +1688,7 @@ fn find_first_image_in_dir(dir: &Path) -> Option<String> {
     files
         .into_iter()
         .find_map(|p| p.to_str().map(str::to_owned))
-        .filter(|s| !s.contains(['<', '>', '&', '"']))
+        .filter(|s| !s.contains('\0'))
 }
 
 fn resolve_existing_wallpaper(existing_xml: Option<&str>) -> Option<String> {
@@ -805,9 +1699,9 @@ fn resolve_existing_wallpaper(existing_xml: Option<&str>) -> Option<String> {
             {
                 let rest = &line[idx + 7..];
                 if let Some(end) = rest.find('"') {
-                    let candidate = &rest[..end];
-                    if !candidate.contains(['<', '>', '&', '"']) && Path::new(candidate).is_file() {
-                        return Some(candidate.to_owned());
+                    let candidate = xml_unescape(&rest[..end]);
+                    if !candidate.contains('\0') && Path::new(&candidate).is_file() {
+                        return Some(candidate);
                     }
                 }
             }
@@ -839,6 +1733,121 @@ fn resolve_existing_wallpaper(existing_xml: Option<&str>) -> Option<String> {
     None
 }
 
+fn build_monitor_xml_block(mon: &str, wallpaper: Option<&str>) -> String {
+    let mut out = format!("      <property name=\"{mon}\" type=\"empty\">\n");
+    if let Some(wp) = wallpaper {
+        let escaped = xml_escape_attr(wp);
+        for ws in ["workspace0", "workspace1", "workspace2", "workspace3"] {
+            out.push_str(&format!(
+                "        <property name=\"{ws}\" type=\"empty\">\n\
+                           <property name=\"color-style\" type=\"int\" value=\"0\"/>\n\
+                           <property name=\"image-style\" type=\"int\" value=\"5\"/>\n\
+                           <property name=\"last-image\" type=\"string\" value=\"{escaped}\"/>\n\
+                         </property>\n"
+            ));
+        }
+    } else {
+        out.push_str(
+            "        <property name=\"workspace0\" type=\"empty\">\n\
+                       <property name=\"image-style\" type=\"int\" value=\"0\"/>\n\
+                       <property name=\"color-style\" type=\"int\" value=\"0\"/>\n\
+                       <property name=\"rgba1\" type=\"array\">\n\
+                         <value type=\"double\" value=\"0.063\"/>\n\
+                         <value type=\"double\" value=\"0.149\"/>\n\
+                         <value type=\"double\" value=\"0.220\"/>\n\
+                         <value type=\"double\" value=\"1.000\"/>\n\
+                       </property>\n\
+                     </property>\n",
+        );
+    }
+    out.push_str("      </property>\n");
+    out
+}
+
+fn inject_into_property_tag(
+    xml: &str,
+    prop_name: &str,
+    payload: &str,
+    indent: &str,
+) -> Option<String> {
+    let needle = format!("name=\"{prop_name}\"");
+    let attr_pos = xml.find(&needle)?;
+    let tag_start = xml[..attr_pos].rfind("<property")?;
+    let tag_end = attr_pos + xml[attr_pos..].find('>')?;
+    if xml[tag_start..tag_end].contains('>') {
+        return None;
+    }
+    let mut out = String::with_capacity(xml.len() + payload.len() + 32);
+    if xml[..tag_end].trim_end().ends_with('/') {
+        let slash_pos = xml[..tag_end].rfind('/')?;
+        out.push_str(&xml[..slash_pos]);
+        out.push_str(">\n");
+        out.push_str(payload);
+        out.push_str(indent);
+        out.push_str("</property>");
+        out.push_str(&xml[tag_end + 1..]);
+    } else {
+        let after = if xml[tag_end + 1..].starts_with('\n') {
+            tag_end + 2
+        } else {
+            tag_end + 1
+        };
+        out.push_str(&xml[..after]);
+        if after == tag_end + 1 {
+            out.push('\n');
+        }
+        out.push_str(payload);
+        out.push_str(&xml[after..]);
+    }
+    Some(out)
+}
+
+fn patch_xfce_desktop_xml_text(existing: &str, wallpaper: Option<&str>) -> String {
+    let mut xml = existing.to_owned();
+    while let Some((start, end)) = find_property_span(&xml, "monitorscreen") {
+        xml.replace_range(start..end, "");
+    }
+    let mut monitors = build_monitor_xml_block("monitorscreen", wallpaper);
+    if find_property_span(&xml, "monitor0").is_none() {
+        monitors.push_str(&build_monitor_xml_block("monitor0", wallpaper));
+    }
+    if find_property_span(&xml, "monitorVNC-0").is_none() {
+        monitors.push_str(&build_monitor_xml_block("monitorVNC-0", wallpaper));
+    }
+
+    if let Some(patched) = inject_into_property_tag(&xml, "screen0", &monitors, "    ") {
+        return patched;
+    }
+    let screen0_block = format!(
+        "    <property name=\"screen0\" type=\"empty\">\n\
+         {monitors}\
+             </property>\n"
+    );
+    if let Some(patched) = inject_into_property_tag(&xml, "backdrop", &screen0_block, "  ") {
+        return patched;
+    }
+    if let Some(close_pos) = xml.rfind("</channel>") {
+        let backdrop_block = format!(
+            "  <property name=\"backdrop\" type=\"empty\">\n\
+             {screen0_block}\
+               </property>\n"
+        );
+        let mut out = String::with_capacity(xml.len() + backdrop_block.len());
+        out.push_str(&xml[..close_pos]);
+        out.push_str(&backdrop_block);
+        out.push_str(&xml[close_pos..]);
+        return out;
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <channel name=\"xfce4-desktop\" version=\"1.0\">\n\
+           <property name=\"backdrop\" type=\"empty\">\n\
+         {screen0_block}\
+           </property>\n\
+         </channel>\n"
+    )
+}
+
 fn ensure_valid_xfce_desktop_xml(settings: &Path) -> Result<()> {
     let path = settings.join("xfce4-desktop.xml");
     let existing = fs::read_to_string(&path).ok();
@@ -848,23 +1857,19 @@ fn ensure_valid_xfce_desktop_xml(settings: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let Some(wallpaper) = resolve_existing_wallpaper(existing.as_deref()) else {
+    let wallpaper = resolve_existing_wallpaper(existing.as_deref());
+    if let Some(existing_xml) = existing.as_deref() {
+        let patched = patch_xfce_desktop_xml_text(existing_xml, wallpaper.as_deref());
+        fs::write(&path, patched)?;
+        return Ok(());
+    }
+    let Some(wp) = wallpaper else {
         fs::write(&path, include_str!("../config/xfce4-desktop.xml"))?;
         return Ok(());
     };
     let mut monitors = String::new();
     for mon in ["monitorscreen", "monitor0", "monitorVNC-0"] {
-        monitors.push_str(&format!("      <property name=\"{mon}\" type=\"empty\">\n"));
-        for ws in ["workspace0", "workspace1", "workspace2", "workspace3"] {
-            monitors.push_str(&format!(
-                "        <property name=\"{ws}\" type=\"empty\">\n\
-                           <property name=\"color-style\" type=\"int\" value=\"0\"/>\n\
-                           <property name=\"image-style\" type=\"int\" value=\"5\"/>\n\
-                           <property name=\"last-image\" type=\"string\" value=\"{wallpaper}\"/>\n\
-                         </property>\n"
-            ));
-        }
-        monitors.push_str("      </property>\n");
+        monitors.push_str(&build_monitor_xml_block(mon, Some(&wp)));
     }
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -877,6 +1882,43 @@ fn ensure_valid_xfce_desktop_xml(settings: &Path) -> Result<()> {
          </channel>\n"
     );
     fs::write(&path, xml)?;
+    Ok(())
+}
+
+fn patch_xfwm4_xml_text(existing: &str) -> String {
+    if let Some(attr_pos) = existing.find("name=\"use_compositing\"")
+        && let Some(tag_start) = existing[..attr_pos].rfind("<property")
+        && let Some(tag_end_rel) = existing[attr_pos..].find('>')
+    {
+        let tag_end = attr_pos + tag_end_rel + 1;
+        let tag = &existing[tag_start..tag_end];
+        let replaced = tag
+            .replace("value=\"true\"", "value=\"false\"")
+            .replace("value=\"True\"", "value=\"false\"")
+            .replace("value=\"1\"", "value=\"false\"");
+        let mut out = String::with_capacity(existing.len() + 4);
+        out.push_str(&existing[..tag_start]);
+        out.push_str(&replaced);
+        out.push_str(&existing[tag_end..]);
+        return out;
+    }
+    let prop_line = "    <property name=\"use_compositing\" type=\"bool\" value=\"false\"/>\n";
+    if let Some(patched) = inject_into_property_tag(existing, "general", prop_line, "  ") {
+        return patched;
+    }
+    existing.to_owned()
+}
+
+fn ensure_xfwm4_compositing_disabled(settings: &Path) -> Result<()> {
+    let path = settings.join("xfwm4.xml");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let patched = patch_xfwm4_xml_text(&existing);
+        if patched != existing {
+            fs::write(&path, patched)?;
+        }
+    } else {
+        fs::write(&path, include_str!("../config/xfwm4.xml"))?;
+    }
     Ok(())
 }
 
@@ -907,9 +1949,35 @@ fn seed_real_user_config(session_dir: &Path, real_home: &Path) -> Result<()> {
     for subdir in ["xfce4", "dconf"] {
         let src = user_cfg.join(subdir);
         let dst = session_cfg.join(subdir);
-        if src.is_dir() && !dst.exists() {
+        if fs::metadata(&src).is_ok_and(|m| m.is_dir()) && !dst.exists() {
             let mut budget = 8 * 1024 * 1024;
             let _ = copy_tree_bounded(&src, &dst, &mut budget);
+        }
+    }
+    let user_autostart = user_cfg.join("autostart");
+    let session_autostart = session_cfg.join("autostart");
+    if fs::metadata(&user_autostart).is_ok_and(|m| m.is_dir())
+        && let Ok(entries) = fs::read_dir(&user_autostart)
+    {
+        fs::create_dir_all(&session_autostart)?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(".desktop") || REAL_HOME_BLOCKED_AUTOSTARTS.contains(&name_str) {
+                continue;
+            }
+            let from = entry.path();
+            let Ok(meta) = fs::metadata(&from) else {
+                continue;
+            };
+            if meta.is_file() && meta.len() <= 256 * 1024 {
+                let to = session_autostart.join(name_str);
+                if fs::copy(&from, &to).is_ok() {
+                    ensure_owner_writable_file(&to, meta.mode());
+                }
+            }
         }
     }
     Ok(())
@@ -931,17 +1999,37 @@ fn write_executable_script(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_plasma_desktop(desktop_session: &str, xdg_current: &str) -> bool {
+    let ds = desktop_session.to_ascii_lowercase();
+    ds.starts_with("plasma")
+        || xdg_current
+            .split(':')
+            .any(|part| part.eq_ignore_ascii_case("KDE"))
+}
+
+const XRDB_MERGE_SNIPPET: &str = "\
+if command -v xrdb >/dev/null 2>&1; then\n\
+  if [ -d /etc/X11/Xresources ]; then\n\
+    for f in /etc/X11/Xresources/*; do\n\
+      [ -f \"$f\" ] && xrdb -merge \"$f\" >/dev/null 2>&1 || true\n\
+    done\n\
+    unset f\n\
+  elif [ -f /etc/X11/Xresources ]; then\n\
+    xrdb -merge /etc/X11/Xresources >/dev/null 2>&1 || true\n\
+  fi\n\
+  [ -f \"$HOME/.Xresources\" ] && xrdb -merge \"$HOME/.Xresources\" >/dev/null 2>&1 || true\n\
+fi";
+
 /// Generate the ETX-style cross-distro login-shell + native `Xsession` wrapper
 /// scripts inside `<session_dir>/.run/`:
 /// 1. `xbridge-login.sh` preserves the isolated `dbus-run-session` bus address and
-///    invokes the user's real login shell (`bash`/`zsh`/`sh`/`ksh`/`fish` `-l`, or
-///    `tcsh`/`csh` sourcing `/etc/csh.login` + `~/.login`) so `/etc/profile.d/*`
-///    (EDA Environment Modules, license vars, distro XDG paths) and user dotfiles load.
-/// 2. `xbridge-xsession.sh` re-pins this session's `DISPLAY`, `XAUTHORITY`, isolated
-///    D-Bus bus, and `XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME` (protecting
-///    against stray `setenv DISPLAY` in user dotfiles), applies system keyboard layout
-///    and lightweight WM compositing hooks, then execs `/etc/X11/Xsession` (Debian/Ubuntu),
-///    `/etc/X11/xinit/Xsession` (RHEL/Rocky/CentOS/Fedora), or the session command directly.
+///    invokes the user's real login shell (`bash`/`zsh`/`sh`/`ksh`/`fish` `-l` via
+///    positional parameters, or `tcsh`/`csh` `-l` via single-quoted heredoc) so
+///    `/etc/profile.d/*` and user dotfiles load without path expansion.
+/// 2. `xbridge-xsession.sh` closes stdin (`exec </dev/null`), isolates `ERRFILE`,
+///    `ICEAUTHORITY`, and `session.log`, runs mandatory root-owned hooks in
+///    `/etc/xbridge/pre-session.d/*.sh`, re-pins session environment variables,
+///    applies Xresources/XKB/compositor hooks, and execs `Xsession` or `xstartup`.
 fn build_real_user_session_scripts(
     session_dir: &Path,
     real: &RealUser,
@@ -957,34 +2045,68 @@ fn build_real_user_session_scripts(
     let login_script = run_dir.join("xbridge-login.sh");
 
     let (desktop_label, desktop_session, xdg_current, launch_tail) = match target {
-        LaunchTarget::Script(script) => (
-            "X-Bridge".to_owned(),
-            "xbridge".to_owned(),
-            "X-Bridge".to_owned(),
-            format!("exec {}", sh_quote(&script.to_string_lossy())),
+        LaunchTarget::Script {
+            label,
+            desktop_session,
+            path,
+        } => (
+            label.clone(),
+            desktop_session.clone(),
+            label.clone(),
+            format!(
+                "{XRDB_MERGE_SNIPPET}\nexec {}",
+                sh_quote(&path.to_string_lossy())
+            ),
         ),
         LaunchTarget::Xsession(spec) => {
-            let quoted_exec = sh_quote(&spec.exec_cmd);
+            let quoted_tokens = spec
+                .exec_args
+                .iter()
+                .map(|t| sh_quote(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Debian `/etc/X11/Xsession` requires `$# == 1` and ends with unquoted
+            // `exec $STARTUP`. If any token contains whitespace or glob characters,
+            // wrap `quoted_tokens` in a helper script so `$STARTUP` is a single word.
+            let has_special_tok = spec
+                .exec_args
+                .iter()
+                .any(|t| t.contains([' ', '\t', '*', '?', '[']));
+            let quoted_debian_exec = if has_special_tok
+                && !run_dir
+                    .to_string_lossy()
+                    .contains([' ', '\t', '*', '?', '['])
+            {
+                let helper = run_dir.join("xbridge-exec.sh");
+                write_executable_script(&helper, &format!("#!/bin/sh\nexec {quoted_tokens}\n"))?;
+                sh_quote(&helper.to_string_lossy())
+            } else {
+                sh_quote(&spec.exec_cmd)
+            };
+            let ds_q = sh_quote(&spec.desktop_session);
             let tail = format!(
-                "if [ \"{ds}\" = \"mate\" ] && command -v gsettings >/dev/null 2>&1; then\n\
-                   gsettings set org.mate.Marco.general compositing-manager false >/dev/null 2>&1 || true\n\
-                 elif [ \"{ds}\" = \"gnome-flashback-metacity\" ] && command -v gsettings >/dev/null 2>&1; then\n\
-                   gsettings set org.gnome.metacity compositing-manager false >/dev/null 2>&1 || true\n\
-                 fi\n\
-                 if [ \"{ds}\" != \"xterm\" ] && [ -r /etc/X11/Xsession ]; then\n\
-                   exec /bin/sh /etc/X11/Xsession {quoted_exec}\n\
-                 elif [ \"{ds}\" != \"xterm\" ] && [ -x /etc/X11/xinit/Xsession ]; then\n\
-                   exec /etc/X11/xinit/Xsession {raw_exec}\n\
-                 else\n\
-                   if [ -x /usr/bin/xrdb ]; then\n\
-                     [ -r /etc/X11/Xresources ] && /usr/bin/xrdb -merge /etc/X11/Xresources >/dev/null 2>&1 || true\n\
-                     [ -r \"$HOME/.Xresources\" ] && /usr/bin/xrdb -merge \"$HOME/.Xresources\" >/dev/null 2>&1 || true\n\
+                "if command -v gsettings >/dev/null 2>&1; then\n\
+                   if [ {ds_q} = 'mate' ]; then\n\
+                     gsettings set org.mate.Marco.general compositing-manager false >/dev/null 2>&1 || true\n\
                    fi\n\
-                   exec {raw_exec}\n\
-                 fi",
-                ds = spec.desktop_session,
-                quoted_exec = quoted_exec,
-                raw_exec = spec.exec_cmd,
+                   if [ {ds_q} = 'gnome-flashback-metacity' ]; then\n\
+                     gsettings set org.gnome.metacity compositing-manager false >/dev/null 2>&1 || true\n\
+                   fi\n\
+                   case {ds_q} in\n\
+                     gnome*)\n\
+                       gsettings set org.gnome.desktop.interface enable-animations false >/dev/null 2>&1 || true\n\
+                       gsettings set org.gnome.desktop.session idle-delay 0 >/dev/null 2>&1 || true\n\
+                       ;;\n\
+                   esac\n\
+                 fi\n\
+                 if [ {ds_q} != 'xterm' ] && [ -r /etc/X11/Xsession ]; then\n\
+                   exec /bin/sh /etc/X11/Xsession {quoted_debian_exec}\n\
+                 elif [ {ds_q} != 'xterm' ] && [ -x /etc/X11/xinit/Xsession ]; then\n\
+                   exec /etc/X11/xinit/Xsession {quoted_tokens}\n\
+                 else\n\
+                   {XRDB_MERGE_SNIPPET}\n\
+                   exec {quoted_tokens}\n\
+                 fi"
             );
             (
                 spec.xdg_current_desktop.clone(),
@@ -998,13 +2120,21 @@ fn build_real_user_session_scripts(
     let pinyin_block = if pinyin {
         "export XMODIFIERS='@im=fcitx'\n\
          export GTK_IM_MODULE='fcitx'\n\
-         export QT_IM_MODULE='fcitx'\n"
+         export QT_IM_MODULE='fcitx'\n\
+         export CLUTTER_IM_MODULE='fcitx'\n\
+         export SDL_IM_MODULE='fcitx'\n"
+    } else {
+        ""
+    };
+    let kwin_block = if is_plasma_desktop(&desktop_session, &xdg_current) {
+        "export KWIN_COMPOSE='N'\n"
     } else {
         ""
     };
 
     let xsession_body = format!(
         "#!/bin/sh\n\
+         exec </dev/null\n\
          export HOME={home}\n\
          export USER={user}\n\
          export USERNAME={user}\n\
@@ -1019,6 +2149,9 @@ fn build_real_user_session_scripts(
          export XDG_RUNTIME_DIR={run_dir}\n\
          export XDG_CONFIG_HOME={cfg_dir}\n\
          export XDG_CACHE_HOME={cache_dir}\n\
+         export ERRFILE=\"$XDG_RUNTIME_DIR/xsession-errors\"\n\
+         export ICEAUTHORITY=\"$XDG_RUNTIME_DIR/ICEauthority\"\n\
+         exec >>\"$XDG_RUNTIME_DIR/session.log\" 2>&1\n\
          export XDG_SESSION_TYPE='x11'\n\
          export DESKTOP_SESSION={ds}\n\
          export GDMSESSION={ds}\n\
@@ -1026,6 +2159,34 @@ fn build_real_user_session_scripts(
          export XDG_CURRENT_DESKTOP={xdg_cur}\n\
          unset WAYLAND_DISPLAY XDG_SEAT XDG_SEAT_PATH XDG_SESSION_ID XDG_SESSION_PATH XDG_VTNR\n\
          {pinyin_block}\
+         {kwin_block}\
+         if [ -d /etc/xbridge/pre-session.d ]; then\n\
+           for _xb_hook in /etc/xbridge/pre-session.d/*.sh; do\n\
+             if [ -f \"$_xb_hook\" ] && [ -r \"$_xb_hook\" ]; then\n\
+               _xb_meta=$(/usr/bin/stat -L -c '%u %f' \"$_xb_hook\" 2>/dev/null || stat -L -c '%u %f' \"$_xb_hook\" 2>/dev/null || true)\n\
+               _xb_uid=${{_xb_meta%% *}}\n\
+               _xb_hex=${{_xb_meta#* }}\n\
+               if [ \"$_xb_uid\" = \"0\" ] && [ -n \"$_xb_hex\" ] && [ $(( 0x$_xb_hex & 022 )) -eq 0 ]; then\n\
+                 . \"$_xb_hook\"\n\
+               fi\n\
+             fi\n\
+           done\n\
+           unset _xb_hook _xb_meta _xb_uid _xb_hex\n\
+         fi\n\
+         export DISPLAY=':{display}'\n\
+         export XAUTHORITY={auth}\n\
+         if [ -n \"${{XB_ISOLATED_DBUS:-}}\" ]; then\n\
+           export DBUS_SESSION_BUS_ADDRESS=\"$XB_ISOLATED_DBUS\"\n\
+         fi\n\
+         export XDG_RUNTIME_DIR={run_dir}\n\
+         export XDG_CONFIG_HOME={cfg_dir}\n\
+         export XDG_CACHE_HOME={cache_dir}\n\
+         export ERRFILE=\"$XDG_RUNTIME_DIR/xsession-errors\"\n\
+         export ICEAUTHORITY=\"$XDG_RUNTIME_DIR/ICEauthority\"\n\
+         if [ \"${{XBRIDGE_CLEAN_DE_LIBS:-0}}\" = \"1\" ]; then\n\
+           export XB_USER_LD_LIBRARY_PATH=\"${{LD_LIBRARY_PATH:-}}\"\n\
+           unset LD_LIBRARY_PATH\n\
+         fi\n\
          cd {home} || true\n\
          if [ -x /usr/bin/setxkbmap ]; then\n\
            if [ -r /etc/default/keyboard ]; then\n\
@@ -1058,6 +2219,7 @@ fn build_real_user_session_scripts(
         ds = sh_quote(&desktop_session),
         xdg_cur = sh_quote(&xdg_current),
         pinyin_block = pinyin_block,
+        kwin_block = kwin_block,
         launch_tail = launch_tail,
     );
     write_executable_script(&xsession_script, &xsession_body)?;
@@ -1069,19 +2231,37 @@ fn build_real_user_session_scripts(
         .unwrap_or("sh");
     let shell_str = sh_quote(&real.shell.to_string_lossy());
     let xs_str = sh_quote(&xsession_script.to_string_lossy());
-    let invoke_line = match shell_name {
+    let fallback_posix = format!("exec /bin/sh -l -c 'exec \"$1\"' sh {xs_str}");
+    let invoke_block = match shell_name {
         "csh" | "tcsh" => format!(
-            "exec {shell_str} -c \"if ( -r /etc/csh.login ) source /etc/csh.login; if ( -r ~/.login ) source ~/.login; exec {xs_str}\""
+            "if [ -x {shell_str} ]; then\n\
+               exec {shell_str} -l <<'__XBRIDGE_EOF__'\n\
+             exec {xs_str}\n\
+             __XBRIDGE_EOF__\n\
+             else\n\
+               {fallback_posix}\n\
+             fi"
         ),
-        "bash" | "zsh" | "ksh" | "mksh" | "fish" | "sh" | "dash" => {
-            format!("exec {shell_str} -l -c \"exec {xs_str}\"")
-        }
-        _ => format!("exec /bin/sh -l -c \"exec {xs_str}\""),
+        "fish" => format!(
+            "if [ -x {shell_str} ]; then\n\
+               exec {shell_str} -l -c 'exec $argv[1]' {xs_str}\n\
+             else\n\
+               {fallback_posix}\n\
+             fi"
+        ),
+        "bash" | "zsh" | "sh" | "dash" | "ksh" | "ksh93" | "mksh" | "ash" => format!(
+            "if [ -x {shell_str} ]; then\n\
+               exec {shell_str} -l -c 'exec \"$1\"' sh {xs_str}\n\
+             else\n\
+               {fallback_posix}\n\
+             fi"
+        ),
+        _ => fallback_posix,
     };
     let login_body = format!(
         "#!/bin/sh\n\
          export XB_ISOLATED_DBUS=\"${{DBUS_SESSION_BUS_ADDRESS:-}}\"\n\
-         {invoke_line}\n"
+         {invoke_block}\n"
     );
     write_executable_script(&login_script, &login_body)?;
     Ok((desktop_label, login_script))
@@ -1111,6 +2291,7 @@ fn command(
         .mode(0o600)
         .open(session_dir.join(".run/session.log"))?;
     cmd.env_clear();
+    cmd.env("TERM", "xterm-256color");
     if let Some(real) = real_user
         && real.home.is_dir()
     {
@@ -1144,6 +2325,8 @@ fn command(
     cmd.env("DISPLAY", format!(":{display}"))
         .env("XAUTHORITY", auth)
         .env("XDG_RUNTIME_DIR", session_dir.join(".run"))
+        .env("ICEAUTHORITY", session_dir.join(".run/ICEauthority"))
+        .env("ERRFILE", session_dir.join(".run/xsession-errors"))
         .env("XDG_SESSION_TYPE", "x11")
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
@@ -1264,20 +2447,21 @@ impl Display {
             let n = 300
                 + (getrandom::u32().map_err(|_| anyhow::anyhow!("random source unavailable"))?
                     % 2700) as u16;
-            if !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
-                && !Path::new(&format!("/tmp/.X{n}-lock")).exists()
+            if fs::symlink_metadata(format!("/tmp/.X11-unix/X{n}")).is_err()
+                && fs::symlink_metadata(format!("/tmp/.X{n}-lock")).is_err()
             {
                 display = n;
                 break;
             }
         }
         ensure!(display >= 300, "no available display number");
-        let files = RuntimeFiles(File::open(home.join(".run"))?);
+        let run_dir = home.join(".run");
+        let files = RuntimeFiles(File::open(&run_dir)?);
         let folders = crate::files::Folders {
             inbox: Arc::new(File::open(exchange_base.join("X-Bridge/Inbox"))?),
             outbox: Arc::new(File::open(exchange_base.join("X-Bridge/Outbox"))?),
         };
-        let auth = home.join(".run/Xauthority");
+        let auth = run_dir.join("Xauthority");
         authority(&auth, display, &cookie)?;
         let size = config.size;
         let mut cmd = command(&config.server, &home, real_user, display, &auth, numa_node)?;
@@ -1285,7 +2469,7 @@ impl Display {
             cmd.env("XB_SPLIT_COPIES", "1");
         }
         cmd.arg(format!(":{display}"))
-            .args(["-nolisten", "tcp", "-noreset", "-auth"])
+            .args(["-nolisten", "tcp", "-noreset", "-s", "0", "-dpms", "-auth"])
             .arg(&auth)
             .args(["-screen", "0"])
             .arg(format!("{}x{}x24", config.capacity.w, config.capacity.h))
@@ -1318,17 +2502,9 @@ impl Display {
             .context("checking live Xvfb ABI")?;
         if real_user.is_some() {
             // In real-home desktop mode, keep normal XFCE desktop autostarts so the
-            // session matches native VNC/X11 XFCE, masking only screen lockers and
-            // heavy background indexers inappropriate for virtual framebuffers.
-            for blocked in [
-                "light-locker.desktop",
-                "xfce4-screensaver.desktop",
-                "xscreensaver.desktop",
-                "gnome-screensaver.desktop",
-                "org.gnome.SettingsDaemon.ScreensaverProxy.desktop",
-                "localsearch-3.desktop",
-                "tracker-miner-fs-3.desktop",
-            ] {
+            // session matches native VNC/X11 XFCE, masking only screen lockers,
+            // power managers, and heavy background indexers inappropriate for Xvfb.
+            for blocked in REAL_HOME_BLOCKED_AUTOSTARTS {
                 fs::write(
                     home.join(".config/autostart").join(blocked),
                     "[Desktop Entry]\nType=Application\nName=Disabled\nHidden=true\n",
@@ -1359,12 +2535,7 @@ impl Display {
                 settings.join("xfce4-session.xml"),
                 include_str!("../config/xfce4-session-user.xml"),
             )?;
-            if !settings.join("xfwm4.xml").exists() {
-                fs::write(
-                    settings.join("xfwm4.xml"),
-                    include_str!("../config/xfwm4.xml"),
-                )?;
-            }
+            ensure_xfwm4_compositing_disabled(&settings)?;
             ensure_valid_xfce_desktop_xml(&settings)?;
         } else {
             fs::write(
@@ -1401,15 +2572,21 @@ impl Display {
                 include_str!("../config/fcitx5.profile"),
             )?;
             fs::write(
+                home.join(".config/autostart/org.fcitx.Fcitx5.desktop"),
+                "[Desktop Entry]\nType=Application\nName=Disabled\nHidden=true\n",
+            )?;
+            fs::write(
                 home.join(".config/autostart/xbridge-pinyin.desktop"),
                 include_str!("../config/xbridge-pinyin.desktop"),
             )?;
             run.env("XMODIFIERS", "@im=fcitx")
                 .env("GTK_IM_MODULE", "fcitx")
-                .env("QT_IM_MODULE", "fcitx");
+                .env("QT_IM_MODULE", "fcitx")
+                .env("CLUTTER_IM_MODULE", "fcitx")
+                .env("SDL_IM_MODULE", "fcitx");
         }
         let desktop_env = if let Some(real) = real_user {
-            let target = config.desktop.resolve_target(false)?;
+            let target = config.desktop.resolve_target(&run_dir, false)?;
             let (label, login_entry) = build_real_user_session_scripts(
                 &home,
                 real,
@@ -1418,26 +2595,34 @@ impl Display {
                 &target,
                 config.pinyin,
             )?;
+            if let LaunchTarget::Xsession(spec) = &target
+                && is_plasma_desktop(&spec.desktop_session, &spec.xdg_current_desktop)
+            {
+                run.env("KWIN_COMPOSE", "N");
+            }
             run.env("XDG_CURRENT_DESKTOP", &label)
                 .arg("--")
                 .arg(login_entry);
             label
         } else {
-            let target = config.desktop.resolve_target(true)?;
+            let target = config.desktop.resolve_target(&run_dir, true)?;
             match target {
-                LaunchTarget::Script(script) => {
-                    run.env("XDG_CURRENT_DESKTOP", "X-Bridge")
-                        .arg("--")
-                        .arg(script);
-                    "X-Bridge".to_owned()
+                LaunchTarget::Script { label, path, .. } => {
+                    run.env("XDG_CURRENT_DESKTOP", &label).arg("--").arg(path);
+                    label
                 }
                 LaunchTarget::Xsession(spec) => {
-                    let mut parts = spec.exec_cmd.split_whitespace();
-                    let prog = parts.next().context("empty desktop command")?;
+                    let (prog, args) = spec
+                        .exec_args
+                        .split_first()
+                        .context("empty desktop command")?;
+                    if is_plasma_desktop(&spec.desktop_session, &spec.xdg_current_desktop) {
+                        run.env("KWIN_COMPOSE", "N");
+                    }
                     run.env("XDG_CURRENT_DESKTOP", &spec.xdg_current_desktop)
                         .arg("--")
                         .arg(prog);
-                    for a in parts {
+                    for a in args {
                         run.arg(a);
                     }
                     spec.xdg_current_desktop
@@ -1746,28 +2931,525 @@ Exec=sh\n\
 DesktopNames=XFCE;\n\
 Type=Application\n";
         let spec = parse_xsession_desktop_text("xfce", xfce).unwrap();
+        assert_eq!(spec.name, "Xfce Session");
         assert_eq!(spec.desktop_session, "xfce");
         assert_eq!(spec.xdg_current_desktop, "XFCE");
         assert_eq!(spec.exec_cmd, "sh");
+        assert_eq!(spec.exec_args, vec!["sh"]);
 
         let multi = "\
 [Desktop Entry]\n\
-Exec=/bin/sh --version\n\
+Name=GNOME\\sFlashback\n\
+Exec=env -u WAYLAND_DISPLAY FOO=bar \"/bin/sh\" \"--version\" %U %f %i %c %k\n\
 DesktopNames=GNOME-Flashback;GNOME;\n";
         let spec2 = parse_xsession_desktop_text("gnome-flashback-metacity", multi).unwrap();
+        assert_eq!(spec2.name, "GNOME Flashback");
         assert_eq!(spec2.xdg_current_desktop, "GNOME-Flashback:GNOME");
-        assert_eq!(spec2.exec_cmd, "/bin/sh --version");
+        assert_eq!(
+            spec2.exec_args,
+            vec![
+                "env",
+                "-u",
+                "WAYLAND_DISPLAY",
+                "FOO=bar",
+                "/bin/sh",
+                "--version"
+            ]
+        );
+
+        let quoted = "\
+[Desktop Entry]\n\
+Exec=\"/bin/sh\" -c \"echo \\\"hello\\\" %%world\" %F\n";
+        let spec3 = parse_xsession_desktop_text("quoted", quoted).unwrap();
+        assert_eq!(
+            spec3.exec_args,
+            vec!["/bin/sh", "-c", "echo \"hello\" %world"]
+        );
+
+        let bare_env = "\
+[Desktop Entry]\n\
+Exec=FOO=1 /bin/sh -c true\n";
+        let spec4 = parse_xsession_desktop_text("bare-env", bare_env).unwrap();
+        assert!(spec4.exec_args[0].ends_with("/env"));
+        assert_eq!(&spec4.exec_args[1..], &["FOO=1", "/bin/sh", "-c", "true"]);
 
         let hidden = "[Desktop Entry]\nExec=sh\nHidden=true\n";
         assert!(parse_xsession_desktop_text("hidden", hidden).is_none());
 
         let default_placeholder = "[Desktop Entry]\nExec=default\n";
         assert!(parse_xsession_desktop_text("lightdm-xsession", default_placeholder).is_none());
+
+        assert!(is_excluded_xsession_stem("gnome-flashback-compiz"));
+        assert!(is_excluded_xsession_stem("ubuntu-wayland"));
+        assert!(is_excluded_xsession_stem("default"));
+        assert!(!is_excluded_xsession_stem("gnome-flashback-metacity"));
     }
 
     #[test]
     fn shell_single_quoting_escapes_embedded_quotes_safely() {
         assert_eq!(sh_quote("/home/otao"), "'/home/otao'");
         assert_eq!(sh_quote("a'b"), "'a'\\''b'");
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("xb-disp-test-{tag}-{hex}"));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validate_xstartup_accepts_upg_0775_and_auto_probe_falls_back_on_invalid() {
+        let root = temp_test_dir("xstartup");
+        let uid = getuid().as_raw();
+        let gid = getgid().as_raw();
+
+        let script = root.join("xstartup");
+        fs::write(&script, "#!/bin/sh\nexec /bin/true\n").unwrap();
+
+        // Non-executable 0644 fails explicit validation
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_xstartup_for_ids(&script, uid, gid).is_err());
+
+        // Ubuntu UPG 0775 (group-write with matching GID) succeeds!
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(validate_xstartup_for_ids(&script, uid, gid).is_ok());
+
+        // Group-write with a foreign non-root GID fails!
+        let foreign_gid = if gid == 65534 { 65533 } else { 65534 };
+        if foreign_gid != 0 {
+            assert!(validate_xstartup_for_ids(&script, uid, foreign_gid).is_err());
+        }
+
+        // World-write 0777 fails!
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_xstartup_for_ids(&script, uid, gid).is_err());
+
+        // Non-sticky world-writable parent directory fails!
+        let unsafe_dir = root.join("world-parent");
+        fs::create_dir_all(&unsafe_dir).unwrap();
+        let unsafe_script = unsafe_dir.join("xstartup");
+        fs::write(&unsafe_script, "#!/bin/sh\nexec /bin/true\n").unwrap();
+        fs::set_permissions(&unsafe_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_xstartup_for_ids(&unsafe_script, uid, gid).is_err());
+        // Sticky world-writable parent directory (like /tmp 01777) passes!
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(validate_xstartup_for_ids(&unsafe_script, uid, gid).is_ok());
+
+        // Auto-probe falls back when ~/.config/xbridge/xstartup forgot chmod +x
+        let fake_home = root.join("home");
+        let user_xbridge = fake_home.join(".config/xbridge");
+        fs::create_dir_all(&user_xbridge).unwrap();
+        let bad_user_xs = user_xbridge.join("xstartup");
+        fs::write(&bad_user_xs, "#!/bin/sh\nexec /bin/true\n").unwrap();
+        fs::set_permissions(&bad_user_xs, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let profiles = root.join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        let fallback_xs = profiles.join("xstartup");
+        fs::write(&fallback_xs, "#!/bin/sh\nexec /bin/true\n").unwrap();
+        fs::set_permissions(&fallback_xs, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let found = find_auto_xstartup(&profiles, Some(&fake_home), false).unwrap();
+        assert_eq!(found, fallback_xs.canonicalize().unwrap());
+
+        // Explicit --desktop xstartup still returns Err on broken ~/.config/xbridge/xstartup
+        assert!(
+            DesktopSession::resolve(DesktopMode::Xstartup, None, &profiles, Some(&fake_home))
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn login_and_xsession_scripts_prevent_path_expansion_and_handle_tcsh_fish_hooks() {
+        let root = temp_test_dir("scripts");
+        let tricky_session = root.join("p$EXP_dir");
+        fs::create_dir_all(tricky_session.join(".run")).unwrap();
+        fs::create_dir_all(tricky_session.join(".config")).unwrap();
+        fs::create_dir_all(tricky_session.join(".cache")).unwrap();
+        let auth = tricky_session.join(".run/Xauthority");
+        fs::write(&auth, b"").unwrap();
+
+        let marker = root.join("ran.txt");
+        let custom_xs = root.join("my_xstartup.sh");
+        write_executable_script(
+            &custom_xs,
+            &format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$DISPLAY\" \"$ICEAUTHORITY\" \"$CLUTTER_IM_MODULE\" \"$TERM\" > {}\n",
+                sh_quote(&marker.to_string_lossy())
+            ),
+        )
+        .unwrap();
+
+        let target = LaunchTarget::Script {
+            label: "X-Bridge".into(),
+            desktop_session: "xbridge".into(),
+            path: custom_xs,
+        };
+
+        // 1) Verify tcsh heredoc & fish argv[1] generation
+        for (shell_path, expected_frag) in [
+            ("/bin/tcsh", "-l <<'__XBRIDGE_EOF__'"),
+            ("/usr/bin/fish", "-l -c 'exec $argv[1]'"),
+            ("/bin/ksh93", "-l -c 'exec \"$1\"' sh"),
+        ] {
+            let user = RealUser {
+                user: "edauser".into(),
+                home: root.clone(),
+                shell: PathBuf::from(shell_path),
+                lang: "C.UTF-8".into(),
+            };
+            let (_, login_sh) =
+                build_real_user_session_scripts(&tricky_session, &user, 412, &auth, &target, true)
+                    .unwrap();
+            let login_text = fs::read_to_string(&login_sh).unwrap();
+            assert!(
+                login_text.contains(expected_frag),
+                "missing {expected_frag} in:\n{login_text}"
+            );
+            let status = Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&login_sh)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        // 2) Execute bash login wrapper with EXP=POISONED in outer env to prove $EXP in path is never expanded!
+        let bash_user = RealUser {
+            user: "edauser".into(),
+            home: root.clone(),
+            shell: PathBuf::from("/bin/bash"),
+            lang: "C.UTF-8".into(),
+        };
+        let (_, login_sh) =
+            build_real_user_session_scripts(&tricky_session, &bash_user, 412, &auth, &target, true)
+                .unwrap();
+        let xsession_sh = tricky_session.join(".run/xbridge-xsession.sh");
+        let xs_text = fs::read_to_string(&xsession_sh).unwrap();
+        assert!(xs_text.contains("exec </dev/null\n"));
+        assert!(xs_text.contains("export ERRFILE=\"$XDG_RUNTIME_DIR/xsession-errors\""));
+        assert!(xs_text.contains("export ICEAUTHORITY=\"$XDG_RUNTIME_DIR/ICEauthority\""));
+        assert!(xs_text.contains("export CLUTTER_IM_MODULE='fcitx'"));
+        assert!(xs_text.contains("export SDL_IM_MODULE='fcitx'"));
+        assert!(xs_text.contains("/etc/xbridge/pre-session.d/*.sh"));
+        assert!(xs_text.contains("XBRIDGE_CLEAN_DE_LIBS"));
+        assert!(xs_text.contains("[ -d /etc/X11/Xresources ]"));
+        assert!(
+            Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&xsession_sh)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let status = Command::new(&login_sh)
+            .env("EXP_dir", "POISONED")
+            .env("TERM", "xterm-256color")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let recorded = fs::read_to_string(&marker).unwrap();
+        assert!(recorded.starts_with(":412|"));
+        assert!(recorded.contains(".run/ICEauthority|fcitx|xterm-256color"));
+
+        // 3) Verify KDE KWIN_COMPOSE=N & GNOME gsettings & RHEL tokenized quoting
+        let kde_target = LaunchTarget::Xsession(XsessionSpec {
+            name: "Plasma".into(),
+            desktop_session: "plasmax11".into(),
+            xdg_current_desktop: "KDE".into(),
+            exec_cmd: "/usr/bin/startplasma-x11 --arg".into(),
+            exec_args: vec!["/usr/bin/startplasma-x11".into(), "--arg".into()],
+        });
+        build_real_user_session_scripts(
+            &tricky_session,
+            &bash_user,
+            412,
+            &auth,
+            &kde_target,
+            false,
+        )
+        .unwrap();
+        let kde_xs = fs::read_to_string(&xsession_sh).unwrap();
+        assert!(kde_xs.contains("export KWIN_COMPOSE='N'"));
+        assert!(kde_xs.contains("exec /etc/X11/xinit/Xsession '/usr/bin/startplasma-x11' '--arg'"));
+
+        let gnome_target = LaunchTarget::Xsession(XsessionSpec {
+            name: "GNOME".into(),
+            desktop_session: "gnome-flashback-metacity".into(),
+            xdg_current_desktop: "GNOME-Flashback:GNOME".into(),
+            exec_cmd: "gnome-session".into(),
+            exec_args: vec!["gnome-session".into()],
+        });
+        build_real_user_session_scripts(
+            &tricky_session,
+            &bash_user,
+            412,
+            &auth,
+            &gnome_target,
+            false,
+        )
+        .unwrap();
+        let gnome_xs = fs::read_to_string(&xsession_sh).unwrap();
+        assert!(gnome_xs.contains("org.gnome.desktop.interface enable-animations false"));
+        assert!(gnome_xs.contains("org.gnome.desktop.session idle-delay 0"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xfce_xml_patching_preserves_desktop_icons_and_disables_compositing_in_place() {
+        let root = temp_test_dir("xfce-xml");
+        let wp = root.join("wall & art.png");
+        fs::write(&wp, b"PNG").unwrap();
+        let wp_xml_escaped = xml_escape_attr(&wp.to_string_lossy());
+
+        let settings = root.join("xfce-perchannel-xml");
+        fs::create_dir_all(&settings).unwrap();
+        let original_desktop = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <channel name=\"xfce4-desktop\" version=\"1.0\">\n\
+               <property name=\"desktop-icons\" type=\"empty\">\n\
+                 <property name=\"icon-size\" type=\"uint\" value=\"48\"/>\n\
+               </property>\n\
+               <property name=\"backdrop\" type=\"empty\">\n\
+                 <property name=\"screen0\" type=\"empty\">\n\
+                   <property name=\"monitorDP-1\" type=\"empty\">\n\
+                     <property name=\"workspace0\" type=\"empty\">\n\
+                       <property name=\"last-image\" type=\"string\" value=\"{wp_xml_escaped}\"/>\n\
+                     </property>\n\
+                   </property>\n\
+                 </property>\n\
+               </property>\n\
+             </channel>\n"
+        );
+        fs::write(settings.join("xfce4-desktop.xml"), &original_desktop).unwrap();
+
+        ensure_valid_xfce_desktop_xml(&settings).unwrap();
+        let patched = fs::read_to_string(settings.join("xfce4-desktop.xml")).unwrap();
+        assert!(patched.contains("<property name=\"desktop-icons\" type=\"empty\">"));
+        assert!(patched.contains("<property name=\"icon-size\" type=\"uint\" value=\"48\"/>"));
+        assert!(patched.contains("<property name=\"monitorDP-1\" type=\"empty\">"));
+        assert!(patched.contains("<property name=\"monitorscreen\" type=\"empty\">"));
+        assert!(patched.contains("<property name=\"monitor0\" type=\"empty\">"));
+        assert!(patched.contains(&wp_xml_escaped));
+        assert!(monitorscreen_has_valid_image(&patched));
+
+        let xfwm_orig = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<channel name=\"xfwm4\" version=\"1.0\">\n\
+  <property name=\"general\" type=\"empty\">\n\
+    <property name=\"theme\" type=\"string\" value=\"Greybird\"/>\n\
+    <property name=\"use_compositing\" type=\"bool\" value=\"true\"/>\n\
+  </property>\n\
+</channel>\n";
+        fs::write(settings.join("xfwm4.xml"), xfwm_orig).unwrap();
+        ensure_xfwm4_compositing_disabled(&settings).unwrap();
+        let xfwm_patched = fs::read_to_string(settings.join("xfwm4.xml")).unwrap();
+        assert!(xfwm_patched.contains("value=\"Greybird\""));
+        assert!(xfwm_patched.contains("name=\"use_compositing\" type=\"bool\" value=\"false\""));
+        assert!(!xfwm_patched.contains("value=\"true\""));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_tree_follows_symlinks_fixes_readonly_modes_and_seeds_autostart() {
+        let root = temp_test_dir("copy-tree");
+        let real_home = root.join("real-home");
+        let stow_store = root.join("stow-store");
+        fs::create_dir_all(stow_store.join("xfconf/xfce-perchannel-xml")).unwrap();
+        let ro_file = stow_store.join("xfconf/xfce-perchannel-xml/xfce4-session.xml");
+        fs::write(&ro_file, "<channel/>").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        // Self-referential symlink cycle must terminate cleanly at MAX_COPY_DEPTH
+        std::os::unix::fs::symlink(&stow_store, stow_store.join("cycle")).unwrap();
+
+        fs::create_dir_all(real_home.join(".config/autostart")).unwrap();
+        std::os::unix::fs::symlink(&stow_store, real_home.join(".config/xfce4")).unwrap();
+        fs::write(
+            real_home.join(".config/autostart/my-eda-tray.desktop"),
+            "[Desktop Entry]\nExec=/bin/true\n",
+        )
+        .unwrap();
+        fs::write(
+            real_home.join(".config/autostart/mate-screensaver.desktop"),
+            "[Desktop Entry]\nExec=mate-screensaver\n",
+        )
+        .unwrap();
+
+        let session_dir = root.join("session");
+        fs::create_dir_all(session_dir.join(".config/autostart")).unwrap();
+        seed_real_user_config(&session_dir, &real_home).unwrap();
+
+        let copied = session_dir.join(".config/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml");
+        assert!(copied.is_file());
+        let copied_mode = fs::metadata(&copied).unwrap().mode();
+        assert_ne!(copied_mode & 0o200, 0, "copied file must be owner-writable");
+        // Overwriting copied file must succeed without EACCES
+        fs::write(&copied, "<overwritten/>").unwrap();
+
+        assert!(
+            session_dir
+                .join(".config/autostart/my-eda-tray.desktop")
+                .is_file()
+        );
+        assert!(
+            !session_dir
+                .join(".config/autostart/mate-screensaver.desktop")
+                .exists()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_drop_waits_for_non_leader_pgid_children_on_sigterm() {
+        let root = temp_test_dir("pgid");
+        let done_file = root.join("flushed.txt");
+        let script = format!(
+            "python3 -c 'import signal, time, pathlib, sys; \
+             signal.signal(signal.SIGTERM, lambda *a: (time.sleep(0.15), pathlib.Path(sys.argv[1]).write_text(\"ok\"), sys.exit(0))); \
+             pathlib.Path(sys.argv[2]).write_text(\"ready\"); \
+             time.sleep(10)' {} {} & exit 0",
+            sh_quote(&done_file.to_string_lossy()),
+            sh_quote(&root.join("ready.txt").to_string_lossy()),
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        let group = Group::start(&mut cmd).unwrap();
+        let wait_ready = Instant::now() + Duration::from_secs(2);
+        while !root.join("ready.txt").exists() && Instant::now() < wait_ready {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(root.join("ready.txt").exists());
+        // Ensure leader `/bin/sh` has already exited before drop!
+        thread::sleep(Duration::from_millis(30));
+        drop(group);
+        assert_eq!(
+            fs::read_to_string(&done_file).ok().as_deref(),
+            Some("ok"),
+            "Group::drop killed non-leader PGID child before SIGTERM flush completed"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_catalog_and_with_profile_handle_admin_conf_xsessions_and_utf8_truncation() {
+        let root = temp_test_dir("profiles-cat");
+        let profiles_d = root.join("profiles.d");
+        let xsessions_d = root.join("xsessions");
+        let profiles_root = root.join("profiles");
+        fs::create_dir_all(&profiles_d).unwrap();
+        fs::create_dir_all(&xsessions_d).unwrap();
+        fs::create_dir_all(&profiles_root).unwrap();
+
+        fs::write(
+            profiles_d.join("01-cad.conf"),
+            "id=cad-env\nlabel=轻量 EDA 环境 (xfwm4 + 终端) — 超长标签测试截断安全边界验证文字文字文字文字\nexec=/bin/sh -c true\n",
+        )
+        .unwrap();
+        fs::write(
+            xsessions_d.join("custom-wm.desktop"),
+            "[Desktop Entry]\nName=Custom Window Manager\nExec=/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(
+            xsessions_d.join("gnome-flashback-compiz.desktop"),
+            "[Desktop Entry]\nName=Compiz\nExec=/bin/sh\n",
+        )
+        .unwrap();
+        let xs_script = profiles_root.join("xstartup");
+        write_executable_script(&xs_script, "#!/bin/sh\nexec /bin/true\n").unwrap();
+
+        let launch = Launch {
+            server: PathBuf::from("/bin/true"),
+            profiles: profiles_root.clone(),
+            real_home: None,
+            size: Size { w: 1280, h: 800 },
+            capacity: Size { w: 1920, h: 1080 },
+            desktop: DesktopSession::Auto {
+                profiles: profiles_root,
+                user_home: None,
+            },
+            pinyin: false,
+            pixels: false,
+            split: false,
+            layers: false,
+            pixmaps: false,
+            raster: false,
+            masks: false,
+            audit: false,
+            idle_wake: false,
+            wheel_gap_ms: 4,
+            capture_stats: false,
+            numa: NumaPolicy::resolve(NumaMode::Off).unwrap(),
+        };
+
+        let host_catalog = launch.available_profiles();
+        assert_eq!(host_catalog[0].id, "auto");
+        assert!(launch.with_profile(None).is_ok());
+
+        let catalog = launch.available_profiles_in(&profiles_d, &xsessions_d, false);
+        assert_eq!(catalog[0].id, "auto");
+        let cad = catalog.iter().find(|p| p.id == "cad-env").unwrap();
+        assert!(cad.label.len() <= 64);
+        assert!(catalog.iter().any(|p| p.id == "custom-wm"));
+        assert!(!catalog.iter().any(|p| p.id.contains("compiz")));
+        assert!(catalog.iter().any(|p| p.id == "xstartup"));
+
+        assert!(
+            launch
+                .with_profile_in(None, &profiles_d, &xsessions_d, false)
+                .is_ok()
+        );
+        assert!(
+            launch
+                .with_profile_in(Some("auto"), &profiles_d, &xsessions_d, false)
+                .is_ok()
+        );
+        assert!(
+            launch
+                .with_profile_in(Some("cad-env"), &profiles_d, &xsessions_d, false)
+                .is_ok()
+        );
+        assert!(
+            launch
+                .with_profile_in(Some("custom-wm"), &profiles_d, &xsessions_d, false)
+                .is_ok()
+        );
+        assert!(
+            launch
+                .with_profile_in(Some("xstartup"), &profiles_d, &xsessions_d, false)
+                .is_ok()
+        );
+        assert!(
+            launch
+                .with_profile_in(
+                    Some("gnome-flashback-compiz"),
+                    &profiles_d,
+                    &xsessions_d,
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            launch
+                .with_profile_in(Some("../bad"), &profiles_d, &xsessions_d, false)
+                .is_err()
+        );
+        assert!(
+            launch
+                .with_profile_in(Some("does-not-exist"), &profiles_d, &xsessions_d, false)
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

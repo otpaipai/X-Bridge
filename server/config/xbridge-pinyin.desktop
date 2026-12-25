@@ -2,5 +2,4 @@
 Type=Application
 Name=X-Bridge Pinyin
 Exec=/usr/bin/fcitx5 -D --disable cloudpinyin,clipboard --verbose default=2
-OnlyShowIn=XFCE;
 Terminal=false
