@@ -4,12 +4,16 @@
 use super::{moves, stats};
 use crate::{display::Wake, sessions::Lease};
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
 use xb_capture::{Capture, layers::Underlay};
 use xb_protocol::{
     Frame, HEADER, Packet, Stamp,
-    live::{CursorShape, Input, encode_live_with, idle},
+    live::{Compression, CursorShape, Input, RateEstimator, encode_live_with_compression, idle},
 };
 use xb_raster::{DeltaStats, Desktop};
 use xb_transport::Writer;
@@ -48,11 +52,37 @@ pub(super) enum Sample {
     Window { arm: bool, flow: stats::Flow },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompressionMode {
+    #[default]
+    Lz4,
+    Zstd1,
+    Zstd4,
+    Auto,
+}
+
+impl std::str::FromStr for CompressionMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim() {
+            "lz4" => Ok(Self::Lz4),
+            "zstd1" => Ok(Self::Zstd1),
+            "zstd4" => Ok(Self::Zstd4),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "expected 'lz4', 'zstd1', 'zstd4', or 'auto', got '{other}'"
+            )),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RenderOptions {
     delta: bool,
     scroll: bool,
     xeda: bool,
+    compression: CompressionMode,
     pub(super) adaptive_window: bool,
     merge_moves: bool,
     stats: Option<Arc<stats::Log>>,
@@ -63,6 +93,7 @@ impl RenderOptions {
         delta: bool,
         scroll: bool,
         xeda: bool,
+        compression: CompressionMode,
         adaptive_window: bool,
         merge_moves: bool,
         stats: Option<&Path>,
@@ -71,6 +102,7 @@ impl RenderOptions {
             delta: delta || scroll,
             scroll,
             xeda,
+            compression,
             adaptive_window,
             merge_moves,
             stats: stats.map(stats::Log::create).transpose()?,
@@ -89,10 +121,14 @@ pub(super) struct Renderer {
     layer: Option<Underlay>,
     merge_moves: bool,
     xeda: bool,
+    compression: CompressionMode,
+    rate: Option<Arc<Mutex<RateEstimator>>>,
 }
 
 impl Renderer {
     pub fn new(epoch: u64, options: &RenderOptions) -> Result<Self> {
+        let rate = (options.compression == CompressionMode::Auto)
+            .then(|| Arc::new(Mutex::new(RateEstimator::default())));
         Ok(Self {
             stats: options.stats.as_ref().map(stats::Log::attach),
             wake: None,
@@ -104,7 +140,37 @@ impl Renderer {
             merge_moves: options.merge_moves,
             scroll: options.scroll,
             xeda: options.xeda,
+            compression: options.compression,
+            rate,
         })
+    }
+
+    pub(super) fn rate_tracker(&self) -> Option<Arc<Mutex<RateEstimator>>> {
+        self.rate.clone()
+    }
+
+    pub(super) fn observe_rate(&self, write_bytes: usize, elapsed: Duration) {
+        if let Some(tracker) = &self.rate
+            && let Ok(mut r) = tracker.lock()
+        {
+            r.observe(
+                write_bytes,
+                elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
+            );
+        }
+    }
+
+    fn active_compression(&self) -> Compression {
+        match self.compression {
+            CompressionMode::Lz4 => Compression::Lz4,
+            CompressionMode::Zstd1 => Compression::Zstd1,
+            CompressionMode::Zstd4 => Compression::Zstd4,
+            CompressionMode::Auto => self
+                .rate
+                .as_ref()
+                .and_then(|t| t.lock().ok().map(|r| r.select()))
+                .unwrap_or(Compression::Lz4),
+        }
     }
 
     pub(super) fn has_stats(&self) -> bool {
@@ -167,7 +233,8 @@ impl Renderer {
                 if let Sample::Poll(ack) = sample {
                     let _ = ack.send(());
                 }
-                encode_live_with(frame, self.xeda)?
+                let tier = self.active_compression();
+                encode_live_with_compression(frame, self.xeda, tier)?
             } else {
                 idle(previous)
             };
@@ -295,7 +362,15 @@ mod tests {
     fn cursor_equality_is_exact_and_resets_are_self_contained() -> Result<()> {
         let mut renderer = Renderer::new(
             3,
-            &RenderOptions::new(false, false, false, false, false, None)?,
+            &RenderOptions::new(
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
         )?;
         let base = Stamp { epoch: 3, frame: 0 };
         let normal = Stamp { epoch: 3, frame: 1 };

@@ -1,7 +1,7 @@
 mod moves;
 mod render;
 mod stats;
-pub use render::RenderOptions;
+pub use render::{CompressionMode, RenderOptions};
 mod window;
 
 use crate::sessions::Lease;
@@ -123,8 +123,10 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
                     render::Sample::Poll(expect_ack),
                 )
                 .await?;
+            let bytes = update.bytes();
+            let started = std::time::Instant::now();
             update.send(&writer).await?;
-            Ok::<_, anyhow::Error>((renderer, update.image.stamp, update.reset))
+            Ok::<_, anyhow::Error>((renderer, update.image.stamp, update.reset, bytes, started))
         };
         let acknowledgement = async {
             // A no-change poll has no ACK. Its next upstream packet belongs
@@ -135,7 +137,8 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
             let packet = receive(wire, lease, &mut inputs, size, ready, None).await?;
             Ok(Some(parse_applied(&packet)?))
         };
-        let ((next, sent, reset), ack) = tokio::try_join!(transmit, acknowledgement)?;
+        let ((next, sent, reset, bytes, started), ack) =
+            tokio::try_join!(transmit, acknowledgement)?;
         resized = false;
         renderer = next;
         let Some((stamp, success)) = ack else {
@@ -143,6 +146,9 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
             continue;
         };
         ensure!(stamp == sent, "unexpected acknowledgement");
+        if success {
+            renderer.observe_rate(bytes, started.elapsed());
+        }
         known_geometry |= success;
         if !success && reset {
             bail!("full reset rejected");

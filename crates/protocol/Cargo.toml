@@ -9,3 +9,4 @@ rust-version.workspace = true
 xb-image-codec = { path = "../image-codec" }
 thiserror.workspace = true
 lz4_flex = { version = "0.11", default-features = false, features = ["std","safe-decode","safe-encode","checked-decode"] }
+zstd-native.workspace = true

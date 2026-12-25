@@ -11,7 +11,7 @@ mod trace;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use display::Launch;
+use display::{Launch, NumaMode, NumaPolicy};
 use sessions::Registry;
 use std::{
     fs,
@@ -102,9 +102,12 @@ struct Serve {
     /// Detect byte-exact axis-aligned translations within root patches. Implies --delta.
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     scroll: bool,
-    /// Encode eligible remaining patches as opaque XEDA tiles before frame LZ4.
+    /// Encode eligible remaining patches as opaque XEDA tiles before frame compression.
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     xeda: bool,
+    /// Frame lossless compression policy: 'lz4', 'zstd1', 'zstd4', or 'auto' (rate-based).
+    #[arg(long, default_value = "lz4")]
+    compression: live::CompressionMode,
     /// Test only. Grab the isolated X server and compare every tick to GetImage.
     #[arg(long, requires = "xvfb")]
     audit: bool,
@@ -117,6 +120,9 @@ struct Serve {
     /// Minimum spacing of consecutive detents in one direction. Set to 0 to disable.
     #[arg(long,requires="xvfb",default_value_t=4,value_parser=clap::value_parser!(u8).range(0..=8))]
     wheel_gap_ms: u8,
+    /// Per-session NUMA socket affinity: 'auto' (round-robin on multi-socket), 'off', or node ID.
+    #[arg(long, requires = "xvfb", default_value = "auto")]
+    numa: NumaMode,
     /// Diagnostic only. Write local, per-sample counts and timings to a new CSV file.
     #[arg(long, requires = "xvfb")]
     capture_stats: Option<PathBuf>,
@@ -408,6 +414,7 @@ async fn serve(args: Serve) -> Result<()> {
             idle_wake: args.idle_wake,
             wheel_gap_ms: args.wheel_gap_ms,
             capture_stats: args.capture_stats.is_some(),
+            numa: NumaPolicy::resolve(args.numa)?,
         })
     } else {
         None
@@ -422,6 +429,7 @@ async fn serve(args: Serve) -> Result<()> {
             args.delta,
             args.scroll,
             args.xeda,
+            args.compression,
             args.adaptive_window,
             args.merge_moves,
             args.capture_stats.as_deref(),

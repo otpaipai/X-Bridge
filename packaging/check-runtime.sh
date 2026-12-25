@@ -36,6 +36,17 @@ fi
 if [[ ! -x /usr/bin/openssl ]] || ! /usr/bin/openssl version | grep -q '^OpenSSL 3\.'; then
     echo "optional init-tls requires OpenSSL 3 at /usr/bin/openssl"
 fi
+if [[ -d /dev/shm ]]; then
+    shm_avail_mib=$(df -Pm /dev/shm 2>/dev/null | awk 'NR==2 {print $4}')
+    if [[ -n ${shm_avail_mib:-} && $shm_avail_mib -lt 256 ]]; then
+        echo "warning: /dev/shm has only ${shm_avail_mib} MiB free; multi-session 4K desktops recommend >= 1024 MiB"
+    fi
+fi
+if [[ -r /sys/devices/system/node/online ]] && grep -qE '[-,]' /sys/devices/system/node/online; then
+    if [[ ! -x /usr/bin/numactl ]]; then
+        echo "multi-socket NUMA host detected: install numactl for automatic per-session socket affinity"
+    fi
+fi
 if [[ $missing == 0 ]]; then
     ./xb-server --version
     echo "basic runtime check passed. No services or sessions were started."

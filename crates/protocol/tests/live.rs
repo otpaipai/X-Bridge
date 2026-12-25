@@ -192,3 +192,107 @@ fn cursor_hotspot_dimensions_and_epoch_are_bounded() {
     bad.body.push(0);
     assert!(CursorShape::parse(&bad, BASE).is_err());
 }
+
+#[test]
+fn zstd_and_row_delta_roundtrip_with_strict_single_frame_bounds() {
+    let size = Size { w: 128, h: 64 };
+    let mut smooth = Vec::with_capacity(size.pixels().unwrap() * 4);
+    for y in 0..size.h as usize {
+        for x in 0..size.w as usize {
+            smooth.extend([(16 + x) as u8, (24 + y * 2) as u8, (32 + x + y) as u8, 255]);
+        }
+    }
+    let flat_rect = Rect {
+        x: 0,
+        y: 0,
+        size: Size { w: 64, h: 64 },
+    };
+    let frame = Frame {
+        stamp: BASE,
+        base: 7,
+        size,
+        ops: vec![
+            // Eligible for XEDA (solid/indexed) in the same frame as a smooth raw BGRA patch.
+            Op::Patch {
+                dst: ROOT,
+                rect: flat_rect,
+                bgra: vec![255; flat_rect.size.pixels().unwrap() * 4],
+            },
+            Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: smooth,
+            },
+        ],
+    };
+    let lz4_pkt = encode_live_with_compression(&frame, true, Compression::Lz4).unwrap();
+    let z1_pkt = encode_live_with_compression(&frame, true, Compression::Zstd1).unwrap();
+    let z4_pkt = encode_live_with_compression(&frame, true, Compression::Zstd4).unwrap();
+    assert!(matches!(lz4_pkt.flags, 0 | 1));
+    // Zstd + ROW_DELTA (2 | 4 = 6) triggered on smooth continuous-tone patch,
+    // shrinking a gradient that raw LZ4 cannot compress effectively.
+    assert_eq!(z1_pkt.flags, 6);
+    assert_eq!(z4_pkt.flags, 6);
+    assert!(z1_pkt.body.len() * 4 < lz4_pkt.body.len());
+    assert_eq!(decode_live(&lz4_pkt).unwrap(), frame);
+    assert_eq!(decode_live(&z1_pkt).unwrap(), frame);
+    assert_eq!(decode_live(&z4_pkt).unwrap(), frame);
+
+    // Truncation, bad magic, trailing bytes, and forged ROW_DELTA flags must fail closed.
+    for n in 0..z1_pkt.body.len() {
+        let mut bad = z1_pkt.clone();
+        bad.body.truncate(n);
+        assert!(decode_live(&bad).is_err(), "zstd truncate {n}");
+    }
+    let mut trailing = z1_pkt.clone();
+    trailing.body.push(0);
+    assert!(decode_live(&trailing).is_err());
+
+    let mut skippable = z1_pkt.clone();
+    skippable.body.extend([0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+    assert!(decode_live(&skippable).is_err());
+
+    // ROW_DELTA is illegal on uncompressed or LZ4 flags, or when no tag-5 patch used it.
+    assert!(
+        decode_live(&Packet {
+            flags: 4,
+            ..lz4_pkt.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        decode_live(&Packet {
+            flags: 5,
+            ..lz4_pkt
+        })
+        .is_err()
+    );
+    assert!(decode_live(&Packet { flags: 7, ..z1_pkt }).is_err());
+}
+
+#[test]
+fn rate_estimator_selects_lossless_tier_after_rtt_calibration() {
+    let mut est = RateEstimator::default();
+    assert_eq!(est.select(), Compression::Lz4);
+    // Unloaded 20 ms RTT baseline from a small control/idle acknowledgement.
+    est.observe(64, 20_000);
+    // 64 KiB delivered in 21 ms -> 1 ms transfer -> ~65.5 MB/s -> Lz4
+    for _ in 0..4 {
+        est.observe(65_536, 21_000);
+    }
+    assert_eq!(est.select(), Compression::Lz4);
+    // Constrained jump link: 64 KiB in 26.5 ms -> 6.5 ms transfer -> ~10 MB/s -> Zstd1
+    let mut mid = RateEstimator::default();
+    mid.observe(64, 20_000);
+    for _ in 0..4 {
+        mid.observe(65_536, 26_500);
+    }
+    assert_eq!(mid.select(), Compression::Zstd1);
+    // Narrow 16 Mbit/s link: 64 KiB in 53 ms -> 33 ms transfer -> ~1.98 MB/s -> Zstd4
+    let mut slow = RateEstimator::default();
+    slow.observe(64, 20_000);
+    for _ in 0..4 {
+        slow.observe(65_536, 53_000);
+    }
+    assert_eq!(slow.select(), Compression::Zstd4);
+}

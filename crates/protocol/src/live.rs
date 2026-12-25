@@ -7,6 +7,100 @@ pub const IDLE: u16 = 33;
 pub const INPUT: u16 = 46;
 pub const MAX_INPUT: usize = 128;
 const LZ4: u32 = 1;
+const ZSTD: u32 = 2;
+const CODEC_MASK: u32 = 0b11;
+const ROW_DELTA: u32 = 4;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// Frame-level lossless compression tier. `Zstd1` and `Zstd4` also enable
+/// reversible per-row horizontal channel differencing on continuous-tone or
+/// anti-aliased raw BGRA patches when a fast scanline sample predicts gain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compression {
+    #[default]
+    Lz4,
+    Zstd1,
+    Zstd4,
+}
+
+/// Effective link rate estimator over acknowledged frames (16-slot trimmed
+/// mean after subtracting observed minimum path RTT), driving automatic
+/// lossless tier selection (`>= 20 MB/s -> Lz4`, `5..20 MB/s -> Zstd1`,
+/// `< 5 MB/s -> Zstd4`).
+#[derive(Debug, Clone)]
+pub struct RateEstimator {
+    min_rtt_us: u64,
+    ring: [u64; 16],
+    count: usize,
+    cursor: usize,
+}
+
+impl Default for RateEstimator {
+    fn default() -> Self {
+        Self {
+            min_rtt_us: u64::MAX,
+            ring: [0; 16],
+            count: 0,
+            cursor: 0,
+        }
+    }
+}
+
+impl RateEstimator {
+    pub fn observe(&mut self, write_bytes: usize, rtt_us: u64) {
+        if rtt_us == 0 || rtt_us >= 5_000_000 {
+            return;
+        }
+        // Small control/idle replies calibrate the unloaded path RTT floor.
+        if write_bytes <= 1024 {
+            self.min_rtt_us = self.min_rtt_us.min(rtt_us);
+            return;
+        }
+        let base = if self.min_rtt_us == u64::MAX {
+            0
+        } else {
+            self.min_rtt_us
+        };
+        // If a large reply arrives even faster than the prior floor, update floor.
+        if rtt_us < self.min_rtt_us {
+            self.min_rtt_us = rtt_us / 2;
+        }
+        let transfer_us = rtt_us.saturating_sub(base).max(250);
+        if write_bytes >= 8192 {
+            let bps = (write_bytes as u128 * 1_000_000 / u128::from(transfer_us))
+                .min(u128::from(u64::MAX)) as u64;
+            self.ring[self.cursor] = bps;
+            self.cursor = (self.cursor + 1) % self.ring.len();
+            self.count = (self.count + 1).min(self.ring.len());
+        }
+    }
+
+    pub fn estimated_bytes_per_sec(&self) -> Option<u64> {
+        if self.count == 0 {
+            return None;
+        }
+        let mut samples = [0u64; 16];
+        samples[..self.count].copy_from_slice(&self.ring[..self.count]);
+        let active = &mut samples[..self.count];
+        active.sort_unstable();
+        let slice = if active.len() >= 4 {
+            &active[1..active.len() - 1]
+        } else {
+            active
+        };
+        let sum: u128 = slice.iter().map(|&v| u128::from(v)).sum();
+        Some((sum / slice.len() as u128) as u64)
+    }
+
+    pub fn select(&self) -> Compression {
+        match self.estimated_bytes_per_sec() {
+            None => Compression::Lz4,
+            Some(bps) if bps >= 20_000_000 => Compression::Lz4,
+            Some(bps) if bps >= 5_000_000 => Compression::Zstd1,
+            Some(_) => Compression::Zstd4,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -154,17 +248,96 @@ pub fn idle(stamp: Stamp) -> Packet {
     }
 }
 
+fn should_row_delta(frame: &Frame) -> bool {
+    let mut sampled_channels = 0usize;
+    let mut flat_channels = 0usize;
+    let mut smooth_channels = 0usize;
+    let mut patches = 0usize;
+    for op in &frame.ops {
+        let Op::Patch { rect, bgra, .. } = op else {
+            continue;
+        };
+        if rect.size.w < 8 || bgra.len() < 4096 {
+            continue;
+        }
+        patches += 1;
+        let stride = rect.size.w as usize * 4;
+        let rows = rect.size.h as usize;
+        let probes = rows.min(8);
+        let span = (rect.size.w as usize).min(64) * 4;
+        for s in 0..probes {
+            let y = (2 * s + 1) * rows / (2 * probes);
+            let row = &bgra[y * stride..y * stride + span];
+            for i in 4..span {
+                if i & 3 == 3 {
+                    continue; // alpha is constant 255
+                }
+                sampled_channels += 1;
+                let diff = row[i].wrapping_sub(row[i - 4]);
+                if diff == 0 {
+                    flat_channels += 1;
+                    smooth_channels += 1;
+                } else if diff.wrapping_add(4) <= 8 {
+                    smooth_channels += 1;
+                }
+            }
+        }
+        if patches >= 4 {
+            break;
+        }
+    }
+    // Enable horizontal differencing only when gradual transitions / AA edges
+    // account for a clear margin beyond already-identical adjacent pixels.
+    sampled_channels >= 96 && smooth_channels > flat_channels + sampled_channels / 16
+}
+
 pub fn encode_live(frame: &Frame) -> Result<Packet> {
     encode_live_with(frame, false)
 }
 
 pub fn encode_live_with(frame: &Frame, xeda: bool) -> Result<Packet> {
-    let mut p = super::codec::encode_frame_with(frame, xeda)?;
-    if p.body.len() >= 1024 {
-        let data = lz4_flex::block::compress_prepend_size(&p.body);
-        if data.len() < p.body.len() {
-            p.flags = LZ4;
-            p.body = data;
+    encode_live_with_compression(frame, xeda, Compression::Lz4)
+}
+
+pub fn encode_live_with_compression(
+    frame: &Frame,
+    xeda: bool,
+    compression: Compression,
+) -> Result<Packet> {
+    let want_delta = compression != Compression::Lz4 && should_row_delta(frame);
+    let (mut p, used_delta) = super::codec::encode_frame_options(frame, xeda, want_delta)?;
+    if p.body.len() < 1024 {
+        if used_delta {
+            p = super::codec::encode_frame_with(frame, xeda)?;
+        }
+        return Ok(p);
+    }
+    match compression {
+        Compression::Lz4 => {
+            let data = lz4_flex::block::compress_prepend_size(&p.body);
+            if data.len() < p.body.len() {
+                p.flags = LZ4;
+                p.body = data;
+            }
+        }
+        Compression::Zstd1 | Compression::Zstd4 => {
+            let level = if compression == Compression::Zstd4 {
+                4
+            } else {
+                1
+            };
+            if let Ok(compressed) = zstd_native::compress(&p.body, level)
+                && 4 + compressed.len() < p.body.len()
+            {
+                let mut out = Vec::with_capacity(4 + compressed.len());
+                out.extend((p.body.len() as u32).to_le_bytes());
+                out.extend_from_slice(&compressed);
+                p.flags = ZSTD | if used_delta { ROW_DELTA } else { 0 };
+                p.body = out;
+            } else if used_delta {
+                // Never emit ROW_DELTA without a shrinking compressed frame.
+                p = super::codec::encode_frame_with(frame, xeda)?;
+            }
         }
     }
     Ok(p)
@@ -174,7 +347,12 @@ pub fn decode_live(p: &Packet) -> Result<Frame> {
     if p.flags == 0 {
         return decode_frame(p);
     }
-    if p.tag != 1 || p.flags != LZ4 {
+    if p.tag != 1 || p.flags & !(CODEC_MASK | ROW_DELTA) != 0 {
+        return Err(Error::Unsupported);
+    }
+    let codec = p.flags & CODEC_MASK;
+    let row_delta = p.flags & ROW_DELTA != 0;
+    if !matches!(codec, LZ4 | ZSTD) || (row_delta && codec != ZSTD) {
         return Err(Error::Unsupported);
     }
     let mut r = Reader::new(&p.body);
@@ -182,18 +360,42 @@ pub fn decode_live(p: &Packet) -> Result<Frame> {
     if !(20..=MAX_BODY).contains(&len) || p.body.len() >= len {
         return Err(Error::Limit);
     }
+    let payload = &p.body[4..];
     let mut body = vec![0; len];
-    let expanded =
-        lz4_flex::block::decompress_into(&p.body[4..], &mut body).map_err(|_| Error::Length)?;
-    if expanded != len {
-        return Err(Error::Length);
+    match codec {
+        LZ4 => {
+            let expanded =
+                lz4_flex::block::decompress_into(payload, &mut body).map_err(|_| Error::Length)?;
+            if expanded != len {
+                return Err(Error::Length);
+            }
+        }
+        ZSTD => {
+            if !payload.starts_with(&ZSTD_MAGIC) {
+                return Err(Error::Unsupported);
+            }
+            if zstd_native::frame_compressed_size(payload) != Ok(payload.len())
+                || zstd_native::content_size(payload) != Ok(Some(len as u64))
+            {
+                return Err(Error::Length);
+            }
+            let expanded =
+                zstd_native::decompress_to_slice(payload, &mut body).map_err(|_| Error::Length)?;
+            if expanded != len {
+                return Err(Error::Length);
+            }
+        }
+        _ => unreachable!(),
     }
-    decode_frame(&Packet {
-        tag: p.tag,
-        flags: 0,
-        stamp: p.stamp,
-        body,
-    })
+    super::codec::decode_frame_options(
+        &Packet {
+            tag: p.tag,
+            flags: 0,
+            stamp: p.stamp,
+            body,
+        },
+        row_delta,
+    )
 }
 
 /// At most one cursor update may precede the response to a Poll. The frame

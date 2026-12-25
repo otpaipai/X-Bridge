@@ -139,9 +139,18 @@ pub fn encode_frame(f: &Frame) -> Result<Packet> {
 }
 
 pub(crate) fn encode_frame_with(f: &Frame, xeda: bool) -> Result<Packet> {
+    Ok(encode_frame_options(f, xeda, false)?.0)
+}
+
+pub(crate) fn encode_frame_options(
+    f: &Frame,
+    xeda: bool,
+    row_delta: bool,
+) -> Result<(Packet, bool)> {
     if f.ops.len() > MAX_OPS {
         return Err(Error::Limit);
     }
+    let mut used_delta = false;
     let mut v = Vec::new();
     v.extend(f.base.to_le_bytes());
     words(&mut v, &[f.size.w, f.size.h, f.ops.len() as u32]);
@@ -268,28 +277,48 @@ pub(crate) fn encode_frame_with(f: &Frame, xeda: bool) -> Result<Packet> {
                 if bgra.len() > MAX_BODY.saturating_sub(v.len()) {
                     return Err(Error::Limit);
                 }
-                v.extend(bgra);
+                if row_delta && r.size.w >= 4 && bgra.len() >= 1024 {
+                    used_delta = true;
+                    let stride = r.size.w as usize * 4;
+                    v.reserve(bgra.len());
+                    for row in bgra.chunks_exact(stride) {
+                        v.extend_from_slice(&row[..4]);
+                        for i in 4..stride {
+                            v.push(row[i].wrapping_sub(row[i - 4]));
+                        }
+                    }
+                } else {
+                    v.extend(bgra);
+                }
             }
         }
     }
     if v.len() > MAX_BODY {
         return Err(Error::Limit);
     }
-    Ok(Packet {
-        tag: FRAME,
-        flags: 0,
-        stamp: f.stamp,
-        body: v,
-    })
+    Ok((
+        Packet {
+            tag: FRAME,
+            flags: 0,
+            stamp: f.stamp,
+            body: v,
+        },
+        used_delta,
+    ))
 }
 
 pub fn decode_frame(p: &Packet) -> Result<Frame> {
+    decode_frame_options(p, false)
+}
+
+pub(crate) fn decode_frame_options(p: &Packet, row_delta: bool) -> Result<Frame> {
     if p.tag != FRAME || p.flags != 0 {
         return Err(Error::Unsupported);
     }
     if p.body.len() > MAX_BODY {
         return Err(Error::Limit);
     }
+    let mut restored_delta = false;
     let mut r = Reader::new(&p.body);
     let base = r.u64()?;
     let size = r.size()?;
@@ -389,7 +418,23 @@ pub fn decode_frame(p: &Packet) -> Result<Frame> {
                     xb_image_codec::decode(rect.size.w, rect.size.h, r.take(len)?)
                         .map_err(|_| Error::Pixels)?
                 } else {
-                    r.take(bytes)?.to_vec()
+                    let raw = r.take(bytes)?;
+                    if row_delta && rect.size.w >= 4 && bytes >= 1024 {
+                        restored_delta = true;
+                        let stride = rect.size.w as usize * 4;
+                        let mut out = Vec::with_capacity(bytes);
+                        for row in raw.chunks_exact(stride) {
+                            let start = out.len();
+                            out.extend_from_slice(&row[..4]);
+                            for i in 4..stride {
+                                let prev = out[start + i - 4];
+                                out.push(row[i].wrapping_add(prev));
+                            }
+                        }
+                        out
+                    } else {
+                        raw.to_vec()
+                    }
                 };
                 Op::Patch { dst, rect, bgra }
             }
@@ -433,6 +478,9 @@ pub fn decode_frame(p: &Packet) -> Result<Frame> {
         });
     }
     r.end()?;
+    if row_delta && !restored_delta {
+        return Err(Error::Unsupported);
+    }
     Ok(Frame {
         stamp: p.stamp,
         base,

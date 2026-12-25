@@ -9,14 +9,18 @@ use super::{
 use crate::{display::Wake, sessions::Lease};
 use anyhow::{Result, ensure};
 use feedback::Feedback;
-use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::Notify,
     time::{Instant, sleep_until},
 };
 use xb_protocol::{
     Size, Stamp,
-    live::InputStream,
+    live::{InputStream, RateEstimator},
     window::{Receipt, Window},
 };
 use xb_transport::Wire;
@@ -135,6 +139,7 @@ struct Queue {
     invalid: bool,
     draining: bool,
     feedback: Option<Feedback>,
+    rate: Option<Arc<Mutex<RateEstimator>>>,
 }
 
 impl Queue {
@@ -149,6 +154,7 @@ impl Queue {
             invalid: false,
             draining: false,
             feedback: None,
+            rate: None,
         }
     }
 
@@ -223,7 +229,7 @@ impl Queue {
         self.bytes += flight.bytes;
         // Record admission, never the time spent waiting for a free slot.
         // The interval includes writing and receiver replay, not scanout.
-        flight.issued = self.feedback.as_ref().map(|_| Instant::now());
+        flight.issued = (self.feedback.is_some() || self.rate.is_some()).then(Instant::now);
         self.inflight.push_back(flight);
         Ok(true)
     }
@@ -247,12 +253,23 @@ impl Queue {
             );
             self.invalid = true;
         }
+        let now = Instant::now();
+        if ack.applied
+            && let (Some(rate), Some(start)) = (&self.rate, next.issued)
+            && let Ok(mut r) = rate.lock()
+        {
+            let us = now
+                .saturating_duration_since(start)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            r.observe(next.bytes, us);
+        }
         if ack.renew
             && !next.reset
             && next.bytes < HIGH_WATER
             && let (Some(f), Some(start)) = (&mut self.feedback, next.issued)
         {
-            f.observe(start, Instant::now(), next.changed);
+            f.observe(start, now, next.changed);
         }
         self.serial = ack.serial;
         self.bytes -= next.bytes;
@@ -290,6 +307,7 @@ impl Stream {
         mut renderer: Renderer,
     ) -> Result<(Renderer, Stamp, u64)> {
         let mut queue = Queue::new(self.config, self.base, self.serial);
+        queue.rate = renderer.rate_tracker();
         if self.adaptive && self.config.depth > 2 {
             queue.feedback = Some(Feedback::new(self.config));
         }

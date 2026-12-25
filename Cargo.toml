@@ -21,3 +21,4 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 clap = { version = "4", features = ["derive"] }
 rustix = { version = "1", features = ["process","net","fs","event"] }
 getrandom = "0.3"
+zstd-native = "0.4.1"

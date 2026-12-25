@@ -13,7 +13,7 @@ from links import CLIENT, service, certificates, require, cli, tls
 
 HEADER = struct.Struct('<4sHHIIQQ')
 VERSION=sp.check_output([CLIENT,'--version'],timeout=5).split()[1]
-FEATURES={b'0.2.0':255,b'0.3.0':2047}[VERSION]
+FEATURES={b'0.2.0':255,b'0.3.0':4095}[VERSION]
 HELLO=struct.pack('<IIB',FEATURES,36*1024*1024,len(VERSION))+VERSION
 
 
@@ -52,7 +52,7 @@ def primary(path,sid):
 
 def incompatible(path):
     previous=struct.pack('<IIB',127,36*1024*1024,5)+b'0.1.0'
-    other=(b'0.2.0',255) if FEATURES==2047 else (b'0.3.0',2047)
+    other=(b'0.2.0',255)
     adjacent=struct.pack('<IIB',other[1],36*1024*1024,len(other[0]))+other[0]
     for request in (previous,adjacent,struct.pack('<I',FEATURES^1024)+HELLO[4:],
                     struct.pack('<I',FEATURES^512)+HELLO[4:],

@@ -1,7 +1,9 @@
 //! Managed Xvfb and its private capture/control handles. This module never
 //! uses the inherited DISPLAY, authority file, desktop bus or default home.
+mod numa;
 mod wake;
 use anyhow::{Context, Result, ensure};
+pub use numa::{NumaMode, NumaPolicy};
 use rustix::{
     fs::{AtFlags, MemfdFlags, SealFlags, fcntl_add_seals, memfd_create, unlinkat},
     io::retry_on_intr,
@@ -63,6 +65,7 @@ pub struct Launch {
     pub idle_wake: bool,
     pub wheel_gap_ms: u8,
     pub capture_stats: bool,
+    pub numa: NumaPolicy,
 }
 
 struct Group(Child);
@@ -283,8 +286,23 @@ fn authority(file: &Path, display: u16, cookie: &[u8; 16]) -> Result<()> {
     }
     Ok(())
 }
-fn command(program: &Path, home: &Path, display: u16, auth: &Path) -> Result<Command> {
-    let mut cmd = Command::new(program);
+fn command(
+    program: &Path,
+    home: &Path,
+    display: u16,
+    auth: &Path,
+    numa_node: Option<u32>,
+) -> Result<Command> {
+    let mut cmd = if let Some(node) = numa_node {
+        let mut c = Command::new(NumaPolicy::numactl_path());
+        c.arg(format!("--cpunodebind={node}"))
+            .arg(format!("--preferred={node}"))
+            .arg("--")
+            .arg(program);
+        c
+    } else {
+        Command::new(program)
+    };
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -386,6 +404,8 @@ pub struct Display {
 }
 impl Display {
     pub fn launch(config: &Launch, id: Id) -> Result<Self> {
+        numa::check_shm_capacity(config.capacity)?;
+        let numa_node = config.numa.assign();
         let home = config.profiles.join(id.to_string());
         private_directory(&home)?;
         for dir in [
@@ -425,7 +445,7 @@ impl Display {
         let auth = home.join(".run/Xauthority");
         authority(&auth, display, &cookie)?;
         let size = config.size;
-        let mut cmd = command(&config.server, &home, display, &auth)?;
+        let mut cmd = command(&config.server, &home, display, &auth, numa_node)?;
         if config.split {
             cmd.env("XB_SPLIT_COPIES", "1");
         }
@@ -500,6 +520,7 @@ impl Display {
             &home,
             display,
             &auth,
+            numa_node,
         )?;
         if config.pinyin {
             // Keep the IM, its dictionaries and its bus in the new profile.
@@ -521,7 +542,14 @@ impl Display {
         let desktop = Group::start(&mut run)?;
         fs::write(
             home.join(".run/status"),
-            format!("{display} {} {}\n", server.0.id(), desktop.0.id()),
+            match numa_node {
+                Some(node) => format!(
+                    "{display} {} {} numa={node}\n",
+                    server.0.id(),
+                    desktop.0.id()
+                ),
+                None => format!("{display} {} {}\n", server.0.id(), desktop.0.id()),
+            },
         )?;
         Ok(Self {
             desktop,
