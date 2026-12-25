@@ -427,4 +427,156 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn image_cache_without_delta_rejects_stale_replica_generation() -> Result<()> {
+        use xb_capture::{RESET, metrics::Coverage};
+        use xb_protocol::{Blit, Handle, Op, ROOT, Rect, Size};
+
+        let mut renderer = Renderer::new(
+            7,
+            &RenderOptions::new(
+                false,
+                false,
+                false,
+                true,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+        )?;
+        let size = Size { w: 128, h: 128 };
+        let tile = Size { w: 64, h: 64 };
+        let wrap = |base: u64, flags: u32, ops: Vec<Op>| -> Result<Capture> {
+            let cap = Capture {
+                coverage: Coverage::default(),
+                metrics: None,
+                flags,
+                dirty: 0,
+                read: 0,
+                moved: 0,
+                move_groups: 0,
+                frame: Frame {
+                    stamp: Stamp { epoch: 7, frame: 1 },
+                    base,
+                    size,
+                    ops,
+                },
+                scene: None,
+                redirected_subtrees: 0,
+                stopped_after: 0,
+            };
+            cap.validate_live(true, false, false)?;
+            Ok(cap)
+        };
+        let patch = |w: u32, h: u32, seed: u8| {
+            let mut bgra = vec![255u8; (w * h * 4) as usize];
+            for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = seed.wrapping_add(i as u8);
+                px[1] = seed.wrapping_mul(3).wrapping_add((i >> 3) as u8);
+                px[2] = seed ^ (i as u8);
+            }
+            Op::Patch {
+                dst: ROOT,
+                rect: Size { w, h }.full(),
+                bgra,
+            }
+        };
+
+        let g3 = Handle {
+            id: 1,
+            generation: 3,
+        };
+        let g4 = Handle {
+            id: 1,
+            generation: 4,
+        };
+        let f1 = wrap(0, RESET, vec![patch(128, 128, 1)])?;
+        assert!(
+            renderer
+                .plan(f1, None, Stamp { epoch: 7, frame: 0 }, false)?
+                .0
+                .is_some()
+        );
+
+        let f2 = wrap(
+            1,
+            0,
+            vec![
+                Op::Create {
+                    dst: g3,
+                    size: tile,
+                },
+                patch(64, 64, 17),
+                Op::Copy {
+                    src: ROOT,
+                    dst: g3,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: tile.full(),
+                    }],
+                },
+            ],
+        )?;
+        assert!(
+            renderer
+                .plan(f2, None, Stamp { epoch: 7, frame: 1 }, false)?
+                .0
+                .is_some()
+        );
+
+        let f3 = wrap(
+            2,
+            0,
+            vec![
+                Op::Drop(g3),
+                Op::Create {
+                    dst: g4,
+                    size: tile,
+                },
+                patch(64, 64, 29),
+                Op::Copy {
+                    src: ROOT,
+                    dst: g4,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: tile.full(),
+                    }],
+                },
+            ],
+        )?;
+        assert!(
+            renderer
+                .plan(f3, None, Stamp { epoch: 7, frame: 2 }, false)?
+                .0
+                .is_some()
+        );
+
+        let stale_f4 = wrap(
+            3,
+            0,
+            vec![Op::Copy {
+                src: g3,
+                dst: ROOT,
+                rects: vec![Blit {
+                    sx: 0,
+                    sy: 0,
+                    to: Rect {
+                        x: 0,
+                        y: 0,
+                        size: tile,
+                    },
+                }],
+            }],
+        )?;
+        assert!(
+            renderer
+                .plan(stale_f4, None, Stamp { epoch: 7, frame: 3 }, false)
+                .is_err()
+        );
+        Ok(())
+    }
 }

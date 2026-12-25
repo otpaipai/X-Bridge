@@ -271,7 +271,8 @@ def main():
             records=execute(work,profiles,args.pixels,options)
             for r in records:
                 r.pop('id')
-            filename=('desktop-masks.json' if args.masks else 'desktop-raster.json' if args.raster
+            filename=('desktop-eda.json' if args.profile=='eda'
+                      else 'desktop-masks.json' if args.masks else 'desktop-raster.json' if args.raster
                       else 'desktop-pixels.json' if args.pixels else 'desktop.json')
             if args.layers:
                 filename=filename[:-5]+'-layers.json'
@@ -279,6 +280,10 @@ def main():
                 filename=filename[:-5]+'-scroll.json'
             if args.delta or args.xeda:
                 filename=filename[:-5]+('-delta' if args.delta else '')+('-xeda' if args.xeda else '')+'.json'
+            if args.image_cache:
+                filename=filename[:-5]+'-cache.json'
+            if args.compression:
+                filename=filename[:-5]+f'-{args.compression}.json'
             (BUILD/filename).write_text(json.dumps(records,indent=2)+'\n')
         finally:
             for log in profiles.glob('*/.run/session.log'):

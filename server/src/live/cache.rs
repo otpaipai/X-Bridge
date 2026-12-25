@@ -34,6 +34,8 @@ struct SlotEntry {
 
 pub struct ResidualCache {
     wire_gen: u32,
+    source_max_gen: u32,
+    source_gen: [u32; MAX_CAPTURE_SURFACES],
     external_gen: [u32; MAX_CAPTURE_SURFACES],
     external_bytes: [usize; MAX_CAPTURE_SURFACES],
     external_total: usize,
@@ -48,10 +50,34 @@ impl Default for ResidualCache {
     }
 }
 
+fn check_existing(h: Handle, source_gen: &[u32; MAX_CAPTURE_SURFACES]) -> Result<()> {
+    if h.id == ROOT.id {
+        return if h.generation == ROOT.generation {
+            Ok(())
+        } else {
+            Err(Error::Generation)
+        };
+    }
+    let idx = h.id as usize;
+    if idx >= MAX_CAPTURE_SURFACES {
+        return Err(Error::Bounds);
+    }
+    let expected = source_gen[idx];
+    if expected <= ROOT.generation {
+        return Err(Error::Missing);
+    }
+    if h.generation != expected {
+        return Err(Error::Generation);
+    }
+    Ok(())
+}
+
 impl ResidualCache {
     pub fn new() -> Self {
         Self {
-            wire_gen: 1,
+            wire_gen: ROOT.generation,
+            source_max_gen: ROOT.generation,
+            source_gen: [0; MAX_CAPTURE_SURFACES],
             external_gen: [0; MAX_CAPTURE_SURFACES],
             external_bytes: [0; MAX_CAPTURE_SURFACES],
             external_total: 0,
@@ -62,7 +88,9 @@ impl ResidualCache {
     }
 
     pub fn reset(&mut self) {
-        self.wire_gen = 1;
+        self.wire_gen = ROOT.generation;
+        self.source_max_gen = ROOT.generation;
+        self.source_gen = [0; MAX_CAPTURE_SURFACES];
         self.external_gen = [0; MAX_CAPTURE_SURFACES];
         self.external_bytes = [0; MAX_CAPTURE_SURFACES];
         self.external_total = 0;
@@ -72,14 +100,11 @@ impl ResidualCache {
     }
 
     fn remap_existing(&self, h: Handle) -> Result<Handle> {
+        check_existing(h, &self.source_gen)?;
         if h == ROOT {
             return Ok(ROOT);
         }
-        let idx = h.id as usize;
-        if idx == 0 || idx >= MAX_CAPTURE_SURFACES {
-            return Err(Error::Bounds);
-        }
-        let g = self.external_gen[idx];
+        let g = self.external_gen[h.id as usize];
         if g <= ROOT.generation {
             return Err(Error::Missing);
         }
@@ -96,18 +121,30 @@ impl ResidualCache {
     pub fn plan(&mut self, frame: &mut Frame) -> Result<CacheStats> {
         let mut stats = CacheStats::default();
         if frame.base == 0 {
+            let pixels = frame.size.pixels()?;
+            if !matches!(
+                frame.ops.as_slice(),
+                [Op::Patch { dst: ROOT, rect, bgra }]
+                    if *rect == frame.size.full() && bgra.len() == pixels * 4
+            ) {
+                return Err(Error::Reset);
+            }
             self.reset();
             return Ok(stats);
         }
 
-        // Pre-scan frame budgets and peak external offscreen memory so cache
-        // insertions never cause the transaction to exceed protocol limits.
+        // Pre-scan inbound handle/generation invariants, frame budgets, and peak
+        // external offscreen memory before mutating `self`, guaranteeing atomic
+        // rejection even when `--delta` shadow preflight is disabled.
         let mut total_ops = 0usize;
         let mut total_work = 0usize;
         let mut total_allocated = 0usize;
         let mut sim_external = self.external_total;
         let mut peak_external = sim_external;
         let mut sim_sizes = self.external_bytes;
+        let mut sim_max_gen = self.source_max_gen;
+        let mut sim_source_gen = self.source_gen;
+        let mut remaining_creates = 0u32;
         for op in &frame.ops {
             total_ops += match op {
                 Op::Copy { rects, .. } => rects.len(),
@@ -115,10 +152,19 @@ impl ResidualCache {
             };
             match op {
                 Op::Create { dst, size } => {
+                    if dst.id == ROOT.id {
+                        return Err(Error::Generation);
+                    }
                     let idx = dst.id as usize;
-                    if idx == 0 || idx >= MAX_CAPTURE_SURFACES {
+                    if idx >= MAX_CAPTURE_SURFACES {
                         return Err(Error::Bounds);
                     }
+                    if sim_source_gen[idx] != 0 || dst.generation <= sim_max_gen {
+                        return Err(Error::Generation);
+                    }
+                    sim_max_gen = dst.generation;
+                    sim_source_gen[idx] = dst.generation;
+                    remaining_creates = remaining_creates.checked_add(1).ok_or(Error::Limit)?;
                     let b = size.pixels()? * 4;
                     total_allocated += b;
                     sim_sizes[idx] = b;
@@ -126,23 +172,40 @@ impl ResidualCache {
                     peak_external = peak_external.max(sim_external);
                 }
                 Op::Drop(h) => {
-                    let idx = h.id as usize;
-                    if idx == 0 || idx >= MAX_CAPTURE_SURFACES {
-                        return Err(Error::Bounds);
+                    if h.id == ROOT.id {
+                        return Err(Error::Generation);
                     }
+                    check_existing(*h, &sim_source_gen)?;
+                    let idx = h.id as usize;
+                    sim_source_gen[idx] = 0;
                     sim_external = sim_external.saturating_sub(sim_sizes[idx]);
                     sim_sizes[idx] = 0;
                 }
-                Op::Fill { rect, .. }
-                | Op::Logic { rect, .. }
-                | Op::Mask { rect, .. }
-                | Op::Patch { rect, .. } => {
+                Op::Fill { dst, rect, .. }
+                | Op::Logic { dst, rect, .. }
+                | Op::Mask { dst, rect, .. } => {
+                    check_existing(*dst, &sim_source_gen)?;
                     total_work += rect.size.pixels()?;
                 }
-                Op::Line { segment, .. } => {
+                Op::Patch { dst, rect, bgra } => {
+                    check_existing(*dst, &sim_source_gen)?;
+                    let pixels = if *dst == ROOT {
+                        rect.checked(frame.size)?
+                    } else {
+                        rect.size.pixels()?
+                    };
+                    if bgra.len() != pixels * 4 {
+                        return Err(Error::Length);
+                    }
+                    total_work += pixels;
+                }
+                Op::Line { dst, segment, .. } => {
+                    check_existing(*dst, &sim_source_gen)?;
                     total_work += segment.count as usize;
                 }
-                Op::Copy { rects, .. } => {
+                Op::Copy { src, dst, rects } => {
+                    check_existing(*src, &sim_source_gen)?;
+                    check_existing(*dst, &sim_source_gen)?;
                     for b in rects {
                         total_work += b.to.size.pixels()?;
                     }
@@ -153,6 +216,9 @@ impl ResidualCache {
                 Op::DefineMask(_) => {}
             }
         }
+        if self.wire_gen.checked_add(remaining_creates).is_none() {
+            return Err(Error::Limit);
+        }
 
         let old_ops = std::mem::take(&mut frame.ops);
         let mut out = Vec::with_capacity(old_ops.len() + 8);
@@ -160,12 +226,18 @@ impl ResidualCache {
             match op {
                 Op::Create { dst, size } => {
                     let idx = dst.id as usize;
-                    if self.external_gen[idx] != 0 {
+                    if self.external_gen[idx] != 0
+                        || self.source_gen[idx] != 0
+                        || dst.generation <= self.source_max_gen
+                    {
                         return Err(Error::Generation);
                     }
+                    remaining_creates -= 1;
                     self.wire_gen = self.wire_gen.checked_add(1).ok_or(Error::Limit)?;
                     let g = self.wire_gen;
                     let b = size.pixels()? * 4;
+                    self.source_max_gen = dst.generation;
+                    self.source_gen[idx] = dst.generation;
                     self.external_gen[idx] = g;
                     self.external_bytes[idx] = b;
                     self.external_total += b;
@@ -180,6 +252,7 @@ impl ResidualCache {
                 Op::Drop(h) => {
                     let mapped = self.remap_existing(h)?;
                     let idx = h.id as usize;
+                    self.source_gen[idx] = 0;
                     self.external_gen[idx] = 0;
                     self.external_total =
                         self.external_total.saturating_sub(self.external_bytes[idx]);
@@ -285,7 +358,7 @@ impl ResidualCache {
                     if bytes <= max_cache_here
                         && total_allocated + bytes <= MAX_RESOURCES
                         && total_work + pixels <= MAX_WORK
-                        && self.wire_gen < u32::MAX
+                        && self.wire_gen.checked_add(remaining_creates + 1).is_some()
                         && let Some(evict_plan) = self.plan_evictions(bytes, max_cache_here)
                         && total_ops + evict_plan.len() + 2 <= MAX_OPS
                     {
@@ -362,7 +435,7 @@ impl ResidualCache {
         Ok(stats)
     }
 
-    fn find_exact(&self, size: Size, hash: u64, bgra: &[u8]) -> Option<(usize, u64_or_u32::Gen)> {
+    fn find_exact(&self, size: Size, hash: u64, bgra: &[u8]) -> Option<(usize, u32)> {
         for (idx, slot) in self.slots.iter().enumerate() {
             if let Some(entry) = slot
                 && entry.size == size
@@ -398,10 +471,6 @@ impl ResidualCache {
         }
         None
     }
-}
-
-mod u64_or_u32 {
-    pub type Gen = u32;
 }
 
 fn is_uniform(bgra: &[u8]) -> bool {
@@ -714,6 +783,174 @@ mod tests {
         assert_eq!(stats.hits, 1);
         assert_eq!(full_frame.ops.len(), MAX_OPS);
         client.apply(&full_frame)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_stale_or_nonmonotonic_inbound_generations_atomically() -> Result<()> {
+        let canvas = Size { w: 256, h: 256 };
+        let tile = Size { w: 64, h: 64 };
+        let mut cache = ResidualCache::new();
+        let mut client = Desktop::new(4)?;
+
+        let mut f1 = Frame {
+            stamp: Stamp { epoch: 4, frame: 1 },
+            base: 0,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 256, 256, 1)],
+        };
+        cache.plan(&mut f1)?;
+        client.apply(&f1)?;
+
+        // Intra-frame Create(1,3) -> Drop(1,3) -> Create(1,4) -> Copy(src=(1,3), dst=ROOT)
+        // must fail with Error::Generation without mutating cache state.
+        let r1_g3 = Handle {
+            id: 1,
+            generation: 3,
+        };
+        let r1_g4 = Handle {
+            id: 1,
+            generation: 4,
+        };
+        let mut bad_intra = Frame {
+            stamp: Stamp { epoch: 4, frame: 2 },
+            base: 1,
+            size: canvas,
+            ops: vec![
+                Op::Create {
+                    dst: r1_g3,
+                    size: tile,
+                },
+                Op::Drop(r1_g3),
+                Op::Create {
+                    dst: r1_g4,
+                    size: tile,
+                },
+                Op::Copy {
+                    src: r1_g3,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: Rect {
+                            x: 0,
+                            y: 0,
+                            size: tile,
+                        },
+                    }],
+                },
+            ],
+        };
+        assert_eq!(cache.plan(&mut bad_intra), Err(Error::Generation));
+        assert_eq!(bad_intra.ops.len(), 4);
+
+        // Multi-frame F2 -> F3 -> stale F4 without --delta:
+        let mut f2 = Frame {
+            stamp: Stamp { epoch: 4, frame: 2 },
+            base: 1,
+            size: canvas,
+            ops: vec![
+                Op::Create {
+                    dst: r1_g3,
+                    size: tile,
+                },
+                textured_patch(0, 0, 64, 64, 21),
+                Op::Copy {
+                    src: ROOT,
+                    dst: r1_g3,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: tile.full(),
+                    }],
+                },
+            ],
+        };
+        cache.plan(&mut f2)?;
+        client.apply(&f2)?;
+
+        let mut f3 = Frame {
+            stamp: Stamp { epoch: 4, frame: 3 },
+            base: 2,
+            size: canvas,
+            ops: vec![
+                Op::Drop(r1_g3),
+                Op::Create {
+                    dst: r1_g4,
+                    size: tile,
+                },
+                textured_patch(0, 0, 64, 64, 55),
+                Op::Copy {
+                    src: ROOT,
+                    dst: r1_g4,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: tile.full(),
+                    }],
+                },
+            ],
+        };
+        cache.plan(&mut f3)?;
+        client.apply(&f3)?;
+
+        // Stale read of (1,3) must fail atomically with Error::Generation.
+        let mut stale_f4 = Frame {
+            stamp: Stamp { epoch: 4, frame: 4 },
+            base: 3,
+            size: canvas,
+            ops: vec![Op::Copy {
+                src: r1_g3,
+                dst: ROOT,
+                rects: vec![Blit {
+                    sx: 0,
+                    sy: 0,
+                    to: Rect {
+                        x: 16,
+                        y: 16,
+                        size: tile,
+                    },
+                }],
+            }],
+        };
+        assert_eq!(cache.plan(&mut stale_f4), Err(Error::Generation));
+
+        // Non-monotonic Create(2, 4) after source_max_gen=4 must also fail.
+        let mut non_monotonic = Frame {
+            stamp: Stamp { epoch: 4, frame: 4 },
+            base: 3,
+            size: canvas,
+            ops: vec![Op::Create {
+                dst: Handle {
+                    id: 2,
+                    generation: 4,
+                },
+                size: tile,
+            }],
+        };
+        assert_eq!(cache.plan(&mut non_monotonic), Err(Error::Generation));
+
+        // Valid read of (1,4) still succeeds because prior failures left state intact.
+        let mut valid_f4 = Frame {
+            stamp: Stamp { epoch: 4, frame: 4 },
+            base: 3,
+            size: canvas,
+            ops: vec![Op::Copy {
+                src: r1_g4,
+                dst: ROOT,
+                rects: vec![Blit {
+                    sx: 0,
+                    sy: 0,
+                    to: Rect {
+                        x: 16,
+                        y: 16,
+                        size: tile,
+                    },
+                }],
+            }],
+        };
+        cache.plan(&mut valid_f4)?;
+        client.apply(&valid_f4)?;
         Ok(())
     }
 }
