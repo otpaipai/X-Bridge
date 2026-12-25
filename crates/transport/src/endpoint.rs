@@ -1,19 +1,27 @@
 use super::*;
+use crate::cert::{fingerprint_sha256, normalize_fingerprint};
 use anyhow::Context;
 use clap::Args;
 use std::{
     collections::BTreeMap,
+    fmt,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{net::TcpStream, process::Command};
 use tokio_rustls::{
     TlsAcceptor, TlsConnector,
     rustls::{
-        self, ClientConfig, RootCertStore, ServerConfig,
-        pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
-        server::WebPkiClientVerifier,
+        self, CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName,
+        Error as TlsError, RootCertStore, ServerConfig, SignatureScheme,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::{verify_tls12_signature, verify_tls13_signature},
+        pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
+        server::{
+            WebPkiClientVerifier,
+            danger::{ClientCertVerified, ClientCertVerifier},
+        },
     },
 };
 
@@ -35,6 +43,131 @@ fn roots(ca: &Path) -> Result<RootCertStore> {
         root.add(cert)?;
     }
     Ok(root)
+}
+
+/// Typed error returned when connecting to a TLS endpoint without a CA or matching
+/// pinned fingerprint (unless TOFU auto-accept was requested), allowing GUI/CLI
+/// callers to display the exact server SHA-256 fingerprint for explicit user confirmation.
+#[derive(Debug, Clone)]
+pub struct UntrustedServerCert {
+    pub endpoint: String,
+    pub fingerprint: String,
+    pub cert_der: Vec<u8>,
+    pub mismatch_expected: Option<String>,
+}
+
+impl fmt::Display for UntrustedServerCert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.mismatch_expected {
+            Some(expected) => write!(
+                f,
+                "TLS server fingerprint mismatch for {}: expected {}, presented {}",
+                self.endpoint, expected, self.fingerprint
+            ),
+            None => write!(
+                f,
+                "untrusted TLS server {} ({}): supply --ca, --server-fingerprint, or --tofu",
+                self.endpoint, self.fingerprint
+            ),
+        }
+    }
+}
+impl std::error::Error for UntrustedServerCert {}
+
+#[derive(Clone, Debug)]
+pub enum ClientServerTrust {
+    CaFile(PathBuf),
+    CaDer(Vec<u8>),
+    Fingerprint(String),
+    Tofu,
+    Prompt,
+}
+
+type ObservedServer = Arc<Mutex<Option<(String, Vec<u8>)>>>;
+
+#[derive(Debug)]
+struct FingerprintVerifier {
+    endpoint: String,
+    expected: Option<String>,
+    tofu: bool,
+    observed: ObservedServer,
+    rejected: Arc<Mutex<Option<UntrustedServerCert>>>,
+}
+
+impl ServerCertVerifier for FingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        let der = end_entity.as_ref().to_vec();
+        let fp = fingerprint_sha256(&der);
+        if let Some(exp) = &self.expected {
+            if &fp == exp {
+                *self.observed.lock().unwrap() = Some((fp, der));
+                return Ok(ServerCertVerified::assertion());
+            }
+            *self.rejected.lock().unwrap() = Some(UntrustedServerCert {
+                endpoint: self.endpoint.clone(),
+                fingerprint: fp,
+                cert_der: der,
+                mismatch_expected: Some(exp.clone()),
+            });
+            return Err(TlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
+        }
+        if self.tofu {
+            *self.observed.lock().unwrap() = Some((fp, der));
+            return Ok(ServerCertVerified::assertion());
+        }
+        *self.rejected.lock().unwrap() = Some(UntrustedServerCert {
+            endpoint: self.endpoint.clone(),
+            fingerprint: fp,
+            cert_der: der,
+            mismatch_expected: None,
+        });
+        Err(TlsError::InvalidCertificate(
+            CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 #[derive(Clone)]
@@ -94,19 +227,194 @@ impl<R: Clone> TlsGate<R> {
     }
 }
 
-#[derive(Args, Clone)]
+type Resolver<R> = Arc<dyn Fn(&[u8]) -> Option<R> + Send + Sync>;
+
+struct DynamicClientVerifier<R> {
+    mandatory: bool,
+    ca_verifier: Option<Arc<dyn ClientCertVerifier>>,
+    resolver: Resolver<R>,
+}
+
+impl<R> fmt::Debug for DynamicClientVerifier<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicClientVerifier")
+            .field("mandatory", &self.mandatory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: Send + Sync + 'static> ClientCertVerifier for DynamicClientVerifier<R> {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.mandatory
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        // Empty hint tells TLS 1.3 clients to present their paired self-signed
+        // or CA-issued device certificate whenever configured.
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, TlsError> {
+        // Accept any leaf DER explicitly authorized in hot-reloaded authorized_clients/.
+        if (self.resolver)(end_entity.as_ref()).is_some() {
+            return Ok(ClientCertVerified::assertion());
+        }
+        // If a CA verifier is also configured, delegate CA chain checks; otherwise
+        // if password fallback is enabled (!mandatory), reject unknown client certs cleanly.
+        if let Some(ca) = &self.ca_verifier {
+            let res = ca.verify_client_cert(end_entity, intermediates, now)?;
+            if (self.resolver)(end_entity.as_ref()).is_some() {
+                return Ok(res);
+            }
+        }
+        Err(TlsError::InvalidCertificate(
+            CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// TLS 1.3 gate supporting hot-reloaded self-signed or CA-issued device certificates
+/// (`authorized_clients/`) and optional unauthenticated pre-login connections for PAM/password auth.
+#[derive(Clone)]
+pub struct DynamicTlsGate<R> {
+    acceptor: TlsAcceptor,
+    resolver: Resolver<R>,
+    allow_unauthenticated: bool,
+    server_cert_der: Vec<u8>,
+    server_fingerprint: String,
+}
+
+impl<R: Clone + Send + Sync + 'static> DynamicTlsGate<R> {
+    pub fn new(
+        ca: Option<&Path>,
+        cert: &Path,
+        key: &Path,
+        allow_unauthenticated: bool,
+        resolver: impl Fn(&[u8]) -> Option<R> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let chain = certs(cert)?;
+        let server_cert_der = chain[0].as_ref().to_vec();
+        let server_fingerprint = fingerprint_sha256(&server_cert_der);
+        let ca_verifier = match ca {
+            Some(ca_path) => Some(
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots(ca_path)?), provider())
+                    .build()?,
+            ),
+            None => None,
+        };
+        let resolver: Resolver<R> = Arc::new(resolver);
+        let verifier = Arc::new(DynamicClientVerifier {
+            mandatory: !allow_unauthenticated,
+            ca_verifier,
+            resolver: resolver.clone(),
+        });
+        let config = ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, PrivateKeyDer::from_pem_file(key)?)?;
+        Ok(Self {
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            resolver,
+            allow_unauthenticated,
+            server_cert_der,
+            server_fingerprint,
+        })
+    }
+
+    pub fn server_cert_der(&self) -> &[u8] {
+        &self.server_cert_der
+    }
+
+    pub fn server_fingerprint(&self) -> &str {
+        &self.server_fingerprint
+    }
+
+    pub async fn accept(
+        &self,
+        stream: TcpStream,
+    ) -> Result<(impl ByteStream + 'static + use<R>, Option<(R, String)>)> {
+        stream.set_nodelay(true)?;
+        let tls = timeout(HANDSHAKE, self.acceptor.accept(stream)).await??;
+        let peer_cert = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first());
+        match peer_cert {
+            Some(leaf) => {
+                let route =
+                    (self.resolver)(leaf.as_ref()).context("unmapped client certificate")?;
+                let fp = fingerprint_sha256(leaf.as_ref());
+                Ok((tls, Some((route, fp))))
+            }
+            None if self.allow_unauthenticated => Ok((tls, None)),
+            None => bail!("missing client certificate"),
+        }
+    }
+}
+
+#[derive(Args, Clone, Default)]
 pub struct ClientEndpoint {
     /// Maximum file payload in Mbit/s for both directions (0 = unlimited).
     #[arg(long)]
     pub file_mbps: Option<u16>,
     /// TLS server host:port. IPv6 addresses use [address]:port.
-    #[arg(long, conflicts_with="ssh", required_unless_present="ssh", requires_all=["ca","cert","key"])]
+    #[arg(long, conflicts_with = "ssh", required_unless_present = "ssh")]
     pub tls: Option<String>,
     #[arg(long, requires = "tls")]
     pub ca: Option<PathBuf>,
-    #[arg(long, requires = "tls")]
+    /// Expected server leaf SHA-256 fingerprint (sha256:<64-hex>) when not using --ca.
+    #[arg(long, requires = "tls", conflicts_with = "ca")]
+    pub server_fingerprint: Option<String>,
+    /// Trust-on-first-use for server TLS certificate when neither --ca nor --server-fingerprint is set.
+    #[arg(long, requires = "tls", conflicts_with_all = ["ca", "server_fingerprint"])]
+    pub tofu: bool,
+    #[arg(long, requires_all = ["tls", "key"])]
     pub cert: Option<PathBuf>,
-    #[arg(long, requires = "tls")]
+    #[arg(long, requires_all = ["tls", "cert"])]
     pub key: Option<PathBuf>,
     /// OpenSSH target or alias with the xbridge subsystem.
     #[arg(long, conflicts_with = "tls", required_unless_present = "tls")]
@@ -123,14 +431,19 @@ pub struct ClientEndpoint {
 
 impl ClientEndpoint {
     pub async fn connect(&self) -> Result<Wire> {
-        let mut wire = match (&self.tls, &self.ssh) {
+        Ok(self.connect_with_server_info().await?.0)
+    }
+
+    /// Connect and also return `(Option<(server_fingerprint, server_cert_der)>)` for TLS links.
+    pub async fn connect_with_server_info(&self) -> Result<(Wire, Option<(String, Vec<u8>)>)> {
+        let (mut wire, tls_info) = match (&self.tls, &self.ssh) {
             (Some(endpoint), None) => timeout(HANDSHAKE, self.native(endpoint))
                 .await
                 .context("TLS connection timeout")??,
             #[cfg(feature = "portable-ssh")]
             (None, Some(host)) if self.ssh_profile.is_some() => {
                 ensure!(self.ssh_config.is_none(), "choose only one SSH backend");
-                timeout(
+                let w = timeout(
                     HANDSHAKE * 2,
                     portable::open(
                         self.ssh_profile.as_deref().unwrap(),
@@ -139,9 +452,10 @@ impl ClientEndpoint {
                     ),
                 )
                 .await
-                .context("portable SSH connection timeout")??
+                .context("portable SSH connection timeout")??;
+                (w, None)
             }
-            (None, Some(host)) => self.subsystem(host).await?,
+            (None, Some(host)) => (self.subsystem(host).await?, None),
             _ => bail!("choose one connection method"),
         };
         wire.hello().await.with_context(|| {
@@ -150,10 +464,33 @@ impl ClientEndpoint {
                 env!("CARGO_PKG_VERSION")
             )
         })?;
-        Ok(wire)
+        Ok((wire, tls_info))
     }
 
-    async fn native(&self, endpoint: &str) -> Result<Wire> {
+    /// Programmatic TLS connection helper for GUI/CLI TOFU, password login, and P2P node hops.
+    pub async fn connect_tls_custom(
+        endpoint: &str,
+        trust: ClientServerTrust,
+        client_identity: Option<(&Path, &Path)>,
+    ) -> Result<(Wire, String, Vec<u8>)> {
+        let (mut wire, fp, der) =
+            timeout(HANDSHAKE, Self::dial_tls(endpoint, trust, client_identity))
+                .await
+                .context("TLS connection timeout")??;
+        wire.hello().await.with_context(|| {
+            format!(
+                "X-Bridge negotiation failed (client {}). Check access and use matching packages",
+                env!("CARGO_PKG_VERSION")
+            )
+        })?;
+        Ok((wire, fp, der))
+    }
+
+    async fn dial_tls(
+        endpoint: &str,
+        trust: ClientServerTrust,
+        client_identity: Option<(&Path, &Path)>,
+    ) -> Result<(Wire, String, Vec<u8>)> {
         let (host, port) = endpoint.rsplit_once(':').context("expected host:port")?;
         let host = host
             .strip_prefix('[')
@@ -161,23 +498,117 @@ impl ClientEndpoint {
             .unwrap_or(host);
         let port = port.parse::<u16>()?;
         let name = ServerName::try_from(host.to_owned())?;
-        let ca = self.ca.as_deref().context("CA required")?;
-        let cert = self
-            .cert
-            .as_deref()
-            .context("client certificate required")?;
-        let key = self.key.as_deref().context("client private key required")?;
-        let config = ClientConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots(ca)?)
-            .with_client_auth_cert(certs(cert)?, PrivateKeyDer::from_pem_file(key)?)?;
+
+        let observed = Arc::new(Mutex::new(None));
+        let rejected = Arc::new(Mutex::new(None));
+        let builder = ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
+
+        let config = match trust {
+            ClientServerTrust::CaFile(ca_path) => {
+                let b = builder.with_root_certificates(roots(&ca_path)?);
+                match client_identity {
+                    Some((cert, key)) => {
+                        b.with_client_auth_cert(certs(cert)?, PrivateKeyDer::from_pem_file(key)?)?
+                    }
+                    None => b.with_no_client_auth(),
+                }
+            }
+            ClientServerTrust::CaDer(der) => {
+                let mut root = RootCertStore::empty();
+                root.add(CertificateDer::from(der))?;
+                let b = builder.with_root_certificates(root);
+                match client_identity {
+                    Some((cert, key)) => {
+                        b.with_client_auth_cert(certs(cert)?, PrivateKeyDer::from_pem_file(key)?)?
+                    }
+                    None => b.with_no_client_auth(),
+                }
+            }
+            ClientServerTrust::Fingerprint(fp) => {
+                let verifier = Arc::new(FingerprintVerifier {
+                    endpoint: endpoint.to_owned(),
+                    expected: Some(normalize_fingerprint(&fp)?),
+                    tofu: false,
+                    observed: observed.clone(),
+                    rejected: rejected.clone(),
+                });
+                let b = builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier);
+                match client_identity {
+                    Some((cert, key)) => {
+                        b.with_client_auth_cert(certs(cert)?, PrivateKeyDer::from_pem_file(key)?)?
+                    }
+                    None => b.with_no_client_auth(),
+                }
+            }
+            ClientServerTrust::Tofu | ClientServerTrust::Prompt => {
+                let verifier = Arc::new(FingerprintVerifier {
+                    endpoint: endpoint.to_owned(),
+                    expected: None,
+                    tofu: matches!(trust, ClientServerTrust::Tofu),
+                    observed: observed.clone(),
+                    rejected: rejected.clone(),
+                });
+                let b = builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier);
+                match client_identity {
+                    Some((cert, key)) => {
+                        b.with_client_auth_cert(certs(cert)?, PrivateKeyDer::from_pem_file(key)?)?
+                    }
+                    None => b.with_no_client_auth(),
+                }
+            }
+        };
+
         let socket = TcpStream::connect((host, port)).await?;
         socket.set_nodelay(true)?;
-        let tls = TlsConnector::from(Arc::new(config))
+        let tls = match TlsConnector::from(Arc::new(config))
             .connect(name, socket)
             .await
-            .context("TLS handshake or server identity check failed")?;
-        Ok(Wire::new(tls))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(untrusted) = rejected.lock().unwrap().take() {
+                    return Err(anyhow::Error::new(untrusted));
+                }
+                return Err(e).context("TLS handshake or server identity check failed");
+            }
+        };
+        let (fp, der) = if let Some(pair) = observed.lock().unwrap().take() {
+            pair
+        } else {
+            let leaf = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| c.as_ref().to_vec())
+                .unwrap_or_default();
+            (fingerprint_sha256(&leaf), leaf)
+        };
+        Ok((Wire::new(tls), fp, der))
+    }
+
+    async fn native(&self, endpoint: &str) -> Result<(Wire, Option<(String, Vec<u8>)>)> {
+        let trust = if let Some(ca) = &self.ca {
+            ClientServerTrust::CaFile(ca.clone())
+        } else if let Some(fp) = &self.server_fingerprint {
+            ClientServerTrust::Fingerprint(fp.clone())
+        } else if self.tofu {
+            ClientServerTrust::Tofu
+        } else {
+            ClientServerTrust::Prompt
+        };
+        let client_id = match (&self.cert, &self.key) {
+            (Some(c), Some(k)) => Some((c.as_path(), k.as_path())),
+            (None, None) => None,
+            _ => bail!("both --cert and --key must be supplied together"),
+        };
+        let (wire, fp, der) = Self::dial_tls(endpoint, trust, client_id).await?;
+        Ok((wire, Some((fp, der))))
     }
 
     fn openssh(&self) -> Result<Command> {
@@ -320,5 +751,101 @@ fn reject_option_and_command_strings() {
     }
     for s in ["dev-server", "user@host", "[::1]:2200"] {
         validate_host(s).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod dynamic_tests {
+    use super::*;
+    use crate::cert::{generate_client_identity, generate_server_identity};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn dynamic_gate_supports_tofu_unauthenticated_and_hot_paired_client_cert() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "xb-transport-test-{}",
+            getrandom::u64().unwrap_or(1)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let srv = generate_server_identity(&["127.0.0.1".into()], 7)?;
+        let srv_cert = dir.join("server.pem");
+        let srv_key = dir.join("server.key");
+        std::fs::write(&srv_cert, &srv.cert_pem)?;
+        std::fs::write(&srv_key, &srv.key_pem)?;
+
+        let authorized: Arc<Mutex<BTreeMap<Vec<u8>, String>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let auth_lookup = authorized.clone();
+        let gate = DynamicTlsGate::new(None, &srv_cert, &srv_key, true, move |der| {
+            auth_lookup.lock().unwrap().get(der).cloned()
+        })?;
+        assert_eq!(gate.server_fingerprint(), srv.fingerprint);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = listener.local_addr()?.to_string();
+
+        let server_gate = gate.clone();
+        let server_task = tokio::spawn(async move {
+            // 1. Prompt without fingerprint -> client rejects before Hello
+            let _ = server_gate.accept(listener.accept().await.unwrap().0).await;
+            // 2. TOFU unauthenticated (ephemeral password login flow)
+            let (s2, id2) = server_gate
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(id2.is_none());
+            let mut w2 = Wire::new(s2);
+            w2.accept_hello().await.unwrap();
+            // 3. Hot-paired client device cert -> immediately authenticated as "alice"!
+            let (s3, id3) = server_gate
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(id3.unwrap().0, "alice");
+            let mut w3 = Wire::new(s3);
+            w3.accept_hello().await.unwrap();
+        });
+
+        // 1. Prompt mode returns typed UntrustedServerCert carrying exact server fingerprint
+        let err = ClientEndpoint::connect_tls_custom(&endpoint, ClientServerTrust::Prompt, None)
+            .await
+            .err()
+            .expect("must prompt");
+        let untrusted = err
+            .downcast_ref::<UntrustedServerCert>()
+            .expect("typed UntrustedServerCert");
+        assert_eq!(untrusted.fingerprint, srv.fingerprint);
+
+        // 2. Connect unauthenticated using user-confirmed fingerprint
+        let (_w2, fp2, _) = ClientEndpoint::connect_tls_custom(
+            &endpoint,
+            ClientServerTrust::Fingerprint(untrusted.fingerprint.clone()),
+            None,
+        )
+        .await?;
+        assert_eq!(fp2, srv.fingerprint);
+
+        // 3. Generate client cert in pure Rust, hot-insert into authorized map, reconnect mTLS!
+        let cli = generate_client_identity("laptop", 30)?;
+        let cli_cert = dir.join("client.pem");
+        let cli_key = dir.join("client.key");
+        std::fs::write(&cli_cert, &cli.cert_pem)?;
+        std::fs::write(&cli_key, &cli.key_pem)?;
+        authorized
+            .lock()
+            .unwrap()
+            .insert(cli.cert_der.clone(), "alice".into());
+
+        let (_w3, fp3, _) = ClientEndpoint::connect_tls_custom(
+            &endpoint,
+            ClientServerTrust::Fingerprint(srv.fingerprint.clone()),
+            Some((&cli_cert, &cli_key)),
+        )
+        .await?;
+        assert_eq!(fp3, srv.fingerprint);
+
+        server_task.await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

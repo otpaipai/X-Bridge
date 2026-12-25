@@ -14,6 +14,10 @@ anyhow.workspace = true
 tokio.workspace = true
 clap.workspace = true
 tokio-rustls.workspace = true
+ring.workspace = true
+sha2.workspace = true
+pem-rfc7468.workspace = true
+getrandom.workspace = true
 russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }

@@ -22,3 +22,7 @@ clap = { version = "4", features = ["derive"] }
 rustix = { version = "1", features = ["process","net","fs","event"] }
 getrandom = "0.3"
 zstd-native = "0.4.1"
+ring = "0.17"
+sha2 = "0.11"
+pem-rfc7468 = { version = "1", features = ["alloc"] }
+libc = "0.2"

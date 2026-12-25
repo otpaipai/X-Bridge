@@ -2,12 +2,17 @@
 use super::*;
 use std::fmt;
 
-pub const MAX_CONTROL: usize = 8192;
+pub const MAX_CONTROL: usize = 65536;
 pub const MAX_SESSIONS: usize = 32;
+pub const MAX_CLUSTER_SESSIONS: usize = 256;
+pub const MAX_CERT_DER: usize = 4096;
+pub const MAX_PASSWORD: usize = 256;
 // Base, raster, masks, opaque XEDA, local cursor, auxiliary streams, resize,
 // asynchronous input, bounded update windows, lossless scroll patches,
-// per-download sender rate, Zstd / row-delta coding and mask history.
-pub const NEGOTIATE: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096;
+// per-download sender rate, Zstd / row-delta coding, mask history and
+// cluster authentication / shadow co-viewing.
+pub const NEGOTIATE: u32 =
+    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 /// Public compatibility data only. Peers may supply a version for error
 /// display, never arbitrary text (including invisible control characters).
@@ -98,6 +103,9 @@ pub enum Denial {
     Capacity = 4,
     Protocol = 5,
     Geometry = 6,
+    Unauthorized = 7,
+    Forbidden = 8,
+    RateLimited = 9,
 }
 impl fmt::Display for Denial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -108,8 +116,72 @@ impl fmt::Display for Denial {
             Self::Capacity => "session limit reached",
             Self::Protocol => "incompatible X-Bridge protocol",
             Self::Geometry => "desktop size unavailable",
+            Self::Unauthorized => "authentication required or invalid credentials",
+            Self::Forbidden => "access denied by role policy",
+            Self::RateLimited => "too many authentication attempts",
         })
     }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[repr(u8)]
+pub enum ShadowAccess {
+    ViewOnly = 1,
+    SharedInput = 2,
+}
+impl ShadowAccess {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self> {
+        match r.take(1)?[0] {
+            1 => Ok(Self::ViewOnly),
+            2 => Ok(Self::SharedInput),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct DevicePair {
+    pub label: String,
+    pub cert_der: Vec<u8>,
+}
+
+#[derive(PartialEq, Eq, Clone)]
+pub struct LoginRequest {
+    pub user: String,
+    pub password: String,
+    pub pair: Option<DevicePair>,
+}
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("user", &self.user)
+            .field("pair", &self.pair.as_ref().map(|p| &p.label))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct AuthState {
+    pub authenticated: bool,
+    pub user: String,
+    pub is_admin: bool,
+    pub paired_fingerprint: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct TlsBootstrap {
+    pub fingerprint: String,
+    pub server_cert_der: Vec<u8>,
+    pub tls_port: u16,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct ClusterInfo {
+    pub info: Info,
+    pub owner: String,
+    pub node: String,
+    pub endpoint: String,
+    pub viewers: u8,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -169,6 +241,27 @@ pub enum Control {
     Bound(u64, Channel),
     Resize(Stamp, Size),
     Resized(Stamp, Size),
+    WhoAmI,
+    Identity(AuthState),
+    Authenticate(LoginRequest),
+    PairDevice(DevicePair),
+    Paired(TlsBootstrap),
+    ListCluster {
+        all_users: bool,
+    },
+    ClusterSessions(Vec<ClusterInfo>),
+    RouteNode {
+        node: String,
+        target_user: Option<String>,
+    },
+    Routed,
+    AttachShadow {
+        id: Id,
+        access: ShadowAccess,
+        assistant: String,
+    },
+    SetShadowAccess(Stamp, ShadowAccess),
+    ShadowAccessChanged(Stamp, ShadowAccess),
 }
 
 pub fn desktop_size(size: Size) -> Result<Size> {
@@ -211,6 +304,58 @@ fn read_string(r: &mut Reader<'_>) -> Result<String> {
         return Err(Error::Unsupported);
     }
     Ok(s.to_owned())
+}
+fn opt_string(bytes: &mut Vec<u8>, s: &str, max: usize) -> Result<()> {
+    if s.len() > max || s.chars().any(char::is_control) {
+        return Err(Error::Length);
+    }
+    bytes.push(s.len() as u8);
+    bytes.extend(s.as_bytes());
+    Ok(())
+}
+fn read_opt_string(r: &mut Reader<'_>, max: usize) -> Result<String> {
+    let len = r.take(1)?[0] as usize;
+    if len > max {
+        return Err(Error::Length);
+    }
+    let s = std::str::from_utf8(r.take(len)?).map_err(|_| Error::Unsupported)?;
+    if s.chars().any(char::is_control) {
+        return Err(Error::Unsupported);
+    }
+    Ok(s.to_owned())
+}
+fn account(bytes: &mut Vec<u8>, s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 64 || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(Error::Length);
+    }
+    bytes.push(s.len() as u8);
+    bytes.extend(s.as_bytes());
+    Ok(())
+}
+fn read_account(r: &mut Reader<'_>) -> Result<String> {
+    let s = read_string(r)?;
+    if s.chars().any(char::is_whitespace) {
+        return Err(Error::Unsupported);
+    }
+    Ok(s)
+}
+fn put_device_pair(v: &mut Vec<u8>, pair: &DevicePair) -> Result<()> {
+    string(v, &pair.label)?;
+    if !(64..=MAX_CERT_DER).contains(&pair.cert_der.len()) {
+        return Err(Error::Length);
+    }
+    v.extend((pair.cert_der.len() as u16).to_le_bytes());
+    v.extend(&pair.cert_der);
+    Ok(())
+}
+fn read_device_pair(r: &mut Reader<'_>) -> Result<DevicePair> {
+    let label = read_string(r)?;
+    let len = r.u16()? as usize;
+    if !(64..=MAX_CERT_DER).contains(&len) {
+        return Err(Error::Length);
+    }
+    let cert_der = r.take(len)?.to_vec();
+    Ok(DevicePair { label, cert_der })
 }
 fn info(v: &mut Vec<u8>, s: &Info) -> Result<()> {
     v.extend(s.id.0);
@@ -354,6 +499,121 @@ impl Control {
                 v.push(*channel as u8);
                 38
             }
+            WhoAmI => 80,
+            Identity(state) => {
+                v.push(u8::from(state.authenticated) | (u8::from(state.is_admin) << 1));
+                if state.authenticated {
+                    account(&mut v, &state.user)?;
+                } else {
+                    if !state.user.is_empty()
+                        || state.is_admin
+                        || state.paired_fingerprint.is_some()
+                    {
+                        return Err(Error::Sequence);
+                    }
+                    v.push(0);
+                }
+                match &state.paired_fingerprint {
+                    Some(fp) => {
+                        if fp.is_empty() {
+                            return Err(Error::Length);
+                        }
+                        opt_string(&mut v, fp, 80)?;
+                    }
+                    None => v.push(0),
+                }
+                81
+            }
+            Authenticate(req) => {
+                account(&mut v, &req.user)?;
+                if req.password.is_empty()
+                    || req.password.len() > MAX_PASSWORD
+                    || req.password.as_bytes().contains(&0)
+                {
+                    return Err(Error::Length);
+                }
+                v.extend((req.password.len() as u16).to_le_bytes());
+                v.extend(req.password.as_bytes());
+                match &req.pair {
+                    Some(pair) => {
+                        v.push(1);
+                        put_device_pair(&mut v, pair)?;
+                    }
+                    None => v.push(0),
+                }
+                82
+            }
+            PairDevice(pair) => {
+                put_device_pair(&mut v, pair)?;
+                83
+            }
+            Paired(boot) => {
+                opt_string(&mut v, &boot.fingerprint, 80)?;
+                if boot.server_cert_der.len() > MAX_CERT_DER {
+                    return Err(Error::Length);
+                }
+                v.extend((boot.server_cert_der.len() as u16).to_le_bytes());
+                v.extend(&boot.server_cert_der);
+                v.extend(boot.tls_port.to_le_bytes());
+                84
+            }
+            ListCluster { all_users } => {
+                v.push(u8::from(*all_users));
+                85
+            }
+            ClusterSessions(items) => {
+                if items.len() > MAX_CLUSTER_SESSIONS {
+                    return Err(Error::Limit);
+                }
+                v.extend((items.len() as u16).to_le_bytes());
+                for item in items {
+                    info(&mut v, &item.info)?;
+                    account(&mut v, &item.owner)?;
+                    string(&mut v, &item.node)?;
+                    opt_string(&mut v, &item.endpoint, 128)?;
+                    v.push(item.viewers);
+                }
+                86
+            }
+            RouteNode { node, target_user } => {
+                opt_string(&mut v, node, 128)?;
+                match target_user {
+                    Some(user) => {
+                        v.push(1);
+                        account(&mut v, user)?;
+                    }
+                    None => {
+                        if node.is_empty() {
+                            return Err(Error::Length);
+                        }
+                        v.push(0);
+                    }
+                }
+                87
+            }
+            Routed => 88,
+            AttachShadow {
+                id,
+                access,
+                assistant,
+            } => {
+                v.extend(id.0);
+                v.push(*access as u8);
+                opt_string(&mut v, assistant, 64)?;
+                89
+            }
+            SetShadowAccess(s, access) | ShadowAccessChanged(s, access) => {
+                if s.epoch == 0 {
+                    return Err(Error::Sequence);
+                }
+                stamp = *s;
+                v.push(*access as u8);
+                if matches!(self, SetShadowAccess(..)) {
+                    90
+                } else {
+                    91
+                }
+            }
         };
         Ok(Packet {
             tag,
@@ -429,15 +689,139 @@ impl Control {
                 4 => Denial::Capacity,
                 5 => Denial::Protocol,
                 6 => Denial::Geometry,
+                7 => Denial::Unauthorized,
+                8 => Denial::Forbidden,
+                9 => Denial::RateLimited,
                 _ => return Err(Error::Unsupported),
             }),
+            80 => WhoAmI,
+            81 => {
+                let flags = r.take(1)?[0];
+                if flags > 3 {
+                    return Err(Error::Unsupported);
+                }
+                let authenticated = flags & 1 != 0;
+                let is_admin = flags & 2 != 0;
+                let user = if authenticated {
+                    read_account(&mut r)?
+                } else {
+                    if is_admin || r.take(1)?[0] != 0 {
+                        return Err(Error::Sequence);
+                    }
+                    String::new()
+                };
+                let fp = read_opt_string(&mut r, 80)?;
+                if !authenticated && !fp.is_empty() {
+                    return Err(Error::Sequence);
+                }
+                Identity(AuthState {
+                    authenticated,
+                    user,
+                    is_admin,
+                    paired_fingerprint: (!fp.is_empty()).then_some(fp),
+                })
+            }
+            82 => {
+                let user = read_account(&mut r)?;
+                let pw_len = r.u16()? as usize;
+                if !(1..=MAX_PASSWORD).contains(&pw_len) {
+                    return Err(Error::Length);
+                }
+                let pw_bytes = r.take(pw_len)?;
+                if pw_bytes.contains(&0) {
+                    return Err(Error::Unsupported);
+                }
+                let password = std::str::from_utf8(pw_bytes)
+                    .map_err(|_| Error::Unsupported)?
+                    .to_owned();
+                let pair = match r.take(1)?[0] {
+                    0 => None,
+                    1 => Some(read_device_pair(&mut r)?),
+                    _ => return Err(Error::Unsupported),
+                };
+                Authenticate(LoginRequest {
+                    user,
+                    password,
+                    pair,
+                })
+            }
+            83 => PairDevice(read_device_pair(&mut r)?),
+            84 => {
+                let fingerprint = read_opt_string(&mut r, 80)?;
+                let der_len = r.u16()? as usize;
+                if der_len > MAX_CERT_DER {
+                    return Err(Error::Length);
+                }
+                let server_cert_der = r.take(der_len)?.to_vec();
+                let tls_port = r.u16()?;
+                Paired(TlsBootstrap {
+                    fingerprint,
+                    server_cert_der,
+                    tls_port,
+                })
+            }
+            85 => {
+                let flag = r.take(1)?[0];
+                if flag > 1 {
+                    return Err(Error::Unsupported);
+                }
+                ListCluster {
+                    all_users: flag == 1,
+                }
+            }
+            86 => {
+                let n = r.u16()? as usize;
+                if n > MAX_CLUSTER_SESSIONS {
+                    return Err(Error::Limit);
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(ClusterInfo {
+                        info: read_info(&mut r)?,
+                        owner: read_account(&mut r)?,
+                        node: read_string(&mut r)?,
+                        endpoint: read_opt_string(&mut r, 128)?,
+                        viewers: r.take(1)?[0],
+                    });
+                }
+                ClusterSessions(items)
+            }
+            87 => {
+                let node = read_opt_string(&mut r, 128)?;
+                let target_user = match r.take(1)?[0] {
+                    0 => {
+                        if node.is_empty() {
+                            return Err(Error::Length);
+                        }
+                        None
+                    }
+                    1 => Some(read_account(&mut r)?),
+                    _ => return Err(Error::Unsupported),
+                };
+                RouteNode { node, target_user }
+            }
+            88 => Routed,
+            89 => AttachShadow {
+                id: read_id(&mut r)?,
+                access: ShadowAccess::read(&mut r)?,
+                assistant: read_opt_string(&mut r, 64)?,
+            },
+            90 => SetShadowAccess(p.stamp, ShadowAccess::read(&mut r)?),
+            91 => ShadowAccessChanged(p.stamp, ShadowAccess::read(&mut r)?),
             _ => return Err(Error::Unsupported),
         };
         r.end()?;
         match &m {
             Attached(s)
                 if s.busy && s.epoch != 0 && p.stamp.epoch == s.epoch && p.stamp.frame == 0 => {}
-            Detach(s) | Detached(s) | Complete(s) | Authorize(s) | Resize(s, _) | Resized(s, _)
+            Detach(s)
+            | Detached(s)
+            | Complete(s)
+            | Authorize(s)
+            | Resize(s, _)
+            | Resized(s, _)
+            | SetShadowAccess(s, _)
+            | ShadowAccessChanged(s, _)
                 if s.epoch != 0 => {}
             Granted(_) | Bind(_, _) | Bound(_, _) if p.stamp.epoch != 0 && p.stamp.frame == 0 => {}
             Attached(_)
@@ -447,6 +831,8 @@ impl Control {
             | Authorize(_)
             | Resize(..)
             | Resized(..)
+            | SetShadowAccess(..)
+            | ShadowAccessChanged(..)
             | Granted(_)
             | Bind(_, _)
             | Bound(_, _) => return Err(Error::Sequence),

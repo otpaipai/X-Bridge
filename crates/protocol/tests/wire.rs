@@ -186,6 +186,114 @@ fn session_messages_are_bounded_and_epoch_bound() {
         Err(Error::Sequence)
     );
 }
+
+#[test]
+fn cluster_auth_and_shadow_messages_roundtrip_and_enforce_bounds() {
+    use xb_protocol::control::{
+        AuthState, ClusterInfo, Control::*, Denial, DevicePair, Id, Info, LoginRequest,
+        ShadowAccess, TlsBootstrap,
+    };
+    use xb_protocol::live::{AssistEntry, AssistNotice};
+
+    let id = Id([0x5c; 16]);
+    let info = Info {
+        id,
+        name: "Virtuoso-IC23".into(),
+        size: Size { w: 2560, h: 1440 },
+        epoch: 4,
+        busy: true,
+        live: true,
+    };
+    let stamp = Stamp { epoch: 4, frame: 9 };
+    let pair = DevicePair {
+        label: "Office-PC".into(),
+        cert_der: vec![0x30; 128],
+    };
+    for msg in [
+        WhoAmI,
+        Identity(AuthState {
+            authenticated: false,
+            user: String::new(),
+            is_admin: false,
+            paired_fingerprint: None,
+        }),
+        Identity(AuthState {
+            authenticated: true,
+            user: "admin_wang".into(),
+            is_admin: true,
+            paired_fingerprint: Some("sha256:0123456789abcdef".into()),
+        }),
+        Authenticate(LoginRequest {
+            user: "alice".into(),
+            password: "ephemeral-secret".into(),
+            pair: None,
+        }),
+        Authenticate(LoginRequest {
+            user: "alice".into(),
+            password: "paired-secret".into(),
+            pair: Some(pair.clone()),
+        }),
+        PairDevice(pair),
+        Paired(TlsBootstrap {
+            fingerprint: "sha256:fedcba9876543210".into(),
+            server_cert_der: vec![0x30; 96],
+            tls_port: 14500,
+        }),
+        ListCluster { all_users: false },
+        ListCluster { all_users: true },
+        ClusterSessions(vec![ClusterInfo {
+            info,
+            owner: "alice".into(),
+            node: "cad02".into(),
+            endpoint: "cad02.hpc.local:14500".into(),
+            viewers: 2,
+        }]),
+        RouteNode {
+            node: "cad02:14500".into(),
+            target_user: Some("alice".into()),
+        },
+        RouteNode {
+            node: String::new(),
+            target_user: Some("alice".into()),
+        },
+        Routed,
+        AttachShadow {
+            id,
+            access: ShadowAccess::ViewOnly,
+            assistant: "admin_wang".into(),
+        },
+        SetShadowAccess(stamp, ShadowAccess::SharedInput),
+        ShadowAccessChanged(stamp, ShadowAccess::ViewOnly),
+        Denied(Denial::Unauthorized),
+        Denied(Denial::Forbidden),
+        Denied(Denial::RateLimited),
+    ] {
+        let mut p = msg.encode().unwrap();
+        assert_eq!(xb_protocol::control::Control::decode(&p), Ok(msg));
+        p.body.push(0);
+        assert!(xb_protocol::control::Control::decode(&p).is_err());
+    }
+
+    // Password must never leak into Debug formatting
+    let req = LoginRequest {
+        user: "alice".into(),
+        password: "TOP_SECRET_PASSWORD".into(),
+        pair: None,
+    };
+    assert!(!format!("{req:?}").contains("TOP_SECRET_PASSWORD"));
+
+    // Live AssistNotice roundtrip
+    let notice = AssistNotice {
+        viewers: vec![AssistEntry {
+            name: "admin_wang".into(),
+            access: ShadowAccess::ViewOnly,
+            is_admin: true,
+        }],
+    };
+    let pkt = notice.packet(stamp).unwrap();
+    assert_eq!(AssistNotice::parse(&pkt, stamp).unwrap(), notice);
+    assert!(AssistNotice::parse(&pkt, Stamp { epoch: 4, frame: 8 }).is_err());
+}
 #[test]
 fn raster_tags_have_strict_length_and_plane_bounds() {
     let mut f = sample();

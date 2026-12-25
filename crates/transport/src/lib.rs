@@ -1,10 +1,13 @@
 //! Framing shared by an authenticated TLS stream, Unix stream or SSH subsystem.
 #![forbid(unsafe_code)]
+pub mod cert;
 mod endpoint;
 #[cfg(feature = "portable-ssh")]
-mod portable;
+pub mod portable;
 pub mod transfer;
-pub use endpoint::{ClientEndpoint, TlsGate};
+pub use endpoint::{
+    ClientEndpoint, ClientServerTrust, DynamicTlsGate, TlsGate, UntrustedServerCert,
+};
 
 use anyhow::{Result, bail, ensure};
 use std::{sync::Arc, time::Duration};

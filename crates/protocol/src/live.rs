@@ -5,7 +5,9 @@ use super::*;
 pub const POLL: u16 = 32;
 pub const IDLE: u16 = 33;
 pub const INPUT: u16 = 46;
+pub const ASSIST: u16 = 92;
 pub const MAX_INPUT: usize = 128;
+pub const MAX_ASSISTANTS: usize = 16;
 const LZ4: u32 = 1;
 const ZSTD: u32 = 2;
 const CODEC_MASK: u32 = 0b11;
@@ -482,6 +484,92 @@ impl CursorShape {
         };
         shape.check()?;
         Ok(shape)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistEntry {
+    pub name: String,
+    pub access: control::ShadowAccess,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssistNotice {
+    pub viewers: Vec<AssistEntry>,
+}
+
+impl AssistNotice {
+    pub fn check(&self) -> Result<()> {
+        if self.viewers.len() > MAX_ASSISTANTS {
+            return Err(Error::Limit);
+        }
+        for entry in &self.viewers {
+            if entry.name.is_empty()
+                || entry.name.len() > 64
+                || entry.name.chars().any(char::is_control)
+            {
+                return Err(Error::Length);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn packet(&self, stamp: Stamp) -> Result<Packet> {
+        self.check()?;
+        if stamp.epoch == 0 {
+            return Err(Error::Sequence);
+        }
+        let mut body = Vec::with_capacity(1 + self.viewers.len() * 16);
+        body.push(self.viewers.len() as u8);
+        for v in &self.viewers {
+            body.push(v.access as u8);
+            body.push(u8::from(v.is_admin));
+            body.push(v.name.len() as u8);
+            body.extend(v.name.as_bytes());
+        }
+        Ok(Packet {
+            tag: ASSIST,
+            flags: 0,
+            stamp,
+            body,
+        })
+    }
+
+    pub fn parse(p: &Packet, previous: Stamp) -> Result<Self> {
+        if p.tag != ASSIST || p.stamp != previous || previous.epoch == 0 || p.flags != 0 {
+            return Err(Error::Sequence);
+        }
+        let mut r = Reader::new(&p.body);
+        let n = r.take(1)?[0] as usize;
+        if n > MAX_ASSISTANTS {
+            return Err(Error::Limit);
+        }
+        let mut viewers = Vec::with_capacity(n);
+        for _ in 0..n {
+            let access = control::ShadowAccess::read(&mut r)?;
+            let admin_flag = r.take(1)?[0];
+            if admin_flag > 1 {
+                return Err(Error::Unsupported);
+            }
+            let len = r.take(1)?[0] as usize;
+            if !(1..=64).contains(&len) {
+                return Err(Error::Length);
+            }
+            let name = std::str::from_utf8(r.take(len)?)
+                .map_err(|_| Error::Unsupported)?
+                .to_owned();
+            if name.chars().any(char::is_control) {
+                return Err(Error::Unsupported);
+            }
+            viewers.push(AssistEntry {
+                name,
+                access,
+                is_admin: admin_flag == 1,
+            });
+        }
+        r.end()?;
+        Ok(Self { viewers })
     }
 }
 

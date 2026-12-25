@@ -1,23 +1,75 @@
-//! Embedded SSH for portable clients. A small trusted JSON file maps local
-//! aliases to explicit server public keys. No first-use prompt, shell or agent.
-use crate::{ByteStream, Wire};
+//! Embedded SSH for portable clients: supports both static JSON profiles
+//! (pinned host keys + Ed25519 keyfiles) and interactive NIS/LDAP password
+//! or keyfile login with host-key fingerprint verification / TOFU for 1-click TLS pairing.
+use crate::{ByteStream, HANDSHAKE, Wire};
 use anyhow::{Context, Result, bail, ensure};
 use russh::{
-    ChannelMsg, client,
-    keys::{self, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate},
+    ChannelMsg,
+    client::{self, KeyboardInteractiveAuthResponse},
+    keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate},
 };
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, time::timeout};
 
 pub(super) type Connection = client::Handle<Verifier>;
-pub(super) struct Verifier(PublicKey);
+
+#[derive(Debug, Clone)]
+pub struct UntrustedSshHostKey {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+    pub openssh_key: String,
+    pub mismatch_expected: Option<String>,
+}
+
+impl fmt::Display for UntrustedSshHostKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.mismatch_expected {
+            Some(exp) => write!(
+                f,
+                "SSH host key mismatch for {}:{}: expected {}, presented {}",
+                self.host, self.port, exp, self.fingerprint
+            ),
+            None => write!(
+                f,
+                "untrusted SSH host {}:{} ({})",
+                self.host, self.port, self.fingerprint
+            ),
+        }
+    }
+}
+impl std::error::Error for UntrustedSshHostKey {}
+
+#[derive(Clone)]
+pub enum SshHostPolicy {
+    PinnedKey(PublicKey),
+    Fingerprint(String),
+    Tofu,
+    Prompt,
+}
+
+#[derive(Clone)]
+pub enum SshCredential {
+    Password(String),
+    KeyFile(PathBuf),
+}
+
+type ObservedHostKey = Arc<Mutex<Option<(String, String)>>>;
+
+pub(super) struct Verifier {
+    host: String,
+    port: u16,
+    policy: SshHostPolicy,
+    observed: ObservedHostKey,
+    rejected: Arc<Mutex<Option<UntrustedSshHostKey>>>,
+}
 
 impl client::Handler for Verifier {
     type Error = russh::Error;
@@ -26,10 +78,50 @@ impl client::Handler for Verifier {
         &mut self,
         presented: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(
-            matches!(presented, PublicKeyOrCertificate::PublicKey { key, .. }
-            if key.key_data() == self.0.key_data()),
-        )
+        let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
+            return Ok(false);
+        };
+        let fp = key.fingerprint(HashAlg::Sha256).to_string();
+        let openssh = key.to_openssh().unwrap_or_default();
+        match &self.policy {
+            SshHostPolicy::PinnedKey(expected) => {
+                if key.key_data() == expected.key_data() {
+                    *self.observed.lock().unwrap() = Some((fp, openssh));
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            SshHostPolicy::Fingerprint(expected) => {
+                if fp == expected.trim() {
+                    *self.observed.lock().unwrap() = Some((fp, openssh));
+                    Ok(true)
+                } else {
+                    *self.rejected.lock().unwrap() = Some(UntrustedSshHostKey {
+                        host: self.host.clone(),
+                        port: self.port,
+                        fingerprint: fp,
+                        openssh_key: openssh,
+                        mismatch_expected: Some(expected.clone()),
+                    });
+                    Ok(false)
+                }
+            }
+            SshHostPolicy::Tofu => {
+                *self.observed.lock().unwrap() = Some((fp, openssh));
+                Ok(true)
+            }
+            SshHostPolicy::Prompt => {
+                *self.rejected.lock().unwrap() = Some(UntrustedSshHostKey {
+                    host: self.host.clone(),
+                    port: self.port,
+                    fingerprint: fp,
+                    openssh_key: openssh,
+                    mismatch_expected: None,
+                });
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -70,35 +162,161 @@ fn sites(path: &Path) -> Result<Vec<Site>> {
     Ok(sites)
 }
 
-async fn connect(site: &Site, stream: impl ByteStream + 'static) -> Result<Connection> {
+async fn authenticate_handle(
+    handle: &mut Connection,
+    user: &str,
+    cred: &SshCredential,
+) -> Result<()> {
+    match cred {
+        SshCredential::KeyFile(path) => {
+            let identity = keys::load_secret_key(path, None).context("read SSH private key")?;
+            let auth = handle
+                .authenticate_publickey(
+                    user.to_owned(),
+                    PrivateKeyWithHashAlg::new(Arc::new(identity), None),
+                )
+                .await?;
+            ensure!(auth.success(), "SSH public key authentication rejected");
+        }
+        SshCredential::Password(password) => {
+            let pw_res = handle
+                .authenticate_password(user.to_owned(), password.clone())
+                .await?;
+            if pw_res.success() {
+                return Ok(());
+            }
+            // Enterprise Linux sshd with PAM often routes NIS/LDAP passwords via keyboard-interactive.
+            let mut resp = handle
+                .authenticate_keyboard_interactive_start(user.to_owned(), None::<String>)
+                .await?;
+            for _ in 0..4 {
+                match resp {
+                    KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                    KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                    KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        let answers = if prompts.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![password.clone(); prompts.len()]
+                        };
+                        resp = handle
+                            .authenticate_keyboard_interactive_respond(answers)
+                            .await?;
+                    }
+                }
+            }
+            bail!("SSH password authentication rejected");
+        }
+    }
+    Ok(())
+}
+
+async fn connect_site(site: &Site, stream: impl ByteStream + 'static) -> Result<Connection> {
     let key = keys::load_public_key(&site.host_key).context("read pinned SSH host public key")?;
+    ensure!(
+        matches!(
+            keys::load_secret_key(&site.identity, None)
+                .context("read OpenSSH Ed25519 identity")?
+                .algorithm(),
+            keys::Algorithm::Ed25519
+        ),
+        "portable SSH requires an Ed25519 identity"
+    );
     let mut cfg = client::Config::default();
     cfg.max_channels = 4;
     cfg.inactivity_timeout = Some(Duration::from_secs(60));
-    let mut handle = client::connect_stream(Arc::new(cfg), stream, Verifier(key))
+    let verifier = Verifier {
+        host: site.host.clone(),
+        port: site.port,
+        policy: SshHostPolicy::PinnedKey(key),
+        observed: Arc::new(Mutex::new(None)),
+        rejected: Arc::new(Mutex::new(None)),
+    };
+    let mut handle = client::connect_stream(Arc::new(cfg), stream, verifier)
         .await
         .context("SSH handshake or host key verification failed")?;
-    // Do not use a user credential before verifying this specific hop.
-    let identity =
-        keys::load_secret_key(&site.identity, None).context("read OpenSSH Ed25519 identity")?;
-    ensure!(
-        matches!(identity.algorithm(), keys::Algorithm::Ed25519),
-        "portable SSH requires an Ed25519 identity"
-    );
-    let auth = handle
-        .authenticate_publickey(
-            site.user.clone(),
-            PrivateKeyWithHashAlg::new(Arc::new(identity), None),
-        )
-        .await?;
-    ensure!(auth.success(), "SSH public key authentication rejected");
+    authenticate_handle(
+        &mut handle,
+        &site.user,
+        &SshCredential::KeyFile(site.identity.clone()),
+    )
+    .await?;
     Ok(handle)
 }
 
-async fn tcp(site: &Site) -> Result<TcpStream> {
-    let stream = TcpStream::connect((site.host.as_str(), site.port)).await?;
+async fn tcp(host: &str, port: u16) -> Result<TcpStream> {
+    let stream = TcpStream::connect((host, port)).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
+}
+
+async fn open_xbridge_channel(hops: Vec<Connection>) -> Result<Wire> {
+    let last = hops.last().context("missing SSH session")?;
+    let mut session = last.channel_open_session().await?;
+    session.request_subsystem(true, "xbridge").await?;
+    loop {
+        match session.wait().await {
+            Some(ChannelMsg::Success) => break,
+            Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+            _ => bail!("SSH target rejected xbridge subsystem"),
+        }
+    }
+    let mut wire = Wire::new(session.into_stream());
+    wire.hops = hops;
+    Ok(wire)
+}
+
+/// Direct embedded-SSH connection supporting NIS/LDAP password or keyfile login and
+/// host-key fingerprint verification / TOFU (returns `(Wire, host_fingerprint, openssh_pubkey)`).
+pub async fn open_direct(
+    host: &str,
+    port: u16,
+    user: &str,
+    credential: SshCredential,
+    policy: SshHostPolicy,
+) -> Result<(Wire, String, String)> {
+    ensure!(
+        !host.is_empty()
+            && host.len() <= 253
+            && !host.chars().any(|c| c.is_control() || c.is_whitespace())
+            && port > 0
+            && !user.is_empty()
+            && user.len() <= 64
+            && !user.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "invalid SSH host, port, or account name"
+    );
+    let observed = Arc::new(Mutex::new(None));
+    let rejected = Arc::new(Mutex::new(None));
+    let work = async {
+        let socket = tcp(host, port).await.context("SSH TCP connect failed")?;
+        let mut cfg = client::Config::default();
+        cfg.max_channels = 4;
+        cfg.inactivity_timeout = Some(Duration::from_secs(60));
+        let verifier = Verifier {
+            host: host.to_owned(),
+            port,
+            policy,
+            observed: observed.clone(),
+            rejected: rejected.clone(),
+        };
+        let mut handle = match client::connect_stream(Arc::new(cfg), socket, verifier).await {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(untrusted) = rejected.lock().unwrap().take() {
+                    return Err(anyhow::Error::new(untrusted));
+                }
+                return Err(e).context("SSH handshake or host key verification failed");
+            }
+        };
+        authenticate_handle(&mut handle, user, &credential).await?;
+        let mut wire = open_xbridge_channel(vec![handle]).await?;
+        wire.hello().await?;
+        let (fp, key) = observed.lock().unwrap().take().unwrap_or_default();
+        Ok((wire, fp, key))
+    };
+    timeout(HANDSHAKE * 2, work)
+        .await
+        .context("SSH connection timeout")?
 }
 
 pub(super) async fn open(path: &Path, alias: &str, via: Option<&str>) -> Result<Wire> {
@@ -114,8 +332,10 @@ pub(super) async fn open(path: &Path, alias: &str, via: Option<&str>) -> Result<
     let stream: Box<dyn ByteStream> = if let Some(name) = via {
         ensure!(name != alias, "SSH target cannot be its own jump");
         let jump = find(name)?;
-        let socket = tcp(jump).await.context("SSH jump connection failed")?;
-        let first = connect(jump, socket).await.context("SSH jump")?;
+        let socket = tcp(&jump.host, jump.port)
+            .await
+            .context("SSH jump connection failed")?;
+        let first = connect_site(jump, socket).await.context("SSH jump")?;
         let channel = first
             .channel_open_direct_tcpip(&target.host, u32::from(target.port), "127.0.0.1", 0)
             .await
@@ -123,22 +343,13 @@ pub(super) async fn open(path: &Path, alias: &str, via: Option<&str>) -> Result<
         hops.push(first);
         Box::new(channel.into_stream())
     } else {
-        Box::new(tcp(target).await.context("SSH target connection failed")?)
+        Box::new(
+            tcp(&target.host, target.port)
+                .await
+                .context("SSH target connection failed")?,
+        )
     };
-    let last = connect(target, stream).await.context("SSH target")?;
-    let mut session = last.channel_open_session().await?;
-    session.request_subsystem(true, "xbridge").await?;
-    // OpenSSH can grant channel credit before acknowledging the subsystem.
-    // Neither a window update nor application bytes imply acceptance.
-    loop {
-        match session.wait().await {
-            Some(ChannelMsg::Success) => break,
-            Some(ChannelMsg::WindowAdjusted { .. }) => continue,
-            _ => bail!("SSH target rejected xbridge subsystem"),
-        }
-    }
+    let last = connect_site(target, stream).await.context("SSH target")?;
     hops.push(last);
-    let mut wire = Wire::new(session.into_stream());
-    wire.hops = hops;
-    Ok(wire)
+    open_xbridge_channel(hops).await
 }
