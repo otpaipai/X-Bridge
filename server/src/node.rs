@@ -40,7 +40,8 @@ use tokio::{
 use xb_protocol::{
     MAX_BODY,
     control::{
-        AuthState, ClusterInfo, Control, Denial, DevicePair, MAX_CLUSTER_SESSIONS, TlsBootstrap,
+        AuthState, ClusterInfo, Control, Denial, DesktopProfile, DevicePair, LaunchCatalog,
+        MAX_CLUSTER_SESSIONS, MAX_NODES, MAX_PROFILES, TlsBootstrap,
     },
 };
 use xb_transport::{
@@ -648,35 +649,41 @@ impl NodeGateway {
 
     async fn collect_account_sessions(&self, acct: &NssAccount) -> Vec<ClusterInfo> {
         let mut items = Vec::new();
-        let mut seen_local = BTreeSet::new();
-        // 1. Live query of local node backend for this user if running
+        // 1. Query through the user's own UID backend daemon when active on this node!
+        //    Unlike xbridge-node (running as unprivileged User=xbridge-node), the user's
+        //    own backend daemon runs as `acct.uid` and CAN read 0700 NFS
+        //    `$HOME/.config/xbridge/cluster/nodes` directly without EACCES.
         if let Ok(mut backend) = self.connect_user_backend(acct).await {
-            if let Ok(Control::Sessions(local_list)) = backend.request(Control::List).await {
-                for info in local_list {
-                    seen_local.insert(info.id);
-                    let viewers = u8::from(info.busy);
-                    items.push(ClusterInfo {
-                        info,
-                        owner: acct.user.clone(),
-                        node: self.node_name.clone(),
-                        endpoint: self.advertise_endpoint.clone(),
-                        viewers,
-                    });
-                }
-            }
+            let resp = backend
+                .request(Control::ListCluster { all_users: false })
+                .await;
             let _ = backend.finish().await;
+            if let Ok(Control::ClusterSessions(cluster_list)) = resp {
+                for mut item in cluster_list {
+                    if item.node == self.node_name && item.endpoint.is_empty() {
+                        item.endpoint = self.advertise_endpoint.clone();
+                    }
+                    items.push(item);
+                    if items.len() >= MAX_CLUSTER_SESSIONS {
+                        break;
+                    }
+                }
+                return items;
+            }
         }
-        // 2. Shared cluster directory snapshots for remote compute nodes
+        // 2. Fallback to reading the cluster directory on disk only when the user has
+        //    no active local backend on this gateway node (e.g. login-only gateway with
+        //    a shared readable --cluster-dir).
         let cdir = self
             .cluster_dir
             .clone()
             .unwrap_or_else(|| cluster_nodes_dir(&acct.home));
-        for remote in read_user_cluster_sessions(&cdir, Some(acct.uid), None) {
+        for mut remote in read_user_cluster_sessions(&cdir, Some(acct.uid), None) {
             if remote.owner != acct.user {
                 continue;
             }
-            if remote.node == self.node_name && seen_local.contains(&remote.info.id) {
-                continue;
+            if remote.node == self.node_name && remote.endpoint.is_empty() {
+                remote.endpoint = self.advertise_endpoint.clone();
             }
             items.push(remote);
             if items.len() >= MAX_CLUSTER_SESSIONS {
@@ -684,6 +691,15 @@ impl NodeGateway {
             }
         }
         items
+    }
+
+    async fn catalog_nodes(&self, caller: &NssAccount) -> Vec<String> {
+        let sessions = self.collect_account_sessions(caller).await;
+        build_catalog_nodes(
+            &self.node_name,
+            &self.peers,
+            sessions.iter().map(|s| s.node.as_str()),
+        )
     }
 
     async fn serve_client(
@@ -859,6 +875,35 @@ impl NodeGateway {
                     }
                     wire.control(Control::ClusterSessions(all)).await?;
                 }
+                Control::ListCatalog => {
+                    if own_backend.is_none()
+                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                    {
+                        own_backend = Some(b);
+                    }
+                    let mut profiles = Vec::new();
+                    if let Some(backend) = own_backend.as_mut() {
+                        if backend.control(Control::ListCatalog).await.is_ok()
+                            && let Ok(reply) = backend.read(MAX_BODY).await
+                        {
+                            if let Ok(Control::Catalog(cat)) = Control::decode(&reply) {
+                                profiles = cat.profiles;
+                            }
+                        } else {
+                            own_backend = None;
+                        }
+                    }
+                    if profiles.is_empty() {
+                        profiles.push(DesktopProfile {
+                            id: "auto".into(),
+                            label: "Default Desktop".into(),
+                        });
+                    }
+                    profiles.truncate(MAX_PROFILES);
+                    let nodes = self.catalog_nodes(&caller).await;
+                    wire.control(Control::Catalog(LaunchCatalog { profiles, nodes }))
+                        .await?;
+                }
                 Control::RouteNode { node, target_user } => {
                     let target_name = target_user.as_deref().unwrap_or(&caller.user);
                     let cross_user = target_name != caller.user;
@@ -968,8 +1013,10 @@ impl NodeGateway {
                     let backend = own_backend.as_mut().unwrap();
                     match other {
                         Control::List
+                        | Control::ListCatalog
                         | Control::Create(_)
                         | Control::CreateSized(_, _)
+                        | Control::CreateDesktop { .. }
                         | Control::Get(_)
                         | Control::Terminate(_, _) => {
                             backend.control(other).await?;
@@ -1033,11 +1080,8 @@ impl NodeGateway {
             return Some(ep.clone());
         }
         // Also permit endpoints explicitly advertised in the target user's trusted cluster directory
-        let cdir = self
-            .cluster_dir
-            .clone()
-            .unwrap_or_else(|| cluster_nodes_dir(&target_acct.home));
-        for item in read_user_cluster_sessions(&cdir, Some(target_acct.uid), None) {
+        // (queried via the user's own UID backend when active so 0700 $HOME works).
+        for item in self.collect_account_sessions(target_acct).await {
             if !item.endpoint.is_empty() && (item.node == requested || item.endpoint == requested) {
                 return Some(item.endpoint);
             }
@@ -1145,6 +1189,14 @@ async fn serve_admin_shadow_proxy(
                     return res;
                 }
             }
+            Control::Create(_) | Control::CreateSized(..) | Control::CreateDesktop { .. } => {
+                eprintln!(
+                    "AUDIT DENY_OP admin={admin_user} target={target_user} reason=create_forbidden_in_shadow"
+                );
+                admin_wire
+                    .control(Control::Denied(Denial::Forbidden))
+                    .await?;
+            }
             _ => {
                 eprintln!(
                     "AUDIT DENY_OP admin={admin_user} target={target_user} reason=restricted_to_shadow"
@@ -1184,6 +1236,7 @@ async fn splice_packets(
                         | Control::Terminate(..)
                         | Control::Create(_)
                         | Control::CreateSized(..)
+                        | Control::CreateDesktop { .. }
                         | Control::Attach(_)
                 )
             {
@@ -1208,6 +1261,42 @@ async fn splice_packets(
         r = upstream => r,
         r = downstream => r,
     }
+}
+
+fn valid_catalog_node_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control)
+}
+
+fn build_catalog_nodes<'a>(
+    local_node: &str,
+    peers: &BTreeMap<String, String>,
+    discovered_nodes: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut nodes = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |n: &str| {
+        if nodes.len() < MAX_NODES && valid_catalog_node_name(n) && seen.insert(n.to_owned()) {
+            nodes.push(n.to_owned());
+        }
+    };
+    push(local_node);
+
+    let mut named_endpoints = BTreeSet::new();
+    for (name, ep) in peers {
+        if name != ep {
+            named_endpoints.insert(ep.as_str());
+            push(name);
+        }
+    }
+    for (name, ep) in peers {
+        if name == ep && !named_endpoints.contains(ep.as_str()) {
+            push(name);
+        }
+    }
+    for n in discovered_nodes {
+        push(n);
+    }
+    nodes
 }
 
 #[cfg(test)]
@@ -1262,6 +1351,255 @@ mod tests {
         assert!(NodePairingStore::open(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_nodes_prefers_logical_peer_names_and_caps_at_max_nodes() -> Result<()> {
+        let peers = parse_peers(&[
+            "cad02=10.0.0.2:14500".into(),
+            "cad03=10.0.0.3:14500".into(),
+            "cad04.hpc.local:14500".into(),
+        ])?;
+        let nodes = build_catalog_nodes("cad01", &peers, ["cad05", "cad02", "cad01"]);
+        assert_eq!(
+            nodes,
+            vec!["cad01", "cad02", "cad03", "cad04.hpc.local", "cad05"]
+        );
+
+        let extra: Vec<String> = (0..100).map(|i| format!("compute-{i:03}")).collect();
+        let capped = build_catalog_nodes("cad01", &peers, extra.iter().map(String::as_str));
+        assert_eq!(capped.len(), MAX_NODES);
+        assert_eq!(capped[0], "cad01");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admin_shadow_proxy_denies_create_desktop() -> Result<()> {
+        let (a_client, a_server) = UnixStream::pair()?;
+        let (b_client, b_server) = UnixStream::pair()?;
+        let proxy_task = tokio::spawn(async move {
+            serve_admin_shadow_proxy(
+                Wire::new(a_server),
+                Wire::new(b_client),
+                "admin_wang",
+                "alice",
+            )
+            .await
+        });
+
+        let mut admin = Wire::new(a_client);
+        admin
+            .control(Control::CreateDesktop {
+                name: "ForbiddenDesk".into(),
+                size: None,
+                profile: Some("xterm".into()),
+            })
+            .await?;
+        let reply = Control::decode(&admin.read(MAX_BODY).await?)?;
+        assert_eq!(reply, Control::Denied(Denial::Forbidden));
+        drop(admin);
+        drop(b_server);
+        proxy_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_queries_backend_when_home_is_unreadable_and_serves_catalog() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::UnixListener;
+        use xb_protocol::{
+            Size,
+            control::{Id, Info},
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("xb-node-0700-{}", getrandom::u64().unwrap_or(55)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let locked_home = root.join("home-alice");
+        fs::DirBuilder::new().mode(0o700).create(&locked_home)?;
+        // Simulate 0700 NFS $HOME owned by another UID by removing all permissions on locked_home.
+        fs::set_permissions(&locked_home, fs::Permissions::from_mode(0o000))?;
+
+        let my_uid = rustix::process::getuid().as_raw();
+        let my_gid = rustix::process::getgid().as_raw();
+        let chan = format!("ut_{:08x}", getrandom::u32().unwrap_or(1));
+        let acct = NssAccount {
+            uid: my_uid,
+            gid: my_gid,
+            user: "alice".into(),
+            home: locked_home.clone(),
+            shell: PathBuf::from("/bin/bash"),
+            groups: BTreeSet::new(),
+            channel: chan.clone(),
+        };
+        let acct_file = root.join("accounts.json");
+        fs::write(&acct_file, serde_json::to_vec(&vec![acct.clone()])?)?;
+        fs::set_permissions(&acct_file, fs::Permissions::from_mode(0o600))?;
+
+        let listener = UnixListener::bind(ingress::address(my_uid, &chan)?)?;
+        let backend_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await?;
+                tokio::spawn(async move {
+                    let mut w = Wire::new(stream);
+                    w.accept_hello().await?;
+                    while let Ok(msg) = w.recv().await {
+                        match msg {
+                            Control::ListCluster { all_users: false } => {
+                                w.control(Control::ClusterSessions(vec![
+                                    ClusterInfo {
+                                        info: Info {
+                                            id: Id([0x01; 16]),
+                                            name: "Local-EDA".into(),
+                                            size: Size { w: 1920, h: 1080 },
+                                            epoch: 1,
+                                            busy: false,
+                                            live: true,
+                                        },
+                                        owner: "alice".into(),
+                                        node: "cad01".into(),
+                                        endpoint: String::new(),
+                                        viewers: 0,
+                                    },
+                                    ClusterInfo {
+                                        info: Info {
+                                            id: Id([0x02; 16]),
+                                            name: "Remote-DRC".into(),
+                                            size: Size { w: 2560, h: 1440 },
+                                            epoch: 3,
+                                            busy: true,
+                                            live: true,
+                                        },
+                                        owner: "alice".into(),
+                                        node: "cad08".into(),
+                                        endpoint: "cad08.hpc.local:14500".into(),
+                                        viewers: 1,
+                                    },
+                                ]))
+                                .await?;
+                            }
+                            Control::ListCatalog => {
+                                w.control(Control::Catalog(LaunchCatalog {
+                                    profiles: vec![
+                                        DesktopProfile {
+                                            id: "auto".into(),
+                                            label: "Default Desktop (Auto)".into(),
+                                        },
+                                        DesktopProfile {
+                                            id: "light-eda".into(),
+                                            label: "轻量 EDA 环境".into(),
+                                        },
+                                    ],
+                                    nodes: vec!["cad01".into()],
+                                }))
+                                .await?;
+                            }
+                            Control::CreateDesktop {
+                                name,
+                                size,
+                                profile,
+                            } => {
+                                assert_eq!(profile.as_deref(), Some("light-eda"));
+                                w.control(Control::Details(Info {
+                                    id: Id([0x09; 16]),
+                                    name,
+                                    size: size.unwrap_or(Size { w: 1920, h: 1080 }),
+                                    epoch: 1,
+                                    busy: false,
+                                    live: true,
+                                }))
+                                .await?;
+                            }
+                            _ => break,
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let gw = NodeGateway {
+            accounts: AccountDirectory::with_shared_auth(Some(acct_file), None)?,
+            admin_groups: Arc::new(BTreeSet::new()),
+            password_auth: PasswordAuthMode::Off,
+            pam_service: "xbridge".into(),
+            passwd_file: None,
+            limiter: AuthLimiter::default(),
+            cert_cache: AuthorizedCertCache::default(),
+            pairing_store: Arc::new(NodePairingStore::open(&root)?),
+            shared_authorized_root: None,
+            activate_socket: None,
+            activate_cmd: None,
+            activating: Arc::new(Mutex::new(BTreeMap::new())),
+            node_name: "cad01".into(),
+            advertise_endpoint: "cad01.hpc.local:14500".into(),
+            cluster_dir: None,
+            peers: Arc::new(parse_peers(&["cad02=10.0.0.2:14500".into()])?),
+            peer_ca: None,
+            peer_identity: None,
+            server_cert_der: vec![0x30; 64],
+            server_fingerprint: "sha256:test".into(),
+            tls_port: 14500,
+        };
+
+        let (c_stream, s_stream) = UnixStream::pair()?;
+        let gw_clone = gw.clone();
+        let acct_clone = acct.clone();
+        let client_task = tokio::spawn(async move {
+            gw_clone
+                .serve_client(
+                    Wire::new(s_stream),
+                    "127.0.0.1".parse().unwrap(),
+                    Some((TlsPeerIdentity::User(acct_clone), "sha256:dev".into())),
+                )
+                .await
+        });
+
+        let mut client = Wire::new(c_stream);
+        client.hello().await?;
+
+        // 1. ListCluster succeeds even with 0000 $HOME and populates local advertise_endpoint!
+        let Control::ClusterSessions(cluster) = client
+            .request(Control::ListCluster { all_users: false })
+            .await?
+        else {
+            bail!("expected ClusterSessions");
+        };
+        assert_eq!(cluster.len(), 2);
+        assert_eq!(cluster[0].node, "cad01");
+        assert_eq!(cluster[0].endpoint, "cad01.hpc.local:14500");
+        assert_eq!(cluster[1].node, "cad08");
+        assert_eq!(cluster[1].endpoint, "cad08.hpc.local:14500");
+
+        // 2. ListCatalog returns backend profiles + local node + logical peers + discovered nodes!
+        let Control::Catalog(cat) = client.request(Control::ListCatalog).await? else {
+            bail!("expected Catalog");
+        };
+        assert_eq!(cat.profiles.len(), 2);
+        assert_eq!(cat.profiles[1].id, "light-eda");
+        assert_eq!(cat.nodes, vec!["cad01", "cad02", "cad08"]);
+
+        // 3. CreateDesktop forwards cleanly through NodeGateway to own_backend!
+        let Control::Details(created) = client
+            .request(Control::CreateDesktop {
+                name: "EDA-Desk".into(),
+                size: Some(Size { w: 2560, h: 1440 }),
+                profile: Some("light-eda".into()),
+            })
+            .await?
+        else {
+            bail!("expected Details");
+        };
+        assert_eq!(created.name, "EDA-Desk");
+        assert_eq!(created.size, Size { w: 2560, h: 1440 });
+
+        client.finish().await?;
+        client_task.await??;
+        backend_task.abort();
+        let _ = fs::set_permissions(&locked_home, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
