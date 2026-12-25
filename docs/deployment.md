@@ -76,7 +76,7 @@ target/release/xb-server serve \
 - 服务只绑定显式指定的地址。回环示例只能从本机接入。部署到内网时将它替换为服务器相应接口地址，按实际访问范围配置网络策略。一个端口承载该服务内的所有授权桌面。`14500` 是启动器补全的端口，不随桌面或 X11 显示号递增。
 - 要仅用 SSH，去掉 `--listen`、`--ca`、`--cert`、`--key`、`--allow-client` 五项。保留本机 Unix 套接字及会话进程。两种入口同时启用时也共用一个会话目录。
 - 新会话默认 1920×1080，可用 `--width`、`--height` 改初值，也可在启动器新建桌面时单独选择初始分辨率。一般预留 4096×2160 的 Xvfb 背板和共享槽，每份像素容量约 33.75 MiB。可用 `--max-size 2560x1440` 等限制每个桌面的容量。超宽双屏可选 `--max-size 5120x1440`。初始尺寸须在上限内，单边最多 8192，面积最多 8,847,360 像素。若初值的任一边超过默认值且未设置上限，取初值为上限。
-- 桌面环境由 `--desktop auto|xfce|mate|gnome|openbox|xterm|xstartup` 控制（默认 `auto`）。在 `auto` 模式下，若 `profiles/xstartup` 存在，必须为本人或 root 所有的可执行普通文件且非组/全局可写（权限或归属不合法时拒绝启动并报错，不会静默回退），内核按脚本自身的 `#!` 解释器直接执行；不存在时启动关闭透明合成特效的 XFCE。也可用 `--xstartup 脚本路径` 显式指定启动脚本。
+- 桌面环境由 `--desktop auto|xfce|mate|gnome|openbox|xterm|xstartup` 控制（默认 `auto`）。启用 `--real-home`（`.deb` 与生产服务默认开启）时，会话使用用户真实 `HOME`、`USER` 与登录 Shell（兼容 `bash`/`zsh`/`sh`/`tcsh`/`csh`，自动加载 `/etc/profile.d/*` 环境模块与用户配置），并按 `~/.config/xbridge/xstartup` → `profiles/xstartup` → `/etc/xbridge/xstartup`（管理员全局模板）→ `/usr/share/xsessions/*.desktop` + 系统原生 `Xsession`（Debian/Ubuntu `/etc/X11/Xsession`、RHEL/Rocky `/etc/X11/xinit/Xsession`）顺序启动目标机器原生桌面，同时隔离每会话 D-Bus/缓存并关闭窗口透明合成与锁屏。不带 `--real-home` 时保持独立测试沙箱目录 `profiles/<session_id>`。
 - 在服务端本机可直接通过本地 Unix 套接字免证书管理会话：`xb-server create "工作台" --size 2560x1440 --socket "$run/service.sock" --profiles "$profiles"`、`xb-server list --socket "$run/service.sock"`、`xb-server kill 工作台 --socket "$run/service.sock"`（或设置 `XBRIDGE_SOCKET` 省略 `--socket`），便于在集群登录机预建后台会话后再由 Windows 客户端接回。
 - `--pinyin` 为新会话启用 Fcitx5 离线拼音。服务端需有 `fcitx5`、`fcitx5-pinyin`、相应应用的输入法前端及中文字体。每个会话有独立的字典和总线。关闭云拼音和 Fcitx5 的剪贴板插件。
 - `--pixels` 强制只发无损补图。`--audit` 为测试取整屏并逐像素核对，会影响性能。`--trace` 只接收合成记录，不能代替桌面。实验图形开关见[架构](architecture.md)。
@@ -272,7 +272,7 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 
 ## 5. 预览包的安装、升级和移除
 
-0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图、自适应帧压缩与跨帧掩码，0.4.0 增加服务端本机建会话与 `xstartup` 桌面环境配置、启动器分级预设与新建桌面规格卡片、全屏浮动工具条与正交缩放开关，0.5.0 增加 `--auto-tls` 免手动导证书、账号口令临时登录与多客户端热配对、SSH 一键自动配对 TLS、HPC 多节点会话发现与 NIS/LDAP 管理员模式 1 协同同屏。不同主次版本之间均不能混用。请成对更新 Linux 服务和 Windows 程序。新版握手会核对程序版本、能力和消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
+0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图、自适应帧压缩与跨帧掩码，0.4.0 增加服务端本机建会话与 `xstartup` 桌面环境配置、启动器分级预设与新建桌面规格卡片、全屏浮动工具条与正交缩放开关，0.5.0 增加 `--auto-tls` 免手动导证书、账号口令临时登录与多客户端热配对、SSH 一键自动配对 TLS、HPC 多节点会话发现与 NIS/LDAP 管理员模式 1 协同同屏，0.5.1 增加跨发行版原生 `Xsession` + 登录 Shell（含 `tcsh/csh`）桌面启动链、多用户按需会话激活、`Lanczos-2`/`Catmull-Rom` 高清缩放重采样与全屏悬浮胶囊窗亚像素抗锯齿渲染。不同主次版本之间均不能混用。请成对更新 Linux 服务和 Windows 程序。新版握手会核对程序版本、能力和消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
 
 两个包分别供 Ubuntu 26.04 x86_64 和 Windows x64 使用。核对从可信渠道得到的发行包 SHA256SUMS，解压到独立目录，再核对两端 BUILD.txt 末行的源码摘要。包内 SHA256SUMS 可用于发现解压损坏，摘要本身不提供发布方身份认证。这是未签名的开发预览。
 

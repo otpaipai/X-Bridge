@@ -324,7 +324,7 @@ impl Capsule {
         unsafe {
             self.menu.set(GetMenu(owner));
             let h = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 class.as_ptr(),
                 wide("X-Bridge").as_ptr(),
                 WS_POPUP,
@@ -446,7 +446,6 @@ impl Capsule {
             } else {
                 -height
             });
-            self.shape(h, w, height);
             if SetWindowPos(
                 h,
                 HWND_TOP,
@@ -454,24 +453,24 @@ impl Capsule {
                 r.top + self.px(6),
                 w,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             ) == 0
             {
                 self.hide();
+                return;
             }
+            self.shape(h, w, height);
+            ShowWindow(h, SW_SHOWNA);
         }
     }
 
     fn shape(&self, h: HWND, w: i32, height: i32) {
-        // SAFETY: a successful SetWindowRgn transfers ownership to USER32.
-        unsafe {
-            let y = self.offset.get();
-            let d = self.px(40);
-            let region = CreateRoundRectRgn(0, y, w + 1, y + height + 1, d, d);
-            if !region.is_null() && SetWindowRgn(h, region, 1) == 0 {
-                DeleteObject(region);
-            }
-            InvalidateRect(h, null(), 0);
+        self.render_layered(h, w, height);
+    }
+
+    fn repaint(&self, h: HWND) {
+        if self.dpi.get() > 0 {
+            self.render_layered(h, self.px(WIDTH), self.height());
         }
     }
 
@@ -511,7 +510,7 @@ impl Capsule {
                 );
                 self.shape(h, w, height);
             } else {
-                InvalidateRect(h, null(), 0);
+                self.repaint(h);
             }
         }
     }
@@ -541,7 +540,7 @@ impl Capsule {
                     if self.percent.get().is_none() && self.notice.borrow().is_empty() {
                         self.hide();
                     } else if self.hover.take().is_some() {
-                        InvalidateRect(h, null(), 0);
+                        self.repaint(h);
                     }
                 }
             }
@@ -588,7 +587,10 @@ impl Capsule {
         }
     }
 
-    fn paint(&self, h: HWND) {
+    fn render_layered(&self, h: HWND, w: i32, height: i32) {
+        if w <= 0 || height <= 0 || self.dpi.get() <= 0 {
+            return;
+        }
         let [session, transfer, display] = exchange::tabs();
         let labels = [
             session,
@@ -602,123 +604,319 @@ impl Capsule {
         } else {
             "Segoe UI"
         };
-        // COLORREF values (BGR) match the launcher's navy and mint palette.
+        // COLORREF values (0x00BBGGRR) match the launcher's navy and mint palette.
         const NAVY: COLORREF = 0x372312;
+        const BORDER: COLORREF = 0x806650;
         const MINT: COLORREF = 0xc7dd57;
+        const MINT_HOT: COLORREF = 0xe2f28a;
         const HOT: COLORREF = 0x59432a;
-        // SAFETY: paint only in the popup. Restore all selected GDI objects
-        // before releasing our font and ending the paint transaction.
-        unsafe {
-            let mut ps = std::mem::zeroed();
-            let dc = BeginPaint(h, &mut ps);
-            if !dc.is_null() && self.dpi.get() > 0 {
-                let saved = SaveDC(dc);
-                if saved != 0 {
-                    let font = CreateFontW(
-                        -self.px(15),
-                        0,
-                        0,
-                        0,
-                        500,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET.into(),
-                        0,
-                        0,
-                        CLEARTYPE_QUALITY.into(),
-                        0,
-                        wide(face).as_ptr(),
-                    );
-                    SelectObject(dc, font);
-                    SelectObject(dc, GetStockObject(DC_BRUSH));
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    SetViewportOrgEx(dc, 0, self.offset.get(), null_mut());
-                    let fill = |r: RECT, color, corner| {
-                        SetDCBrushColor(dc, color);
-                        let d = self.px(corner);
-                        RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
-                    };
-                    let label = |mut r: RECT, name: &str, color| {
-                        SetTextColor(dc, color);
-                        DrawTextW(
-                            dc,
-                            wide(name).as_ptr(),
-                            -1,
-                            &mut r,
-                            DT_NOPREFIX | DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS,
-                        );
-                    };
-                    // Keep the silhouette visible over dark remote panels.
-                    SelectObject(dc, GetStockObject(DC_PEN));
-                    SetDCPenColor(dc, 0x806650);
-                    SetDCBrushColor(dc, NAVY);
-                    let d = self.px(40);
-                    RoundRect(dc, 0, 0, self.px(WIDTH), self.height(), d, d);
-                    SelectObject(dc, GetStockObject(NULL_PEN));
-                    for (i, name) in labels.into_iter().enumerate() {
-                        if i == CANCEL && self.percent.get().is_none() {
-                            break;
-                        }
-                        let mut r = self.button(i);
-                        let active = self.hover.get() == Some(i);
-                        if i == EXIT {
-                            fill(r, if active { 0xe2f28a } else { MINT }, 28);
-                        } else if active {
-                            fill(r, HOT, 28);
-                        }
-                        if i < EXIT {
-                            let x = r.right - self.px(13);
-                            let y = self.px(21);
-                            let pts = [
-                                POINT {
-                                    x: x - self.px(4),
-                                    y,
-                                },
-                                POINT {
-                                    x: x + self.px(4),
-                                    y,
-                                },
-                                POINT {
-                                    x,
-                                    y: y + self.px(4),
-                                },
-                            ];
-                            SetDCBrushColor(dc, MINT);
-                            Polygon(dc, pts.as_ptr(), 3);
-                            r.right -= self.px(12);
-                        }
-                        label(r, name, if i == EXIT { NAVY } else { 0xffffff });
+        const WARN: COLORREF = 0x18478b;
+
+        let bgr = |c: COLORREF| -> [f32; 3] {
+            [
+                ((c >> 16) & 0xff) as f32,
+                ((c >> 8) & 0xff) as f32,
+                (c & 0xff) as f32,
+            ]
+        };
+        let sdf_rr = |px: f32, py: f32, l: f32, t: f32, r: f32, b: f32, rad: f32| -> f32 {
+            let rad = rad.min((r - l) * 0.5).min((b - t) * 0.5).max(0.0);
+            let cx = (l + r) * 0.5;
+            let cy = (t + b) * 0.5;
+            let hx = (r - l) * 0.5 - rad;
+            let hy = (b - t) * 0.5 - rad;
+            let dx = (px - cx).abs() - hx;
+            let dy = (py - cy).abs() - hy;
+            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad
+        };
+        let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+            let vx = bx - ax;
+            let vy = by - ay;
+            let len2 = vx * vx + vy * vy;
+            let t = if len2 > 1e-6 {
+                (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+        };
+
+        let uw = w as usize;
+        let uh = height as usize;
+        // Un-premultiplied float [B, G, R, A] canvas for sub-pixel SDF anti-aliasing.
+        let mut canvas = vec![[0.0_f32; 4]; uw * uh];
+        let y_off = self.offset.get() as f32;
+        let outer_rad = (self.px(20) as f32).min(height as f32 * 0.5 - 0.5);
+        let navy = bgr(NAVY);
+        let border = bgr(BORDER);
+        let stroke_w = (self.px(1) as f32).max(1.1);
+
+        for y in 0..uh {
+            let py = y as f32 + 0.5;
+            for x in 0..uw {
+                let px = x as f32 + 0.5;
+                let d = sdf_rr(
+                    px,
+                    py,
+                    0.5,
+                    0.5 + y_off,
+                    w as f32 - 0.5,
+                    height as f32 - 0.5 + y_off,
+                    outer_rad,
+                );
+                let alpha = (0.5 - d).clamp(0.0, 1.0);
+                if alpha > 0.0 {
+                    let inner_d = d + stroke_w;
+                    let border_mix = (0.5 + inner_d).clamp(0.0, 1.0);
+                    let cell = &mut canvas[y * uw + x];
+                    cell[0] = navy[0] * (1.0 - border_mix) + border[0] * border_mix;
+                    cell[1] = navy[1] * (1.0 - border_mix) + border[1] * border_mix;
+                    cell[2] = navy[2] * (1.0 - border_mix) + border[2] * border_mix;
+                    cell[3] = alpha;
+                }
+            }
+        }
+
+        let fill_pill = |canvas: &mut [[f32; 4]], r: RECT, color: COLORREF, diameter: i32| {
+            let col = bgr(color);
+            let rad = self.px(diameter) as f32 * 0.5;
+            let l = r.left as f32;
+            let t = r.top as f32 + y_off;
+            let rr = r.right as f32;
+            let bb = r.bottom as f32 + y_off;
+            let x0 = (l.floor() as i32 - 1).clamp(0, w) as usize;
+            let x1 = (rr.ceil() as i32 + 1).clamp(0, w) as usize;
+            let y0 = (t.floor() as i32 - 1).clamp(0, height) as usize;
+            let y1 = (bb.ceil() as i32 + 1).clamp(0, height) as usize;
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                for x in x0..x1 {
+                    let cell = &mut canvas[y * uw + x];
+                    if cell[3] <= 0.0 {
+                        continue;
                     }
-                    if !self.notice.borrow().is_empty() {
-                        let y = if self.percent.get().is_some() { 74 } else { 42 };
-                        let warning = self.rect(14, y, WIDTH - 28, 28);
-                        fill(warning, 0x18478b, 20);
-                        label(
-                            self.rect(23, y, WIDTH - 46, 28),
-                            &self.notice.borrow(),
-                            0xffffff,
-                        );
-                    }
-                    if let Some(p) = self.percent.get() {
-                        label(
-                            self.rect(10, 42, 134, 28),
-                            &format!("{}  {p}%", launcher::tr("Transfer", "传输进度")),
-                            MINT,
-                        );
-                        fill(self.rect(148, 54, 160, 5), HOT, 5);
-                        if p > 0 {
-                            fill(self.rect(148, 54, 160 * i32::from(p) / 100, 5), MINT, 5);
-                        }
-                    }
-                    RestoreDC(dc, saved);
-                    if !font.is_null() {
-                        DeleteObject(font);
+                    let d = sdf_rr(x as f32 + 0.5, py, l, t, rr, bb, rad);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        cell[0] = cell[0] * (1.0 - cov) + col[0] * cov;
+                        cell[1] = cell[1] * (1.0 - cov) + col[1] * cov;
+                        cell[2] = cell[2] * (1.0 - cov) + col[2] * cov;
                     }
                 }
             }
+        };
+
+        let draw_chevron = |canvas: &mut [[f32; 4]], cx: f32, cy_local: f32, color: COLORREF| {
+            let col = bgr(color);
+            let cy = cy_local + y_off;
+            let hw = self.px(4) as f32;
+            let hh = self.px(2) as f32;
+            let half_th = (self.px(1) as f32 * 0.72).max(0.72);
+            let x0 = ((cx - hw - 3.0).floor() as i32).clamp(0, w) as usize;
+            let x1 = ((cx + hw + 3.0).ceil() as i32).clamp(0, w) as usize;
+            let y0 = ((cy - hh - 3.0).floor() as i32).clamp(0, height) as usize;
+            let y1 = ((cy + hh + 3.0).ceil() as i32).clamp(0, height) as usize;
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                for x in x0..x1 {
+                    let cell = &mut canvas[y * uw + x];
+                    if cell[3] <= 0.0 {
+                        continue;
+                    }
+                    let px = x as f32 + 0.5;
+                    let d1 = seg_dist(px, py, cx - hw, cy - hh * 0.6, cx, cy + hh * 0.9);
+                    let d2 = seg_dist(px, py, cx, cy + hh * 0.9, cx + hw, cy - hh * 0.6);
+                    let d = d1.min(d2) - half_th;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        cell[0] = cell[0] * (1.0 - cov) + col[0] * cov;
+                        cell[1] = cell[1] * (1.0 - cov) + col[1] * cov;
+                        cell[2] = cell[2] * (1.0 - cov) + col[2] * cov;
+                    }
+                }
+            }
+        };
+
+        let mut text_items: Vec<(RECT, String, COLORREF)> = Vec::with_capacity(7);
+        for (i, name) in labels.into_iter().enumerate() {
+            if i == CANCEL && self.percent.get().is_none() {
+                break;
+            }
+            let mut r = self.button(i);
+            let active = self.hover.get() == Some(i);
+            if i == EXIT {
+                fill_pill(&mut canvas, r, if active { MINT_HOT } else { MINT }, 28);
+            } else if active {
+                fill_pill(&mut canvas, r, HOT, 28);
+            }
+            if i < EXIT {
+                let cx = (r.right - self.px(13)) as f32;
+                let cy = self.px(22) as f32;
+                draw_chevron(&mut canvas, cx, cy, MINT);
+                r.right -= self.px(12);
+            }
+            text_items.push((r, name.to_owned(), if i == EXIT { NAVY } else { 0xffffff }));
+        }
+        if !self.notice.borrow().is_empty() {
+            let y = if self.percent.get().is_some() { 74 } else { 42 };
+            fill_pill(&mut canvas, self.rect(14, y, WIDTH - 28, 28), WARN, 20);
+            text_items.push((
+                self.rect(23, y, WIDTH - 46, 28),
+                self.notice.borrow().clone(),
+                0xffffff,
+            ));
+        }
+        if let Some(p) = self.percent.get() {
+            text_items.push((
+                self.rect(10, 42, 134, 28),
+                format!("{}  {p}%", launcher::tr("Transfer", "传输进度")),
+                MINT,
+            ));
+            fill_pill(&mut canvas, self.rect(148, 54, 160, 5), HOT, 5);
+            if p > 0 {
+                fill_pill(
+                    &mut canvas,
+                    self.rect(148, 54, (160 * i32::from(p) / 100).max(5), 5),
+                    MINT,
+                    5,
+                );
+            }
+        }
+
+        // SAFETY: create temporary 32-bit DIB sections for antialiased glyph mask
+        // extraction and UpdateLayeredWindow upload, freeing all GDI handles before return.
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+                return;
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if !dib.is_null() && !bits.is_null() {
+                let old_bmp = SelectObject(mem_dc, dib);
+                let font = CreateFontW(
+                    -self.px(15),
+                    0,
+                    0,
+                    0,
+                    500,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.into(),
+                    0,
+                    0,
+                    ANTIALIASED_QUALITY.into(),
+                    0,
+                    wide(face).as_ptr(),
+                );
+                let old_font = SelectObject(mem_dc, font);
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+                SetTextColor(mem_dc, 0x00ffffff);
+
+                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), uw * uh * 4);
+                pixels.fill(0);
+
+                for (mut r, text, color) in text_items {
+                    r.top += self.offset.get();
+                    r.bottom += self.offset.get();
+                    DrawTextW(
+                        mem_dc,
+                        wide(&text).as_ptr(),
+                        -1,
+                        &mut r,
+                        DT_NOPREFIX | DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS,
+                    );
+                    GdiFlush();
+                    let ink = bgr(color);
+                    let x0 = r.left.clamp(0, w) as usize;
+                    let x1 = r.right.clamp(0, w) as usize;
+                    let y0 = r.top.clamp(0, height) as usize;
+                    let y1 = r.bottom.clamp(0, height) as usize;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let idx = (y * uw + x) * 4;
+                            let cov_max = pixels[idx].max(pixels[idx + 1]).max(pixels[idx + 2]);
+                            if cov_max > 0 {
+                                let cov = f32::from(cov_max) / 255.0;
+                                let cell = &mut canvas[y * uw + x];
+                                if cell[3] > 0.0 {
+                                    cell[0] = cell[0] * (1.0 - cov) + ink[0] * cov;
+                                    cell[1] = cell[1] * (1.0 - cov) + ink[1] * cov;
+                                    cell[2] = cell[2] * (1.0 - cov) + ink[2] * cov;
+                                }
+                                pixels[idx..idx + 4].fill(0);
+                            }
+                        }
+                    }
+                }
+
+                // Convert float canvas into premultiplied 32-bit BGRA for ULW_ALPHA.
+                for (i, cell) in canvas.iter().enumerate() {
+                    let a = (cell[3] * 255.0).round().clamp(0.0, 255.0);
+                    let af = a / 255.0;
+                    let out = &mut pixels[i * 4..i * 4 + 4];
+                    out[0] = (cell[0] * af).round().clamp(0.0, 255.0) as u8;
+                    out[1] = (cell[1] * af).round().clamp(0.0, 255.0) as u8;
+                    out[2] = (cell[2] * af).round().clamp(0.0, 255.0) as u8;
+                    out[3] = a as u8;
+                }
+
+                let dst_size = SIZE { cx: w, cy: height };
+                let src_pt = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                UpdateLayeredWindow(
+                    h,
+                    screen_dc,
+                    null(),
+                    &dst_size,
+                    mem_dc,
+                    &src_pt,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+
+                SelectObject(mem_dc, old_font);
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+                SelectObject(mem_dc, old_bmp);
+            }
+            if !dib.is_null() {
+                DeleteObject(dib);
+            }
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+        }
+    }
+
+    fn paint(&self, h: HWND) {
+        // SAFETY: satisfy WM_PAINT if sent; actual pixels live in the ULW_ALPHA surface.
+        unsafe {
+            let mut ps = std::mem::zeroed();
+            let _ = BeginPaint(h, &mut ps);
             EndPaint(h, &ps);
         }
+        self.repaint(h);
     }
 }
 
@@ -744,7 +942,7 @@ unsafe extern "system" fn capsule_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_MOUSEMOVE => {
                 let next = bar.hit(lp);
                 if bar.hover.replace(next) != next {
-                    InvalidateRect(h, null(), 0);
+                    bar.repaint(h);
                 }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {

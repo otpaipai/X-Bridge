@@ -79,15 +79,260 @@ impl std::str::FromStr for DesktopMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XsessionSpec {
+    pub desktop_session: String,
+    pub xdg_current_desktop: String,
+    pub exec_cmd: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum DesktopSession {
-    Auto { profiles: PathBuf },
-    Xfce,
-    Mate,
-    Gnome,
-    Openbox,
-    Xterm,
+    Auto {
+        profiles: PathBuf,
+        user_home: Option<PathBuf>,
+    },
+    Mode(DesktopMode),
     Script(PathBuf),
+}
+
+fn find_in_std_path(prog: &str) -> Option<PathBuf> {
+    if prog.is_empty() || prog.contains('\0') {
+        return None;
+    }
+    if prog.contains('/') {
+        let p = PathBuf::from(prog);
+        return (p.is_file() && is_executable_file(&p)).then_some(p);
+    }
+    for dir in [
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/libexec",
+        "/usr/lib/xorg",
+    ] {
+        let candidate = Path::new(dir).join(prog);
+        if candidate.is_file() && is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.mode() & 0o111 != 0))
+}
+
+fn parse_xsession_desktop_text(stem: &str, text: &str) -> Option<XsessionSpec> {
+    let mut in_entry = false;
+    let mut hidden = false;
+    let mut exec_raw: Option<String> = None;
+    let mut try_exec: Option<String> = None;
+    let mut desktop_names: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "Hidden" | "NoDisplay" if val.eq_ignore_ascii_case("true") => hidden = true,
+                "Exec" if !val.is_empty() => exec_raw = Some(val.to_owned()),
+                "TryExec" if !val.is_empty() => try_exec = Some(val.to_owned()),
+                "DesktopNames" if !val.is_empty() => desktop_names = Some(val.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    if hidden {
+        return None;
+    }
+    let exec_cmd = exec_raw?;
+    if matches!(exec_cmd.as_str(), "default" | "custom") || exec_cmd.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    if let Some(te) = &try_exec {
+        find_in_std_path(te)?;
+    }
+    let first_tok = exec_cmd.split_whitespace().next()?;
+    find_in_std_path(first_tok)?;
+
+    let xdg_current_desktop = desktop_names
+        .map(|dn| {
+            dn.split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| stem.to_ascii_uppercase());
+
+    Some(XsessionSpec {
+        desktop_session: stem.to_owned(),
+        xdg_current_desktop,
+        exec_cmd,
+    })
+}
+
+fn load_xsession_by_stems(xsessions_dir: &Path, stems: &[&str]) -> Option<XsessionSpec> {
+    for stem in stems {
+        let path = xsessions_dir.join(format!("{stem}.desktop"));
+        if let Ok(text) = fs::read_to_string(&path)
+            && let Some(spec) = parse_xsession_desktop_text(stem, &text)
+        {
+            return Some(spec);
+        }
+    }
+    None
+}
+
+fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
+    let dir = Path::new("/usr/share/xsessions");
+    match mode {
+        DesktopMode::Xfce => {
+            if let Some(s) = load_xsession_by_stems(dir, &["xfce", "xubuntu"]) {
+                return Ok(s);
+            }
+            for (cmd, bin) in [
+                ("startxfce4", "/usr/bin/startxfce4"),
+                ("/usr/bin/xfce4-session", "/usr/bin/xfce4-session"),
+            ] {
+                if is_executable_file(Path::new(bin)) {
+                    return Ok(XsessionSpec {
+                        desktop_session: "xfce".into(),
+                        xdg_current_desktop: "XFCE".into(),
+                        exec_cmd: cmd.into(),
+                    });
+                }
+            }
+            anyhow::bail!("--desktop xfce requires xfce4-session / startxfce4 to be installed")
+        }
+        DesktopMode::Mate => {
+            if let Some(s) = load_xsession_by_stems(dir, &["mate"]) {
+                return Ok(s);
+            }
+            if is_executable_file(Path::new("/usr/bin/mate-session")) {
+                return Ok(XsessionSpec {
+                    desktop_session: "mate".into(),
+                    xdg_current_desktop: "MATE".into(),
+                    exec_cmd: "/usr/bin/mate-session".into(),
+                });
+            }
+            anyhow::bail!("--desktop mate requires /usr/bin/mate-session to be installed")
+        }
+        DesktopMode::Gnome => {
+            if let Some(s) = load_xsession_by_stems(
+                dir,
+                &[
+                    "gnome-flashback-metacity",
+                    "gnome-classic",
+                    "gnome-classic-xorg",
+                    "gnome-xorg",
+                    "ubuntu-xorg",
+                    "gnome",
+                ],
+            ) {
+                return Ok(s);
+            }
+            if is_executable_file(Path::new("/usr/bin/gnome-session")) {
+                return Ok(XsessionSpec {
+                    desktop_session: "gnome".into(),
+                    xdg_current_desktop: "GNOME".into(),
+                    exec_cmd: "/usr/bin/gnome-session".into(),
+                });
+            }
+            anyhow::bail!("--desktop gnome requires /usr/bin/gnome-session to be installed")
+        }
+        DesktopMode::Openbox => {
+            if let Some(s) = load_xsession_by_stems(dir, &["openbox"]) {
+                return Ok(s);
+            }
+            if is_executable_file(Path::new("/usr/bin/openbox-session")) {
+                return Ok(XsessionSpec {
+                    desktop_session: "openbox".into(),
+                    xdg_current_desktop: "OPENBOX".into(),
+                    exec_cmd: "/usr/bin/openbox-session".into(),
+                });
+            }
+            anyhow::bail!("--desktop openbox requires /usr/bin/openbox-session to be installed")
+        }
+        DesktopMode::Xterm => {
+            ensure!(
+                is_executable_file(Path::new("/usr/bin/xterm")),
+                "--desktop xterm requires /usr/bin/xterm to be installed"
+            );
+            Ok(XsessionSpec {
+                desktop_session: "xterm".into(),
+                xdg_current_desktop: "X-Bridge".into(),
+                exec_cmd: "/usr/bin/xterm".into(),
+            })
+        }
+        DesktopMode::Auto => {
+            if let Some(s) = load_xsession_by_stems(
+                dir,
+                &[
+                    "xfce",
+                    "xubuntu",
+                    "mate",
+                    "gnome-flashback-metacity",
+                    "gnome-classic",
+                    "gnome-classic-xorg",
+                    "cinnamon2d",
+                    "cinnamon",
+                    "lxqt",
+                    "lxde",
+                    "openbox",
+                    "plasma",
+                    "plasmax11",
+                    "gnome-xorg",
+                    "gnome",
+                ],
+            ) {
+                return Ok(s);
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for p in paths {
+                    if p.extension().is_some_and(|e| e == "desktop")
+                        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                        && !stem.contains("wayland")
+                        && let Ok(text) = fs::read_to_string(&p)
+                        && let Some(spec) = parse_xsession_desktop_text(stem, &text)
+                    {
+                        return Ok(spec);
+                    }
+                }
+            }
+            for fallback in [
+                DesktopMode::Xfce,
+                DesktopMode::Mate,
+                DesktopMode::Openbox,
+                DesktopMode::Gnome,
+                DesktopMode::Xterm,
+            ] {
+                if let Ok(spec) = resolve_xsession_spec(fallback) {
+                    return Ok(spec);
+                }
+            }
+            anyhow::bail!(
+                "no X11 desktop session found in /usr/share/xsessions (install xfce4, mate, or xterm)"
+            )
+        }
+        DesktopMode::Xstartup => anyhow::bail!("xstartup handled separately"),
+    }
 }
 
 fn validate_xstartup(path: &Path) -> Result<PathBuf> {
@@ -119,8 +364,38 @@ fn validate_xstartup(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+fn find_auto_xstartup(profiles: &Path, user_home: Option<&Path>) -> Result<Option<PathBuf>> {
+    if let Some(h) = user_home {
+        let user_script = h.join(".config/xbridge/xstartup");
+        if user_script.exists() {
+            return Ok(Some(validate_xstartup(&user_script)?));
+        }
+    }
+    let profile_script = profiles.join("xstartup");
+    if profile_script.exists() {
+        return Ok(Some(validate_xstartup(&profile_script)?));
+    }
+    if user_home.is_some() {
+        let global_script = Path::new("/etc/xbridge/xstartup");
+        if global_script.exists() {
+            return Ok(Some(validate_xstartup(global_script)?));
+        }
+    }
+    Ok(None)
+}
+
+enum LaunchTarget {
+    Script(PathBuf),
+    Xsession(XsessionSpec),
+}
+
 impl DesktopSession {
-    pub fn resolve(mode: DesktopMode, xstartup: Option<&Path>, profiles: &Path) -> Result<Self> {
+    pub fn resolve(
+        mode: DesktopMode,
+        xstartup: Option<&Path>,
+        profiles: &Path,
+        user_home: Option<&Path>,
+    ) -> Result<Self> {
         if let Some(script) = xstartup {
             ensure!(
                 matches!(mode, DesktopMode::Auto | DesktopMode::Xstartup),
@@ -128,75 +403,85 @@ impl DesktopSession {
             );
             return Ok(Self::Script(validate_xstartup(script)?));
         }
-        let check_bin = |bin: &str, flag: &str| -> Result<()> {
-            ensure!(
-                Path::new(bin).is_file(),
-                "--desktop {flag} requires {bin} to be installed"
-            );
-            Ok(())
-        };
         match mode {
             DesktopMode::Auto => {
-                let candidate = profiles.join("xstartup");
-                if candidate.exists() {
-                    validate_xstartup(&candidate)?;
-                } else {
-                    check_bin("/usr/bin/xfce4-session", "auto (xfce fallback)")?;
+                if find_auto_xstartup(profiles, user_home)?.is_none() {
+                    let _ = resolve_xsession_spec(DesktopMode::Auto)?;
                 }
                 Ok(Self::Auto {
                     profiles: profiles.to_path_buf(),
+                    user_home: user_home.map(Path::to_path_buf),
                 })
             }
-            DesktopMode::Xfce => {
-                check_bin("/usr/bin/xfce4-session", "xfce")?;
-                Ok(Self::Xfce)
-            }
-            DesktopMode::Mate => {
-                check_bin("/usr/bin/mate-session", "mate")?;
-                Ok(Self::Mate)
-            }
-            DesktopMode::Gnome => {
-                check_bin("/usr/bin/gnome-session", "gnome")?;
-                Ok(Self::Gnome)
-            }
-            DesktopMode::Openbox => {
-                check_bin("/usr/bin/openbox-session", "openbox")?;
-                Ok(Self::Openbox)
-            }
-            DesktopMode::Xterm => {
-                check_bin("/usr/bin/xterm", "xterm")?;
-                Ok(Self::Xterm)
-            }
             DesktopMode::Xstartup => {
-                Ok(Self::Script(validate_xstartup(&profiles.join("xstartup"))?))
+                if let Some(found) = find_auto_xstartup(profiles, user_home)? {
+                    Ok(Self::Script(found))
+                } else {
+                    Ok(Self::Script(validate_xstartup(&profiles.join("xstartup"))?))
+                }
+            }
+            other => {
+                let _ = resolve_xsession_spec(other)?;
+                Ok(Self::Mode(other))
             }
         }
     }
 
-    fn launch_command(&self) -> Result<(&'static str, PathBuf)> {
+    fn resolve_target(&self, sandbox_only: bool) -> Result<LaunchTarget> {
         match self {
-            Self::Auto { profiles } => {
-                let candidate = profiles.join("xstartup");
-                if candidate.exists() {
-                    Ok(("X-Bridge", validate_xstartup(&candidate)?))
+            Self::Script(path) => Ok(LaunchTarget::Script(validate_xstartup(path)?)),
+            Self::Auto {
+                profiles,
+                user_home,
+            } => {
+                let home_opt = if sandbox_only {
+                    None
                 } else {
-                    Ok(("XFCE", PathBuf::from("/usr/bin/xfce4-session")))
+                    user_home.as_deref()
+                };
+                if let Some(script) = find_auto_xstartup(profiles, home_opt)? {
+                    return Ok(LaunchTarget::Script(script));
                 }
+                if sandbox_only && is_executable_file(Path::new("/usr/bin/xfce4-session")) {
+                    return Ok(LaunchTarget::Xsession(XsessionSpec {
+                        desktop_session: "xfce".into(),
+                        xdg_current_desktop: "XFCE".into(),
+                        exec_cmd: "/usr/bin/xfce4-session".into(),
+                    }));
+                }
+                Ok(LaunchTarget::Xsession(resolve_xsession_spec(
+                    DesktopMode::Auto,
+                )?))
             }
-            Self::Xfce => Ok(("XFCE", PathBuf::from("/usr/bin/xfce4-session"))),
-            Self::Mate => Ok(("MATE", PathBuf::from("/usr/bin/mate-session"))),
-            Self::Gnome => Ok(("GNOME", PathBuf::from("/usr/bin/gnome-session"))),
-            Self::Openbox => Ok(("Openbox", PathBuf::from("/usr/bin/openbox-session"))),
-            Self::Xterm => Ok(("X-Bridge", PathBuf::from("/usr/bin/xterm"))),
-            Self::Script(path) => Ok(("X-Bridge", validate_xstartup(path)?)),
+            Self::Mode(DesktopMode::Xfce) if sandbox_only => {
+                ensure!(
+                    is_executable_file(Path::new("/usr/bin/xfce4-session")),
+                    "--desktop xfce requires /usr/bin/xfce4-session"
+                );
+                Ok(LaunchTarget::Xsession(XsessionSpec {
+                    desktop_session: "xfce".into(),
+                    xdg_current_desktop: "XFCE".into(),
+                    exec_cmd: "/usr/bin/xfce4-session".into(),
+                }))
+            }
+            Self::Mode(m) => Ok(LaunchTarget::Xsession(resolve_xsession_spec(*m)?)),
         }
     }
+}
+
+#[derive(Clone)]
+pub struct RealUser {
+    pub user: String,
+    pub home: PathBuf,
+    pub shell: PathBuf,
+    pub lang: String,
 }
 
 #[derive(Clone)]
 pub struct Launch {
     pub server: PathBuf,
     pub profiles: PathBuf,
+    pub real_home: Option<RealUser>,
     pub size: Size,
     pub capacity: Size,
     pub desktop: DesktopSession,
@@ -254,7 +539,14 @@ impl Drop for Group {
 struct RuntimeFiles(File);
 impl Drop for RuntimeFiles {
     fn drop(&mut self) {
-        for name in ["status", "numa", "desktop", "Xauthority"] {
+        for name in [
+            "status",
+            "numa",
+            "desktop",
+            "Xauthority",
+            "xbridge-login.sh",
+            "xbridge-xsession.sh",
+        ] {
             let _ = unlinkat(&self.0, name, AtFlags::empty());
         }
     }
@@ -437,9 +729,368 @@ fn authority(file: &Path, display: u16, cookie: &[u8; 16]) -> Result<()> {
     }
     Ok(())
 }
+fn ensure_private_directory(path: &Path) -> Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    Ok(())
+}
+
+fn copy_tree_bounded(src: &Path, dst: &Path, budget: &mut usize) -> Result<()> {
+    if !src.is_dir() || *budget == 0 {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_tree_bounded(&from, &to, budget)?;
+        } else if ty.is_file() {
+            let len = entry.metadata()?.len() as usize;
+            if len <= 2 * 1024 * 1024 && len <= *budget {
+                *budget -= len;
+                let _ = fs::copy(&from, &to);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn monitorscreen_has_valid_image(xml: &str) -> bool {
+    let Some(pos) = xml.find("name=\"monitorscreen\"") else {
+        return false;
+    };
+    let tail = &xml[pos..];
+    for line in tail.lines().take(24) {
+        if line.contains("last-image")
+            && let Some(idx) = line.find("value=\"")
+        {
+            let rest = &line[idx + 7..];
+            if let Some(end) = rest.find('"') {
+                return Path::new(&rest[..end]).is_file();
+            }
+        }
+    }
+    false
+}
+
+fn find_first_image_in_dir(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "svg" | "png" | "jpg" | "jpeg"
+                    )
+                })
+        })
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .find_map(|p| p.to_str().map(str::to_owned))
+        .filter(|s| !s.contains(['<', '>', '&', '"']))
+}
+
+fn resolve_existing_wallpaper(existing_xml: Option<&str>) -> Option<String> {
+    if let Some(xml) = existing_xml {
+        for line in xml.lines() {
+            if line.contains("last-image")
+                && let Some(idx) = line.find("value=\"")
+            {
+                let rest = &line[idx + 7..];
+                if let Some(end) = rest.find('"') {
+                    let candidate = &rest[..end];
+                    if !candidate.contains(['<', '>', '&', '"']) && Path::new(candidate).is_file() {
+                        return Some(candidate.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for candidate in [
+        "/usr/share/xfce4/backdrops/greybird-wall.svg",
+        "/usr/share/backgrounds/greybird.svg",
+        "/usr/share/backgrounds/xfce/xfce-shapes.svg",
+        "/usr/share/backgrounds/xfce/xfce-blue.jpg",
+        "/usr/share/backgrounds/xfce/xfce-teal.svg",
+        "/usr/share/backgrounds/default.png",
+        "/usr/share/backgrounds/images/default.png",
+        "/usr/share/xfce4/backdrops/xubuntu-wallpaper.png",
+    ] {
+        if Path::new(candidate).is_file() {
+            return Some(candidate.to_owned());
+        }
+    }
+    for dir in [
+        "/usr/share/xfce4/backdrops",
+        "/usr/share/backgrounds/xfce",
+        "/usr/share/backgrounds",
+    ] {
+        if let Some(found) = find_first_image_in_dir(Path::new(dir)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn ensure_valid_xfce_desktop_xml(settings: &Path) -> Result<()> {
+    let path = settings.join("xfce4-desktop.xml");
+    let existing = fs::read_to_string(&path).ok();
+    if existing
+        .as_deref()
+        .is_some_and(monitorscreen_has_valid_image)
+    {
+        return Ok(());
+    }
+    let Some(wallpaper) = resolve_existing_wallpaper(existing.as_deref()) else {
+        fs::write(&path, include_str!("../config/xfce4-desktop.xml"))?;
+        return Ok(());
+    };
+    let mut monitors = String::new();
+    for mon in ["monitorscreen", "monitor0", "monitorVNC-0"] {
+        monitors.push_str(&format!("      <property name=\"{mon}\" type=\"empty\">\n"));
+        for ws in ["workspace0", "workspace1", "workspace2", "workspace3"] {
+            monitors.push_str(&format!(
+                "        <property name=\"{ws}\" type=\"empty\">\n\
+                           <property name=\"color-style\" type=\"int\" value=\"0\"/>\n\
+                           <property name=\"image-style\" type=\"int\" value=\"5\"/>\n\
+                           <property name=\"last-image\" type=\"string\" value=\"{wallpaper}\"/>\n\
+                         </property>\n"
+            ));
+        }
+        monitors.push_str("      </property>\n");
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <channel name=\"xfce4-desktop\" version=\"1.0\">\n\
+           <property name=\"backdrop\" type=\"empty\">\n\
+             <property name=\"screen0\" type=\"empty\">\n\
+         {monitors}\
+             </property>\n\
+           </property>\n\
+         </channel>\n"
+    );
+    fs::write(&path, xml)?;
+    Ok(())
+}
+
+fn seed_real_user_config(session_dir: &Path, real_home: &Path) -> Result<()> {
+    let session_cfg = session_dir.join(".config");
+    let user_cfg = real_home.join(".config");
+    if !user_cfg.is_dir() {
+        return Ok(());
+    }
+    if let Ok(entries) = fs::read_dir(&user_cfg) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            if matches!(
+                s,
+                "autostart" | "xfce4" | "fcitx5" | "dconf" | "pulse" | "systemd"
+            ) {
+                continue;
+            }
+            let target = session_cfg.join(&name);
+            if fs::symlink_metadata(&target).is_err() {
+                let _ = std::os::unix::fs::symlink(entry.path(), &target);
+            }
+        }
+    }
+    for subdir in ["xfce4", "dconf"] {
+        let src = user_cfg.join(subdir);
+        let dst = session_cfg.join(subdir);
+        if src.is_dir() && !dst.exists() {
+            let mut budget = 8 * 1024 * 1024;
+            let _ = copy_tree_bounded(&src, &dst, &mut budget);
+        }
+    }
+    Ok(())
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn write_executable_script(path: &Path, body: &str) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o700)
+        .open(path)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Generate the ETX-style cross-distro login-shell + native `Xsession` wrapper
+/// scripts inside `<session_dir>/.run/`:
+/// 1. `xbridge-login.sh` preserves the isolated `dbus-run-session` bus address and
+///    invokes the user's real login shell (`bash`/`zsh`/`sh`/`ksh`/`fish` `-l`, or
+///    `tcsh`/`csh` sourcing `/etc/csh.login` + `~/.login`) so `/etc/profile.d/*`
+///    (EDA Environment Modules, license vars, distro XDG paths) and user dotfiles load.
+/// 2. `xbridge-xsession.sh` re-pins this session's `DISPLAY`, `XAUTHORITY`, isolated
+///    D-Bus bus, and `XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME` (protecting
+///    against stray `setenv DISPLAY` in user dotfiles), applies system keyboard layout
+///    and lightweight WM compositing hooks, then execs `/etc/X11/Xsession` (Debian/Ubuntu),
+///    `/etc/X11/xinit/Xsession` (RHEL/Rocky/CentOS/Fedora), or the session command directly.
+fn build_real_user_session_scripts(
+    session_dir: &Path,
+    real: &RealUser,
+    display: u16,
+    auth: &Path,
+    target: &LaunchTarget,
+    pinyin: bool,
+) -> Result<(String, PathBuf)> {
+    let run_dir = session_dir.join(".run");
+    let cfg_dir = session_dir.join(".config");
+    let cache_dir = session_dir.join(".cache");
+    let xsession_script = run_dir.join("xbridge-xsession.sh");
+    let login_script = run_dir.join("xbridge-login.sh");
+
+    let (desktop_label, desktop_session, xdg_current, launch_tail) = match target {
+        LaunchTarget::Script(script) => (
+            "X-Bridge".to_owned(),
+            "xbridge".to_owned(),
+            "X-Bridge".to_owned(),
+            format!("exec {}", sh_quote(&script.to_string_lossy())),
+        ),
+        LaunchTarget::Xsession(spec) => {
+            let quoted_exec = sh_quote(&spec.exec_cmd);
+            let tail = format!(
+                "if [ \"{ds}\" = \"mate\" ] && command -v gsettings >/dev/null 2>&1; then\n\
+                   gsettings set org.mate.Marco.general compositing-manager false >/dev/null 2>&1 || true\n\
+                 elif [ \"{ds}\" = \"gnome-flashback-metacity\" ] && command -v gsettings >/dev/null 2>&1; then\n\
+                   gsettings set org.gnome.metacity compositing-manager false >/dev/null 2>&1 || true\n\
+                 fi\n\
+                 if [ \"{ds}\" != \"xterm\" ] && [ -r /etc/X11/Xsession ]; then\n\
+                   exec /bin/sh /etc/X11/Xsession {quoted_exec}\n\
+                 elif [ \"{ds}\" != \"xterm\" ] && [ -x /etc/X11/xinit/Xsession ]; then\n\
+                   exec /etc/X11/xinit/Xsession {raw_exec}\n\
+                 else\n\
+                   if [ -x /usr/bin/xrdb ]; then\n\
+                     [ -r /etc/X11/Xresources ] && /usr/bin/xrdb -merge /etc/X11/Xresources >/dev/null 2>&1 || true\n\
+                     [ -r \"$HOME/.Xresources\" ] && /usr/bin/xrdb -merge \"$HOME/.Xresources\" >/dev/null 2>&1 || true\n\
+                   fi\n\
+                   exec {raw_exec}\n\
+                 fi",
+                ds = spec.desktop_session,
+                quoted_exec = quoted_exec,
+                raw_exec = spec.exec_cmd,
+            );
+            (
+                spec.xdg_current_desktop.clone(),
+                spec.desktop_session.clone(),
+                spec.xdg_current_desktop.clone(),
+                tail,
+            )
+        }
+    };
+
+    let pinyin_block = if pinyin {
+        "export XMODIFIERS='@im=fcitx'\n\
+         export GTK_IM_MODULE='fcitx'\n\
+         export QT_IM_MODULE='fcitx'\n"
+    } else {
+        ""
+    };
+
+    let xsession_body = format!(
+        "#!/bin/sh\n\
+         export HOME={home}\n\
+         export USER={user}\n\
+         export USERNAME={user}\n\
+         export LOGNAME={user}\n\
+         export SHELL={shell}\n\
+         export LANG={lang}\n\
+         export DISPLAY=':{display}'\n\
+         export XAUTHORITY={auth}\n\
+         if [ -n \"${{XB_ISOLATED_DBUS:-}}\" ]; then\n\
+           export DBUS_SESSION_BUS_ADDRESS=\"$XB_ISOLATED_DBUS\"\n\
+         fi\n\
+         export XDG_RUNTIME_DIR={run_dir}\n\
+         export XDG_CONFIG_HOME={cfg_dir}\n\
+         export XDG_CACHE_HOME={cache_dir}\n\
+         export XDG_SESSION_TYPE='x11'\n\
+         export DESKTOP_SESSION={ds}\n\
+         export GDMSESSION={ds}\n\
+         export XDG_SESSION_DESKTOP={ds}\n\
+         export XDG_CURRENT_DESKTOP={xdg_cur}\n\
+         unset WAYLAND_DISPLAY XDG_SEAT XDG_SEAT_PATH XDG_SESSION_ID XDG_SESSION_PATH XDG_VTNR\n\
+         {pinyin_block}\
+         cd {home} || true\n\
+         if [ -x /usr/bin/setxkbmap ]; then\n\
+           if [ -r /etc/default/keyboard ]; then\n\
+             (\n\
+               . /etc/default/keyboard\n\
+               if [ -n \"${{XKBLAYOUT:-}}\" ]; then\n\
+                 /usr/bin/setxkbmap ${{XKBMODEL:+-model \"$XKBMODEL\"}} -layout \"$XKBLAYOUT\" ${{XKBVARIANT:+-variant \"$XKBVARIANT\"}} ${{XKBOPTIONS:+-option \"$XKBOPTIONS\"}} >/dev/null 2>&1 || true\n\
+               fi\n\
+             )\n\
+           elif [ -r /etc/vconsole.conf ]; then\n\
+             (\n\
+               . /etc/vconsole.conf\n\
+               LAYOUT=\"${{XKBLAYOUT:-${{KEYMAP%%-*}}}}\"\n\
+               if [ -n \"$LAYOUT\" ]; then\n\
+                 /usr/bin/setxkbmap -layout \"$LAYOUT\" >/dev/null 2>&1 || true\n\
+               fi\n\
+             )\n\
+           fi\n\
+         fi\n\
+         {launch_tail}\n",
+        home = sh_quote(&real.home.to_string_lossy()),
+        user = sh_quote(&real.user),
+        shell = sh_quote(&real.shell.to_string_lossy()),
+        lang = sh_quote(&real.lang),
+        display = display,
+        auth = sh_quote(&auth.to_string_lossy()),
+        run_dir = sh_quote(&run_dir.to_string_lossy()),
+        cfg_dir = sh_quote(&cfg_dir.to_string_lossy()),
+        cache_dir = sh_quote(&cache_dir.to_string_lossy()),
+        ds = sh_quote(&desktop_session),
+        xdg_cur = sh_quote(&xdg_current),
+        pinyin_block = pinyin_block,
+        launch_tail = launch_tail,
+    );
+    write_executable_script(&xsession_script, &xsession_body)?;
+
+    let shell_name = real
+        .shell
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sh");
+    let shell_str = sh_quote(&real.shell.to_string_lossy());
+    let xs_str = sh_quote(&xsession_script.to_string_lossy());
+    let invoke_line = match shell_name {
+        "csh" | "tcsh" => format!(
+            "exec {shell_str} -c \"if ( -r /etc/csh.login ) source /etc/csh.login; if ( -r ~/.login ) source ~/.login; exec {xs_str}\""
+        ),
+        "bash" | "zsh" | "ksh" | "mksh" | "fish" | "sh" | "dash" => {
+            format!("exec {shell_str} -l -c \"exec {xs_str}\"")
+        }
+        _ => format!("exec /bin/sh -l -c \"exec {xs_str}\""),
+    };
+    let login_body = format!(
+        "#!/bin/sh\n\
+         export XB_ISOLATED_DBUS=\"${{DBUS_SESSION_BUS_ADDRESS:-}}\"\n\
+         {invoke_line}\n"
+    );
+    write_executable_script(&login_script, &login_body)?;
+    Ok((desktop_label, login_script))
+}
+
 fn command(
     program: &Path,
-    home: &Path,
+    session_dir: &Path,
+    real_user: Option<&RealUser>,
     display: u16,
     auth: &Path,
     numa_node: Option<u32>,
@@ -458,20 +1109,42 @@ fn command(
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(home.join(".run/session.log"))?;
-    cmd.env_clear()
-        .current_dir(home)
-        .env("HOME", home)
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("LANG", "C.UTF-8")
-        .env("SHELL", "/bin/bash")
-        .env("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
-        .env("DISPLAY", format!(":{display}"))
+        .open(session_dir.join(".run/session.log"))?;
+    cmd.env_clear();
+    if let Some(real) = real_user
+        && real.home.is_dir()
+    {
+        // Minimal bootstrap environment: let the user's Login Shell (/etc/profile.d/*,
+        // ~/.profile, ~/.cshrc) and the OS native Xsession/startxfce4 scripts populate
+        // distro-authentic PATH, XDG_DATA_DIRS, XDG_CONFIG_DIRS, XDG_MENU_PREFIX, and
+        // EDA Environment Modules across Ubuntu, Debian, RHEL, Rocky, and SLES.
+        cmd.current_dir(&real.home)
+            .env("HOME", &real.home)
+            .env("USER", &real.user)
+            .env("USERNAME", &real.user)
+            .env("LOGNAME", &real.user)
+            .env(
+                "PATH",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("LANG", &real.lang)
+            .env("SHELL", &real.shell)
+            .env("XDG_CONFIG_HOME", session_dir.join(".config"))
+            .env("XDG_CACHE_HOME", session_dir.join(".cache"));
+    } else {
+        cmd.current_dir(session_dir)
+            .env("HOME", session_dir)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .env("SHELL", "/bin/bash")
+            .env("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+            .env("XDG_CONFIG_DIRS", session_dir.join(".config-defaults"))
+            .env("XDG_CURRENT_DESKTOP", "XFCE");
+    }
+    cmd.env("DISPLAY", format!(":{display}"))
         .env("XAUTHORITY", auth)
-        .env("XDG_RUNTIME_DIR", home.join(".run"))
-        .env("XDG_CONFIG_DIRS", home.join(".config-defaults"))
+        .env("XDG_RUNTIME_DIR", session_dir.join(".run"))
         .env("XDG_SESSION_TYPE", "x11")
-        .env("XDG_CURRENT_DESKTOP", "XFCE")
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
         .env("NO_AT_BRIDGE", "1")
@@ -561,6 +1234,7 @@ impl Display {
         private_directory(&home)?;
         for dir in [
             ".run",
+            ".cache",
             ".config-defaults",
             ".config",
             ".config/autostart",
@@ -573,6 +1247,16 @@ impl Display {
         ] {
             private_directory(&home.join(dir))?;
         }
+        let real_user = config.real_home.as_ref().filter(|u| u.home.is_dir());
+        let exchange_base = if let Some(real) = real_user {
+            let _ = ensure_private_directory(&real.home.join("Desktop"));
+            ensure_private_directory(&real.home.join("X-Bridge/Inbox"))?;
+            ensure_private_directory(&real.home.join("X-Bridge/Outbox"))?;
+            let _ = seed_real_user_config(&home, &real.home);
+            &real.home
+        } else {
+            &home
+        };
         let mut cookie = [0u8; 16];
         getrandom::fill(&mut cookie).map_err(|_| anyhow::anyhow!("random source unavailable"))?;
         let mut display = 0;
@@ -590,13 +1274,13 @@ impl Display {
         ensure!(display >= 300, "no available display number");
         let files = RuntimeFiles(File::open(home.join(".run"))?);
         let folders = crate::files::Folders {
-            inbox: Arc::new(File::open(home.join("X-Bridge/Inbox"))?),
-            outbox: Arc::new(File::open(home.join("X-Bridge/Outbox"))?),
+            inbox: Arc::new(File::open(exchange_base.join("X-Bridge/Inbox"))?),
+            outbox: Arc::new(File::open(exchange_base.join("X-Bridge/Outbox"))?),
         };
         let auth = home.join(".run/Xauthority");
         authority(&auth, display, &cookie)?;
         let size = config.size;
-        let mut cmd = command(&config.server, &home, display, &auth, numa_node)?;
+        let mut cmd = command(&config.server, &home, real_user, display, &auth, numa_node)?;
         if config.split {
             cmd.env("XB_SPLIT_COPIES", "1");
         }
@@ -632,43 +1316,78 @@ impl Display {
         slot.resize(size)?;
         slot.capture(1, true, config.pixels, false)
             .context("checking live Xvfb ABI")?;
-        // libxfce4util can append its compiled-in system search path even
-        // with XDG_CONFIG_DIRS set. Mask system desktop autostarts only inside
-        // this new profile. The session manager starts our explicit components.
-        for directory in ["/etc/xdg/autostart", "/usr/local/etc/xdg/autostart"] {
-            if let Ok(entries) = fs::read_dir(directory) {
-                for file in entries {
-                    let name = file?.file_name();
-                    if Path::new(&name).extension().is_some_and(|e| e == "desktop") {
-                        fs::write(
-                            home.join(".config/autostart").join(name),
-                            "[Desktop Entry]\nType=Application\nName=Disabled\nHidden=true\n",
-                        )?;
+        if real_user.is_some() {
+            // In real-home desktop mode, keep normal XFCE desktop autostarts so the
+            // session matches native VNC/X11 XFCE, masking only screen lockers and
+            // heavy background indexers inappropriate for virtual framebuffers.
+            for blocked in [
+                "light-locker.desktop",
+                "xfce4-screensaver.desktop",
+                "xscreensaver.desktop",
+                "gnome-screensaver.desktop",
+                "org.gnome.SettingsDaemon.ScreensaverProxy.desktop",
+                "localsearch-3.desktop",
+                "tracker-miner-fs-3.desktop",
+            ] {
+                fs::write(
+                    home.join(".config/autostart").join(blocked),
+                    "[Desktop Entry]\nType=Application\nName=Disabled\nHidden=true\n",
+                )?;
+            }
+        } else {
+            // libxfce4util can append its compiled-in system search path even
+            // with XDG_CONFIG_DIRS set. Mask system desktop autostarts only inside
+            // this synthetic test profile.
+            for directory in ["/etc/xdg/autostart", "/usr/local/etc/xdg/autostart"] {
+                if let Ok(entries) = fs::read_dir(directory) {
+                    for file in entries {
+                        let name = file?.file_name();
+                        if Path::new(&name).extension().is_some_and(|e| e == "desktop") {
+                            fs::write(
+                                home.join(".config/autostart").join(name),
+                                "[Desktop Entry]\nType=Application\nName=Disabled\nHidden=true\n",
+                            )?;
+                        }
                     }
                 }
             }
         }
         let settings = home.join(".config/xfce4/xfconf/xfce-perchannel-xml");
         fs::create_dir_all(&settings)?;
-        fs::write(
-            settings.join("xfce4-session.xml"),
-            include_str!("../config/xfce4-session.xml"),
-        )?;
-        fs::write(
-            settings.join("xfwm4.xml"),
-            include_str!("../config/xfwm4.xml"),
-        )?;
-        fs::write(
-            settings.join("xfce4-panel.xml"),
-            include_str!("../config/xfce4-panel.xml"),
-        )?;
-        fs::write(
-            settings.join("xfce4-desktop.xml"),
-            include_str!("../config/xfce4-desktop.xml"),
-        )?;
+        if real_user.is_some() {
+            fs::write(
+                settings.join("xfce4-session.xml"),
+                include_str!("../config/xfce4-session-user.xml"),
+            )?;
+            if !settings.join("xfwm4.xml").exists() {
+                fs::write(
+                    settings.join("xfwm4.xml"),
+                    include_str!("../config/xfwm4.xml"),
+                )?;
+            }
+            ensure_valid_xfce_desktop_xml(&settings)?;
+        } else {
+            fs::write(
+                settings.join("xfce4-session.xml"),
+                include_str!("../config/xfce4-session.xml"),
+            )?;
+            fs::write(
+                settings.join("xfwm4.xml"),
+                include_str!("../config/xfwm4.xml"),
+            )?;
+            fs::write(
+                settings.join("xfce4-panel.xml"),
+                include_str!("../config/xfce4-panel.xml"),
+            )?;
+            fs::write(
+                settings.join("xfce4-desktop.xml"),
+                include_str!("../config/xfce4-desktop.xml"),
+            )?;
+        }
         let mut run = command(
             Path::new("/usr/bin/dbus-run-session"),
             &home,
+            real_user,
             display,
             &auth,
             numa_node,
@@ -689,10 +1408,42 @@ impl Display {
                 .env("GTK_IM_MODULE", "fcitx")
                 .env("QT_IM_MODULE", "fcitx");
         }
-        let (desktop_env, program) = config.desktop.launch_command()?;
-        run.env("XDG_CURRENT_DESKTOP", desktop_env)
-            .arg("--")
-            .arg(program);
+        let desktop_env = if let Some(real) = real_user {
+            let target = config.desktop.resolve_target(false)?;
+            let (label, login_entry) = build_real_user_session_scripts(
+                &home,
+                real,
+                display,
+                &auth,
+                &target,
+                config.pinyin,
+            )?;
+            run.env("XDG_CURRENT_DESKTOP", &label)
+                .arg("--")
+                .arg(login_entry);
+            label
+        } else {
+            let target = config.desktop.resolve_target(true)?;
+            match target {
+                LaunchTarget::Script(script) => {
+                    run.env("XDG_CURRENT_DESKTOP", "X-Bridge")
+                        .arg("--")
+                        .arg(script);
+                    "X-Bridge".to_owned()
+                }
+                LaunchTarget::Xsession(spec) => {
+                    let mut parts = spec.exec_cmd.split_whitespace();
+                    let prog = parts.next().context("empty desktop command")?;
+                    run.env("XDG_CURRENT_DESKTOP", &spec.xdg_current_desktop)
+                        .arg("--")
+                        .arg(prog);
+                    for a in parts {
+                        run.arg(a);
+                    }
+                    spec.xdg_current_desktop
+                }
+            }
+        };
         let desktop = Group::start(&mut run)?;
         fs::write(
             home.join(".run/status"),
@@ -984,5 +1735,39 @@ mod tests {
         }
         window.gap_ms = 0;
         assert_eq!(window.delay(7, now), 0);
+    }
+
+    #[test]
+    fn xsession_desktop_parser_handles_desktop_names_exec_and_hidden() {
+        let xfce = "\
+[Desktop Entry]\n\
+Name=Xfce Session\n\
+Exec=sh\n\
+DesktopNames=XFCE;\n\
+Type=Application\n";
+        let spec = parse_xsession_desktop_text("xfce", xfce).unwrap();
+        assert_eq!(spec.desktop_session, "xfce");
+        assert_eq!(spec.xdg_current_desktop, "XFCE");
+        assert_eq!(spec.exec_cmd, "sh");
+
+        let multi = "\
+[Desktop Entry]\n\
+Exec=/bin/sh --version\n\
+DesktopNames=GNOME-Flashback;GNOME;\n";
+        let spec2 = parse_xsession_desktop_text("gnome-flashback-metacity", multi).unwrap();
+        assert_eq!(spec2.xdg_current_desktop, "GNOME-Flashback:GNOME");
+        assert_eq!(spec2.exec_cmd, "/bin/sh --version");
+
+        let hidden = "[Desktop Entry]\nExec=sh\nHidden=true\n";
+        assert!(parse_xsession_desktop_text("hidden", hidden).is_none());
+
+        let default_placeholder = "[Desktop Entry]\nExec=default\n";
+        assert!(parse_xsession_desktop_text("lightdm-xsession", default_placeholder).is_none());
+    }
+
+    #[test]
+    fn shell_single_quoting_escapes_embedded_quotes_safely() {
+        assert_eq!(sh_quote("/home/otao"), "'/home/otao'");
+        assert_eq!(sh_quote("a'b"), "'a'\\''b'");
     }
 }

@@ -144,6 +144,65 @@ impl Damage {
         }
         Some(self.rects)
     }
+
+    /// Map accumulated damage to scaled destination viewport coordinates
+    /// (`0..v.width, 0..v.height`) and client window coordinates, expanded by
+    /// the resampling kernel margin (3 dest pixels) for seamless edges.
+    pub fn take_scaled(self, v: Viewport) -> Option<(Vec<Rect>, Vec<Rect>)> {
+        if self.full
+            || self.size.is_some_and(|s| s != v.source)
+            || v.width <= 0
+            || v.height <= 0
+            || v.source.w == 0
+            || v.source.h == 0
+        {
+            return None;
+        }
+        if unscaled(v) {
+            let mut client = self.rects.clone();
+            for r in &mut client {
+                r.x += v.left;
+                r.y += v.top;
+            }
+            return Some((self.rects, client));
+        }
+        let sw = i64::from(v.source.w);
+        let sh = i64::from(v.source.h);
+        let dw = i64::from(v.width);
+        let dh = i64::from(v.height);
+        let mut dst_rects = Vec::with_capacity(self.rects.len());
+        let mut client_rects = Vec::with_capacity(self.rects.len());
+        for r in self.rects {
+            let sx0 = i64::from(r.x.max(0));
+            let sy0 = i64::from(r.y.max(0));
+            let sx1 = (sx0 + i64::from(r.size.w)).min(sw);
+            let sy1 = (sy0 + i64::from(r.size.h)).min(sh);
+            if sx0 >= sx1 || sy0 >= sy1 {
+                continue;
+            }
+            let dx0 = ((sx0 * dw) / sw - 3).clamp(0, dw) as i32;
+            let dy0 = ((sy0 * dh) / sh - 3).clamp(0, dh) as i32;
+            let dx1 = (((sx1 * dw + sw - 1) / sw) + 3).clamp(0, dw) as i32;
+            let dy1 = (((sy1 * dh + sh - 1) / sh) + 3).clamp(0, dh) as i32;
+            if dx0 < dx1 && dy0 < dy1 {
+                let size = Size {
+                    w: (dx1 - dx0) as u32,
+                    h: (dy1 - dy0) as u32,
+                };
+                dst_rects.push(Rect {
+                    x: dx0,
+                    y: dy0,
+                    size,
+                });
+                client_rects.push(Rect {
+                    x: v.left + dx0,
+                    y: v.top + dy0,
+                    size,
+                });
+            }
+        }
+        Some((dst_rects, client_rects))
+    }
 }
 
 pub fn unscaled(v: Viewport) -> bool {

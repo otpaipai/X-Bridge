@@ -12,6 +12,7 @@ pub mod interaction;
 pub mod live;
 pub mod pairing;
 pub mod profiles;
+pub mod scaler;
 pub mod site;
 
 pub fn info(item: &Info) -> Value {

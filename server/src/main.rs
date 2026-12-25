@@ -20,7 +20,7 @@ use auth::{
 };
 use clap::{Args, Parser, Subcommand};
 use cluster::{NodePublisher, cluster_nodes_dir, default_node_name, read_user_cluster_sessions};
-use display::{DesktopMode, DesktopSession, Launch, NumaMode, NumaPolicy};
+use display::{DesktopMode, DesktopSession, Launch, NumaMode, NumaPolicy, RealUser};
 use serde_json::json;
 use sessions::Registry;
 use std::{
@@ -143,6 +143,9 @@ struct DevicesOptions {
     /// Authorized client certificates directory (defaults to ~/.config/xbridge/authorized_clients).
     #[arg(long)]
     dir: Option<PathBuf>,
+    /// Optional shared node-readable authorized directory (defaults to /var/lib/xbridge-auth/<UID> if present).
+    #[arg(long)]
+    extra_dir: Option<PathBuf>,
     /// Optional node gateway TLS directory containing paired_clients.json (defaults to ~/.config/xbridge/node-tls).
     #[arg(long)]
     node_tls_dir: Option<PathBuf>,
@@ -207,6 +210,9 @@ struct Serve {
     /// Enable offline Fcitx5 Pinyin in new desktop profiles (Ctrl+Space).
     #[arg(long, requires = "xvfb")]
     pinyin: bool,
+    /// Use the current user's real HOME, USER, SHELL, and native XFCE desktop instead of a synthetic sandbox HOME.
+    #[arg(long, requires = "xvfb")]
+    real_home: bool,
     /// Preset optimization bundle: 'default' (conservative) or 'eda' (full lossless pipeline).
     #[arg(
         long,
@@ -283,6 +289,15 @@ struct Serve {
     /// Hot-reloaded directory of paired client .pem certificates.
     #[arg(long)]
     authorized_dir: Option<PathBuf>,
+    /// Secondary directory where paired client .pem certificates are mirrored (e.g. for xbridge-node when $HOME is 0700).
+    #[arg(long)]
+    extra_authorized_dir: Option<PathBuf>,
+    /// Public server TLS certificate PEM advertised during SSH PairDevice when an external node gateway owns TLS.
+    #[arg(long)]
+    public_tls_cert: Option<PathBuf>,
+    /// Public TLS port advertised during SSH PairDevice when an external node gateway owns TLS.
+    #[arg(long)]
+    public_tls_port: Option<u16>,
     /// Password login mode on --listen: 'off', 'passwd', 'pam', or 'auto'.
     #[arg(long)]
     password_auth: Option<PasswordAuthMode>,
@@ -352,6 +367,9 @@ struct Service {
     render: live::RenderOptions,
     owner_user: String,
     authorized_dir: PathBuf,
+    extra_authorized_dir: Option<PathBuf>,
+    public_tls_cert: Option<PathBuf>,
+    public_tls_port: Option<u16>,
     cert_cache: AuthorizedCertCache,
     password_auth: PasswordAuthMode,
     pam_service: String,
@@ -476,6 +494,10 @@ impl Service {
                 PairDevice(pair) => {
                     let fp = save_paired_cert(&self.authorized_dir, &pair)?;
                     self.cert_cache.invalidate(&self.authorized_dir);
+                    if let Some(extra) = &self.extra_authorized_dir {
+                        let _ = save_paired_cert(extra, &pair);
+                        self.cert_cache.invalidate(extra);
+                    }
                     ctx.paired_fp = Some(fp);
                     let boot = match self.tls_info.lock().unwrap().clone() {
                         Some(info) => TlsBootstrap {
@@ -483,10 +505,22 @@ impl Service {
                             server_cert_der: info.cert_der,
                             tls_port: info.port,
                         },
-                        None => TlsBootstrap {
-                            fingerprint: String::new(),
-                            server_cert_der: Vec::new(),
-                            tls_port: 0,
+                        None => match (&self.public_tls_cert, self.public_tls_port) {
+                            (Some(cert_path), Some(port)) if port != 0 => {
+                                let raw = fs::read(cert_path).with_context(|| {
+                                    format!(
+                                        "reading gateway public TLS certificate {}",
+                                        cert_path.display()
+                                    )
+                                })?;
+                                let der = parse_pem_cert(&raw)?;
+                                TlsBootstrap {
+                                    fingerprint: fingerprint_sha256(&der),
+                                    server_cert_der: der,
+                                    tls_port: port,
+                                }
+                            }
+                            _ => bail!("TLS listener is not active on this server"),
                         },
                     };
                     Ok(Paired(boot))
@@ -770,6 +804,35 @@ async fn serve(mut args: Serve) -> Result<()> {
         size.pixels()? <= MAX_PIXELS && size.w >= 320 && size.h >= 240,
         "unsupported geometry"
     );
+    let os_acct = current_os_account().ok();
+    let owner_user = args
+        .owner_user
+        .clone()
+        .or_else(|| os_acct.as_ref().map(|a| a.user.clone()))
+        .unwrap_or_else(|| format!("uid-{}", uid()));
+    let owner_home = os_acct
+        .as_ref()
+        .map(|a| a.home.clone())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let real_home_user = if args.real_home {
+        let shell = os_acct
+            .as_ref()
+            .map(|a| a.shell.clone())
+            .unwrap_or_else(|| PathBuf::from("/bin/bash"));
+        let lang = std::env::var("LANG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "C.UTF-8".to_owned());
+        Some(RealUser {
+            user: owner_user.clone(),
+            home: owner_home.clone(),
+            shell,
+            lang,
+        })
+    } else {
+        None
+    };
     let live = if let Some(server) = args.xvfb {
         if args.pinyin {
             ensure!(
@@ -791,10 +854,16 @@ async fn serve(mut args: Serve) -> Result<()> {
             capacity.w >= size.w && capacity.h >= size.h,
             "desktop exceeds --max-size"
         );
-        let desktop = DesktopSession::resolve(args.desktop, args.xstartup.as_deref(), &profiles)?;
+        let desktop = DesktopSession::resolve(
+            args.desktop,
+            args.xstartup.as_deref(),
+            &profiles,
+            real_home_user.as_ref().map(|u| u.home.as_path()),
+        )?;
         Some(Launch {
             server: server.canonicalize()?,
             profiles,
+            real_home: real_home_user,
             size,
             capacity,
             desktop,
@@ -814,17 +883,6 @@ async fn serve(mut args: Serve) -> Result<()> {
     } else {
         None
     };
-    let os_acct = current_os_account().ok();
-    let owner_user = args
-        .owner_user
-        .clone()
-        .or_else(|| os_acct.as_ref().map(|a| a.user.clone()))
-        .unwrap_or_else(|| format!("uid-{}", uid()));
-    let owner_home = os_acct
-        .as_ref()
-        .map(|a| a.home.clone())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
     let cfg_root = default_user_config_dir().unwrap_or_else(|_| owner_home.join(".config/xbridge"));
     let authorized_dir = args
         .authorized_dir
@@ -957,6 +1015,9 @@ async fn serve(mut args: Serve) -> Result<()> {
         )?,
         owner_user,
         authorized_dir,
+        extra_authorized_dir: args.extra_authorized_dir,
+        public_tls_cert: args.public_tls_cert,
+        public_tls_port: args.public_tls_port,
         cert_cache,
         password_auth: effective_pw_auth,
         pam_service: args.pam_service,
@@ -1289,13 +1350,33 @@ fn run_passwd(args: PasswdOptions) -> Result<()> {
 }
 
 fn run_devices(args: DevicesOptions) -> Result<()> {
+    let custom_dir = args.dir.is_some();
     let dir = match args.dir {
         Some(d) => d,
         None => authorized_dir_for_home(&current_os_account()?.home),
     };
+    let extra_dir = match args.extra_dir {
+        Some(d) => Some(d),
+        None if !custom_dir => {
+            let candidate = PathBuf::from(format!("/var/lib/xbridge-auth/{}", uid()));
+            candidate.is_dir().then_some(candidate)
+        }
+        None => None,
+    };
     match args.action {
         DeviceAction::List => {
-            let items = list_paired_devices(&dir)?;
+            let mut items = list_paired_devices(&dir)?;
+            if let Some(extra) = &extra_dir
+                && let Ok(more) = list_paired_devices(extra)
+            {
+                let mut seen: BTreeSet<String> =
+                    items.iter().map(|i| i.fingerprint.clone()).collect();
+                for item in more {
+                    if seen.insert(item.fingerprint.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&items)?);
             } else if items.is_empty() {
@@ -1308,6 +1389,11 @@ fn run_devices(args: DevicesOptions) -> Result<()> {
         }
         DeviceAction::Revoke { target } => {
             let mut revoked_fps = revoke_paired_device(&dir, &target)?;
+            if let Some(extra) = &extra_dir
+                && let Ok(more) = revoke_paired_device(extra, &target)
+            {
+                revoked_fps.extend(more);
+            }
             let node_idx = match args.node_tls_dir {
                 Some(d) => Some(d.join("paired_clients.json")),
                 None => default_user_config_dir()

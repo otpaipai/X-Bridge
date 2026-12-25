@@ -1,6 +1,6 @@
 use super::{layout::Scale, *};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -15,9 +15,10 @@ use xb_client::{
     damage::{Damage, source_clip, unscaled},
     interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button},
     live::View,
+    scaler::ScaledSurface,
 };
 use xb_protocol::{
-    Size,
+    Rect, Size,
     control::{ClusterInfo, ShadowAccess},
     live::{AssistNotice, CursorShape, Input, InputStream},
     window::Window as UpdateWindowConfig,
@@ -64,6 +65,8 @@ struct Window {
     layout: layout::Layout,
     bar: menu::Capsule,
     dirty: Cell<bool>,
+    scaled: RefCell<ScaledSurface>,
+    scaled_dirty: RefCell<Option<Vec<Rect>>>,
     shortcuts: Cell<u128>,
     access: Cell<Option<ShadowAccess>>,
     switching: Cell<bool>,
@@ -370,6 +373,7 @@ impl Window {
             }
             exchange::DIRTY => {
                 self.dirty.set(!self.dirty.get());
+                *self.scaled_dirty.borrow_mut() = None;
                 // A mode change always starts with a complete exposure. The
                 // streaming thread can keep accumulating damage concurrently.
                 unsafe {
@@ -413,14 +417,35 @@ impl Window {
     fn invalidate_updates(&self, hwnd: HWND) {
         // Release the accumulator before calling user32. The next committed
         // frame can immediately start a new batch, even during a repaint.
-        let partial = self
-            .dirty
-            .get()
-            .then(|| {
+        let v = self.viewport(hwnd);
+        let mapped = if self.dirty.get() {
+            v.and_then(|vp| {
                 let batch = std::mem::take(&mut *self.shared.damage.lock().ok()?);
-                batch.take(self.viewport(hwnd)?)
+                batch.take_scaled(vp)
             })
-            .flatten();
+        } else {
+            if let Ok(mut d) = self.shared.damage.lock() {
+                let _ = std::mem::take(&mut *d);
+            }
+            None
+        };
+        let partial = match mapped {
+            Some((dst_rects, client_rects)) => {
+                let mut slot = self.scaled_dirty.borrow_mut();
+                if let Some(existing) = slot.as_mut() {
+                    if existing.len() + dst_rects.len() <= 32 {
+                        existing.extend(dst_rects);
+                    } else {
+                        *slot = None;
+                    }
+                }
+                Some(client_rects)
+            }
+            None => {
+                *self.scaled_dirty.borrow_mut() = None;
+                None
+            }
+        };
         // SAFETY: these are client coordinates, copied during InvalidateRect.
         unsafe {
             if let Some(rects) = partial {
@@ -484,62 +509,126 @@ impl Window {
                     }
                     let mut info: BITMAPINFO = std::mem::zeroed();
                     info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                    info.bmiHeader.biWidth = size.w as i32;
-                    info.bmiHeader.biHeight = -(size.h as i32);
                     info.bmiHeader.biPlanes = 1;
                     info.bmiHeader.biBitCount = 32;
                     info.bmiHeader.biCompression = BI_RGB;
                     SetStretchBltMode(dc, COLORONCOLOR);
                     let mut sampled = 0;
                     let mut lines = 0;
-                    let partial = self.dirty.get() && unscaled(v);
-                    let clip = source_clip(v, p.left, p.top, p.right, p.bottom);
-                    if partial && let Some(rect) = clip {
-                        // Keep the original stride. Rebase the top-down DIB
-                        // at the first affected row and limit its height.
-                        let y = rect.y as usize;
-                        let stride = size.w as usize * 4;
-                        let data = &pixels[y * stride..(y + rect.size.h as usize) * stride];
-                        let width = rect.size.w as i32;
-                        let height = rect.size.h as i32;
-                        info.bmiHeader.biHeight = -height;
-                        lines = StretchDIBits(
-                            dc,
-                            v.left + rect.x,
-                            v.top + rect.y,
-                            width,
-                            height,
-                            rect.x,
-                            0,
-                            width,
-                            height,
-                            data.as_ptr().cast(),
-                            &info,
-                            DIB_RGB_COLORS,
-                            SRCCOPY,
-                        );
-                        sampled = rect.size.w * rect.size.h;
-                    }
-                    if !partial || (clip.is_some() && lines <= 0) {
-                        // Scaling needs one common sampling origin. A GDI
-                        // failure on a subrectangle also retries the full DIB.
+                    if unscaled(v) {
+                        self.scaled.borrow_mut().clear();
+                        *self.scaled_dirty.borrow_mut() = None;
+                        info.bmiHeader.biWidth = size.w as i32;
                         info.bmiHeader.biHeight = -(size.h as i32);
-                        lines = StretchDIBits(
-                            dc,
-                            v.left,
-                            v.top,
-                            v.width,
-                            v.height,
-                            0,
-                            0,
-                            size.w as i32,
-                            size.h as i32,
-                            pixels.as_ptr().cast(),
-                            &info,
-                            DIB_RGB_COLORS,
-                            SRCCOPY,
+                        let partial = self.dirty.get();
+                        let clip = source_clip(v, p.left, p.top, p.right, p.bottom);
+                        if partial && let Some(rect) = clip {
+                            // Keep the original stride. Rebase the top-down DIB
+                            // at the first affected row and limit its height.
+                            let y = rect.y as usize;
+                            let stride = size.w as usize * 4;
+                            let data = &pixels[y * stride..(y + rect.size.h as usize) * stride];
+                            let width = rect.size.w as i32;
+                            let height = rect.size.h as i32;
+                            info.bmiHeader.biHeight = -height;
+                            lines = StretchDIBits(
+                                dc,
+                                v.left + rect.x,
+                                v.top + rect.y,
+                                width,
+                                height,
+                                rect.x,
+                                0,
+                                width,
+                                height,
+                                data.as_ptr().cast(),
+                                &info,
+                                DIB_RGB_COLORS,
+                                SRCCOPY,
+                            );
+                            sampled = rect.size.w * rect.size.h;
+                        }
+                        if !partial || (clip.is_some() && lines <= 0) {
+                            info.bmiHeader.biHeight = -(size.h as i32);
+                            lines = StretchDIBits(
+                                dc,
+                                v.left,
+                                v.top,
+                                v.width,
+                                v.height,
+                                0,
+                                0,
+                                size.w as i32,
+                                size.h as i32,
+                                pixels.as_ptr().cast(),
+                                &info,
+                                DIB_RGB_COLORS,
+                                SRCCOPY,
+                            );
+                            sampled = size.w * size.h;
+                        }
+                    } else if v.width > 0 && v.height > 0 {
+                        let stamp = guard.stamp();
+                        let dirty_rects = self.scaled_dirty.borrow_mut().replace(Vec::new());
+                        let mut scaler = self.scaled.borrow_mut();
+                        let scaled_buf = scaler.resample(
+                            size,
+                            pixels,
+                            (stamp.epoch, stamp.frame),
+                            v.width as u32,
+                            v.height as u32,
+                            dirty_rects.as_deref(),
                         );
-                        sampled = size.w * size.h;
+                        if !scaled_buf.is_empty() {
+                            info.bmiHeader.biWidth = v.width;
+                            let cx0 = p.left.saturating_sub(v.left).max(0);
+                            let cy0 = p.top.saturating_sub(v.top).max(0);
+                            let cx1 = p.right.saturating_sub(v.left).min(v.width);
+                            let cy1 = p.bottom.saturating_sub(v.top).min(v.height);
+                            if self.dirty.get() && cx1 > cx0 && cy1 > cy0 {
+                                let sub_w = cx1 - cx0;
+                                let sub_h = cy1 - cy0;
+                                let stride = v.width as usize * 4;
+                                let start = cy0 as usize * stride;
+                                let end = cy1 as usize * stride;
+                                info.bmiHeader.biHeight = -sub_h;
+                                lines = StretchDIBits(
+                                    dc,
+                                    v.left + cx0,
+                                    v.top + cy0,
+                                    sub_w,
+                                    sub_h,
+                                    cx0,
+                                    0,
+                                    sub_w,
+                                    sub_h,
+                                    scaled_buf[start..end].as_ptr().cast(),
+                                    &info,
+                                    DIB_RGB_COLORS,
+                                    SRCCOPY,
+                                );
+                                sampled = (sub_w * sub_h) as u32;
+                            }
+                            if lines <= 0 && (cx1 > cx0 && cy1 > cy0 || !self.dirty.get()) {
+                                info.bmiHeader.biHeight = -v.height;
+                                lines = StretchDIBits(
+                                    dc,
+                                    v.left,
+                                    v.top,
+                                    v.width,
+                                    v.height,
+                                    0,
+                                    0,
+                                    v.width,
+                                    v.height,
+                                    scaled_buf.as_ptr().cast(),
+                                    &info,
+                                    DIB_RGB_COLORS,
+                                    SRCCOPY,
+                                );
+                                sampled = (v.width * v.height) as u32;
+                            }
+                        }
                     }
                     drawn = Some((guard.stamp().frame, lines > 0, sampled));
                 } else {
@@ -1050,6 +1139,8 @@ pub fn open(
         layout: layout::Layout::default(),
         bar: menu::Capsule::default(),
         dirty: Cell::new(dirty_paint),
+        scaled: RefCell::new(ScaledSurface::default()),
+        scaled_dirty: RefCell::new(None),
         shortcuts: Cell::new(0),
         access: Cell::new(access),
         switching: Cell::new(false),

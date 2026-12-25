@@ -947,16 +947,28 @@ xb_request_done(void)
             continue;
         }
         if (RegionNotEmpty(r)) {
-            if (with_metrics && !RegionBroken(r))
-                count_damage(i, r);
-            if (nlearns)
-                cancel_learns(o, NULL, r);
-            RegionUnion(&o->invalid, &o->invalid, r);
-            check_region(&o->invalid);
-            if (!i) {
-                RegionUnion(&dirty, &dirty, r);
-                check_region(&dirty);
+            BoxRec bounds = {
+                0, 0,
+                i ? (int)o->pix->drawable.width : (int)w,
+                i ? (int)o->pix->drawable.height : (int)h,
+            };
+            RegionRec clipped;
+            RegionInit(&clipped, &bounds, 1);
+            RegionIntersect(&clipped, &clipped, r);
+            check_region(&clipped);
+            if (RegionNotEmpty(&clipped)) {
+                if (with_metrics && !RegionBroken(&clipped))
+                    count_damage(i, &clipped);
+                if (nlearns)
+                    cancel_learns(o, NULL, &clipped);
+                RegionUnion(&o->invalid, &o->invalid, &clipped);
+                check_region(&o->invalid);
+                if (!i) {
+                    RegionUnion(&dirty, &dirty, &clipped);
+                    check_region(&dirty);
+                }
             }
+            RegionUninit(&clipped);
             DamageEmpty(o->damage);
         }
     }
@@ -1211,10 +1223,29 @@ publish(WindowPtr root, CARD32 frame)
     if (control & FORCED)
         force_reset(FORCED);
     RegionPtr residual = &objects->invalid;
+    {
+        BoxRec visible = { 0, 0, (int)w, (int)h };
+        RegionRec screen_clip;
+        RegionInit(&screen_clip, &visible, 1);
+        RegionIntersect(&dirty, &dirty, &screen_clip);
+        RegionIntersect(residual, residual, &screen_clip);
+        RegionUninit(&screen_clip);
+        check_region(&dirty);
+        check_region(residual);
+    }
     if (control & PIXELS) {
         flags |= PIXELS;
         RegionCopy(residual, &dirty);
         count = 0;
+    }
+    if (!(flags & RESET)) {
+        BoxPtr chk = RegionRects(residual);
+        for (int i = RegionNumRects(residual); i > 0; --i, ++chk) {
+            if (!inside(objects, chk->x1, chk->y1, chk->x2 - chk->x1, chk->y2 - chk->y1)) {
+                force_reset(UNPROVEN);
+                break;
+            }
+        }
     }
     if (!(flags & RESET) &&
         (RegionBroken(residual) || count + mask_count + RegionNumRects(residual) > limit ||

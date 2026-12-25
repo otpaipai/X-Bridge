@@ -56,6 +56,8 @@ pub struct NssAccount {
     pub gid: u32,
     pub user: String,
     pub home: PathBuf,
+    #[serde(default = "default_shell")]
+    pub shell: PathBuf,
     #[serde(default)]
     pub groups: BTreeSet<String>,
     #[serde(default = "default_channel")]
@@ -64,6 +66,10 @@ pub struct NssAccount {
 
 fn default_channel() -> String {
     "default".to_owned()
+}
+
+fn default_shell() -> PathBuf {
+    PathBuf::from("/bin/bash")
 }
 
 impl NssAccount {
@@ -93,10 +99,14 @@ pub fn validate_username(user: &str) -> Result<()> {
 #[derive(Clone, Default)]
 pub struct AccountDirectory {
     override_file: Option<PathBuf>,
+    shared_auth_root: Option<PathBuf>,
 }
 
 impl AccountDirectory {
-    pub fn new(override_file: Option<PathBuf>) -> Result<Self> {
+    pub fn with_shared_auth(
+        override_file: Option<PathBuf>,
+        shared_auth_root: Option<PathBuf>,
+    ) -> Result<Self> {
         if let Some(path) = &override_file {
             ensure!(
                 path.is_absolute(),
@@ -108,7 +118,10 @@ impl AccountDirectory {
                 "--accounts-file must be a private regular file"
             );
         }
-        Ok(Self { override_file })
+        Ok(Self {
+            override_file,
+            shared_auth_root,
+        })
     }
 
     pub fn list_known_accounts(&self) -> Result<Vec<NssAccount>> {
@@ -117,8 +130,8 @@ impl AccountDirectory {
             return Ok(list);
         }
         // In OS NSS mode without enumerating an entire 50,000-user LDAP directory,
-        // discover accounts that currently have an active /run/xbridge-<uid> runtime dir
-        // or are the current process owner.
+        // discover accounts that currently have an active /run/xbridge-<uid> runtime dir,
+        // a paired device directory under shared_auth_root/<uid>, or are the current owner.
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         if let Ok(me) = current_os_account() {
@@ -129,6 +142,20 @@ impl AccountDirectory {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if let Some(uid_str) = name.to_str().and_then(|s| s.strip_prefix("xbridge-"))
+                    && let Ok(uid) = uid_str.parse::<u32>()
+                    && uid != 0
+                    && seen.insert(uid)
+                    && let Ok(acct) = resolve_os_uid(uid)
+                {
+                    out.push(acct);
+                }
+            }
+        }
+        if let Some(auth_root) = &self.shared_auth_root
+            && let Ok(entries) = fs::read_dir(auth_root)
+        {
+            for entry in entries.flatten() {
+                if let Some(uid_str) = entry.file_name().to_str()
                     && let Ok(uid) = uid_str.parse::<u32>()
                     && uid != 0
                     && seen.insert(uid)
@@ -190,6 +217,12 @@ fn parse_passwd_line(text: &str) -> Result<NssAccount> {
     let uid: u32 = parts[2].parse().context("invalid NSS UID")?;
     let gid: u32 = parts[3].parse().context("invalid NSS GID")?;
     let home = PathBuf::from(parts[5]);
+    let raw_shell = PathBuf::from(parts[6].trim());
+    let shell = if !parts[6].trim().is_empty() && raw_shell.is_file() {
+        raw_shell
+    } else {
+        default_shell()
+    };
     let groups_out = std::process::Command::new("/usr/bin/id")
         .env_clear()
         .args(["-Gn", "--", &user])
@@ -209,6 +242,7 @@ fn parse_passwd_line(text: &str) -> Result<NssAccount> {
         gid,
         user,
         home,
+        shell,
         groups,
         channel: default_channel(),
     })
@@ -815,6 +849,7 @@ mod tests {
             gid: uid,
             user: user.to_owned(),
             home: PathBuf::from(format!("/home/{user}")),
+            shell: default_shell(),
             groups: groups.iter().map(|s| (*s).to_owned()).collect(),
             channel: "default".into(),
         };

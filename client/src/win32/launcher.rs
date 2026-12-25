@@ -1530,7 +1530,6 @@ impl Launcher {
         };
         let depth = self.forced.unwrap_or(site.window);
         self.drafts.borrow_mut()[usize::from(self.ssh.get())] = site.clone();
-        set(h, PASSWORD, "");
         self.dispatch(
             h,
             Job {
@@ -1587,9 +1586,24 @@ impl Launcher {
                 self.clear(h);
                 self.status.replace(tr("Request failed", "请求失败").into());
                 repaint(h);
-                show_error(&format!("{e:#}"));
+                let raw = format!("{e:#}");
+                let message = if raw.contains("deadline has elapsed") {
+                    if zh() {
+                        format!(
+                            "连接服务器超时（请检查服务器地址、端口，以及服务端防火墙是否已放行对应端口，例如 sudo ufw allow 14500/tcp）。\r\n\r\n详细信息：{raw}"
+                        )
+                    } else {
+                        format!(
+                            "Connection timed out (check the server address, port, and server firewall rules, e.g. port 14500/tcp).\r\n\r\nDetails: {raw}"
+                        )
+                    }
+                } else {
+                    raw
+                };
+                show_error(&message);
             }
             Ok(reply) => {
+                set(h, PASSWORD, "");
                 let list = item(h, LIST);
                 let mut site = job.site;
                 if let Some(direct) = reply.paired {

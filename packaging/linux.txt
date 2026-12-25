@@ -11,7 +11,7 @@ X-Bridge Ubuntu 26.04 x86_64 开发预览
 默认启动调优版 XFCE，也可在 profiles/xstartup 放置可执行脚本或用 --desktop / --xstartup 指定桌面环境。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。请使用同一批 0.5.0 客户端和服务端。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。请使用同一批 0.5.1 客户端和服务端。
 客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 

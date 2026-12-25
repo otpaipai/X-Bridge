@@ -31,8 +31,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixStream},
-    sync::Semaphore,
+    process::Command as AsyncCommand,
+    sync::{Mutex as AsyncMutex, Semaphore},
     time::timeout,
 };
 use xb_protocol::{
@@ -104,6 +106,18 @@ pub struct Options {
     /// Trusted peer gateway client certificates allowed to forward already-authenticated RouteNode hops.
     #[arg(long = "trusted-gateway-cert")]
     pub trusted_gateway_certs: Vec<PathBuf>,
+    /// Optional world-readable output path for the public server TLS PEM certificate (for local SSH PairDevice).
+    #[arg(long)]
+    pub public_cert_out: Option<PathBuf>,
+    /// Optional root directory containing `<uid>/*.pem` paired client certificates (when `/home/<user>` is 0700).
+    #[arg(long)]
+    pub shared_authorized_root: Option<PathBuf>,
+    /// Optional Unix socket of the local systemd session activator for on-demand per-user daemon startup.
+    #[arg(long)]
+    pub activate_socket: Option<PathBuf>,
+    /// Optional executable (`<cmd> <uid> <user>`) for on-demand per-user daemon startup.
+    #[arg(long)]
+    pub activate_cmd: Option<PathBuf>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -301,6 +315,8 @@ enum TlsPeerIdentity {
     TrustedGateway,
 }
 
+type ActivationMap = Mutex<BTreeMap<u32, Arc<AsyncMutex<()>>>>;
+
 #[derive(Clone)]
 struct NodeGateway {
     accounts: AccountDirectory,
@@ -311,6 +327,10 @@ struct NodeGateway {
     limiter: AuthLimiter,
     cert_cache: AuthorizedCertCache,
     pairing_store: Arc<NodePairingStore>,
+    shared_authorized_root: Option<PathBuf>,
+    activate_socket: Option<PathBuf>,
+    activate_cmd: Option<PathBuf>,
+    activating: Arc<ActivationMap>,
     node_name: String,
     advertise_endpoint: String,
     cluster_dir: Option<PathBuf>,
@@ -359,7 +379,10 @@ pub async fn run(args: Options) -> Result<()> {
         _ => bail!("supply --auto-tls or both --cert and --key for xb-server node"),
     };
 
-    let accounts = AccountDirectory::new(args.accounts_file)?;
+    let accounts = AccountDirectory::with_shared_auth(
+        args.accounts_file,
+        args.shared_authorized_root.clone(),
+    )?;
     let cert_cache = AuthorizedCertCache::default();
     let pairing_store = Arc::new(NodePairingStore::open(&tls_dir)?);
 
@@ -373,6 +396,7 @@ pub async fn run(args: Options) -> Result<()> {
     let accounts_for_tls = accounts.clone();
     let cache_for_tls = cert_cache.clone();
     let store_for_tls = pairing_store.clone();
+    let shared_for_tls = args.shared_authorized_root.clone();
     let gw_for_tls = trusted_gw_ders.clone();
     let allow_unauth = args.password_auth != PasswordAuthMode::Off;
     let gate = DynamicTlsGate::new(
@@ -398,11 +422,32 @@ pub async fn run(args: Options) -> Result<()> {
                     ) {
                         return Some(TlsPeerIdentity::User(acct));
                     }
+                    if let Some(root) = &shared_for_tls {
+                        let shared_dir = root.join(acct.uid.to_string());
+                        if cache_for_tls.contains_in_dir(&shared_dir, Some(acct.uid), der) {
+                            return Some(TlsPeerIdentity::User(acct));
+                        }
+                    }
                 }
             }
             None
         },
     )?;
+
+    if let Some(pub_out) = &args.public_cert_out {
+        if let Some(parent) = pub_out.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let pem = encode_pem_cert(gate.server_cert_der())?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(pub_out)?;
+        f.write_all(pem.as_bytes())?;
+        f.sync_all()?;
+    }
 
     let listener = TcpListener::bind(args.listen).await?;
     let local_addr = listener.local_addr()?;
@@ -421,6 +466,10 @@ pub async fn run(args: Options) -> Result<()> {
         limiter: AuthLimiter::default(),
         cert_cache,
         pairing_store,
+        shared_authorized_root: args.shared_authorized_root,
+        activate_socket: args.activate_socket,
+        activate_cmd: args.activate_cmd,
+        activating: Arc::new(Mutex::new(BTreeMap::new())),
         node_name,
         advertise_endpoint,
         cluster_dir: args.cluster_dir,
@@ -490,6 +539,95 @@ impl NodeGateway {
         Ok(wire)
     }
 
+    fn activation_lock(&self, uid: u32) -> Arc<AsyncMutex<()>> {
+        let mut map = self.activating.lock().unwrap();
+        map.entry(uid)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    async fn trigger_user_activation(&self, acct: &NssAccount) -> Result<()> {
+        ensure!(
+            acct.uid != 0 && acct.uid != 65534 && acct.uid != u32::MAX,
+            "refusing on-demand activation for system UID {}",
+            acct.uid
+        );
+        if let Some(sock_path) = &self.activate_socket {
+            let mut stream = timeout(Duration::from_secs(5), UnixStream::connect(sock_path))
+                .await
+                .context("activator socket connect timeout")?
+                .with_context(|| format!("connecting to activator {}", sock_path.display()))?;
+            let req = format!("{}\n", acct.uid);
+            timeout(Duration::from_secs(5), async {
+                stream.write_all(req.as_bytes()).await?;
+                stream.flush().await
+            })
+            .await
+            .context("activator write timeout")??;
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream);
+            timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .context("activator response timeout")??;
+            ensure!(
+                line.trim() == "OK",
+                "activator rejected UID {}: {}",
+                acct.uid,
+                line.trim()
+            );
+            return Ok(());
+        }
+        if let Some(cmd) = &self.activate_cmd {
+            let status = timeout(
+                Duration::from_secs(5),
+                AsyncCommand::new(cmd)
+                    .arg(acct.uid.to_string())
+                    .arg(&acct.user)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::inherit())
+                    .status(),
+            )
+            .await
+            .context("activate-cmd timeout")?
+            .with_context(|| format!("spawning activate-cmd {}", cmd.display()))?;
+            ensure!(status.success(), "activate-cmd exited with {status}");
+            return Ok(());
+        }
+        bail!("no user backend activator configured")
+    }
+
+    async fn connect_or_activate_own_backend(&self, caller: &NssAccount) -> Result<Wire> {
+        if let Ok(wire) = self.connect_user_backend(caller).await {
+            return Ok(wire);
+        }
+        if self.activate_socket.is_none() && self.activate_cmd.is_none() {
+            return self.connect_user_backend(caller).await;
+        }
+        let guard = self.activation_lock(caller.uid);
+        let _locked = guard.lock().await;
+        if let Ok(wire) = self.connect_user_backend(caller).await {
+            return Ok(wire);
+        }
+        eprintln!(
+            "AUDIT ACTIVATE user={} uid={} node={}",
+            caller.user, caller.uid, self.node_name
+        );
+        self.trigger_user_activation(caller).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            match self.connect_user_backend(caller).await {
+                Ok(wire) => return Ok(wire),
+                Err(last_err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(last_err.context("activated user service did not become ready"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
     async fn persist_device_pair(&self, acct: &NssAccount, pair: &DevicePair) -> Result<String> {
         let fp = self.pairing_store.record(&acct.user, pair)?;
         // Also best-effort write to user's $HOME/.config/xbridge/authorized_clients/
@@ -497,10 +635,13 @@ impl NodeGateway {
         let auth_dir = acct.authorized_clients_dir();
         if save_paired_cert(&auth_dir, pair).is_ok() {
             self.cert_cache.invalidate(&auth_dir);
-        } else if let Ok(mut backend) = self.connect_user_backend(acct).await {
+        } else if let Ok(mut backend) = self.connect_or_activate_own_backend(acct).await {
             let _ = backend.request(Control::PairDevice(pair.clone())).await;
             let _ = backend.finish().await;
             self.cert_cache.invalidate(&auth_dir);
+            if let Some(root) = &self.shared_authorized_root {
+                self.cert_cache.invalidate(&root.join(acct.uid.to_string()));
+            }
         }
         Ok(fp)
     }
@@ -742,7 +883,12 @@ impl NodeGateway {
                         || (!self.advertise_endpoint.is_empty() && node == self.advertise_endpoint);
 
                     if is_local_node {
-                        let Ok(backend) = self.connect_user_backend(&target_acct).await else {
+                        let backend_res = if cross_user {
+                            self.connect_user_backend(&target_acct).await
+                        } else {
+                            self.connect_or_activate_own_backend(&target_acct).await
+                        };
+                        let Ok(backend) = backend_res else {
                             wire.control(Control::Denied(Denial::Unavailable)).await?;
                             continue;
                         };
@@ -811,7 +957,7 @@ impl NodeGateway {
                 }
                 other => {
                     if own_backend.is_none() {
-                        match self.connect_user_backend(&caller).await {
+                        match self.connect_or_activate_own_backend(&caller).await {
                             Ok(b) => own_backend = Some(b),
                             Err(_) => {
                                 wire.control(Control::Denied(Denial::Unavailable)).await?;
