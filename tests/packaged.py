@@ -76,7 +76,7 @@ def main():
         if args.full:
             cases.extend([('auxiliary.py',100),('duplex.py',100),('exchange_viewer.py',280),
                           ('slow_link.py',350)])
-            if any(name.startswith('X-Bridge-0.3.0-') for name in names):
+            if any(name.startswith(('X-Bridge-0.3.0-','X-Bridge-0.4.0-')) for name in names):
                 cases.extend([('provision.py',100),('window.py',130),('paint_viewer.py',160),
                               ('launcher_profiles.py',140),('wake.py',150),
                               ('files.py',180),('scroll.py',200),('navigation.py',180),

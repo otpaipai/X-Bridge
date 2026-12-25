@@ -13,7 +13,7 @@ from links import CLIENT, service, certificates, require, cli, tls
 
 HEADER = struct.Struct('<4sHHIIQQ')
 VERSION=sp.check_output([CLIENT,'--version'],timeout=5).split()[1]
-FEATURES={b'0.2.0':255,b'0.3.0':8191}[VERSION]
+FEATURES={b'0.2.0':255,b'0.3.0':8191,b'0.4.0':8191}[VERSION]
 HELLO=struct.pack('<IIB',FEATURES,36*1024*1024,len(VERSION))+VERSION
 
 

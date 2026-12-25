@@ -14,7 +14,7 @@
 
 [实测拖窗位置与延迟](docs/benchmarks/p7-drag.md) · [4K 窗口复制合并](docs/benchmarks/p7-merge.md) · [唤醒、光标与点击](docs/benchmarks/p7-wake.md) · [带宽变化与画面延迟](docs/benchmarks/p7-adaptive.md) · [TCP 抖动和丢包](docs/benchmarks/p7-netem.md) · [Chromium 滚动与同机对照](docs/benchmarks/p7-translation.md) · [真实版图平移与缩放](docs/benchmarks/virtuoso-motion.md) · [选区与高亮](docs/benchmarks/virtuoso-selection.md) · [应用退出](docs/benchmarks/virtuoso-exit.md)
 
-0.3.0 预览需配套升级两端，[核对包摘要与兼容性](docs/benchmarks/p9.md)。首选保持默认设置；面向 EDA 与多窗口高延迟或跳板链路可直接试用 `--profile eda`（整合窗口层背景恢复 `--layers`、可见画布 `--pixmaps`、跨帧字形与图案 `--masks`、光栅 `--raster`、移动合并 `--merge-moves`、平移 `--scroll`、无损少色 `--xeda`、残余矩形缓存 `--image-cache`、空闲唤醒 `--idle-wake`、自适应窗口 `--adaptive-window`、按速率自适应 `LZ4/Zstd` 压缩 `--compression auto` 以及多路服务器按会话 NUMA 绑定 `--numa auto`），也可按实际场景分项开启。启动参数和约束见[部署说明](docs/deployment.md)。
+0.4.0 预览需配套升级两端，[核对包摘要与兼容性](docs/benchmarks/p9.md)。首选保持默认设置；面向 EDA 与多窗口高延迟或跳板链路可直接试用 `--profile eda`（整合窗口层背景恢复 `--layers`、可见画布 `--pixmaps`、跨帧字形与图案 `--masks`、光栅 `--raster`、移动合并 `--merge-moves`、平移 `--scroll`、无损少色 `--xeda`、残余矩形缓存 `--image-cache`、空闲唤醒 `--idle-wake`、自适应窗口 `--adaptive-window`、按速率自适应 `LZ4/Zstd` 压缩 `--compression auto` 以及多路服务器按会话 NUMA 绑定 `--numa auto`），也可按实际场景分项开启。启动参数和约束见[部署说明](docs/deployment.md)。
 
 源码版的服务端可以在带宽恢复、往返时间同时上升时逐步放开在途限制。见 [rise4 对照与回归验证](docs/benchmarks/p7-rise4.md)。该行为仅影响开启 `--adaptive-window` 且协商深度至少为 3 的连接。
 
