@@ -1,7 +1,7 @@
 //! One producer per live attachment. The next frame is derived from the
 //! previous *ordered* update. An invalidation forces a fresh slot baseline
 //! and discards the speculative caches before sending another dependency.
-use super::{moves, stats};
+use super::{cache::ResidualCache, moves, stats};
 use crate::{display::Wake, sessions::Lease};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -82,6 +82,7 @@ pub struct RenderOptions {
     delta: bool,
     scroll: bool,
     xeda: bool,
+    image_cache: bool,
     compression: CompressionMode,
     pub(super) adaptive_window: bool,
     merge_moves: bool,
@@ -89,10 +90,12 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         delta: bool,
         scroll: bool,
         xeda: bool,
+        image_cache: bool,
         compression: CompressionMode,
         adaptive_window: bool,
         merge_moves: bool,
@@ -102,6 +105,7 @@ impl RenderOptions {
             delta: delta || scroll,
             scroll,
             xeda,
+            image_cache,
             compression,
             adaptive_window,
             merge_moves,
@@ -119,6 +123,7 @@ pub(super) struct Renderer {
     shadow: Option<Desktop>,
     scroll: bool,
     layer: Option<Underlay>,
+    image_cache: Option<ResidualCache>,
     merge_moves: bool,
     xeda: bool,
     compression: CompressionMode,
@@ -137,6 +142,7 @@ impl Renderer {
             audit: Desktop::new(epoch)?,
             shadow: options.delta.then(|| Desktop::new(epoch)).transpose()?,
             layer: None,
+            image_cache: options.image_cache.then(ResidualCache::new),
             merge_moves: options.merge_moves,
             scroll: options.scroll,
             xeda: options.xeda,
@@ -327,6 +333,9 @@ impl Renderer {
             }
             if changed {
                 self.sequence = n;
+                if let Some(cache) = &mut self.image_cache {
+                    cache.plan(&mut frame)?;
+                }
             }
         }
         if let Some(image) = reference {
@@ -363,6 +372,7 @@ mod tests {
         let mut renderer = Renderer::new(
             3,
             &RenderOptions::new(
+                false,
                 false,
                 false,
                 false,

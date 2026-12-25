@@ -1,3 +1,4 @@
+mod cache;
 mod moves;
 mod render;
 mod stats;

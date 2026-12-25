@@ -108,7 +108,7 @@ impl Drop for Group {
 struct RuntimeFiles(File);
 impl Drop for RuntimeFiles {
     fn drop(&mut self) {
-        for name in ["status", "Xauthority"] {
+        for name in ["status", "numa", "Xauthority"] {
             let _ = unlinkat(&self.0, name, AtFlags::empty());
         }
     }
@@ -547,15 +547,11 @@ impl Display {
         let desktop = Group::start(&mut run)?;
         fs::write(
             home.join(".run/status"),
-            match numa_node {
-                Some(node) => format!(
-                    "{display} {} {} numa={node}\n",
-                    server.0.id(),
-                    desktop.0.id()
-                ),
-                None => format!("{display} {} {}\n", server.0.id(), desktop.0.id()),
-            },
+            format!("{display} {} {}\n", server.0.id(), desktop.0.id()),
         )?;
+        if let Some(node) = numa_node {
+            fs::write(home.join(".run/numa"), format!("{node}\n"))?;
+        }
         Ok(Self {
             desktop,
             server,

@@ -257,7 +257,10 @@ fn should_row_delta(frame: &Frame) -> bool {
         let Op::Patch { rect, bgra, .. } = op else {
             continue;
         };
-        if rect.size.w < 8 || bgra.len() < 4096 {
+        let Ok(pixels) = rect.size.pixels() else {
+            continue;
+        };
+        if bgra.len() != pixels * 4 || rect.size.w < 8 || bgra.len() < 4096 {
             continue;
         }
         patches += 1;

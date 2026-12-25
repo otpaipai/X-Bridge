@@ -37,18 +37,24 @@ fn plan(surface: &Surface, rect: Rect, pixels: &[u8], budget: usize) -> Option<V
     for (y, row) in pixels.chunks_exact(stride).enumerate() {
         let first = start + surface.stride() * y;
         let old = &surface.data[first..first + stride];
-        if old == row {
+        // Single-pass 16-pixel (64-byte) block scan avoids reading changed
+        // rows twice (`old == row` followed by `blocks.position`).
+        let old_blocks = old.chunks(64);
+        let new_blocks = row.chunks(64);
+        let total_blocks = old_blocks.len();
+        let Some(first_idx) = old_blocks.zip(new_blocks).position(|(a, b)| a != b) else {
             continue;
-        }
-        // Compare at 16-pixel granularity and retain both boundary blocks.
-        // A difference anywhere inside the band retains the actual BGRA.
-        let mut blocks = old.chunks(64).zip(row.chunks(64));
-        let left = 64 * blocks.position(|(a, b)| a != b).expect("changed row");
-        let right = if let Some(n) = blocks.rposition(|(a, b)| a != b) {
-            (left + 64 * (n + 2)).min(stride)
-        } else {
-            (left + 64).min(stride)
         };
+        let left = 64 * first_idx;
+        let last_idx = ((first_idx + 1)..total_blocks)
+            .rev()
+            .find(|&i| {
+                let s = i * 64;
+                let e = (s + 64).min(stride);
+                old[s..e] != row[s..e]
+            })
+            .unwrap_or(first_idx);
+        let right = ((last_idx + 1) * 64).min(stride);
         area += right - left;
         // A tiny reduction can destroy LZ4's cross-row repetition (grid
         // scroll case). Require at least one quarter of the patch to go.

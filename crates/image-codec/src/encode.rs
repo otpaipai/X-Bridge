@@ -1,26 +1,42 @@
 use super::*;
 
 struct Palette {
-    slots: [u16; 1024],
+    // Upper 23 bits hold `stamp`, low 9 bits hold `index` (0..=255).
+    // Avoids zeroing 2–4 KiB of hash slots on every 64x64 tile in a 4K frame.
+    slots: [u32; 1024],
+    stamp: u32,
     table: [Color; 256],
     next: usize,
 }
 impl Palette {
+    #[inline]
+    fn clear(&mut self) {
+        self.next = 0;
+        if self.stamp >= 0x7f_fffe {
+            self.slots.fill(0);
+            self.stamp = 1;
+        } else {
+            self.stamp += 1;
+        }
+    }
+
+    #[inline]
     fn index(&mut self, pixel: Color) -> Option<u8> {
+        let tag = self.stamp << 9;
         let key = u32::from_le_bytes(pixel).wrapping_mul(0x9e3779b1) >> 22;
         for probe in 0..16 {
             let slot = &mut self.slots[(key as usize + probe) & 1023];
-            if *slot == 0 {
+            if (*slot & !0x1ff) != tag {
                 if self.next == 256 {
                     return None;
                 }
                 let n = self.next;
                 self.table[n] = pixel;
                 self.next += 1;
-                *slot = self.next as u16;
+                *slot = tag | (n as u32);
                 return Some(n as u8);
             }
-            let index = usize::from(*slot - 1);
+            let index = (*slot & 0xff) as usize;
             if self.table[index] == pixel {
                 return Some(index as u8);
             }
@@ -44,6 +60,7 @@ pub fn encode(width: u32, height: u32, bgra: &[u8]) -> Result<Option<Vec<u8>>> {
     out.extend(g.header());
     let mut palette = Palette {
         slots: [0; 1024],
+        stamp: 0,
         table: [[0; 4]; 256],
         next: 0,
     };
@@ -80,8 +97,7 @@ impl Tile {
             out.extend(first);
             return true;
         }
-        palette.slots.fill(0);
-        palette.next = 0;
+        palette.clear();
         let mut previous = [0; 4];
         let mut index = 0;
         for (row, dst) in self.rows().zip(indices.chunks_exact_mut(self.w)) {

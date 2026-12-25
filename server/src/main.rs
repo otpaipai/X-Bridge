@@ -105,6 +105,9 @@ struct Serve {
     /// Encode eligible remaining patches as opaque XEDA tiles before frame compression.
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     xeda: bool,
+    /// Cache recurring residual root image patches across frames in bounded client surfaces.
+    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    image_cache: bool,
     /// Frame lossless compression policy: 'lz4', 'zstd1', 'zstd4', or 'auto' (rate-based).
     #[arg(long, default_value = "lz4")]
     compression: live::CompressionMode,
@@ -429,6 +432,7 @@ async fn serve(args: Serve) -> Result<()> {
             args.delta,
             args.scroll,
             args.xeda,
+            args.image_cache,
             args.compression,
             args.adaptive_window,
             args.merge_moves,

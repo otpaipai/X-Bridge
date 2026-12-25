@@ -1,0 +1,650 @@
+//! Connection-scoped residual image rectangle LRU cache (ETX I11 analogue).
+//! Operates strictly *after* command replay, underlay restore, and previous-frame
+//! delta/scroll compaction. Uses dedicated offscreen surface slots
+//! (`MAX_CAPTURE_SURFACES..MAX_SURFACES`) and exact bytewise verification on
+//! hash matches, requiring zero new wire opcodes and inheriting full frame
+//! transaction / baseline reset recovery.
+use xb_protocol::{
+    Blit, Error, Frame, Handle, MAX_CAPTURE_SURFACES, MAX_OPS, MAX_RESOURCES, MAX_SURFACES,
+    MAX_WORK, Op, ROOT, Result, Size,
+};
+
+const CACHE_SLOTS: usize = MAX_SURFACES - MAX_CAPTURE_SURFACES; // 64 slots (129..=192)
+const CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap within 64 MiB MAX_RESOURCES
+const MIN_CACHE_PATCH_BYTES: usize = 4096; // >= 1024 px (e.g. 32x32)
+const MAX_CACHE_PATCH_BYTES: usize = 4 * 1024 * 1024; // <= 1M px per single entry
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub lookups: usize,
+    pub hits: usize,
+    pub stores: usize,
+    pub evictions: usize,
+    pub saved_bytes: usize,
+}
+
+#[derive(Clone)]
+struct SlotEntry {
+    generation: u32,
+    size: Size,
+    hash: u64,
+    last_used: u64,
+    bgra: Vec<u8>,
+}
+
+pub struct ResidualCache {
+    wire_gen: u32,
+    external_gen: [u32; MAX_CAPTURE_SURFACES],
+    external_bytes: [usize; MAX_CAPTURE_SURFACES],
+    external_total: usize,
+    slots: Vec<Option<SlotEntry>>,
+    cache_total: usize,
+    tick: u64,
+}
+
+impl Default for ResidualCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResidualCache {
+    pub fn new() -> Self {
+        Self {
+            wire_gen: 1,
+            external_gen: [0; MAX_CAPTURE_SURFACES],
+            external_bytes: [0; MAX_CAPTURE_SURFACES],
+            external_total: 0,
+            slots: vec![None; CACHE_SLOTS],
+            cache_total: 0,
+            tick: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.wire_gen = 1;
+        self.external_gen = [0; MAX_CAPTURE_SURFACES];
+        self.external_bytes = [0; MAX_CAPTURE_SURFACES];
+        self.external_total = 0;
+        self.slots.fill(None);
+        self.cache_total = 0;
+        self.tick = 0;
+    }
+
+    fn remap_existing(&self, h: Handle) -> Result<Handle> {
+        if h == ROOT {
+            return Ok(ROOT);
+        }
+        let idx = h.id as usize;
+        if idx == 0 || idx >= MAX_CAPTURE_SURFACES {
+            return Err(Error::Bounds);
+        }
+        let g = self.external_gen[idx];
+        if g <= ROOT.generation {
+            return Err(Error::Missing);
+        }
+        Ok(Handle {
+            id: h.id,
+            generation: g,
+        })
+    }
+
+    /// Rewrite an outgoing frame to virtualize surface generations across
+    /// capture replicas, underlay, and the residual image cache, replacing
+    /// byte-identical recurring root patches with local offscreen copies.
+    /// Must only be called on frames that will actually be transmitted.
+    pub fn plan(&mut self, frame: &mut Frame) -> Result<CacheStats> {
+        let mut stats = CacheStats::default();
+        if frame.base == 0 {
+            self.reset();
+            return Ok(stats);
+        }
+
+        // Pre-scan frame budgets and peak external offscreen memory so cache
+        // insertions never cause the transaction to exceed protocol limits.
+        let mut total_ops = 0usize;
+        let mut total_work = 0usize;
+        let mut total_allocated = 0usize;
+        let mut sim_external = self.external_total;
+        let mut peak_external = sim_external;
+        let mut sim_sizes = self.external_bytes;
+        for op in &frame.ops {
+            total_ops += match op {
+                Op::Copy { rects, .. } => rects.len(),
+                _ => 1,
+            };
+            match op {
+                Op::Create { dst, size } => {
+                    let idx = dst.id as usize;
+                    if idx == 0 || idx >= MAX_CAPTURE_SURFACES {
+                        return Err(Error::Bounds);
+                    }
+                    let b = size.pixels()? * 4;
+                    total_allocated += b;
+                    sim_sizes[idx] = b;
+                    sim_external += b;
+                    peak_external = peak_external.max(sim_external);
+                }
+                Op::Drop(h) => {
+                    let idx = h.id as usize;
+                    if idx == 0 || idx >= MAX_CAPTURE_SURFACES {
+                        return Err(Error::Bounds);
+                    }
+                    sim_external = sim_external.saturating_sub(sim_sizes[idx]);
+                    sim_sizes[idx] = 0;
+                }
+                Op::Fill { rect, .. }
+                | Op::Logic { rect, .. }
+                | Op::Mask { rect, .. }
+                | Op::Patch { rect, .. } => {
+                    total_work += rect.size.pixels()?;
+                }
+                Op::Line { segment, .. } => {
+                    total_work += segment.count as usize;
+                }
+                Op::Copy { rects, .. } => {
+                    for b in rects {
+                        total_work += b.to.size.pixels()?;
+                    }
+                }
+                Op::Scroll(s) => {
+                    total_work += s.rect().size.pixels()?;
+                }
+                Op::DefineMask(_) => {}
+            }
+        }
+
+        let old_ops = std::mem::take(&mut frame.ops);
+        let mut out = Vec::with_capacity(old_ops.len() + 8);
+        for op in old_ops {
+            match op {
+                Op::Create { dst, size } => {
+                    let idx = dst.id as usize;
+                    if self.external_gen[idx] != 0 {
+                        return Err(Error::Generation);
+                    }
+                    self.wire_gen = self.wire_gen.checked_add(1).ok_or(Error::Limit)?;
+                    let g = self.wire_gen;
+                    let b = size.pixels()? * 4;
+                    self.external_gen[idx] = g;
+                    self.external_bytes[idx] = b;
+                    self.external_total += b;
+                    out.push(Op::Create {
+                        dst: Handle {
+                            id: dst.id,
+                            generation: g,
+                        },
+                        size,
+                    });
+                }
+                Op::Drop(h) => {
+                    let mapped = self.remap_existing(h)?;
+                    let idx = h.id as usize;
+                    self.external_gen[idx] = 0;
+                    self.external_total =
+                        self.external_total.saturating_sub(self.external_bytes[idx]);
+                    self.external_bytes[idx] = 0;
+                    out.push(Op::Drop(mapped));
+                }
+                Op::Copy { src, dst, rects } => {
+                    out.push(Op::Copy {
+                        src: self.remap_existing(src)?,
+                        dst: self.remap_existing(dst)?,
+                        rects,
+                    });
+                }
+                Op::Fill { dst, rect, rgb } => {
+                    out.push(Op::Fill {
+                        dst: self.remap_existing(dst)?,
+                        rect,
+                        rgb,
+                    });
+                }
+                Op::Logic { dst, rect, logic } => {
+                    out.push(Op::Logic {
+                        dst: self.remap_existing(dst)?,
+                        rect,
+                        logic,
+                    });
+                }
+                Op::Line {
+                    dst,
+                    segment,
+                    logic,
+                } => {
+                    out.push(Op::Line {
+                        dst: self.remap_existing(dst)?,
+                        segment,
+                        logic,
+                    });
+                }
+                Op::Mask {
+                    dst,
+                    rect,
+                    index,
+                    fg,
+                    bg,
+                } => {
+                    out.push(Op::Mask {
+                        dst: self.remap_existing(dst)?,
+                        rect,
+                        index,
+                        fg,
+                        bg,
+                    });
+                }
+                Op::DefineMask(_) | Op::Scroll(_) => out.push(op),
+                Op::Patch {
+                    dst: ROOT,
+                    rect,
+                    bgra,
+                } => {
+                    if !(MIN_CACHE_PATCH_BYTES..=MAX_CACHE_PATCH_BYTES).contains(&bgra.len())
+                        || is_uniform(&bgra)
+                    {
+                        out.push(Op::Patch {
+                            dst: ROOT,
+                            rect,
+                            bgra,
+                        });
+                        continue;
+                    }
+                    stats.lookups += 1;
+                    let hash = hash_patch(rect.size, &bgra);
+                    if let Some((slot_idx, generation)) = self.find_exact(rect.size, hash, &bgra) {
+                        self.tick += 1;
+                        if let Some(entry) = &mut self.slots[slot_idx] {
+                            entry.last_used = self.tick;
+                        }
+                        stats.hits += 1;
+                        stats.saved_bytes += bgra.len();
+                        out.push(Op::Copy {
+                            src: Handle {
+                                id: (MAX_CAPTURE_SURFACES + slot_idx) as u32,
+                                generation,
+                            },
+                            dst: ROOT,
+                            rects: vec![Blit {
+                                sx: 0,
+                                sy: 0,
+                                to: rect,
+                            }],
+                        });
+                        continue;
+                    }
+
+                    // Cache miss: emit the authoritative root patch first, then
+                    // optionally populate a cache slot via local ROOT -> slot Copy.
+                    let bytes = bgra.len();
+                    let pixels = bytes / 4;
+                    let max_cache_here = CACHE_BUDGET_BYTES
+                        .min(MAX_RESOURCES.saturating_sub(peak_external.max(self.external_total)));
+                    if bytes <= max_cache_here
+                        && total_allocated + bytes <= MAX_RESOURCES
+                        && total_work + pixels <= MAX_WORK
+                        && self.wire_gen < u32::MAX
+                        && let Some(evict_plan) = self.plan_evictions(bytes, max_cache_here)
+                        && total_ops + evict_plan.len() + 2 <= MAX_OPS
+                    {
+                        let snapshot = bgra.clone();
+                        out.push(Op::Patch {
+                            dst: ROOT,
+                            rect,
+                            bgra,
+                        });
+                        for &victim_idx in &evict_plan {
+                            let victim = self.slots[victim_idx].take().expect("occupied victim");
+                            self.cache_total -= victim.bgra.len();
+                            stats.evictions += 1;
+                            out.push(Op::Drop(Handle {
+                                id: (MAX_CAPTURE_SURFACES + victim_idx) as u32,
+                                generation: victim.generation,
+                            }));
+                        }
+                        let slot_idx = self
+                            .slots
+                            .iter()
+                            .position(Option::is_none)
+                            .expect("freed or empty cache slot");
+                        self.wire_gen += 1;
+                        let g = self.wire_gen;
+                        self.tick += 1;
+                        let handle = Handle {
+                            id: (MAX_CAPTURE_SURFACES + slot_idx) as u32,
+                            generation: g,
+                        };
+                        self.slots[slot_idx] = Some(SlotEntry {
+                            generation: g,
+                            size: rect.size,
+                            hash,
+                            last_used: self.tick,
+                            bgra: snapshot,
+                        });
+                        self.cache_total += bytes;
+                        total_ops += evict_plan.len() + 2;
+                        total_work += pixels;
+                        total_allocated += bytes;
+                        stats.stores += 1;
+                        out.push(Op::Create {
+                            dst: handle,
+                            size: rect.size,
+                        });
+                        out.push(Op::Copy {
+                            src: ROOT,
+                            dst: handle,
+                            rects: vec![Blit {
+                                sx: rect.x,
+                                sy: rect.y,
+                                to: rect.size.full(),
+                            }],
+                        });
+                    } else {
+                        out.push(Op::Patch {
+                            dst: ROOT,
+                            rect,
+                            bgra,
+                        });
+                    }
+                }
+                Op::Patch { dst, rect, bgra } => {
+                    out.push(Op::Patch {
+                        dst: self.remap_existing(dst)?,
+                        rect,
+                        bgra,
+                    });
+                }
+            }
+        }
+        frame.ops = out;
+        Ok(stats)
+    }
+
+    fn find_exact(&self, size: Size, hash: u64, bgra: &[u8]) -> Option<(usize, u64_or_u32::Gen)> {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = slot
+                && entry.size == size
+                && entry.hash == hash
+                && entry.bgra == bgra
+            {
+                return Some((idx, entry.generation));
+            }
+        }
+        None
+    }
+
+    fn plan_evictions(&self, needed: usize, cap: usize) -> Option<Vec<usize>> {
+        let has_free_slot = self.slots.iter().any(Option::is_none);
+        if has_free_slot && self.cache_total + needed <= cap {
+            return Some(Vec::new());
+        }
+        let mut occupied: Vec<(u64, usize, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|e| (e.last_used, i, e.bgra.len())))
+            .collect();
+        occupied.sort_unstable_by_key(|&(used, _, _)| used);
+        let mut freed = 0usize;
+        let mut victims = Vec::new();
+        for (_, idx, len) in occupied {
+            victims.push(idx);
+            freed += len;
+            if self.cache_total - freed + needed <= cap {
+                return Some(victims);
+            }
+        }
+        None
+    }
+}
+
+mod u64_or_u32 {
+    pub type Gen = u32;
+}
+
+fn is_uniform(bgra: &[u8]) -> bool {
+    let Some(first) = bgra.first_chunk::<4>() else {
+        return true;
+    };
+    // Quick prefix reject before scanning the whole patch.
+    let head = bgra.len().min(64);
+    if !bgra[..head].as_chunks::<4>().0.iter().all(|p| p == first) {
+        return false;
+    }
+    bgra.as_chunks::<4>().0.iter().all(|p| p == first)
+}
+
+fn hash_patch(size: Size, bgra: &[u8]) -> u64 {
+    // Fast 64-bit mixing across geometry and 8-byte words; exact bytewise
+    // equality is always verified on any hash match before emitting a Copy.
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ ((u64::from(size.w) << 32) | u64::from(size.h));
+    let (chunks, tail) = bgra.as_chunks::<8>();
+    // Stride large patches by prime step for fast rejection while still
+    // covering edges and interior; full byte comparison guards correctness.
+    let step = (chunks.len() / 512).max(1);
+    for word in chunks.iter().step_by(step) {
+        let v = u64::from_le_bytes(*word);
+        h = (h ^ v).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    if let Some(last) = chunks.last() {
+        h = (h ^ u64::from_le_bytes(*last)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    for &b in tail {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    h ^ (h >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xb_protocol::{Rect, Stamp};
+    use xb_raster::Desktop;
+
+    fn textured_patch(x: i32, y: i32, w: u32, h: u32, seed: u8) -> Op {
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                bgra.extend([
+                    seed.wrapping_add((px * 7 + py * 3) as u8),
+                    seed.wrapping_add(((px * 5) ^ (py * 11)) as u8),
+                    seed.wrapping_add((px + py * 13) as u8),
+                    255,
+                ]);
+            }
+        }
+        Op::Patch {
+            dst: ROOT,
+            rect: Rect {
+                x,
+                y,
+                size: Size { w, h },
+            },
+            bgra,
+        }
+    }
+
+    #[test]
+    fn reuses_recurring_patches_and_virtualizes_generations_with_replicas() -> Result<()> {
+        let canvas = Size { w: 256, h: 256 };
+        let mut cache = ResidualCache::new();
+        let mut oracle = Desktop::new(1)?;
+        let mut client = Desktop::new(1)?;
+
+        // Frame 1: reset baseline
+        let mut f1 = Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 256, 256, 1)],
+        };
+        oracle.apply(&f1)?;
+        cache.plan(&mut f1)?;
+        client.apply(&f1)?;
+        assert_eq!(oracle.image(), client.image());
+
+        // Frame 2: popup appears (64x64 patch A) + capture replica id=1 gen=3 created
+        let rep1 = Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut f2 = Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size: canvas,
+            ops: vec![
+                Op::Create {
+                    dst: rep1,
+                    size: Size { w: 64, h: 64 },
+                },
+                textured_patch(32, 32, 64, 64, 42),
+                Op::Copy {
+                    src: ROOT,
+                    dst: rep1,
+                    rects: vec![Blit {
+                        sx: 32,
+                        sy: 32,
+                        to: Size { w: 64, h: 64 }.full(),
+                    }],
+                },
+            ],
+        };
+        oracle.apply(&f2)?;
+        let s2 = cache.plan(&mut f2)?;
+        assert_eq!((s2.hits, s2.stores), (0, 1));
+        client.apply(&f2)?;
+        assert_eq!(oracle.image(), client.image());
+
+        // Frame 3: popup closes (patch B), then capture creates replica id=2 gen=4
+        // (note: raw capture gen=4 would have been <= client's max_generation without virtualization!)
+        let rep2 = Handle {
+            id: 2,
+            generation: 4,
+        };
+        let mut f3 = Frame {
+            stamp: Stamp { epoch: 1, frame: 3 },
+            base: 2,
+            size: canvas,
+            ops: vec![
+                textured_patch(32, 32, 64, 64, 99),
+                Op::Create {
+                    dst: rep2,
+                    size: Size { w: 64, h: 64 },
+                },
+                Op::Copy {
+                    src: rep1,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: Rect {
+                            x: 100,
+                            y: 100,
+                            size: Size { w: 64, h: 64 },
+                        },
+                    }],
+                },
+                Op::Drop(rep1),
+            ],
+        };
+        oracle.apply(&f3)?;
+        let s3 = cache.plan(&mut f3)?;
+        assert_eq!((s3.hits, s3.stores), (0, 1));
+        client.apply(&f3)?;
+        assert_eq!(oracle.image(), client.image());
+
+        // Frame 4: popup re-opens with exact same 64x64 content (seed 42) at a new position!
+        let mut f4 = Frame {
+            stamp: Stamp { epoch: 1, frame: 4 },
+            base: 3,
+            size: canvas,
+            ops: vec![textured_patch(80, 60, 64, 64, 42)],
+        };
+        oracle.apply(&f4)?;
+        let s4 = cache.plan(&mut f4)?;
+        assert_eq!((s4.hits, s4.saved_bytes), (1, 64 * 64 * 4));
+        assert!(matches!(f4.ops.as_slice(), [Op::Copy { dst: ROOT, .. }]));
+        client.apply(&f4)?;
+        assert_eq!(oracle.image(), client.image());
+        Ok(())
+    }
+
+    #[test]
+    fn lru_eviction_and_baseline_reset_stay_within_slot_and_memory_bounds() -> Result<()> {
+        let canvas = Size { w: 256, h: 256 };
+        let mut cache = ResidualCache::new();
+        let mut oracle = Desktop::new(2)?;
+        let mut client = Desktop::new(2)?;
+
+        let mut reset = Frame {
+            stamp: Stamp { epoch: 2, frame: 1 },
+            base: 0,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 256, 256, 0)],
+        };
+        oracle.apply(&reset)?;
+        cache.plan(&mut reset)?;
+        client.apply(&reset)?;
+
+        // Insert 70 distinct 32x32 patches (exceeding 64 cache slots -> triggers 6 LRU evictions).
+        for i in 0..70u8 {
+            let mut f = Frame {
+                stamp: Stamp {
+                    epoch: 2,
+                    frame: 2 + u64::from(i),
+                },
+                base: 1 + u64::from(i),
+                size: canvas,
+                ops: vec![textured_patch(0, 0, 32, 32, i.wrapping_add(1))],
+            };
+            oracle.apply(&f)?;
+            let s = cache.plan(&mut f)?;
+            assert_eq!(s.stores, 1);
+            assert_eq!(s.evictions, usize::from(i >= 64));
+            client.apply(&f)?;
+        }
+        assert_eq!(oracle.image(), client.image());
+
+        // Earliest 6 entries (0..6) were evicted; recent entry 69 hits.
+        let mut hit_recent = Frame {
+            stamp: Stamp {
+                epoch: 2,
+                frame: 72,
+            },
+            base: 71,
+            size: canvas,
+            ops: vec![textured_patch(64, 64, 32, 32, 70)],
+        };
+        oracle.apply(&hit_recent)?;
+        assert_eq!(cache.plan(&mut hit_recent)?.hits, 1);
+        client.apply(&hit_recent)?;
+        assert_eq!(oracle.image(), client.image());
+
+        // A baseline reset clears all cache slots without stale references.
+        let mut reset2 = Frame {
+            stamp: Stamp {
+                epoch: 2,
+                frame: 73,
+            },
+            base: 0,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 256, 256, 7)],
+        };
+        oracle.apply(&reset2)?;
+        cache.plan(&mut reset2)?;
+        client.apply(&reset2)?;
+        let mut post_reset = Frame {
+            stamp: Stamp {
+                epoch: 2,
+                frame: 74,
+            },
+            base: 73,
+            size: canvas,
+            ops: vec![textured_patch(64, 64, 32, 32, 70)],
+        };
+        oracle.apply(&post_reset)?;
+        assert_eq!(cache.plan(&mut post_reset)?.hits, 0);
+        client.apply(&post_reset)?;
+        assert_eq!(oracle.image(), client.image());
+        Ok(())
+    }
+}

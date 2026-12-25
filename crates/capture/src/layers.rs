@@ -9,14 +9,14 @@ use xb_protocol::*;
 // XBC1 reserves the last replica slot and the first post-reset generation.
 // Generations increase across *all* handles, not just within a slot.
 const LAYER: Handle = Handle {
-    id: MAX_SURFACES as u32 - 1,
+    id: MAX_CAPTURE_SURFACES as u32 - 1,
     generation: 2,
 };
 const MIN_PIXELS: usize = 256;
 
 pub(crate) fn replica(h: Handle, layers: bool) -> bool {
     h.id > 0
-        && h.id < MAX_SURFACES as u32
+        && h.id < MAX_CAPTURE_SURFACES as u32
         && h.generation > ROOT.generation
         && (!layers || (h.id != LAYER.id && h.generation > LAYER.generation))
 }

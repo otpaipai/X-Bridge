@@ -16,7 +16,8 @@ pub use codec::{
 pub const MAX_SIDE: u32 = 8192;
 pub const MAX_PIXELS: usize = 4096 * 2160;
 pub const MAX_OPS: usize = 4096;
-pub const MAX_SURFACES: usize = 129;
+pub const MAX_CAPTURE_SURFACES: usize = 129;
+pub const MAX_SURFACES: usize = 193;
 pub const MAX_RESOURCES: usize = 64 * 1024 * 1024;
 pub const MAX_WORK: usize = MAX_PIXELS * 16;
 pub const MAX_MASKS: usize = 1024;

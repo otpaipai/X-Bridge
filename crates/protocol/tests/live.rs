@@ -267,7 +267,21 @@ fn zstd_and_row_delta_roundtrip_with_strict_single_frame_bounds() {
         })
         .is_err()
     );
-    assert!(decode_live(&Packet { flags: 7, ..z1_pkt }).is_err());
+    // Malformed patch buffer length must return Error::Length without panicking in sampling.
+    let malformed = Frame {
+        stamp: BASE,
+        base: 7,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: vec![255; 4096],
+        }],
+    };
+    assert_eq!(
+        encode_live_with_compression(&malformed, false, Compression::Zstd1),
+        Err(Error::Length)
+    );
 }
 
 #[test]
