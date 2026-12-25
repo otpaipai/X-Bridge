@@ -16,9 +16,9 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::oneshot};
 use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
-use xb_client::files;
+use xb_client::{connection::Connection, files};
 use xb_protocol::{
-    control::Ticket,
+    control::{ShadowAccess, Ticket},
     exchange::{Clipboard, check_name},
 };
 
@@ -40,6 +40,8 @@ const UPLOAD: usize = 312;
 const DOWNLOAD: usize = 313;
 pub const CANCEL: usize = 314;
 pub const FIT: usize = 315;
+pub const READ_ONLY: usize = 316;
+pub const SHARE_INPUT: usize = 317;
 pub const HD: usize = 320;
 pub const FHD: usize = 321;
 pub const QHD: usize = 322;
@@ -159,6 +161,11 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
     ensure!(!root.0.is_null(), "cannot create menu bar");
 
     let menu = Menu::popup(labels)?;
+    if actions.ticket.is_none() {
+        menu.item(READ_ONLY, tr("View only (read-only)", "仅查看（只读）"))?;
+        menu.item(SHARE_INPUT, tr("Share keyboard and mouse", "协同键鼠控制"))?;
+        menu.separator()?;
+    }
     menu.item(
         PINYIN,
         tr(
@@ -426,11 +433,14 @@ struct Progress {
 pub struct Actions {
     pub labels: menu::Labels,
     handle: Handle,
-    endpoint: ClientEndpoint,
+    endpoint: Connection,
     rates: Vec<Option<u16>>,
     rate: Cell<Option<u16>>,
-    ticket: Ticket,
+    ticket: Option<Ticket>,
     title: String,
+    pub banner: RefCell<String>,
+    shadow: Cell<Option<ShadowAccess>>,
+    last_status: RefCell<String>,
     sending: Cell<bool>,
     activity: Cell<FileActivity>,
     cancel: RefCell<Option<oneshot::Sender<()>>>,
@@ -447,10 +457,15 @@ fn notify(window: usize, tx: mpsc::Sender<Reply>, value: Reply) {
     }
 }
 impl Actions {
-    pub fn new(handle: Handle, endpoint: ClientEndpoint, ticket: Ticket, title: String) -> Self {
+    pub fn new(
+        handle: Handle,
+        endpoint: Connection,
+        ticket: Option<Ticket>,
+        title: String,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         // Keep inheritance distinct from explicitly overriding a process cap.
-        let rate = endpoint.file_mbps;
+        let rate = endpoint.endpoint.file_mbps;
         let mut rates = vec![None];
         if !matches!(files::inherited_rate(), Ok(None | Some(0))) || rate == Some(0) {
             rates.push(Some(0));
@@ -467,6 +482,9 @@ impl Actions {
             rate: Cell::new(rate),
             ticket,
             title,
+            banner: RefCell::default(),
+            shadow: Cell::new(None),
+            last_status: RefCell::default(),
             sending: Cell::new(false),
             activity: Cell::new(FileActivity::Idle),
             cancel: RefCell::new(None),
@@ -475,7 +493,34 @@ impl Actions {
             rx,
         }
     }
-    pub fn update_menu(&self, root: HMENU) {
+    pub fn update_menu(&self, root: HMENU, switching: bool) {
+        if let Some(access) = self.shadow.get() {
+            let readonly = access == ShadowAccess::ViewOnly;
+            menu::check(root, READ_ONLY, readonly);
+            menu::check(root, SHARE_INPUT, !readonly);
+            // SAFETY: this viewer owns the menu, including its detached state.
+            unsafe {
+                EnableMenuItem(root, 1, MF_BYPOSITION | MF_GRAYED);
+                for id in [
+                    FOLLOW, RESIZE, HD, FHD, QHD, UHD, COPY, SEND, UPLOAD, DOWNLOAD, CANCEL,
+                ] {
+                    EnableMenuItem(root, id as u32, MF_BYCOMMAND | MF_GRAYED);
+                }
+                for (id, disabled) in [
+                    (READ_ONLY, switching),
+                    (SHARE_INPUT, switching),
+                    (PINYIN, switching || readonly),
+                    (REMOTE_F4, switching || readonly),
+                ] {
+                    EnableMenuItem(
+                        root,
+                        id as u32,
+                        MF_BYCOMMAND | if disabled { MF_GRAYED } else { MF_ENABLED },
+                    );
+                }
+            }
+            return;
+        }
         for (i, &rate) in self.rates.iter().enumerate() {
             menu::check(root, RATE + i, self.rate.get() == rate);
         }
@@ -493,11 +538,30 @@ impl Actions {
         }
     }
     pub fn status(&self, hwnd: HWND, value: &str) {
-        let title = if value.is_empty() {
-            self.title.clone()
-        } else {
-            format!("{value}  ·  {}", self.title)
+        self.last_status.replace(value.into());
+        self.refresh_title(hwnd);
+    }
+    pub fn assistance(&self, hwnd: HWND, access: Option<ShadowAccess>, banner: String) {
+        self.shadow.set(access);
+        self.banner.replace(banner);
+        self.refresh_title(hwnd);
+    }
+    fn refresh_title(&self, hwnd: HWND) {
+        let role = match self.shadow.get() {
+            Some(ShadowAccess::ViewOnly) => tr("View only", "仅查看（只读）"),
+            Some(ShadowAccess::SharedInput) => tr("Shared input", "协同键鼠控制"),
+            None => "",
         };
+        let title = [
+            self.banner.borrow().as_str(),
+            role,
+            self.last_status.borrow().as_str(),
+            &self.title,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ·  ");
         // SAFETY: the temporary string lives through SetWindowText.
         unsafe {
             SetWindowTextW(hwnd, wide(&title).as_ptr());
@@ -529,6 +593,9 @@ impl Actions {
         }
     }
     pub fn start(&self, hwnd: HWND, action: usize) {
+        if self.ticket.is_none() {
+            return;
+        }
         if self.perform(hwnd, action).is_err() {
             self.status(
                 hwnd,
@@ -559,7 +626,7 @@ impl Actions {
                 };
                 self.sending.set(true);
                 let ep = self.endpoint.clone();
-                let ticket = self.ticket.clone();
+                let ticket = self.ticket.clone().context("transfer unavailable")?;
                 let tx = self.tx.clone();
                 let window = hwnd as usize;
                 self.status(
@@ -602,6 +669,9 @@ impl Actions {
         Ok(())
     }
     fn file(&self, hwnd: HWND, req: files::Request) {
+        let Some(ticket) = self.ticket.clone() else {
+            return;
+        };
         if self.activity.get() != FileActivity::Idle {
             return;
         }
@@ -618,8 +688,7 @@ impl Actions {
         // File streams negotiate pacing once. Snapshot the current selection
         // for this request without changing the launcher or other sessions.
         let mut ep = self.endpoint.clone();
-        ep.file_mbps = self.rate.get();
-        let ticket = self.ticket.clone();
+        ep.endpoint.file_mbps = self.rate.get();
         let window = hwnd as usize;
         self.status(hwnd, tr("Contacting remote folder…", "正在访问远端文件夹…"));
         // SAFETY: a timer message to this window, no callback.

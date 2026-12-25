@@ -1,4 +1,5 @@
 //! Explicit text exchange on a separately authenticated connection.
+use crate::connection::Connection;
 use crate::{files::Pending, live::View};
 use anyhow::{Result, bail, ensure};
 use std::path::PathBuf;
@@ -7,10 +8,10 @@ use xb_protocol::{
     control::{Channel, Id, Ticket},
     exchange::{Clipboard, TEXT_LIMIT, text},
 };
-use xb_transport::{ClientEndpoint, Wire, transfer};
+use xb_transport::Wire;
 
 pub async fn exchange(
-    endpoint: &ClientEndpoint,
+    endpoint: &Connection,
     ticket: &Ticket,
     request: Clipboard,
 ) -> Result<Clipboard> {
@@ -20,7 +21,7 @@ pub async fn exchange(
         "clipboard direction"
     );
     let msg = request.encode(ticket.epoch)?;
-    let mut channel = transfer::bind(endpoint, ticket, Channel::Clipboard).await?;
+    let mut channel = endpoint.bind(ticket, Channel::Clipboard).await?;
     channel.send(&msg).await?;
     let reply = Clipboard::decode(channel.read(TEXT_LIMIT).await?, ticket.epoch)?;
     channel.finish().await?;
@@ -38,12 +39,7 @@ pub enum Action {
     Get(PathBuf),
 }
 
-pub async fn command(
-    endpoint: &ClientEndpoint,
-    wire: &mut Wire,
-    id: Id,
-    action: Action,
-) -> Result<()> {
+pub async fn command(endpoint: &Connection, wire: &mut Wire, id: Id, action: Action) -> Result<()> {
     let (message, sent) = match &action {
         Action::Get(path) => {
             ensure!(!path.try_exists()?, "destination already exists");

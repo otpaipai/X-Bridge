@@ -7,7 +7,12 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use xb_client::{clipboard, files, info, live, output};
+use xb_client::{
+    clipboard,
+    connection::{self, Connection},
+    files, info, live, output,
+    pairing::Pairing,
+};
 use xb_protocol::{
     MAX_BODY, Size, applied,
     control::{Control, Id},
@@ -21,12 +26,41 @@ use xb_transport::{ClientEndpoint, Wire};
 struct Options {
     #[command(flatten)]
     endpoint: ClientEndpoint,
+    /// Account for a TLS password login. Read one UTF-8 line, never an argument.
+    #[arg(long, requires = "password_stdin")]
+    user: Option<String>,
+    #[arg(long, requires_all=["user","tls"], conflicts_with="cert")]
+    password_stdin: bool,
+    /// Pair this computer during login. Without this option no key is created.
+    #[arg(long, requires = "password_stdin", value_name = "DIR")]
+    pair_cert_out: Option<PathBuf>,
+    /// Forward this connection to a cluster node.
+    #[arg(long)]
+    route_node: Option<String>,
+    /// Select a desktop owner for administrator assistance.
+    #[arg(long)]
+    target_user: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Display the authenticated account and permissions.
+    #[command(name = "whoami")]
+    WhoAmI,
+    /// Register a new TLS device over an authenticated connection.
+    PairTls {
+        #[arg(long)]
+        label: String,
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
+    /// List sessions with their nodes and owners.
+    ClusterList {
+        #[arg(long)]
+        all_users: bool,
+    },
     /// Exercise a live desktop and optionally save its last image.
     Observe(live::Observe),
     /// Put a UTF-8 text file on the remote desktop clipboard.
@@ -189,35 +223,89 @@ async fn attach(
     }
 }
 
+fn password(input: impl std::io::BufRead) -> Result<String> {
+    use std::io::BufRead;
+    let max = xb_protocol::control::MAX_PASSWORD;
+    let mut line = String::new();
+    input.take(max as u64 + 3).read_line(&mut line)?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    ensure!(
+        !line.is_empty() && line.len() <= max && !line.as_bytes().contains(&0),
+        "invalid password length or character"
+    );
+    Ok(line)
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = Options::parse();
-    let mut wire = args.endpoint.connect().await?;
+    let mut connection = Connection::from(args.endpoint);
+    if let Some(user) = args.user {
+        connection.password(user, password(std::io::stdin().lock())?)?;
+    }
+    if args.route_node.is_some() || args.target_user.is_some() {
+        connection.route(args.route_node.unwrap_or_default(), args.target_user);
+    }
+    let pair = args
+        .pair_cert_out
+        .as_deref()
+        .map(|dir| Pairing::new("X-Bridge", dir, false))
+        .transpose()?;
+    let mut wire = connection.login(pair.as_ref()).await?;
     match args.action {
-        Action::Observe(observation) => {
-            live::observe(&mut wire, &args.endpoint, observation).await?
+        Action::WhoAmI => {
+            let state = connection::whoami(&mut wire)
+                .await?
+                .context("identity not supported")?;
+            output(
+                json!({"user":state.user,"authenticated":state.authenticated,
+                "is_admin":state.is_admin,"paired_fingerprint":state.paired_fingerprint}),
+            )?;
         }
+        Action::PairTls { label, out } => {
+            let device = Pairing::new(&label, &out, false)?;
+            let boot = device.pair(&mut wire).await?;
+            output(
+                json!({"fingerprint":boot.fingerprint,"tls_port":boot.tls_port,
+                "client_fingerprint":device.fingerprint()}),
+            )?;
+        }
+        Action::ClusterList { all_users } => {
+            let rows = connection::cluster(&mut wire, all_users).await?;
+            output(json!(
+                rows.iter()
+                    .map(|row| {
+                        let mut value = info(&row.info);
+                        value["owner"] = json!(row.owner);
+                        value["node"] = json!(row.node);
+                        value["endpoint"] = json!(row.endpoint);
+                        value["viewers"] = json!(row.viewers);
+                        value
+                    })
+                    .collect::<Vec<_>>()
+            ))?;
+        }
+        Action::Observe(observation) => live::observe(&mut wire, &connection, observation).await?,
         Action::ClipboardSet { id, source } => {
-            clipboard::command(
-                &args.endpoint,
-                &mut wire,
-                id,
-                clipboard::Action::Set(source),
-            )
-            .await?
+            clipboard::command(&connection, &mut wire, id, clipboard::Action::Set(source)).await?
         }
         Action::ClipboardGet { id, out } => {
-            clipboard::command(&args.endpoint, &mut wire, id, clipboard::Action::Get(out)).await?
+            clipboard::command(&connection, &mut wire, id, clipboard::Action::Get(out)).await?
         }
         Action::Send { id, source } => {
-            files::command(&args.endpoint, &mut wire, id, files::Request::Send(source)).await?
+            files::command(&connection, &mut wire, id, files::Request::Send(source)).await?
         }
         Action::Files { id } => {
-            files::command(&args.endpoint, &mut wire, id, files::Request::List).await?
+            files::command(&connection, &mut wire, id, files::Request::List).await?
         }
         Action::Receive { id, name, out } => {
             files::command(
-                &args.endpoint,
+                &connection,
                 &mut wire,
                 id,
                 files::Request::Receive {
@@ -279,4 +367,48 @@ async fn main() -> Result<()> {
         }
     }
     wire.finish().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_preserves_spaces_rejects_truncation_and_never_reads_a_second_line() {
+        assert_eq!(password(&b"  test  \r\nignored"[..]).unwrap(), "  test  ");
+        assert_eq!(password(&b"ok"[..]).unwrap(), "ok");
+        for line in [&b"\n"[..], &b"a\0b"[..], &[b'a'; 257][..]] {
+            assert!(password(line).is_err());
+        }
+    }
+
+    #[test]
+    fn credentials_must_come_from_stdin_and_pairing_is_opt_in() {
+        let parse = |rest: &[&str]| {
+            Options::try_parse_from(
+                ["xb-client", "--tls", "localhost:14500"]
+                    .into_iter()
+                    .chain(rest.iter().copied()),
+            )
+        };
+        let args = parse(&["--user", "me", "--password-stdin", "whoami"]).unwrap();
+        assert!(args.pair_cert_out.is_none());
+        assert!(parse(&["--user", "me", "whoami"]).is_err());
+        assert!(parse(&["--password-stdin", "whoami"]).is_err());
+        assert!(parse(&["--pair-cert-out", "test", "whoami"]).is_err());
+        assert!(parse(&["--user", "me", "--password", "example", "whoami"]).is_err());
+        assert!(
+            parse(&[
+                "--route-node",
+                "n2",
+                "--target-user",
+                "joe",
+                "observe",
+                "0123456789abcdef0123456789abcdef",
+                "--shadow",
+                "view"
+            ])
+            .is_ok()
+        );
+    }
 }

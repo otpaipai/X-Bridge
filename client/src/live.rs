@@ -1,3 +1,4 @@
+use crate::connection::Connection;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::sync::{
@@ -12,12 +13,14 @@ use std::{
 };
 use xb_protocol::{
     HEADER, MAX_BODY, Op, ROOT, Stamp, applied,
-    control::{Control, Id, Info, Ticket},
-    live::{CURSOR, CursorShape, Input, InputStream, decode_live, idle, poll},
+    control::{Control, Denial, Id, Info, MAX_CONTROL, ShadowAccess, Ticket},
+    live::{
+        ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, decode_live, idle, poll,
+    },
     window::{Receipt, Window},
 };
 use xb_raster::Desktop;
-use xb_transport::{ClientEndpoint, Wire};
+use xb_transport::Wire;
 
 /// Local monotonic timestamps only. No input, server identity or pixels.
 pub struct FrameTiming {
@@ -48,6 +51,8 @@ pub struct View {
     pub resets: usize,
     pub compressed: usize,
     pub cursor: Option<CursorShape>,
+    pub assist: AssistNotice,
+    pub shadow_access: Option<ShadowAccess>,
     pub cursor_changes: usize,
     pub cursor_bytes: usize,
     pub measure: bool,
@@ -56,6 +61,10 @@ pub struct View {
 
 impl View {
     pub async fn authorize(&self, wire: &mut Wire) -> Result<Ticket> {
+        ensure!(
+            self.shadow_access.is_none(),
+            "auxiliary streams unavailable in shadow mode"
+        );
         ensure!(self.pending == 0, "authorization during update window");
         let Control::Granted(ticket) = wire.request(Control::Authorize(self.base)).await? else {
             bail!("expected transfer authorization");
@@ -67,7 +76,23 @@ impl View {
         Ok(ticket)
     }
     pub async fn attach(wire: &mut Wire, id: Id) -> Result<Self> {
-        let Control::Attached(s) = wire.request(Control::Attach(id)).await? else {
+        Self::attach_mode(wire, id, None).await
+    }
+
+    pub async fn attach_shadow(wire: &mut Wire, id: Id, access: ShadowAccess) -> Result<Self> {
+        Self::attach_mode(wire, id, Some(access)).await
+    }
+
+    async fn attach_mode(wire: &mut Wire, id: Id, access: Option<ShadowAccess>) -> Result<Self> {
+        let request = match access {
+            None => Control::Attach(id),
+            Some(access) => Control::AttachShadow {
+                id,
+                access,
+                assistant: String::new(),
+            },
+        };
+        let Control::Attached(s) = wire.request(request).await? else {
             bail!("expected attachment")
         };
         ensure!(
@@ -93,15 +118,44 @@ impl View {
             resets: 0,
             compressed: 0,
             cursor: None,
+            assist: AssistNotice::default(),
+            shadow_access: access,
             cursor_changes: 0,
             cursor_bytes: 0,
             measure: false,
             timing: None,
         })
     }
+    /// A policy refusal leaves the connection and the confirmed access intact.
+    pub async fn set_shadow_access(
+        &mut self,
+        wire: &mut Wire,
+        access: ShadowAccess,
+    ) -> Result<bool> {
+        ensure!(
+            self.shadow_access.is_some() && self.pending == 0,
+            "invalid shadow switch"
+        );
+        wire.control(Control::SetShadowAccess(self.base, access))
+            .await?;
+        let response = Control::decode(&wire.read(MAX_CONTROL).await?)?;
+        if response == Control::Denied(Denial::Forbidden) {
+            return Ok(false);
+        }
+        ensure!(
+            response == Control::ShadowAccessChanged(self.base, access),
+            "invalid shadow access confirmation"
+        );
+        self.shadow_access = Some(access);
+        Ok(true)
+    }
+
     /// A refused size leaves the old image and coordinates usable. A new
     /// size must commit a full frame before the next input poll.
     pub async fn resize(&mut self, wire: &mut Wire, requested: xb_protocol::Size) -> Result<bool> {
+        if self.shadow_access.is_some() {
+            return Ok(false);
+        }
         ensure!(self.pending == 0, "resize during update window");
         if self.session.size == requested {
             return Ok(true);
@@ -125,6 +179,10 @@ impl View {
         Ok(true)
     }
     pub async fn step(&mut self, wire: &mut Wire, events: &[Input]) -> Result<bool> {
+        ensure!(
+            events.is_empty() || self.shadow_access != Some(ShadowAccess::ViewOnly),
+            "read-only shadow"
+        );
         ensure!(self.pending == 0, "poll during update window");
         let start = self.measure.then(Instant::now);
         wire.send(&poll(self.base, events)?).await?;
@@ -204,16 +262,26 @@ impl View {
         let windowed = self.pending > 0;
         let invalid = windowed && self.base.frame == 0;
         let previous = if windowed { self.tail } else { self.base };
-        let mut p = wire.read(MAX_BODY).await?;
-        if p.tag == CURSOR {
-            let cursor = CursorShape::parse(&p, previous)?;
-            if !invalid {
-                self.cursor = Some(cursor);
+        // Both side messages belong to the same previous stamp. Neither one
+        // consumes a window credit; a notice may accompany an idle response.
+        let p = loop {
+            let p = wire.read(MAX_BODY).await?;
+            match p.tag {
+                CURSOR => {
+                    let cursor = CursorShape::parse(&p, previous)?;
+                    if !invalid {
+                        self.cursor = Some(cursor);
+                    }
+                    self.cursor_changes += 1;
+                    self.cursor_bytes += HEADER + p.body.len();
+                }
+                ASSIST => {
+                    self.assist = AssistNotice::parse(&p, previous)?;
+                    self.bytes += HEADER + p.body.len();
+                }
+                _ => break p,
             }
-            self.cursor_changes += 1;
-            self.cursor_bytes += HEADER + p.body.len();
-            p = wire.read(MAX_BODY).await?;
-        }
+        };
         self.bytes += HEADER + p.body.len();
         if p == idle(previous) {
             ensure!(previous.frame != 0, "missing baseline");
@@ -226,7 +294,9 @@ impl View {
         let frame = decode_live(&p)?;
         let decoded = self.measure.then(Instant::now);
         ensure!(
-            frame.stamp.epoch == self.session.epoch && frame.size == self.session.size,
+            frame.stamp.epoch == self.session.epoch
+                && (frame.size == self.session.size
+                    || self.shadow_access.is_some() && frame.base == 0),
             "wrong live session"
         );
         if invalid {
@@ -245,6 +315,7 @@ impl View {
             self.base.frame = 0;
             return Ok(false);
         }
+        self.session.size = frame.size;
         self.base = frame.stamp;
         if let Some(damage) = &self.damage {
             damage.lock().unwrap().committed(&frame);
@@ -306,9 +377,20 @@ impl View {
     }
 }
 
+pub fn parse_shadow(value: &str) -> Result<ShadowAccess> {
+    match value {
+        "view" => Ok(ShadowAccess::ViewOnly),
+        "input" => Ok(ShadowAccess::SharedInput),
+        _ => bail!("expected view or input"),
+    }
+}
+
 #[derive(clap::Args)]
 pub struct Observe {
     id: Id,
+    /// Join an existing desktop as an assistant.
+    #[arg(long, value_parser=parse_shadow, value_name="view|input")]
+    shadow: Option<ShadowAccess>,
     #[arg(long, default_value_t = 1)]
     ticks: u64,
     #[arg(long, default_value_t = 16)]
@@ -379,6 +461,9 @@ fn marker_hit(view: &View, points: &[Marker]) -> usize {
     points
         .iter()
         .position(|m| {
+            if u32::from(m.x) >= size.w || u32::from(m.y) >= size.h {
+                return false;
+            }
             let i = (m.y as usize * size.w as usize + m.x as usize) * 4;
             bgra[i..i + 3] == m.rgb.to_le_bytes()[..3]
         })
@@ -427,7 +512,7 @@ fn parse(text: &str, ticks: u64) -> Result<BTreeMap<u64, Vec<Input>>> {
     Ok(events)
 }
 
-pub async fn observe(wire: &mut Wire, endpoint: &ClientEndpoint, args: Observe) -> Result<()> {
+pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> Result<()> {
     ensure!(
         (1..=1_000_000).contains(&args.ticks) && args.interval_ms <= 5000,
         "invalid test duration"
@@ -448,7 +533,19 @@ pub async fn observe(wire: &mut Wire, endpoint: &ClientEndpoint, args: Observe) 
     } else {
         None
     };
-    let mut view = View::attach(wire, args.id).await?;
+    let mut view = if let Some(access) = args.shadow {
+        ensure!(
+            args.upload.is_none() && args.download.is_none(),
+            "shadow cannot transfer files"
+        );
+        ensure!(
+            access != ShadowAccess::ViewOnly || events.is_empty(),
+            "read-only shadow cannot send input"
+        );
+        View::attach_shadow(wire, args.id, access).await?
+    } else {
+        View::attach(wire, args.id).await?
+    };
     let mut inputs = InputStream::new(view.session.epoch);
     ensure!(
         !args.separate_input || !events.contains_key(&0),
@@ -594,6 +691,19 @@ pub async fn observe(wire: &mut Wire, endpoint: &ClientEndpoint, args: Observe) 
             "bytes":view.bytes-bytes,"resets":view.resets-resets,
             "elapsed_ms":since.elapsed().as_millis() as u64});
     }
+    if let Some(access) = view.shadow_access {
+        summary["shadow"] = json!(access_name(access));
+    }
+    summary["viewers"] = json!(view.assist.viewers.iter().map(|item|
+        json!({"name":item.name,"is_admin":item.is_admin,"access":access_name(item.access)})
+    ).collect::<Vec<_>>());
     view.detach(wire).await?;
     super::output(summary)
+}
+
+fn access_name(access: ShadowAccess) -> &'static str {
+    match access {
+        ShadowAccess::ViewOnly => "view",
+        ShadowAccess::SharedInput => "input",
+    }
 }

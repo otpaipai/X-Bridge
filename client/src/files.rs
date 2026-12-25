@@ -1,5 +1,6 @@
 //! Files are moved only on an explicit user action. Neither peer can
 //! unilaterally select a path on the other computer.
+use crate::connection::Connection;
 use crate::live::View;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -10,10 +11,7 @@ use xb_protocol::{
     control::{Channel, Id, Ticket},
     exchange::{FILE_LIMIT, FileMessage, check_name},
 };
-use xb_transport::{
-    ClientEndpoint, Wire,
-    transfer::{self, Stream},
-};
+use xb_transport::{Wire, transfer::Stream};
 
 pub enum Request {
     List,
@@ -58,8 +56,8 @@ impl Drop for Pending {
     }
 }
 
-fn rate(endpoint: &ClientEndpoint) -> Result<u16> {
-    if let Some(value) = endpoint.file_mbps {
+fn rate(endpoint: &Connection) -> Result<u16> {
+    if let Some(value) = endpoint.endpoint.file_mbps {
         return Ok(value);
     }
     Ok(inherited_rate()?.unwrap_or(0))
@@ -79,14 +77,14 @@ pub fn inherited_rate() -> Result<Option<u16>> {
 }
 
 pub async fn run(
-    endpoint: &ClientEndpoint,
+    endpoint: &Connection,
     ticket: &Ticket,
     request: Request,
     progress: impl Fn(u64, u64),
 ) -> Result<Outcome> {
     use FileMessage::*;
     let mbps = rate(endpoint)?;
-    let mut wire = transfer::bind(endpoint, ticket, Channel::Files).await?;
+    let mut wire = endpoint.bind(ticket, Channel::Files).await?;
     let mut stream = Stream {
         wire: &mut wire,
         epoch: ticket.epoch,
@@ -145,7 +143,7 @@ pub async fn run(
 }
 
 pub async fn command(
-    endpoint: &ClientEndpoint,
+    endpoint: &Connection,
     wire: &mut Wire,
     id: Id,
     request: Request,
