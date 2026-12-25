@@ -33,18 +33,24 @@ pub const NATIVE: usize = 305;
 pub const FOLLOW: usize = 306;
 pub const RESIZE: usize = 307;
 pub const DIRTY: usize = 308;
-pub const EXIT_FULLSCREEN: usize = 309;
-pub const HD: usize = 320;
-pub const FHD: usize = 321;
-pub const QHD: usize = 322;
-pub const UHD: usize = 323;
+pub const WINDOWED: usize = 309;
 const COPY: usize = 310;
 const SEND: usize = 311;
 const UPLOAD: usize = 312;
 const DOWNLOAD: usize = 313;
 pub const CANCEL: usize = 314;
+pub const FIT: usize = 315;
+pub const HD: usize = 320;
+pub const FHD: usize = 321;
+pub const QHD: usize = 322;
+pub const UHD: usize = 323;
+pub const ZOOMS: [u16; 5] = [50, 75, 125, 150, 200];
+pub const ZOOM_FIRST: usize = UHD + 1;
+pub const ZOOM_LAST: usize = ZOOM_FIRST + ZOOMS.len() - 1;
 const RATE: usize = 330;
 const RATES: [u16; 8] = [1, 2, 4, 6, 10, 20, 50, 100];
+// File limits may include a custom command-line value after the presets.
+const _: () = assert!(ZOOM_LAST < RATE);
 
 pub(super) struct Menu<'a>(HMENU, &'a menu::Labels, usize);
 impl<'a> Menu<'a> {
@@ -219,22 +225,39 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
     root.append(transfer, menu, true)?;
 
     let menu = Menu::popup(labels)?;
-    menu.item(
-        NATIVE,
-        tr(
-            "Actual size (1:1)\tCtrl+Alt+1",
-            "原始尺寸 (1:1)\tCtrl+Alt+1",
-        ),
-    )?;
+    menu.item(WINDOWED, tr("Windowed", "窗口模式"))?;
     menu.item(
         FULLSCREEN,
         tr("Full screen\tCtrl+Alt+F", "全屏显示\tCtrl+Alt+F"),
     )?;
     menu.item(
+        SPAN,
+        tr("All monitors\tCtrl+Alt+M", "跨所有显示器\tCtrl+Alt+M"),
+    )?;
+    menu.separator()?;
+    menu.item(FIT, tr("Fit to window", "自动缩放（适应窗口）"))?;
+    menu.item(
+        NATIVE,
+        tr(
+            "Actual size (100%)\tCtrl+Alt+1",
+            "不缩放（100% 原始像素）\tCtrl+Alt+1",
+        ),
+    )?;
+    let zoom = Menu::popup(labels)?;
+    for (index, percent) in ZOOMS.into_iter().enumerate() {
+        let label = if percent == 200 {
+            tr("200% (pixel doubling)", "200%（像素倍增）").to_owned()
+        } else {
+            format!("{percent}%")
+        };
+        zoom.item(ZOOM_FIRST + index, &label)?;
+    }
+    menu.submenu(tr("Zoom level", "指定缩放比例"), zoom)?;
+    menu.item(
         FOLLOW,
         tr(
-            "Follow window size\tCtrl+Alt+A",
-            "远端尺寸跟随窗口\tCtrl+Alt+A",
+            "Resize remote desktop with window\tCtrl+Alt+A",
+            "远端尺寸自动跟随窗口\tCtrl+Alt+A",
         ),
     )?;
     menu.separator()?;
@@ -257,10 +280,6 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
     }
     menu.submenu(tr("Remote resolution", "更改远端分辨率"), sizes)?;
     let advanced = Menu::popup(labels)?;
-    advanced.item(
-        SPAN,
-        tr("All monitors\tCtrl+Alt+M", "跨所有显示器\tCtrl+Alt+M"),
-    )?;
     advanced.item(DIRTY, tr("Repaint changed regions", "局部脏区重绘"))?;
     menu.submenu(tr("Advanced display options", "高级显示选项"), advanced)?;
     root.append(display, menu, true)?;

@@ -34,11 +34,33 @@ pub struct Viewport {
 impl Viewport {
     /// Unscaled pixels, with independent scroll offsets for large desktops.
     pub fn native(width: i32, height: i32, source: Size, x: i32, y: i32) -> Option<Self> {
-        let w = i32::try_from(source.w).ok()?;
-        let h = i32::try_from(source.h).ok()?;
-        if width <= 0 || height <= 0 || w == 0 || h == 0 {
+        Self::scaled(width, height, source, 100, x, y)
+    }
+
+    /// Round each axis once for painting, pointer mapping and scrollbar ranges.
+    pub fn scaled_size(source: Size, percent: u16) -> Option<(i32, i32)> {
+        source.pixels().ok()?;
+        if percent == 0 {
             return None;
         }
+        // MAX_SIDE times a u16 percentage fits in u32.
+        let scale = |n: u32| ((n * u32::from(percent) + 50) / 100).max(1) as i32;
+        Some((scale(source.w), scale(source.h)))
+    }
+
+    /// Fixed zoom. Scroll offsets are in displayed pixels, not source pixels.
+    pub fn scaled(
+        width: i32,
+        height: i32,
+        source: Size,
+        percent: u16,
+        x: i32,
+        y: i32,
+    ) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let (w, h) = Self::scaled_size(source, percent)?;
         let origin = |page: i32, length: i32, offset: i32| {
             if page >= length {
                 (page - length) / 2
@@ -84,8 +106,8 @@ impl Viewport {
     }
 
     pub fn point(self, x: i32, y: i32, captured: bool) -> Option<Input> {
-        let x = x - self.left;
-        let y = y - self.top;
+        let x = x.saturating_sub(self.left);
+        let y = y.saturating_sub(self.top);
         if !captured && (x < 0 || y < 0 || x >= self.width || y >= self.height) {
             return None;
         }
@@ -217,6 +239,69 @@ mod tests {
             Some(Input::Motion { x: 0, y: 0 })
         );
         assert_eq!(centered.point(79, 20, false), None);
+    }
+
+    #[test]
+    fn fixed_zoom_centers_and_maps_edges() {
+        let source = Size { w: 1280, h: 800 };
+        for percent in [50, 75, 100, 125, 150, 200] {
+            let v = Viewport::scaled(3001, 1801, source, percent, 123, 456).unwrap();
+            let (w, h) = (i32::from(percent) * 128 / 10, i32::from(percent) * 8);
+            assert_eq!((v.width, v.height), (w, h));
+            assert_eq!((v.left, v.top), ((3001 - w) / 2, (1801 - h) / 2));
+            assert_eq!(v.point(v.left - 1, v.top, false), None);
+            assert_eq!(v.point(v.left, v.top + h, false), None);
+            assert_eq!(
+                v.point(v.left + w - 1, v.top + h - 1, false),
+                Some(Input::Motion { x: 1279, y: 799 })
+            );
+            assert_eq!(
+                v.point(v.left, v.top, false),
+                Some(Input::Motion { x: 0, y: 0 })
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_zoom_scrolls_each_axis_in_display_pixels() {
+        let source = Size { w: 1280, h: 800 };
+        let mixed = Viewport::scaled(1000, 1200, source, 125, 900, 20).unwrap();
+        assert_eq!((mixed.left, mixed.top), (-600, 100));
+        assert_eq!(mixed.point(0, 99, false), None);
+        assert_eq!(
+            mixed.point(0, 99, true),
+            Some(Input::Motion { x: 480, y: 0 })
+        );
+        let v = Viewport::scaled(800, 600, source, 200, 101, 65).unwrap();
+        for (x, y) in [(0, 0), (1, 1), (2, 2), (799, 599)] {
+            assert_eq!(
+                v.point(x, y, false),
+                Some(Input::Motion {
+                    x: ((101 + x) / 2) as u16,
+                    y: ((65 + y) / 2) as u16
+                })
+            );
+        }
+        let end = Viewport::scaled(800, 600, source, 200, i32::MAX, i32::MAX).unwrap();
+        assert_eq!((end.left, end.top), (-1760, -1000));
+        let last = Some(Input::Motion { x: 1279, y: 799 });
+        assert_eq!(end.point(799, 599, false), last);
+        assert_eq!(end.point(i32::MAX, i32::MAX, true), last);
+        assert_eq!(
+            end.point(-9999, -9999, true),
+            Some(Input::Motion { x: 0, y: 0 })
+        );
+    }
+
+    #[test]
+    fn fixed_zoom_rounding_and_invalid_geometry() {
+        let source = Size { w: 1365, h: 767 };
+        let v = Viewport::scaled(1024, 575, source, 75, -30, 10).unwrap();
+        assert_eq!((v.width, v.height, v.left, v.top), (1024, 575, 0, 0));
+        assert_eq!(Viewport::scaled_size(Size { w: 1, h: 3 }, 50), Some((1, 2)));
+        assert!(Viewport::scaled(0, 575, source, 100, 0, 0).is_none());
+        assert!(Viewport::scaled_size(source, 0).is_none());
+        assert!(Viewport::scaled_size(Size { w: u32::MAX, h: 1 }, 200).is_none());
     }
 
     #[test]
