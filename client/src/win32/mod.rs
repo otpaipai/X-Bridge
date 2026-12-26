@@ -4,11 +4,13 @@ mod clipboard;
 mod cursor;
 mod dialog;
 mod exchange;
+mod ffi;
 mod launcher;
 mod layout;
 mod menu;
-mod timing;
 mod viewer;
+
+use xb_client::timing;
 
 use anyhow::{Result, ensure};
 use clap::Parser;
@@ -56,6 +58,23 @@ pub fn show_error(s: &str) {
         ""
     };
     dialog::error(&format!("{guidance}{s}"));
+}
+
+pub fn show_anyhow_error(err: &anyhow::Error) {
+    let guidance = if xb_client::reconnect::is_version_mismatch(err) {
+        launcher::tr(
+            "",
+            "客户端与服务端版本或协议能力不匹配，请使用同一批配套安装包。\n\n",
+        )
+    } else {
+        ""
+    };
+    let text = format!("{err:#}");
+    if !guidance.is_empty() {
+        dialog::error(&format!("{guidance}{text}"));
+    } else {
+        show_error(&text);
+    }
 }
 
 fn instance() -> HINSTANCE {

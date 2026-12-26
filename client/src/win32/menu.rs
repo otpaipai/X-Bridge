@@ -306,6 +306,24 @@ const COLLAPSE_AFTER: Duration = Duration::from_secs(4);
 const EXIT: usize = 3;
 const CANCEL: usize = 4;
 
+struct CachedSurface {
+    dib: HBITMAP,
+    w: i32,
+    h: i32,
+}
+
+impl Drop for CachedSurface {
+    fn drop(&mut self) {
+        if !self.dib.is_null() {
+            // SAFETY: owns the HBITMAP returned by CreateDIBSection.
+            unsafe {
+                DeleteObject(self.dib);
+            }
+            self.dib = null_mut();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Capsule {
     window: Cell<HWND>,
@@ -322,6 +340,7 @@ pub(super) struct Capsule {
     percent: Cell<Option<u8>>,
     notice: RefCell<String>,
     offset: Cell<i32>,
+    surface: RefCell<Option<CachedSurface>>,
 }
 
 impl Capsule {
@@ -439,6 +458,7 @@ impl Capsule {
         self.dragging.set(false);
         self.collapsed.set(false);
         self.away_since.set(None);
+        self.surface.replace(None);
         // SAFETY: no timers or visible pixels are needed while hidden.
         unsafe {
             if GetCapture() == h {
@@ -627,13 +647,17 @@ impl Capsule {
                 return;
             }
             if id == SLIDE {
-                let height = r.bottom - r.top;
+                let height = self
+                    .surface
+                    .borrow()
+                    .as_ref()
+                    .map_or(r.bottom - r.top, |s| s.h);
                 self.offset
                     .set((self.offset.get() + (height + 3) / 4).min(0));
                 if self.offset.get() == 0 {
                     KillTimer(h, SLIDE);
                 }
-                self.shape(h, r.right - r.left, height);
+                self.present_layered(h);
             } else if !self.tracking.get() && self.pressed.get().is_none() && !self.dragging.get() {
                 let mut p = POINT { x: 0, y: 0 };
                 let mut hit_rect = r;
@@ -764,8 +788,9 @@ impl Capsule {
         let uw = w as usize;
         let uh = height as usize;
         // Un-premultiplied float [B, G, R, A] canvas for sub-pixel SDF anti-aliasing.
+        // Rendered once at offset 0 and cached as a 32-bit HBITMAP across SLIDE ticks.
         let mut canvas = vec![[0.0_f32; 4]; uw * uh];
-        let y_off = self.offset.get() as f32;
+        let y_off = 0.0_f32;
         if self.collapsed.get() {
             // Slim amber/mint top indicator strip for active assist/reconnect notices.
             let amber = bgr(WARN);
@@ -798,15 +823,6 @@ impl Capsule {
                 }
             }
             unsafe {
-                let screen_dc = GetDC(null_mut());
-                if screen_dc.is_null() {
-                    return;
-                }
-                let mem_dc = CreateCompatibleDC(screen_dc);
-                if mem_dc.is_null() {
-                    ReleaseDC(null_mut(), screen_dc);
-                    return;
-                }
                 let mut bmi: BITMAPINFO = std::mem::zeroed();
                 bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
                 bmi.bmiHeader.biWidth = w;
@@ -815,9 +831,9 @@ impl Capsule {
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
                 let mut bits: *mut core::ffi::c_void = null_mut();
-                let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                let dib =
+                    CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
                 if !dib.is_null() && !bits.is_null() {
-                    let old_bmp = SelectObject(mem_dc, dib);
                     let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), uw * uh * 4);
                     for (i, cell) in canvas.iter().enumerate() {
                         let a = (cell[3] * 255.0).round().clamp(0.0, 255.0);
@@ -828,33 +844,13 @@ impl Capsule {
                         out[2] = (cell[2] * af).round().clamp(0.0, 255.0) as u8;
                         out[3] = a as u8;
                     }
-                    let dst_size = SIZE { cx: w, cy: height };
-                    let src_pt = POINT { x: 0, y: 0 };
-                    let blend = BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: 255,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    };
-                    UpdateLayeredWindow(
-                        h,
-                        screen_dc,
-                        null(),
-                        &dst_size,
-                        mem_dc,
-                        &src_pt,
-                        0,
-                        &blend,
-                        ULW_ALPHA,
-                    );
-                    SelectObject(mem_dc, old_bmp);
-                }
-                if !dib.is_null() {
+                    self.surface
+                        .replace(Some(CachedSurface { dib, w, h: height }));
+                } else if !dib.is_null() {
                     DeleteObject(dib);
                 }
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
             }
+            self.present_layered(h);
             return;
         }
         let outer_rad = (self.px(20) as f32).min(height as f32 * 0.5 - 0.5);
@@ -968,14 +964,11 @@ impl Capsule {
             }
             text_items.push((r, name.to_owned(), if i == EXIT { NAVY } else { 0xffffff }));
         }
-        if !self.notice.borrow().is_empty() {
+        let notice = self.notice.borrow().clone();
+        if !notice.is_empty() {
             let y = if self.percent.get().is_some() { 74 } else { 42 };
             fill_pill(&mut canvas, self.rect(14, y, WIDTH - 28, 28), WARN, 20);
-            text_items.push((
-                self.rect(23, y, WIDTH - 46, 28),
-                self.notice.borrow().clone(),
-                0xffffff,
-            ));
+            text_items.push((self.rect(23, y, WIDTH - 46, 28), notice, 0xffffff));
         }
         if let Some(p) = self.percent.get() {
             text_items.push((
@@ -1042,8 +1035,6 @@ impl Capsule {
                 pixels.fill(0);
 
                 for (mut r, text, color) in text_items {
-                    r.top += self.offset.get();
-                    r.bottom += self.offset.get();
                     DrawTextW(
                         mem_dc,
                         wide(&text).as_ptr(),
@@ -1086,8 +1077,44 @@ impl Capsule {
                     out[3] = a as u8;
                 }
 
-                let dst_size = SIZE { cx: w, cy: height };
-                let src_pt = POINT { x: 0, y: 0 };
+                SelectObject(mem_dc, old_font);
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+                SelectObject(mem_dc, old_bmp);
+                self.surface
+                    .replace(Some(CachedSurface { dib, w, h: height }));
+            } else if !dib.is_null() {
+                DeleteObject(dib);
+            }
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+        }
+        self.present_layered(h);
+    }
+
+    fn present_layered(&self, h: HWND) {
+        let (dib, w, height) = {
+            let guard = self.surface.borrow();
+            let Some(surface) = guard.as_ref() else {
+                return;
+            };
+            (surface.dib, surface.w, surface.h)
+        };
+        let src_y = (-self.offset.get()).clamp(0, (height - 1).max(0));
+        let vis_h = (height - src_y).max(1);
+        // SAFETY: dib stays owned by self.surface on the UI thread; RefCell borrow
+        // is dropped before calling USER32/GDI UpdateLayeredWindow.
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if !mem_dc.is_null() {
+                let old_bmp = SelectObject(mem_dc, dib);
+                let dst_size = SIZE { cx: w, cy: vis_h };
+                let src_pt = POINT { x: 0, y: src_y };
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
@@ -1105,17 +1132,9 @@ impl Capsule {
                     &blend,
                     ULW_ALPHA,
                 );
-
-                SelectObject(mem_dc, old_font);
-                if !font.is_null() {
-                    DeleteObject(font);
-                }
                 SelectObject(mem_dc, old_bmp);
+                DeleteDC(mem_dc);
             }
-            if !dib.is_null() {
-                DeleteObject(dib);
-            }
-            DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
         }
     }
@@ -1127,105 +1146,113 @@ impl Capsule {
             let _ = BeginPaint(h, &mut ps);
             EndPaint(h, &ps);
         }
-        self.repaint(h);
+        if self.surface.borrow().is_some() {
+            self.present_layered(h);
+        } else {
+            self.repaint(h);
+        }
     }
 }
 
 unsafe extern "system" fn capsule_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-    // SAFETY: install passes a field of the boxed viewer. Windows destroys
-    // owned popups before the owning window and the box outlives both.
-    unsafe {
-        if msg == WM_NCCREATE {
-            let cs = &*(lp as *const CREATESTRUCTW);
-            SetWindowLongPtrW(h, GWLP_USERDATA, cs.lpCreateParams as isize);
-        }
-        let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Capsule;
-        if ptr.is_null() {
-            return DefWindowProcW(h, msg, wp, lp);
-        }
-        let bar = &*ptr;
-        match msg {
-            WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-            WM_ERASEBKGND => return 1,
-            WM_PAINT => bar.paint(h),
-            WM_TIMER => bar.tick(h, wp),
-            WM_MOUSEMOVE => {
-                bar.away_since.set(None);
-                if bar.collapsed.get() {
-                    bar.set_collapsed(h, false);
-                    return 0;
-                }
-                if bar.dragging.get() {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    let mut wr: RECT = std::mem::zeroed();
-                    let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-                    let mut info: MONITORINFO = std::mem::zeroed();
-                    info.cbSize = std::mem::size_of_val(&info) as u32;
-                    if GetCursorPos(&mut pt) != 0
-                        && GetWindowRect(h, &mut wr) != 0
-                        && GetMonitorInfoW(monitor, &mut info) != 0
-                    {
-                        let w = wr.right - wr.left;
-                        let new_x = bar.clamp_x(info.rcMonitor, w, pt.x - bar.drag_anchor_dx.get());
-                        bar.custom_x.set(Some(new_x));
-                        SetWindowPos(
-                            h,
-                            HWND_TOP,
-                            new_x,
-                            bar.top_y(info.rcMonitor.top),
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                        );
-                    }
-                    return 0;
-                }
-                let next = bar.hit(lp);
-                if bar.hover.replace(next) != next {
-                    bar.repaint(h);
-                }
+    ffi::callback_guard(0, || {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+        // SAFETY: install passes a field of the boxed viewer. Windows destroys
+        // owned popups before the owning window and the box outlives both.
+        unsafe {
+            if msg == WM_NCCREATE {
+                let cs = &*(lp as *const CREATESTRUCTW);
+                SetWindowLongPtrW(h, GWLP_USERDATA, cs.lpCreateParams as isize);
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                bar.away_since.set(None);
-                if bar.collapsed.get() {
-                    bar.set_collapsed(h, false);
-                    return 0;
-                }
-                if let Some(i) = bar.hit(lp) {
-                    bar.pressed.set(Some(i));
-                    SetCapture(h);
-                } else {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    let mut wr: RECT = std::mem::zeroed();
-                    if GetCursorPos(&mut pt) != 0 && GetWindowRect(h, &mut wr) != 0 {
-                        bar.dragging.set(true);
-                        bar.drag_anchor_dx.set(pt.x - wr.left);
-                        SetCapture(h);
-                    }
-                }
-            }
-            WM_LBUTTONUP => {
-                if bar.dragging.replace(false) {
-                    ReleaseCapture();
-                } else if let Some(i) = bar.pressed.take() {
-                    ReleaseCapture();
-                    if bar.hit(lp) == Some(i) {
-                        bar.click(h, i);
-                    }
-                }
-            }
-            WM_CAPTURECHANGED => {
-                bar.pressed.set(None);
-                bar.dragging.set(false);
-            }
-            WM_NCDESTROY => {
-                bar.window.set(null_mut());
-                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Capsule;
+            if ptr.is_null() {
                 return DefWindowProcW(h, msg, wp, lp);
             }
-            _ => return DefWindowProcW(h, msg, wp, lp),
+            let bar = &*ptr;
+            match msg {
+                WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+                WM_ERASEBKGND => return 1,
+                WM_PAINT => bar.paint(h),
+                WM_TIMER => bar.tick(h, wp),
+                WM_MOUSEMOVE => {
+                    bar.away_since.set(None);
+                    if bar.collapsed.get() {
+                        bar.set_collapsed(h, false);
+                        return 0;
+                    }
+                    if bar.dragging.get() {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let mut wr: RECT = std::mem::zeroed();
+                        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                        let mut info: MONITORINFO = std::mem::zeroed();
+                        info.cbSize = std::mem::size_of_val(&info) as u32;
+                        if GetCursorPos(&mut pt) != 0
+                            && GetWindowRect(h, &mut wr) != 0
+                            && GetMonitorInfoW(monitor, &mut info) != 0
+                        {
+                            let w = wr.right - wr.left;
+                            let new_x =
+                                bar.clamp_x(info.rcMonitor, w, pt.x - bar.drag_anchor_dx.get());
+                            bar.custom_x.set(Some(new_x));
+                            SetWindowPos(
+                                h,
+                                HWND_TOP,
+                                new_x,
+                                bar.top_y(info.rcMonitor.top),
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            );
+                        }
+                        return 0;
+                    }
+                    let next = bar.hit(lp);
+                    if bar.hover.replace(next) != next {
+                        bar.repaint(h);
+                    }
+                }
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    bar.away_since.set(None);
+                    if bar.collapsed.get() {
+                        bar.set_collapsed(h, false);
+                        return 0;
+                    }
+                    if let Some(i) = bar.hit(lp) {
+                        bar.pressed.set(Some(i));
+                        SetCapture(h);
+                    } else {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let mut wr: RECT = std::mem::zeroed();
+                        if GetCursorPos(&mut pt) != 0 && GetWindowRect(h, &mut wr) != 0 {
+                            bar.dragging.set(true);
+                            bar.drag_anchor_dx.set(pt.x - wr.left);
+                            SetCapture(h);
+                        }
+                    }
+                }
+                WM_LBUTTONUP => {
+                    if bar.dragging.replace(false) {
+                        ReleaseCapture();
+                    } else if let Some(i) = bar.pressed.take() {
+                        ReleaseCapture();
+                        if bar.hit(lp) == Some(i) {
+                            bar.click(h, i);
+                        }
+                    }
+                }
+                WM_CAPTURECHANGED => {
+                    bar.pressed.set(None);
+                    bar.dragging.set(false);
+                }
+                WM_NCDESTROY => {
+                    bar.surface.replace(None);
+                    bar.window.set(null_mut());
+                    SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                    return DefWindowProcW(h, msg, wp, lp);
+                }
+                _ => return DefWindowProcW(h, msg, wp, lp),
+            }
+            0
         }
-        0
-    }
+    })
 }

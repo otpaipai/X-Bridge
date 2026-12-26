@@ -16,6 +16,9 @@ use xb_client::{
     damage::{Damage, source_clip, unscaled},
     interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button, x11_key},
     live::View,
+    reconnect::{
+        BACKOFF_MS as RECONNECT_BACKOFF_MS, ErrorClass, classify_error, should_yield_to_takeover,
+    },
     scaler::ScaledSurface,
 };
 use xb_protocol::{
@@ -38,8 +41,6 @@ const RECONNECT_STATUS: u32 = WM_APP + 9;
 const HOOK_KEY: u32 = WM_APP + 10;
 const SIZE_SETTLED: usize = 62;
 
-const RECONNECT_BACKOFF_MS: [u64; 8] = [500, 1000, 2000, 4000, 6000, 8000, 10000, 12000];
-
 const GRAB_TAB: u8 = 1 << 0;
 const GRAB_ESC: u8 = 1 << 1;
 const GRAB_F4: u8 = 1 << 2;
@@ -48,7 +49,6 @@ const GRAB_RWIN: u8 = 1 << 4;
 
 #[derive(Clone, Copy)]
 struct HookState {
-    hook: HHOOK,
     hwnd: HWND,
     grabbed: u8,
     f8_down: bool,
@@ -57,7 +57,6 @@ struct HookState {
 thread_local! {
     static KEY_HOOK: Cell<HookState> = const {
         Cell::new(HookState {
-            hook: null_mut(),
             hwnd: null_mut(),
             grabbed: 0,
             f8_down: false,
@@ -77,68 +76,76 @@ fn grabbed_mapping(vk: u16) -> Option<(u8, u8)> {
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: WH_KEYBOARD_LL runs on the installing UI thread with a valid KBDLLHOOKSTRUCT
-    // whenever code == HC_ACTION. All non-matching events chain via CallNextHookEx.
-    unsafe {
-        if code == HC_ACTION as i32 && lp != 0 {
-            let mut state = KEY_HOOK.with(Cell::get);
-            if !state.hwnd.is_null() && GetForegroundWindow() == state.hwnd {
-                let ptr = GetWindowLongPtrW(state.hwnd, GWLP_USERDATA) as *const Window;
-                if !ptr.is_null() {
-                    let w = &*ptr;
-                    if w.layout.fullscreen() && !w.is_modal_open() {
-                        let kb = &*(lp as *const KBDLLHOOKSTRUCT);
-                        let msg = wp as u32;
-                        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-                        let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-                        if down || up {
-                            let vk = kb.vkCode as u16;
-                            if vk == VK_F8 {
-                                if down && !state.f8_down {
-                                    state.f8_down = true;
-                                    KEY_HOOK.with(|slot| slot.set(state));
-                                    PostMessageW(state.hwnd, OPEN_F8_MENU, 0, 0);
-                                } else if up && state.f8_down {
-                                    state.f8_down = false;
-                                    KEY_HOOK.with(|slot| slot.set(state));
+    ffi::callback_guard(None, || {
+        // SAFETY: WH_KEYBOARD_LL runs on the installing UI thread with a valid KBDLLHOOKSTRUCT
+        // whenever code == HC_ACTION. All non-matching events chain via CallNextHookEx.
+        unsafe {
+            if code == HC_ACTION as i32 && lp != 0 {
+                let mut state = KEY_HOOK.with(Cell::get);
+                if !state.hwnd.is_null() && GetForegroundWindow() == state.hwnd {
+                    let ptr = GetWindowLongPtrW(state.hwnd, GWLP_USERDATA) as *const Window;
+                    if !ptr.is_null() {
+                        let w = &*ptr;
+                        if w.layout.fullscreen() && !w.is_modal_open() {
+                            let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+                            let msg = wp as u32;
+                            let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                            let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+                            if down || up {
+                                let vk = kb.vkCode as u16;
+                                if vk == VK_F8 {
+                                    if down && !state.f8_down {
+                                        state.f8_down = true;
+                                        KEY_HOOK.with(|slot| slot.set(state));
+                                        PostMessageW(state.hwnd, OPEN_F8_MENU, 0, 0);
+                                    } else if up && state.f8_down {
+                                        state.f8_down = false;
+                                        KEY_HOOK.with(|slot| slot.set(state));
+                                    }
+                                    return Some(1);
                                 }
-                                return 1;
-                            }
-                            if let Some((bit, x11_code)) = grabbed_mapping(vk) {
-                                let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0;
-                                let ctrl_down = GetAsyncKeyState(i32::from(VK_CONTROL)) < 0;
-                                let should_intercept = match vk {
-                                    x if x == VK_LWIN || x == VK_RWIN => true,
-                                    x if x == VK_TAB || x == VK_F4 => alt_down,
-                                    x if x == VK_ESCAPE => alt_down || ctrl_down,
-                                    _ => false,
-                                };
-                                if down && should_intercept {
-                                    if state.grabbed & bit == 0 {
-                                        state.grabbed |= bit;
+                                if let Some((bit, x11_code)) = grabbed_mapping(vk) {
+                                    let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0;
+                                    let ctrl_down = GetAsyncKeyState(i32::from(VK_CONTROL)) < 0;
+                                    let should_intercept = match vk {
+                                        x if x == VK_LWIN || x == VK_RWIN => true,
+                                        x if x == VK_TAB || x == VK_F4 => alt_down,
+                                        x if x == VK_ESCAPE => alt_down || ctrl_down,
+                                        _ => false,
+                                    };
+                                    if down && should_intercept {
+                                        if state.grabbed & bit == 0 {
+                                            state.grabbed |= bit;
+                                            KEY_HOOK.with(|slot| slot.set(state));
+                                            PostMessageW(
+                                                state.hwnd,
+                                                HOOK_KEY,
+                                                usize::from(x11_code),
+                                                1,
+                                            );
+                                        }
+                                        return Some(1);
+                                    } else if up && (state.grabbed & bit != 0) {
+                                        state.grabbed &= !bit;
                                         KEY_HOOK.with(|slot| slot.set(state));
                                         PostMessageW(
                                             state.hwnd,
                                             HOOK_KEY,
                                             usize::from(x11_code),
-                                            1,
+                                            0,
                                         );
+                                        return Some(1);
                                     }
-                                    return 1;
-                                } else if up && (state.grabbed & bit != 0) {
-                                    state.grabbed &= !bit;
-                                    KEY_HOOK.with(|slot| slot.set(state));
-                                    PostMessageW(state.hwnd, HOOK_KEY, usize::from(x11_code), 0);
-                                    return 1;
                                 }
                             }
                         }
                     }
                 }
             }
+            Some(CallNextHookEx(null_mut(), code, wp, lp))
         }
-        CallNextHookEx(null_mut(), code, wp, lp)
-    }
+    })
+    .unwrap_or_else(|| unsafe { CallNextHookEx(null_mut(), code, wp, lp) })
 }
 
 #[derive(Default)]
@@ -196,6 +203,8 @@ struct Window {
     dirty: Cell<bool>,
     scaled: RefCell<ScaledSurface>,
     scaled_dirty: RefCell<Option<Vec<Rect>>>,
+    paint_buf: RefCell<Vec<u8>>,
+    key_hook: RefCell<Option<ffi::KeyboardHookGuard>>,
     access: Cell<Option<ShadowAccess>>,
     switching: Cell<bool>,
     modal_depth: Cell<u32>,
@@ -229,14 +238,15 @@ impl Window {
             && !self.shared.minimized.load(Ordering::Acquire)
             && unsafe { GetForegroundWindow() == hwnd };
         let mut state = KEY_HOOK.with(Cell::get);
+        let has_hook = self.key_hook.borrow().is_some();
         if should_grab {
-            if state.hook.is_null() {
+            if !has_hook {
                 // SAFETY: installs a low-level keyboard hook serviced by this UI thread's message loop.
                 let h = unsafe {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), instance(), 0)
                 };
-                if !h.is_null() {
-                    state.hook = h;
+                if let Some(guard) = ffi::KeyboardHookGuard::new(h) {
+                    self.key_hook.replace(Some(guard));
                     state.hwnd = hwnd;
                     state.grabbed = 0;
                     state.f8_down = false;
@@ -246,21 +256,17 @@ impl Window {
                 state.hwnd = hwnd;
                 KEY_HOOK.with(|slot| slot.set(state));
             }
-        } else if !state.hook.is_null() {
+        } else if has_hook {
             let grabbed = state.grabbed;
-            let hook = state.hook;
             KEY_HOOK.with(|slot| {
                 slot.set(HookState {
-                    hook: null_mut(),
                     hwnd: null_mut(),
                     grabbed: 0,
                     f8_down: false,
                 });
             });
-            // SAFETY: unhooks our previously installed WH_KEYBOARD_LL handle.
-            unsafe {
-                let _ = UnhookWindowsHookEx(hook);
-            }
+            // Dropping KeyboardHookGuard calls UnhookWindowsHookEx deterministically.
+            self.key_hook.replace(None);
             for (bit, code) in [
                 (GRAB_TAB, x11_key::TAB),
                 (GRAB_ESC, x11_key::ESC),
@@ -493,11 +499,11 @@ impl Window {
     }
 
     fn assistance(&self, hwnd: HWND) {
-        let changed = self.shared.confirmed.lock().unwrap().take();
+        let changed = ffi::lock_unpoison(&self.shared.confirmed).take();
         if let Some((access, allowed)) = changed {
             if allowed {
                 self.access.set(Some(access));
-                *self.shared.live_access.lock().unwrap() = Some(access);
+                *ffi::lock_unpoison(&self.shared.live_access) = Some(access);
                 self.actions.status(hwnd, "");
             } else {
                 self.actions.status(
@@ -507,7 +513,7 @@ impl Window {
             }
             self.switching.set(false);
         }
-        let notice = self.shared.notice.lock().unwrap().clone();
+        let notice = ffi::lock_unpoison(&self.shared.notice).clone();
         let mut viewers = notice.viewers.iter().collect::<Vec<_>>();
         viewers.sort_by_key(|entry| entry.access == ShadowAccess::ViewOnly);
         let mut banner = String::new();
@@ -686,11 +692,8 @@ impl Window {
     }
     fn update_bar(&self, hwnd: HWND) {
         if self.layout.fullscreen() && !self.shared.minimized.load(Ordering::Acquire) {
-            self.bar.progress(
-                hwnd,
-                self.actions.percent(),
-                &self.actions.combined_banner.borrow(),
-            );
+            let banner = self.actions.combined_banner.borrow().clone();
+            self.bar.progress(hwnd, self.actions.percent(), &banner);
         } else {
             self.bar.hide();
         }
@@ -719,7 +722,7 @@ impl Window {
                 };
                 if self.access.get().is_some_and(|old| old != next) && !self.switching.replace(true)
                 {
-                    *self.shared.change_access.lock().unwrap() = Some(next);
+                    *ffi::lock_unpoison(&self.shared.change_access) = Some(next);
                 }
             }
             exchange::FOLLOW | exchange::RESIZE | exchange::HD..=exchange::UHD
@@ -879,68 +882,150 @@ impl Window {
     fn paint(&self, hwnd: HWND) {
         let begin = self.shared.log.as_ref().map(|_| Instant::now());
         let mut drawn = None;
-        let active_desktop = self.shared.active_desktop.lock().unwrap().clone();
-        // SAFETY: BeginPaint and EndPaint are paired on WM_PAINT. The read
-        // guard pins the complete top-down BGRA surface during StretchDIBits.
+        let active_desktop = ffi::lock_unpoison(&self.shared.active_desktop).clone();
+        // SAFETY: BeginPaint and EndPaint are paired on WM_PAINT. We hold the
+        // Desktop RwLock read guard only long enough to copy/resample the visible
+        // viewport rectangle and drop it before invoking GDI StretchDIBits.
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
             if !dc.is_null() {
                 let bg = GetStockObject(BLACK_BRUSH);
-                if let Some(v) = self.viewport(hwnd)
-                    && let Ok(guard) = active_desktop.read()
-                    && let Some((size, pixels)) = guard.image()
-                    && size == v.source
-                {
+                let mut cr: RECT = std::mem::zeroed();
+                let has_cr = GetClientRect(hwnd, &mut cr) != 0;
+                if let Some(v) = self.viewport(hwnd) {
                     // Centering a one-pixel surplus leaves a zero origin.
                     // Clear the exposed part of each margin independently.
                     let p = ps.rcPaint;
-                    for band in [
-                        RECT {
-                            right: p.right.min(v.left),
-                            ..p
-                        },
-                        RECT {
-                            left: p.left.max(v.left + v.width),
-                            ..p
-                        },
-                        RECT {
-                            bottom: p.bottom.min(v.top),
-                            ..p
-                        },
-                        RECT {
-                            top: p.top.max(v.top + v.height),
-                            ..p
-                        },
-                    ] {
-                        if band.left < band.right && band.top < band.bottom {
-                            FillRect(dc, &band, bg);
-                        }
-                    }
+                    let banner_active = !self.actions.reconnect_banner().is_empty();
                     let mut info: BITMAPINFO = std::mem::zeroed();
                     info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
                     info.bmiHeader.biPlanes = 1;
                     info.bmiHeader.biBitCount = 32;
                     info.bmiHeader.biCompression = BI_RGB;
                     SetStretchBltMode(dc, COLORONCOLOR);
-                    let mut sampled = 0;
-                    let mut lines = 0;
-                    let banner_active = !self.actions.reconnect_banner().is_empty();
-                    if unscaled(v) {
-                        self.scaled.borrow_mut().clear();
-                        *self.scaled_dirty.borrow_mut() = None;
-                        info.bmiHeader.biWidth = size.w as i32;
-                        info.bmiHeader.biHeight = -(size.h as i32);
-                        let partial = self.dirty.get() && !banner_active;
-                        let clip = source_clip(v, p.left, p.top, p.right, p.bottom);
-                        if partial && let Some(rect) = clip {
-                            // Keep the original stride. Rebase the top-down DIB
-                            // at the first affected row and limit its height.
-                            let y = rect.y as usize;
-                            let stride = size.w as usize * 4;
-                            let data = &pixels[y * stride..(y + rect.size.h as usize) * stride];
+
+                    let (vp_x, vp_y, vp_w, vp_h) = if has_cr {
+                        let vx0 = (-v.left).clamp(0, v.width);
+                        let vy0 = (-v.top).clamp(0, v.height);
+                        let vx1 = (cr.right - v.left).clamp(vx0, v.width);
+                        let vy1 = (cr.bottom - v.top).clamp(vy0, v.height);
+                        (vx0, vy0, vx1 - vx0, vy1 - vy0)
+                    } else {
+                        (0, 0, v.width.max(0), v.height.max(0))
+                    };
+
+                    let mut have_frame = false;
+                    let mut frame_no = 0u64;
+                    let mut unscaled_rect = None;
+                    let mut scaled_ready = false;
+
+                    if let Ok(guard) = active_desktop.read() {
+                        if let Some((size, pixels)) = guard.image()
+                            && size == v.source
+                        {
+                            have_frame = true;
+                            frame_no = guard.stamp().frame;
+                            if unscaled(v) {
+                                self.scaled.borrow_mut().clear();
+                                *self.scaled_dirty.borrow_mut() = None;
+                                let partial = self.dirty.get() && !banner_active;
+                                let clip = if partial {
+                                    source_clip(v, p.left, p.top, p.right, p.bottom)
+                                } else {
+                                    None
+                                };
+                                let rect = clip.unwrap_or(Rect {
+                                    x: vp_x,
+                                    y: vp_y,
+                                    size: Size {
+                                        w: vp_w as u32,
+                                        h: vp_h as u32,
+                                    },
+                                });
+                                let rx = rect.x.max(0) as usize;
+                                let ry = rect.y.max(0) as usize;
+                                let rw = (rect.size.w as usize).min(size.w as usize - rx);
+                                let rh = (rect.size.h as usize).min(size.h as usize - ry);
+                                if rw > 0 && rh > 0 {
+                                    let src_stride = size.w as usize * 4;
+                                    let dst_stride = rw * 4;
+                                    let mut buf = self.paint_buf.borrow_mut();
+                                    buf.resize(dst_stride * rh, 0);
+                                    for row in 0..rh {
+                                        let s = (ry + row) * src_stride + rx * 4;
+                                        let d = row * dst_stride;
+                                        buf[d..d + dst_stride]
+                                            .copy_from_slice(&pixels[s..s + dst_stride]);
+                                    }
+                                    unscaled_rect = Some(Rect {
+                                        x: rx as i32,
+                                        y: ry as i32,
+                                        size: Size {
+                                            w: rw as u32,
+                                            h: rh as u32,
+                                        },
+                                    });
+                                }
+                            } else if vp_w > 0 && vp_h > 0 {
+                                {
+                                    let mut pb = self.paint_buf.borrow_mut();
+                                    pb.clear();
+                                    pb.shrink_to_fit();
+                                }
+                                let stamp = guard.stamp();
+                                let dirty_rects =
+                                    self.scaled_dirty.borrow_mut().replace(Vec::new());
+                                let mut scaler = self.scaled.borrow_mut();
+                                let scaled_buf = scaler.resample_viewport(
+                                    size,
+                                    pixels,
+                                    (stamp.epoch, stamp.frame),
+                                    v.width as u32,
+                                    v.height as u32,
+                                    vp_x as u32,
+                                    vp_y as u32,
+                                    vp_w as u32,
+                                    vp_h as u32,
+                                    dirty_rects.as_deref(),
+                                );
+                                scaled_ready = !scaled_buf.is_empty();
+                            }
+                        }
+                        // Explicitly release Desktop RwLock read guard before any GDI call.
+                        drop(guard);
+                    }
+
+                    if have_frame {
+                        for band in [
+                            RECT {
+                                right: p.right.min(v.left),
+                                ..p
+                            },
+                            RECT {
+                                left: p.left.max(v.left + v.width),
+                                ..p
+                            },
+                            RECT {
+                                bottom: p.bottom.min(v.top),
+                                ..p
+                            },
+                            RECT {
+                                top: p.top.max(v.top + v.height),
+                                ..p
+                            },
+                        ] {
+                            if band.left < band.right && band.top < band.bottom {
+                                FillRect(dc, &band, bg);
+                            }
+                        }
+                        let mut sampled = 0u32;
+                        let mut lines = 0;
+                        if let Some(rect) = unscaled_rect {
+                            let buf = self.paint_buf.borrow();
                             let width = rect.size.w as i32;
                             let height = rect.size.h as i32;
+                            info.bmiHeader.biWidth = width;
                             info.bmiHeader.biHeight = -height;
                             lines = StretchDIBits(
                                 dc,
@@ -948,102 +1033,80 @@ impl Window {
                                 v.top + rect.y,
                                 width,
                                 height,
-                                rect.x,
+                                0,
                                 0,
                                 width,
                                 height,
-                                data.as_ptr().cast(),
+                                buf.as_ptr().cast(),
                                 &info,
                                 DIB_RGB_COLORS,
                                 SRCCOPY,
                             );
                             sampled = rect.size.w * rect.size.h;
-                        }
-                        if !partial || (clip.is_some() && lines <= 0) {
-                            info.bmiHeader.biHeight = -(size.h as i32);
-                            lines = StretchDIBits(
-                                dc,
-                                v.left,
-                                v.top,
-                                v.width,
-                                v.height,
-                                0,
-                                0,
-                                size.w as i32,
-                                size.h as i32,
-                                pixels.as_ptr().cast(),
-                                &info,
-                                DIB_RGB_COLORS,
-                                SRCCOPY,
-                            );
-                            sampled = size.w * size.h;
-                        }
-                    } else if v.width > 0 && v.height > 0 {
-                        let stamp = guard.stamp();
-                        let dirty_rects = self.scaled_dirty.borrow_mut().replace(Vec::new());
-                        let mut scaler = self.scaled.borrow_mut();
-                        let scaled_buf = scaler.resample(
-                            size,
-                            pixels,
-                            (stamp.epoch, stamp.frame),
-                            v.width as u32,
-                            v.height as u32,
-                            dirty_rects.as_deref(),
-                        );
-                        if !scaled_buf.is_empty() {
-                            info.bmiHeader.biWidth = v.width;
-                            let cx0 = p.left.saturating_sub(v.left).max(0);
-                            let cy0 = p.top.saturating_sub(v.top).max(0);
-                            let cx1 = p.right.saturating_sub(v.left).min(v.width);
-                            let cy1 = p.bottom.saturating_sub(v.top).min(v.height);
-                            if self.dirty.get() && !banner_active && cx1 > cx0 && cy1 > cy0 {
-                                let sub_w = cx1 - cx0;
-                                let sub_h = cy1 - cy0;
-                                let stride = v.width as usize * 4;
-                                let start = cy0 as usize * stride;
-                                let end = cy1 as usize * stride;
-                                info.bmiHeader.biHeight = -sub_h;
-                                lines = StretchDIBits(
-                                    dc,
-                                    v.left + cx0,
-                                    v.top + cy0,
-                                    sub_w,
-                                    sub_h,
-                                    cx0,
-                                    0,
-                                    sub_w,
-                                    sub_h,
-                                    scaled_buf[start..end].as_ptr().cast(),
-                                    &info,
-                                    DIB_RGB_COLORS,
-                                    SRCCOPY,
-                                );
-                                sampled = (sub_w * sub_h) as u32;
-                            }
-                            if lines <= 0
-                                && (cx1 > cx0 && cy1 > cy0 || !self.dirty.get() || banner_active)
-                            {
-                                info.bmiHeader.biHeight = -v.height;
-                                lines = StretchDIBits(
-                                    dc,
-                                    v.left,
-                                    v.top,
-                                    v.width,
-                                    v.height,
-                                    0,
-                                    0,
-                                    v.width,
-                                    v.height,
-                                    scaled_buf.as_ptr().cast(),
-                                    &info,
-                                    DIB_RGB_COLORS,
-                                    SRCCOPY,
-                                );
-                                sampled = (v.width * v.height) as u32;
+                        } else if scaled_ready && vp_w > 0 && vp_h > 0 {
+                            let scaler = self.scaled.borrow();
+                            let scaled_buf = scaler.output();
+                            if !scaled_buf.is_empty() {
+                                let dst_x = v.left + vp_x;
+                                let dst_y = v.top + vp_y;
+                                info.bmiHeader.biWidth = vp_w;
+                                let cx0 = p.left.saturating_sub(dst_x).clamp(0, vp_w);
+                                let cy0 = p.top.saturating_sub(dst_y).clamp(0, vp_h);
+                                let cx1 = p.right.saturating_sub(dst_x).clamp(cx0, vp_w);
+                                let cy1 = p.bottom.saturating_sub(dst_y).clamp(cy0, vp_h);
+                                if self.dirty.get() && !banner_active && cx1 > cx0 && cy1 > cy0 {
+                                    let sub_w = cx1 - cx0;
+                                    let sub_h = cy1 - cy0;
+                                    let stride = vp_w as usize * 4;
+                                    let start = cy0 as usize * stride;
+                                    let end = cy1 as usize * stride;
+                                    info.bmiHeader.biHeight = -sub_h;
+                                    lines = StretchDIBits(
+                                        dc,
+                                        dst_x + cx0,
+                                        dst_y + cy0,
+                                        sub_w,
+                                        sub_h,
+                                        cx0,
+                                        0,
+                                        sub_w,
+                                        sub_h,
+                                        scaled_buf[start..end].as_ptr().cast(),
+                                        &info,
+                                        DIB_RGB_COLORS,
+                                        SRCCOPY,
+                                    );
+                                    sampled = (sub_w * sub_h) as u32;
+                                }
+                                if lines <= 0
+                                    && (cx1 > cx0 && cy1 > cy0
+                                        || !self.dirty.get()
+                                        || banner_active)
+                                {
+                                    info.bmiHeader.biHeight = -vp_h;
+                                    lines = StretchDIBits(
+                                        dc,
+                                        dst_x,
+                                        dst_y,
+                                        vp_w,
+                                        vp_h,
+                                        0,
+                                        0,
+                                        vp_w,
+                                        vp_h,
+                                        scaled_buf.as_ptr().cast(),
+                                        &info,
+                                        DIB_RGB_COLORS,
+                                        SRCCOPY,
+                                    );
+                                    sampled = (vp_w * vp_h) as u32;
+                                }
                             }
                         }
+                        drawn = Some((frame_no, lines > 0, sampled));
+                    } else {
+                        FillRect(dc, &ps.rcPaint, bg);
                     }
-                    drawn = Some((guard.stamp().frame, lines > 0, sampled));
                 } else {
                     FillRect(dc, &ps.rcPaint, bg);
                 }
@@ -1128,288 +1191,286 @@ impl Window {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: the owner holds Box<Window> until after WM_NCDESTROY. Only
-    // shared references and interior mutability are used across re-entry.
-    unsafe {
-        if msg == WM_NCCREATE {
-            let cs = &*(lp as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wp, lp);
-        }
-        let w = &*ptr;
-        if w.actions.labels.handle(msg, lp) {
-            return 1;
-        }
-        match msg {
-            WM_COMMAND if lp == 0 => {
-                w.command(hwnd, wp & 0xffff);
-                0
+    ffi::callback_guard(0, || {
+        // SAFETY: the owner holds Box<Window> until after WM_NCDESTROY. Only
+        // shared references and interior mutability are used across re-entry.
+        unsafe {
+            if msg == WM_NCCREATE {
+                let cs = &*(lp as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             }
-            OPEN_F8_MENU => {
-                w.open_f8_menu(hwnd);
-                0
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
+            if ptr.is_null() {
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            HOOK_KEY => {
-                if let Ok(code) = u8::try_from(wp) {
-                    w.event(Input::Key {
-                        code,
-                        down: lp != 0,
-                    });
+            let w = &*ptr;
+            if w.actions.labels.handle(msg, lp) {
+                return 1;
+            }
+            match msg {
+                WM_COMMAND if lp == 0 => {
+                    w.command(hwnd, wp & 0xffff);
+                    0
                 }
-                0
-            }
-            BASELINE_READY => {
-                if let Some(ticket) = w.shared.reconnected_ticket.lock().unwrap().take() {
-                    w.actions.set_ticket(hwnd, ticket);
+                OPEN_F8_MENU => {
+                    w.open_f8_menu(hwnd);
+                    0
                 }
-                let access = *w.shared.live_access.lock().unwrap();
-                w.access.set(access);
-                w.switching.set(false);
-                w.resizing.set(false);
-                w.pending.set(None);
-                w.actions.set_reconnect_banner(hwnd, String::new());
-                w.sync_locks();
-                w.update_controls(hwnd);
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            RECONNECT_STATUS => {
-                w.release();
-                ReleaseCapture();
-                let text = w.shared.reconnect_banner.lock().unwrap().clone();
-                w.actions.set_reconnect_banner(hwnd, text);
-                w.update_controls(hwnd);
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            WM_CLIPBOARDUPDATE => {
-                w.actions.on_clipboard_update(hwnd);
-                0
-            }
-            exchange::READY => {
-                w.sync_keyboard_hook(hwnd);
-                w.actions.finish(hwnd);
-                w.sync_keyboard_hook(hwnd);
-                w.update_controls(hwnd);
-                0
-            }
-            WM_TIMER if wp == exchange::PROGRESS => {
-                w.actions.progress(hwnd);
-                w.update_bar(hwnd);
-                0
-            }
-            ASSIST_READY => {
-                w.assistance(hwnd);
-                0
-            }
-            SIZE_READY => {
-                w.resized(hwnd);
-                0
-            }
-            WM_TIMER if wp == SIZE_SETTLED => {
-                KillTimer(hwnd, SIZE_SETTLED);
-                if w.layout.scale() == Scale::Follow {
-                    w.match_window(hwnd);
+                HOOK_KEY => {
+                    if let Ok(code) = u8::try_from(wp) {
+                        w.event(Input::Key {
+                            code,
+                            down: lp != 0,
+                        });
+                    }
+                    0
                 }
-                0
-            }
-            WM_HSCROLL | WM_VSCROLL if lp == 0 => {
-                w.layout.scroll(hwnd, msg == WM_HSCROLL, wp);
-                0
-            }
-            WM_DISPLAYCHANGE => {
-                w.bar.hide();
-                w.layout.reframe(hwnd);
-                w.update_bar(hwnd);
-                0
-            }
-            WM_PAINT => {
-                w.paint(hwnd);
-                0
-            }
-            WM_ERASEBKGND => 1,
-            WM_SETCURSOR if (lp as u32 & 0xffff) == HTCLIENT && w.show_cursor_here(hwnd) => 1,
-            CURSOR_READY => {
-                let next = w
-                    .shared
-                    .cursor
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.take());
-                if let Some(next) = next {
-                    w.cursor.update(&next);
-                    w.show_cursor_here(hwnd);
+                BASELINE_READY => {
+                    if let Some(ticket) = ffi::lock_unpoison(&w.shared.reconnected_ticket).take() {
+                        w.actions.set_ticket(hwnd, ticket);
+                    }
+                    let access = *ffi::lock_unpoison(&w.shared.live_access);
+                    w.access.set(access);
+                    w.switching.set(false);
+                    w.resizing.set(false);
+                    w.pending.set(None);
+                    w.actions.set_reconnect_banner(hwnd, String::new());
+                    w.sync_locks();
+                    w.update_controls(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                    0
                 }
-                0
-            }
-            FRAME_READY => {
-                w.shared.wake_pending.store(false, Ordering::Release);
-                w.invalidate_updates(hwnd);
-                0
-            }
-            WM_SIZE => {
-                if wp == SIZE_MINIMIZED as usize {
-                    w.bar.hide();
+                RECONNECT_STATUS => {
                     w.release();
                     ReleaseCapture();
-                } else {
-                    w.layout.update(hwnd, w.size.get());
-                    if w.layout.scale() == Scale::Follow {
-                        SetTimer(hwnd, SIZE_SETTLED, 350, None);
-                    }
+                    let text = ffi::lock_unpoison(&w.shared.reconnect_banner).clone();
+                    w.actions.set_reconnect_banner(hwnd, text);
+                    w.update_controls(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                    0
                 }
-                w.shared
-                    .minimized
-                    .store(wp == SIZE_MINIMIZED as usize, Ordering::Release);
-                w.sync_keyboard_hook(hwnd);
-                w.update_bar(hwnd);
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            WM_DPICHANGED => {
-                w.bar.hide();
-                if w.layout.reframe(hwnd) {
+                WM_CLIPBOARDUPDATE => {
+                    w.actions.on_clipboard_update(hwnd);
+                    0
+                }
+                exchange::READY => {
+                    w.sync_keyboard_hook(hwnd);
+                    w.actions.finish(hwnd);
+                    w.sync_keyboard_hook(hwnd);
+                    w.update_controls(hwnd);
+                    0
+                }
+                WM_TIMER if wp == exchange::PROGRESS => {
+                    w.actions.progress(hwnd);
                     w.update_bar(hwnd);
-                    return 0;
+                    0
                 }
-                let r = &*(lp as *const RECT);
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                0
-            }
-            WM_MOUSEMOVE => {
-                if w.held.get() == 0
-                    && let Some(p) = w.layout.top_edge(hwnd, lp)
-                {
-                    w.bar.reveal(hwnd, Some(p));
+                ASSIST_READY => {
+                    w.assistance(hwnd);
+                    0
                 }
-                w.point(hwnd, lp, false);
-                0
-            }
-            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP
-            | WM_MBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK
-            | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => {
-                let down = !matches!(
-                    msg,
-                    WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP
-                );
-                if !w.point(hwnd, lp, false) && down {
-                    return 0;
+                SIZE_READY => {
+                    w.resized(hwnd);
+                    0
                 }
-                match msg {
-                    WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => w.button(hwnd, 1, down),
-                    WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK => w.button(hwnd, 2, down),
-                    WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK => w.button(hwnd, 3, down),
-                    _ => {
-                        for button in side_buttons((wp >> 16) as u16) {
-                            w.button(hwnd, button, down);
+                WM_TIMER if wp == SIZE_SETTLED => {
+                    KillTimer(hwnd, SIZE_SETTLED);
+                    if w.layout.scale() == Scale::Follow {
+                        w.match_window(hwnd);
+                    }
+                    0
+                }
+                WM_HSCROLL | WM_VSCROLL if lp == 0 => {
+                    w.layout.scroll(hwnd, msg == WM_HSCROLL, wp);
+                    0
+                }
+                WM_DISPLAYCHANGE => {
+                    w.bar.hide();
+                    w.layout.reframe(hwnd);
+                    w.update_bar(hwnd);
+                    0
+                }
+                WM_PAINT => {
+                    w.paint(hwnd);
+                    0
+                }
+                WM_ERASEBKGND => 1,
+                WM_SETCURSOR if (lp as u32 & 0xffff) == HTCLIENT && w.show_cursor_here(hwnd) => 1,
+                CURSOR_READY => {
+                    let next = ffi::lock_unpoison(&w.shared.cursor).take();
+                    if let Some(next) = next {
+                        w.cursor.update(&next);
+                        w.show_cursor_here(hwnd);
+                    }
+                    0
+                }
+                FRAME_READY => {
+                    w.shared.wake_pending.store(false, Ordering::Release);
+                    w.invalidate_updates(hwnd);
+                    0
+                }
+                WM_SIZE => {
+                    if wp == SIZE_MINIMIZED as usize {
+                        w.bar.hide();
+                        w.release();
+                        ReleaseCapture();
+                    } else {
+                        w.layout.update(hwnd, w.size.get());
+                        if w.layout.scale() == Scale::Follow {
+                            SetTimer(hwnd, SIZE_SETTLED, 350, None);
                         }
-                        // A handled WM_XBUTTON* must return TRUE to suppress
-                        // local navigation, including for double-clicks.
-                        return 1;
                     }
+                    w.shared
+                        .minimized
+                        .store(wp == SIZE_MINIMIZED as usize, Ordering::Release);
+                    w.sync_keyboard_hook(hwnd);
+                    w.update_bar(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                    0
                 }
-                0
-            }
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                if !w.point(hwnd, lp, true) {
-                    return 0;
-                }
-                let horizontal = msg == WM_MOUSEHWHEEL;
-                let partial = if horizontal { &w.hwheel } else { &w.wheel };
-                let value = partial.get() + (wp >> 16) as i16 as i32;
-                partial.set(value % 120);
-                let button = wheel_button(horizontal, value > 0);
-                for _ in 0..(value.abs() / 120).min(16) {
-                    for down in [true, false] {
-                        w.event(Input::Button { button, down });
+                WM_DPICHANGED => {
+                    w.bar.hide();
+                    if w.layout.reframe(hwnd) {
+                        w.update_bar(hwnd);
+                        return 0;
                     }
+                    let r = &*(lp as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    0
                 }
-                0
-            }
-            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
-                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-                if wp == usize::from(VK_F8) {
-                    if down && lp & (1 << 30) == 0 {
-                        w.open_f8_menu(hwnd);
+                WM_MOUSEMOVE => {
+                    if w.held.get() == 0
+                        && let Some(p) = w.layout.top_edge(hwnd, lp)
+                    {
+                        w.bar.reveal(hwnd, Some(p));
                     }
-                    return 0;
+                    w.point(hwnd, lp, false);
+                    0
                 }
-                // Preserve normal Alt+F4 window close ONLY in windowed mode.
-                if msg == WM_SYSKEYDOWN && wp == usize::from(VK_F4) && !w.layout.fullscreen() {
-                    return DefWindowProcW(hwnd, msg, wp, lp);
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN
+                | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
+                | WM_RBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => {
+                    let down = !matches!(
+                        msg,
+                        WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP
+                    );
+                    if !w.point(hwnd, lp, false) && down {
+                        return 0;
+                    }
+                    match msg {
+                        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => w.button(hwnd, 1, down),
+                        WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK => w.button(hwnd, 2, down),
+                        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK => w.button(hwnd, 3, down),
+                        _ => {
+                            for button in side_buttons((wp >> 16) as u16) {
+                                w.button(hwnd, button, down);
+                            }
+                            // A handled WM_XBUTTON* must return TRUE to suppress
+                            // local navigation, including for double-clicks.
+                            return 1;
+                        }
+                    }
+                    0
                 }
-                let scan = ((lp >> 16) & 0xff) as u8;
-                let extended = if wp == usize::from(VK_NUMLOCK) {
-                    true
-                } else if wp == usize::from(VK_PAUSE) {
-                    false
-                } else {
-                    lp & (1 << 24) != 0
-                };
-                if let Some(code) = keycode(scan, extended)
-                    && (!down || lp & (1 << 30) == 0)
-                {
-                    w.event(Input::Key { code, down });
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    if !w.point(hwnd, lp, true) {
+                        return 0;
+                    }
+                    let horizontal = msg == WM_MOUSEHWHEEL;
+                    let partial = if horizontal { &w.hwheel } else { &w.wheel };
+                    let value = partial.get() + (wp >> 16) as i16 as i32;
+                    partial.set(value % 120);
+                    let button = wheel_button(horizontal, value > 0);
+                    for _ in 0..(value.abs() / 120).min(16) {
+                        for down in [true, false] {
+                            w.event(Input::Button { button, down });
+                        }
+                    }
+                    0
                 }
-                0
-            }
-            WM_SYSCHAR | WM_CHAR => 0,
-            WM_SETFOCUS => {
-                w.sync_keyboard_hook(hwnd);
-                w.sync_locks();
-                0
-            }
-            WM_ACTIVATE => {
-                w.sync_keyboard_hook(hwnd);
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-            WM_KILLFOCUS | WM_CANCELMODE => {
-                w.sync_keyboard_hook(hwnd);
-                w.release();
-                ReleaseCapture();
-                0
-            }
-            WM_CAPTURECHANGED => {
-                if w.held.get() != 0 {
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                    let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    if wp == usize::from(VK_F8) {
+                        if down && lp & (1 << 30) == 0 {
+                            w.open_f8_menu(hwnd);
+                        }
+                        return 0;
+                    }
+                    // Preserve normal Alt+F4 window close ONLY in windowed mode.
+                    if msg == WM_SYSKEYDOWN && wp == usize::from(VK_F4) && !w.layout.fullscreen() {
+                        return DefWindowProcW(hwnd, msg, wp, lp);
+                    }
+                    let scan = ((lp >> 16) & 0xff) as u8;
+                    let extended = if wp == usize::from(VK_NUMLOCK) {
+                        true
+                    } else if wp == usize::from(VK_PAUSE) {
+                        false
+                    } else {
+                        lp & (1 << 24) != 0
+                    };
+                    if let Some(code) = keycode(scan, extended)
+                        && (!down || lp & (1 << 30) == 0)
+                    {
+                        w.event(Input::Key { code, down });
+                    }
+                    0
+                }
+                WM_SYSCHAR | WM_CHAR => 0,
+                WM_SETFOCUS => {
+                    w.sync_keyboard_hook(hwnd);
+                    w.sync_locks();
+                    0
+                }
+                WM_ACTIVATE => {
+                    w.sync_keyboard_hook(hwnd);
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+                WM_KILLFOCUS | WM_CANCELMODE => {
+                    w.sync_keyboard_hook(hwnd);
                     w.release();
+                    ReleaseCapture();
+                    0
                 }
-                0
-            }
-            WM_CLOSE | LINK_ENDED => {
-                DestroyWindow(hwnd);
-                0
-            }
-            WM_DESTROY => {
-                w.destroying.set(true);
-                w.sync_keyboard_hook(hwnd);
-                if w.clipboard_listening.replace(false) {
-                    clipboard::stop_listener(hwnd);
+                WM_CAPTURECHANGED => {
+                    if w.held.get() != 0 {
+                        w.release();
+                    }
+                    0
                 }
-                w.actions.stop_clipboard_watch();
-                w.shared.stopped.store(true, Ordering::Release);
-                w.shared.stop_notify.notify_waiters();
-                w.shared.input_ready.notify_waiters();
-                PostQuitMessage(0);
-                0
+                WM_CLOSE | LINK_ENDED => {
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_DESTROY => {
+                    w.destroying.set(true);
+                    w.sync_keyboard_hook(hwnd);
+                    if w.clipboard_listening.replace(false) {
+                        clipboard::stop_listener(hwnd);
+                    }
+                    w.actions.cancel_transfer();
+                    w.actions.stop_clipboard_watch();
+                    w.shared.stopped.store(true, Ordering::Release);
+                    w.shared.stop_notify.notify_waiters();
+                    w.shared.input_ready.notify_waiters();
+                    PostQuitMessage(0);
+                    0
+                }
+                WM_NCDESTROY => {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
             }
-            WM_NCDESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
-    }
+    })
 }
 
 type Lane = tokio::sync::Mutex<InputStream>;
@@ -1471,7 +1532,7 @@ async fn send_input(
                 return Ok(());
             }
             let mut input = lane.lock().await;
-            let batch = shared.inputs.lock().unwrap().take();
+            let batch = ffi::lock_unpoison(&shared.inputs).take();
             if batch.is_empty() {
                 break;
             }
@@ -1525,11 +1586,11 @@ async fn frames(
     while !shared.stopped.load(Ordering::Acquire) {
         // Shadows use inline polls so input, release and access changes
         // share one ordered stream. Stop accepting events until the reply.
-        let access = shared.change_access.lock().unwrap().take();
+        let access = ffi::lock_unpoison(&shared.change_access).take();
         let previous_size = view.session.size;
-        let resize = shared.resize.lock().unwrap().take();
+        let resize = ffi::lock_unpoison(&shared.resize).take();
         let input = if lane.is_none() && view.frames > 0 {
-            shared.inputs.lock().unwrap().take()
+            ffi::lock_unpoison(&shared.inputs).take()
         } else {
             Vec::new()
         };
@@ -1600,7 +1661,7 @@ async fn frames(
             {
                 input.resized()?;
             }
-            *shared.result.lock().unwrap() = Some((view.session.size, ok));
+            *ffi::lock_unpoison(&shared.result) = Some((view.session.size, ok));
             // SAFETY: no pointer or geometry is carried by this wake-up.
             unsafe {
                 PostMessageW(window as HWND, SIZE_READY, 0, 0);
@@ -1608,8 +1669,8 @@ async fn frames(
             changed = true;
         }
         if view.shadow_access.is_some() && previous_size != view.session.size {
-            *shared.result.lock().unwrap() = Some((view.session.size, true));
-            *shared.inputs.lock().unwrap() = InputQueue::default();
+            *ffi::lock_unpoison(&shared.result) = Some((view.session.size, true));
+            *ffi::lock_unpoison(&shared.inputs) = InputQueue::default();
             // SAFETY: the geometry lives in the shared result slot.
             unsafe {
                 PostMessageW(window as HWND, SIZE_READY, 0, 0);
@@ -1617,10 +1678,10 @@ async fn frames(
         }
         if let Some(next) = access {
             let allowed = view.set_shadow_access(wire, next).await?;
-            *shared.confirmed.lock().unwrap() = Some((next, allowed));
+            *ffi::lock_unpoison(&shared.confirmed) = Some((next, allowed));
         }
         let notice_changed = {
-            let mut current = shared.notice.lock().unwrap();
+            let mut current = ffi::lock_unpoison(&shared.notice);
             let updated = *current != view.assist;
             if updated {
                 current.clone_from(&view.assist);
@@ -1634,7 +1695,7 @@ async fn frames(
             }
         }
         if let Some(next) = view.cursor.take()
-            && shared.cursor.lock().unwrap().replace(next).is_none()
+            && ffi::lock_unpoison(&shared.cursor).replace(next).is_none()
             && !shared.stopped.load(Ordering::Acquire)
         {
             // SAFETY: the message is a wake-up only, with no resource handle.
@@ -1767,13 +1828,6 @@ enum ReconnectAttempt {
     Retry(anyhow::Error),
 }
 
-fn is_terminal_auth_or_proto(msg: &str) -> bool {
-    msg.contains("authentication required or invalid credentials")
-        || msg.contains("access denied by role policy")
-        || msg.contains("incompatible X-Bridge protocol")
-        || msg.contains("X-Bridge version mismatch")
-}
-
 async fn try_reconnect_once(
     route: &ReconnectRoute,
     id: Id,
@@ -1793,7 +1847,7 @@ async fn try_reconnect_once(
         }
         // If another primary viewer connected while we were disconnected, its
         // attach incremented `epoch` and currently holds `busy`. Do not fight it.
-        if access.is_none() && details.busy && details.epoch > last_epoch {
+        if should_yield_to_takeover(access.is_none(), details.busy, details.epoch, last_epoch) {
             return Ok(None);
         }
         let (mut view, ticket) = if let Some(desired) = access {
@@ -1824,16 +1878,11 @@ async fn try_reconnect_once(
         Err(_) => ReconnectAttempt::Retry(anyhow::anyhow!("reconnect attempt timed out")),
         Ok(Ok(None)) => ReconnectAttempt::SessionEnded,
         Ok(Ok(Some(triple))) => ReconnectAttempt::Connected(Box::new(triple)),
-        Ok(Err(err)) => {
-            let msg = format!("{err:#}");
-            if msg.contains("session unavailable") {
-                ReconnectAttempt::SessionEnded
-            } else if is_terminal_auth_or_proto(&msg) {
-                ReconnectAttempt::Fatal(err)
-            } else {
-                ReconnectAttempt::Retry(err)
-            }
-        }
+        Ok(Err(err)) => match classify_error(&err) {
+            ErrorClass::SessionEnded => ReconnectAttempt::SessionEnded,
+            ErrorClass::Terminal => ReconnectAttempt::Fatal(err),
+            ErrorClass::Retry => ReconnectAttempt::Retry(err),
+        },
     }
 }
 
@@ -1915,12 +1964,12 @@ async fn stream_with_reconnect(
         base_zstd += view.zstd_frames;
         base_delta += view.delta_frames;
         let last_epoch = view.session.epoch;
-        let access = *shared.live_access.lock().unwrap();
+        let access = *ffi::lock_unpoison(&shared.live_access);
         let previous_size = view.session.size;
 
-        *shared.inputs.lock().unwrap() = InputQueue::default();
-        *shared.resize.lock().unwrap() = None;
-        *shared.change_access.lock().unwrap() = None;
+        *ffi::lock_unpoison(&shared.inputs) = InputQueue::default();
+        *ffi::lock_unpoison(&shared.resize) = None;
+        *ffi::lock_unpoison(&shared.change_access) = None;
 
         let mut reconnected = false;
         for (idx, &delay_ms) in RECONNECT_BACKOFF_MS.iter().enumerate() {
@@ -1934,7 +1983,7 @@ async fn stream_with_reconnect(
             } else {
                 format!("Connection lost — Reconnecting (attempt {attempt}/{total})…")
             };
-            *shared.reconnect_banner.lock().unwrap() = banner;
+            *ffi::lock_unpoison(&shared.reconnect_banner) = banner;
             // SAFETY: signal only; UI thread reads the owned mutex string.
             unsafe {
                 PostMessageW(window as HWND, RECONNECT_STATUS, 0, 0);
@@ -1949,12 +1998,12 @@ async fn stream_with_reconnect(
                     let (next_wire, next_view, next_ticket) = *boxed;
                     let new_size = next_view.session.size;
                     let new_access = next_view.shadow_access;
-                    *shared.active_desktop.lock().unwrap() = next_view.desktop.clone();
-                    *shared.live_access.lock().unwrap() = new_access;
-                    *shared.reconnected_ticket.lock().unwrap() = Some(next_ticket);
-                    shared.reconnect_banner.lock().unwrap().clear();
+                    *ffi::lock_unpoison(&shared.active_desktop) = next_view.desktop.clone();
+                    *ffi::lock_unpoison(&shared.live_access) = new_access;
+                    *ffi::lock_unpoison(&shared.reconnected_ticket) = Some(next_ticket);
+                    ffi::lock_unpoison(&shared.reconnect_banner).clear();
                     if new_size != previous_size {
-                        *shared.result.lock().unwrap() = Some((new_size, true));
+                        *ffi::lock_unpoison(&shared.result) = Some((new_size, true));
                         unsafe {
                             PostMessageW(window as HWND, SIZE_READY, 0, 0);
                         }
@@ -2125,6 +2174,8 @@ pub fn open(
         dirty: Cell::new(dirty_paint),
         scaled: RefCell::new(ScaledSurface::default()),
         scaled_dirty: RefCell::new(None),
+        paint_buf: RefCell::new(Vec::new()),
+        key_hook: RefCell::new(None),
         access: Cell::new(access),
         switching: Cell::new(false),
         modal_depth: Cell::new(0),

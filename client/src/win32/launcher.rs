@@ -6,7 +6,10 @@ use std::{
     cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 use windows_sys::Win32::{
@@ -58,6 +61,7 @@ const SWITCH: i32 = 120;
 const PAIR: i32 = 121;
 const NEW_PROFILE: i32 = 122;
 const FINISHED: u32 = WM_APP + 20;
+const VIEWER_EXITED: u32 = WM_APP + 21;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
 const NAVY: u32 = 0x122337;
@@ -84,18 +88,14 @@ const RED_HOVER_EDGE: u32 = 0xd9908c;
 const AMBER: u32 = 0x9c5700;
 
 pub(super) fn zh() -> bool {
-    static ZH: OnceLock<bool> = OnceLock::new();
-    *ZH.get_or_init(|| {
-        (match std::env::var("XBRIDGE_LANG").as_deref() {
-            Ok("zh") => true,
-            Ok("en") => false,
-            // SAFETY: no parameters or memory access across the API.
-            _ => unsafe { GetUserDefaultUILanguage() & 0x3ff == 4 },
-        }) && chinese_face().is_some()
-    })
+    // SAFETY: no parameters or memory access across the API.
+    xb_client::i18n::init(
+        unsafe { GetUserDefaultUILanguage() & 0x3ff == 4 },
+        chinese_face().is_some(),
+    )
 }
 pub(super) fn tr<'a>(en: &'a str, cn: &'a str) -> &'a str {
-    if zh() { cn } else { en }
+    xb_client::i18n::pick(zh(), en, cn)
 }
 fn color(rgb: u32) -> COLORREF {
     (rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16
@@ -160,6 +160,32 @@ enum Action {
     Terminate(ClusterInfo),
 }
 
+struct ViewerCountGuard {
+    count: Arc<AtomicUsize>,
+    launcher_hwnd: usize,
+}
+
+impl ViewerCountGuard {
+    fn enter(count: Arc<AtomicUsize>, launcher_hwnd: usize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self {
+            count,
+            launcher_hwnd,
+        }
+    }
+}
+
+impl Drop for ViewerCountGuard {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 && self.launcher_hwnd != 0 {
+            // SAFETY: wake-up signal only; no pointer crosses threads.
+            unsafe {
+                PostMessageW(self.launcher_hwnd as HWND, VIEWER_EXITED, 0, 0);
+            }
+        }
+    }
+}
+
 struct Job {
     connection: Connection,
     peer: Option<Connection>,
@@ -168,6 +194,8 @@ struct Job {
     action: Action,
     depth: u8,
     fresh: bool,
+    active_viewers: Arc<AtomicUsize>,
+    launcher_hwnd: usize,
 }
 
 struct Reply {
@@ -190,6 +218,8 @@ impl Job {
         match &self.action {
             Action::Open(row) => {
                 selected = Some(row.info.id);
+                let _guard =
+                    ViewerCountGuard::enter(self.active_viewers.clone(), self.launcher_hwnd);
                 viewer_error = viewer::open(
                     self.connection.clone(),
                     viewer::Target::Session(row, &self.site.user, self.peer.as_ref()),
@@ -263,6 +293,8 @@ impl Job {
                     }
                 })?;
                 selected = Some(id);
+                let _guard =
+                    ViewerCountGuard::enter(self.active_viewers.clone(), self.launcher_hwnd);
                 viewer_error = viewer::open(
                     create_conn,
                     viewer::Target::Direct(id, None),
@@ -287,10 +319,7 @@ impl Job {
                         .await;
                     match first {
                         Ok(Control::Terminated(id)) if id == row.info.id => {}
-                        Err(e)
-                            if row.info.busy
-                                && format!("{e:#}").contains("session epoch changed") =>
-                        {
+                        Err(e) if row.info.busy && xb_client::reconnect::is_stale_epoch(&e) => {
                             if let Control::Details(fresh) =
                                 wire.request(Control::Get(row.info.id)).await?
                             {
@@ -722,6 +751,8 @@ struct Launcher {
     remember: Cell<bool>,
     force_password: Cell<bool>,
     list_proc: Cell<WNDPROC>,
+    active_viewers: Arc<AtomicUsize>,
+    launcher_closed: Cell<bool>,
     result: ResultSlot,
     status: RefCell<String>,
 }
@@ -1842,6 +1873,8 @@ impl Launcher {
                 action,
                 depth,
                 fresh,
+                active_viewers: self.active_viewers.clone(),
+                launcher_hwnd: h as usize,
             },
         );
         Ok(())
@@ -1904,9 +1937,9 @@ impl Launcher {
                     self.update(h);
                 }
                 repaint(h);
-                let raw = format!("{e:#}");
-                let message = if raw.contains("deadline has elapsed") {
-                    if zh() {
+                if xb_client::reconnect::is_timeout(&e) {
+                    let raw = format!("{e:#}");
+                    let message = if zh() {
                         format!(
                             "连接服务器超时（请检查服务器地址、端口，以及服务端防火墙是否已放行对应端口，例如 sudo ufw allow 14500/tcp）。\r\n\r\n详细信息：{raw}"
                         )
@@ -1914,11 +1947,11 @@ impl Launcher {
                         format!(
                             "Connection timed out (check the server address, port, and server firewall rules, e.g. port 14500/tcp).\r\n\r\nDetails: {raw}"
                         )
-                    }
+                    };
+                    show_error(&message);
                 } else {
-                    raw
-                };
-                show_error(&message);
+                    show_anyhow_error(&e);
+                }
             }
             Ok(reply) => {
                 let viewer_error = reply.viewer_error;
@@ -2014,13 +2047,22 @@ impl Launcher {
                     .into(),
                 );
                 self.update(h);
-                // SAFETY: restore the launcher after closing the desktop.
-                unsafe {
-                    SetForegroundWindow(h);
-                    SetFocus(item(h, if labels.is_empty() { NAME } else { LIST }));
+                if self.launcher_closed.get() && self.active_viewers.load(Ordering::Acquire) == 0 {
+                    // SAFETY: all active viewers exited while launcher was hidden.
+                    unsafe {
+                        DestroyWindow(h);
+                    }
+                    return;
                 }
-                if let Some(err) = viewer_error {
-                    show_error(&format!("{err:#}"));
+                if !self.launcher_closed.get() {
+                    // SAFETY: restore the launcher after closing the desktop.
+                    unsafe {
+                        SetForegroundWindow(h);
+                        SetFocus(item(h, if labels.is_empty() { NAME } else { LIST }));
+                    }
+                    if let Some(err) = viewer_error {
+                        show_anyhow_error(&err);
+                    }
                 }
             }
         }
@@ -2068,7 +2110,7 @@ impl Launcher {
             tr("Remote desktop", "远程桌面"),
         );
 
-        let status_text = self.status.borrow();
+        let status_text = self.status.borrow().clone();
         let dot_color = if self.pending.get() {
             0xf0c674
         } else if self.linked.get() {
@@ -2320,8 +2362,7 @@ impl Launcher {
         let selected = d.itemState & ODS_SELECTED != 0;
         let hovered = self.hover.get() == id;
         if id == LIST {
-            let rows = self.sessions.borrow();
-            let Some(row) = rows.get(d.itemID as usize) else {
+            let Some(row) = self.sessions.borrow().get(d.itemID as usize).cloned() else {
                 return;
             };
             let location = match (row.owner.is_empty(), row.node.is_empty()) {
@@ -2637,221 +2678,239 @@ unsafe extern "system" fn list_subclass_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    // SAFETY: list is a direct child of the Launcher window on the same UI thread.
-    unsafe {
-        let parent = GetParent(list);
-        if !parent.is_null() {
-            let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Launcher;
-            if !ptr.is_null() {
-                let ui = &*ptr;
-                if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && !ui.pending.get() {
-                    let x = lp as i16 as i32;
-                    let y = (lp >> 16) as i16 as i32;
-                    let mut cr: RECT = std::mem::zeroed();
-                    if GetClientRect(list, &mut cr) != 0
-                        && x >= cr.right - ui.s.px(74)
-                        && x <= cr.right - ui.s.px(16)
-                    {
-                        let hit = SendMessageW(
-                            list,
-                            LB_ITEMFROMPOINT,
-                            0,
-                            ((y as u16 as usize) << 16 | (x as u16 as usize)) as isize,
-                        );
-                        let outside = (hit >> 16) & 0xffff != 0;
-                        let idx = (hit & 0xffff) as usize;
-                        let item_h = ui.s.px(64).max(1);
-                        let top_index = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
-                        let rel_y = y - ((idx.saturating_sub(top_index)) as i32 * item_h);
-                        let own = ui.sessions.borrow().get(idx).is_some_and(|s| {
-                            s.owner.is_empty() || s.owner == text_of(parent, USER)
-                        });
-                        if !outside && own && rel_y >= ui.s.px(32) && rel_y <= ui.s.px(56) {
-                            if msg == WM_LBUTTONDOWN {
-                                SendMessageW(list, LB_SETCURSEL, idx, 0);
-                                ui.update(parent);
-                                PostMessageW(
-                                    parent,
-                                    WM_COMMAND,
-                                    (TERMINATE as usize) | ((BN_CLICKED as usize) << 16),
-                                    item(parent, TERMINATE) as isize,
-                                );
+    ffi::callback_guard(0, || {
+        // SAFETY: list is a direct child of the Launcher window on the same UI thread.
+        unsafe {
+            let parent = GetParent(list);
+            if !parent.is_null() {
+                let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Launcher;
+                if !ptr.is_null() {
+                    let ui = &*ptr;
+                    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && !ui.pending.get() {
+                        let x = lp as i16 as i32;
+                        let y = (lp >> 16) as i16 as i32;
+                        let mut cr: RECT = std::mem::zeroed();
+                        if GetClientRect(list, &mut cr) != 0
+                            && x >= cr.right - ui.s.px(74)
+                            && x <= cr.right - ui.s.px(16)
+                        {
+                            let hit = SendMessageW(
+                                list,
+                                LB_ITEMFROMPOINT,
+                                0,
+                                ((y as u16 as usize) << 16 | (x as u16 as usize)) as isize,
+                            );
+                            let outside = (hit >> 16) & 0xffff != 0;
+                            let idx = (hit & 0xffff) as usize;
+                            let item_h = ui.s.px(64).max(1);
+                            let top_index =
+                                SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+                            let rel_y = y - ((idx.saturating_sub(top_index)) as i32 * item_h);
+                            let owner = ui.sessions.borrow().get(idx).map(|s| s.owner.clone());
+                            let own = owner
+                                .as_deref()
+                                .is_some_and(|o| o.is_empty() || o == text_of(parent, USER));
+                            if !outside && own && rel_y >= ui.s.px(32) && rel_y <= ui.s.px(56) {
+                                if msg == WM_LBUTTONDOWN {
+                                    SendMessageW(list, LB_SETCURSEL, idx, 0);
+                                    ui.update(parent);
+                                    PostMessageW(
+                                        parent,
+                                        WM_COMMAND,
+                                        (TERMINATE as usize) | ((BN_CLICKED as usize) << 16),
+                                        item(parent, TERMINATE) as isize,
+                                    );
+                                }
+                                return 0;
                             }
-                            return 0;
                         }
                     }
-                }
-                if let Some(orig) = ui.list_proc.get() {
-                    return CallWindowProcW(Some(orig), list, msg, wp, lp);
+                    if let Some(orig) = ui.list_proc.get() {
+                        return CallWindowProcW(Some(orig), list, msg, wp, lp);
+                    }
                 }
             }
+            DefWindowProcW(list, msg, wp, lp)
         }
-        DefWindowProcW(list, msg, wp, lp)
-    }
+    })
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: the owner retains the Launcher through WM_NCDESTROY. Window
-    // state is only accessed on the owner thread. The worker owns a mailbox.
-    unsafe {
-        if msg == WM_NCCREATE {
-            let cs = &*(lp as *const CREATESTRUCTW);
-            SetWindowLongPtrW(h, GWLP_USERDATA, cs.lpCreateParams as isize);
-        }
-        let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Launcher;
-        if ptr.is_null() {
-            return DefWindowProcW(h, msg, wp, lp);
-        }
-        let ui = &*ptr;
-        if ui.labels.handle(msg, lp) {
-            return 1;
-        }
-        match msg {
-            WM_SETCURSOR => {
-                let child = wp as HWND;
-                let hovered = if child.is_null() || child == h {
-                    0
-                } else {
-                    GetDlgCtrlID(child)
-                };
-                let old = ui.hover.replace(hovered);
-                if old != hovered {
+    ffi::callback_guard(0, || {
+        // SAFETY: the owner retains the Launcher through WM_NCDESTROY. Window
+        // state is only accessed on the owner thread. The worker owns a mailbox.
+        unsafe {
+            if msg == WM_NCCREATE {
+                let cs = &*(lp as *const CREATESTRUCTW);
+                SetWindowLongPtrW(h, GWLP_USERDATA, cs.lpCreateParams as isize);
+            }
+            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Launcher;
+            if ptr.is_null() {
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            let ui = &*ptr;
+            if ui.labels.handle(msg, lp) {
+                return 1;
+            }
+            match msg {
+                WM_SETCURSOR => {
+                    let child = wp as HWND;
+                    let hovered = if child.is_null() || child == h {
+                        0
+                    } else {
+                        GetDlgCtrlID(child)
+                    };
+                    let old = ui.hover.replace(hovered);
+                    if old != hovered {
+                        if old != 0 {
+                            repaint(item(h, old));
+                        }
+                        if hovered != 0 {
+                            repaint(item(h, hovered));
+                        }
+                    }
+                    if !ui.tracking_leave.replace(true) {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: h,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    DefWindowProcW(h, msg, wp, lp)
+                }
+                WM_MOUSELEAVE => {
+                    ui.tracking_leave.set(false);
+                    let old = ui.hover.replace(0);
                     if old != 0 {
                         repaint(item(h, old));
                     }
-                    if hovered != 0 {
-                        repaint(item(h, hovered));
+                    0
+                }
+                WM_COMMAND => {
+                    let id = (wp & 0xffff) as i32;
+                    let event = (wp >> 16) as u32;
+                    if matches!(id, HOST | CONFIG | JUMP | NAME | USER | PASSWORD) {
+                        if event == EN_SETFOCUS && ui.focused_edit.replace(id) != id {
+                            repaint(h);
+                        } else if event == EN_KILLFOCUS && ui.focused_edit.get() == id {
+                            ui.focused_edit.set(0);
+                            repaint(h);
+                        }
                     }
-                }
-                if !ui.tracking_leave.replace(true) {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: h,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
-                }
-                DefWindowProcW(h, msg, wp, lp)
-            }
-            WM_MOUSELEAVE => {
-                ui.tracking_leave.set(false);
-                let old = ui.hover.replace(0);
-                if old != 0 {
-                    repaint(item(h, old));
-                }
-                0
-            }
-            WM_COMMAND => {
-                let id = (wp & 0xffff) as i32;
-                let event = (wp >> 16) as u32;
-                if matches!(id, HOST | CONFIG | JUMP | NAME | USER | PASSWORD) {
-                    if event == EN_SETFOCUS && ui.focused_edit.replace(id) != id {
-                        repaint(h);
-                    } else if event == EN_KILLFOCUS && ui.focused_edit.get() == id {
-                        ui.focused_edit.set(0);
-                        repaint(h);
+                    if ui.switching.get() {
+                        return 0;
                     }
-                }
-                if ui.switching.get() {
-                    return 0;
-                }
-                if id == USER && event == EN_CHANGE && !ui.ssh.get() {
-                    // Editing the login form must never silently activate a stored account.
-                    ui.force_password.set(true);
-                    set(h, PASSWORD, "");
-                } else if matches!(id, HOST | CONFIG | JUMP) && event == EN_CHANGE {
-                    let draft = ui.settings(h);
-                    let known = ui
-                        .history
-                        .borrow()
-                        .entries()
-                        .iter()
-                        .find(|e| e.matches(&draft))
-                        .cloned();
-                    ui.fill_user(h, known.as_ref());
-                    let (depth, rate, full, desk_prof) =
-                        known
-                            .as_ref()
-                            .map_or((DEFAULT_WINDOW, None, false, String::new()), |e| {
+                    if id == USER && event == EN_CHANGE && !ui.ssh.get() {
+                        // Editing the login form must never silently activate a stored account.
+                        ui.force_password.set(true);
+                        set(h, PASSWORD, "");
+                    } else if matches!(id, HOST | CONFIG | JUMP) && event == EN_CHANGE {
+                        let draft = ui.settings(h);
+                        let known = ui
+                            .history
+                            .borrow()
+                            .entries()
+                            .iter()
+                            .find(|e| e.matches(&draft))
+                            .cloned();
+                        ui.fill_user(h, known.as_ref());
+                        let (depth, rate, full, desk_prof) = known.as_ref().map_or(
+                            (DEFAULT_WINDOW, None, false, String::new()),
+                            |e| {
                                 (
                                     e.window,
                                     e.file_mbps,
                                     e.paint_full,
                                     e.desktop_profile.clone(),
                                 )
-                            });
-                    ui.depth.set(depth);
-                    ui.file_mbps.set(rate);
-                    ui.paint_full.set(full);
-                    ui.new_profile.replace(desk_prof);
-                    ui.new_node.replace(None);
-                    repaint(item(h, PRESET));
-                    repaint(item(h, ADVANCED));
-                    repaint(item(h, NEW_PROFILE));
-                    repaint(h);
-                    if ui.linked.get() {
-                        ui.clear(h);
+                            },
+                        );
+                        ui.depth.set(depth);
+                        ui.file_mbps.set(rate);
+                        ui.paint_full.set(full);
+                        ui.new_profile.replace(desk_prof);
+                        ui.new_node.replace(None);
+                        repaint(item(h, PRESET));
+                        repaint(item(h, ADVANCED));
+                        repaint(item(h, NEW_PROFILE));
+                        repaint(h);
+                        if ui.linked.get() {
+                            ui.clear(h);
+                        } else {
+                            ui.layout_advanced(h);
+                            repaint(item(h, REMEMBER));
+                        }
+                    } else if (id == NAME && event == EN_CHANGE)
+                        || (id == LIST && event == LBN_SELCHANGE)
+                    {
+                        ui.update(h);
+                    } else if event == BN_CLICKED || (id == LIST && event == LBN_DBLCLK) {
+                        let target = if id == LIST { ATTACH } else { id };
+                        if let Err(e) = ui.start(h, target) {
+                            show_anyhow_error(&e);
+                        }
+                    }
+                    0
+                }
+                FINISHED => {
+                    ui.complete(h);
+                    0
+                }
+                VIEWER_EXITED => {
+                    if ui.launcher_closed.get() && ui.active_viewers.load(Ordering::Acquire) == 0 {
+                        DestroyWindow(h);
+                    }
+                    0
+                }
+                WM_DRAWITEM => {
+                    if lp != 0 {
+                        ui.draw_control(h, &*(lp as *const DRAWITEMSTRUCT));
+                    }
+                    1
+                }
+                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
+                    let dc = wp as HDC;
+                    let ctrl = lp as HWND;
+                    let enabled = ctrl.is_null()
+                        || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(ctrl)
+                            != 0;
+                    SetTextColor(dc, color(if enabled { INK } else { MUTED }));
+                    SetBkColor(dc, color(WHITE));
+                    ui.field.0 as LRESULT
+                }
+                WM_PAINT => {
+                    let mut ps = std::mem::zeroed();
+                    let dc = BeginPaint(h, &mut ps);
+                    if !dc.is_null() {
+                        ui.draw(h, dc);
+                    }
+                    EndPaint(h, &ps);
+                    0
+                }
+                WM_ERASEBKGND => 1,
+                WM_CLOSE => {
+                    if ui.active_viewers.load(Ordering::Acquire) > 0 {
+                        ui.launcher_closed.set(true);
+                        ShowWindow(h, SW_HIDE);
                     } else {
-                        ui.layout_advanced(h);
-                        repaint(item(h, REMEMBER));
+                        DestroyWindow(h);
                     }
-                } else if (id == NAME && event == EN_CHANGE)
-                    || (id == LIST && event == LBN_SELCHANGE)
-                {
-                    ui.update(h);
-                } else if event == BN_CLICKED || (id == LIST && event == LBN_DBLCLK) {
-                    let target = if id == LIST { ATTACH } else { id };
-                    if let Err(e) = ui.start(h, target) {
-                        show_error(&format!("{e:#}"));
-                    }
+                    0
                 }
-                0
-            }
-            FINISHED => {
-                ui.complete(h);
-                0
-            }
-            WM_DRAWITEM => {
-                if lp != 0 {
-                    ui.draw_control(h, &*(lp as *const DRAWITEMSTRUCT));
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
                 }
-                1
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
-                let dc = wp as HDC;
-                let ctrl = lp as HWND;
-                let enabled = ctrl.is_null()
-                    || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(ctrl) != 0;
-                SetTextColor(dc, color(if enabled { INK } else { MUTED }));
-                SetBkColor(dc, color(WHITE));
-                ui.field.0 as LRESULT
-            }
-            WM_PAINT => {
-                let mut ps = std::mem::zeroed();
-                let dc = BeginPaint(h, &mut ps);
-                if !dc.is_null() {
-                    ui.draw(h, dc);
+                WM_NCDESTROY => {
+                    SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                    DefWindowProcW(h, msg, wp, lp)
                 }
-                EndPaint(h, &ps);
-                0
+                _ => DefWindowProcW(h, msg, wp, lp),
             }
-            WM_ERASEBKGND => 1,
-            WM_CLOSE => {
-                DestroyWindow(h);
-                0
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                0
-            }
-            WM_NCDESTROY => {
-                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-                DefWindowProcW(h, msg, wp, lp)
-            }
-            _ => DefWindowProcW(h, msg, wp, lp),
         }
-    }
+    })
 }
 
 pub fn run() -> Result<()> {
@@ -2907,6 +2966,8 @@ pub fn run() -> Result<()> {
         remember: Cell::new(true),
         force_password: Cell::new(false),
         list_proc: Cell::new(None),
+        active_viewers: Arc::new(AtomicUsize::new(0)),
+        launcher_closed: Cell::new(false),
         result: Arc::new(Mutex::new(None)),
         status: RefCell::new(String::new()),
     });
@@ -2959,7 +3020,7 @@ pub fn run() -> Result<()> {
                     _ => id,
                 };
                 if let Err(e) = ui.start(h, target) {
-                    show_error(&format!("{e:#}"));
+                    show_anyhow_error(&e);
                 }
                 continue;
             }

@@ -50,7 +50,7 @@ pub fn read(hwnd: HWND) -> Result<String> {
         ensure!(len > 0, "invalid text allocation");
         let p = GlobalLock(h).cast::<u16>();
         ensure!(!p.is_null(), "text locked");
-        let units = std::slice::from_raw_parts(p, len).to_vec();
+        let units = ffi::read_hglobal_utf16_nul(p, len);
         GlobalUnlock(h);
         units
     };

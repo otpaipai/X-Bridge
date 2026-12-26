@@ -8,7 +8,7 @@ mod win32;
 #[cfg(windows)]
 fn main() {
     if let Err(e) = win32::run() {
-        win32::show_error(&format!("{e:#}"));
+        win32::show_anyhow_error(&e);
         std::process::exit(1);
     }
 }

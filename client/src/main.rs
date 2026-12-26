@@ -63,6 +63,12 @@ enum Action {
     },
     /// List available desktop environment profiles and cluster nodes.
     Catalog,
+    /// List paired TLS device certificates for the authenticated account.
+    Devices,
+    /// Revoke a paired TLS device certificate by its SHA-256 fingerprint.
+    RevokeDevice {
+        fingerprint: String,
+    },
     /// Exercise a live desktop and optionally save its last image.
     Observe(live::Observe),
     /// Put a UTF-8 text file on the remote desktop clipboard.
@@ -306,6 +312,25 @@ async fn main() -> Result<()> {
                 "nodes": cat.nodes,
             }))?;
         }
+        Action::Devices => {
+            let Control::Devices(items) = wire.request(Control::ListDevices).await? else {
+                bail!("expected device list")
+            };
+            output(json!(
+                items
+                    .iter()
+                    .map(|d| json!({"fingerprint": d.fingerprint, "label": d.label}))
+                    .collect::<Vec<_>>()
+            ))?;
+        }
+        Action::RevokeDevice { fingerprint } => {
+            let Control::DeviceRevoked(revoked) =
+                wire.request(Control::RevokeDevice(fingerprint)).await?
+            else {
+                bail!("expected device revocation confirmation")
+            };
+            output(json!({"revoked": revoked}))?;
+        }
         Action::Observe(observation) => live::observe(&mut wire, &connection, observation).await?,
         Action::ClipboardSet { id, source } => {
             clipboard::command(&connection, &mut wire, id, clipboard::Action::Set(source)).await?
@@ -445,5 +470,14 @@ mod tests {
                 desktop_profile: Some(ref prof),
             } if name == "eda-work" && prof == "light-eda"
         ));
+        assert!(matches!(
+            parse(&["devices"]).unwrap().action,
+            Action::Devices
+        ));
+        assert!(matches!(
+            parse(&["revoke-device", "0123456789abcdef"]).unwrap().action,
+            Action::RevokeDevice { ref fingerprint } if fingerprint == "0123456789abcdef"
+        ));
+        assert!(parse(&["revoke-device"]).is_err());
     }
 }

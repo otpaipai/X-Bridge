@@ -154,7 +154,10 @@ pub struct ScaledSurface {
     x_table: Option<FilterTable>,
     y_table: Option<FilterTable>,
     scratch: Vec<u8>,
+    row_acc: Vec<i32>,
     output: Vec<u8>,
+    vp: (usize, usize, usize, usize),
+    sy_base: usize,
     stamp: Option<(u64, u64)>,
 }
 
@@ -163,8 +166,37 @@ impl ScaledSurface {
         self.x_table = None;
         self.y_table = None;
         self.scratch.clear();
+        self.scratch.shrink_to_fit();
+        self.row_acc.clear();
+        self.row_acc.shrink_to_fit();
         self.output.clear();
+        self.output.shrink_to_fit();
+        self.vp = (0, 0, 0, 0);
+        self.sy_base = 0;
         self.stamp = None;
+    }
+
+    /// Total heap bytes owned by the scaler buffers and filter tables.
+    pub fn allocated_bytes(&self) -> usize {
+        let table_bytes = |t: &Option<FilterTable>| match t {
+            None => 0,
+            Some(tbl) => {
+                tbl.starts.capacity() * std::mem::size_of::<usize>()
+                    + tbl.counts.capacity() * std::mem::size_of::<u8>()
+                    + tbl.weight_offsets.capacity() * std::mem::size_of::<usize>()
+                    + tbl.weights.capacity() * std::mem::size_of::<i16>()
+            }
+        };
+        table_bytes(&self.x_table)
+            + table_bytes(&self.y_table)
+            + self.scratch.capacity()
+            + self.row_acc.capacity() * std::mem::size_of::<i32>()
+            + self.output.capacity()
+    }
+
+    /// Return the most recently resampled viewport BGRA buffer.
+    pub fn output(&self) -> &[u8] {
+        &self.output
     }
 
     /// Resample `src_bgra` (`src_size.w * src_size.h * 4`) to `(dst_w, dst_h)` top-down BGRA.
@@ -178,12 +210,47 @@ impl ScaledSurface {
         dst_h: u32,
         dirty_dst: Option<&[Rect]>,
     ) -> &[u8] {
+        self.resample_viewport(
+            src_size, src_bgra, stamp, dst_w, dst_h, 0, 0, dst_w, dst_h, dirty_dst,
+        )
+    }
+
+    /// Resample only the visible viewport `(vp_x, vp_y, vp_w, vp_h)` within the virtual
+    /// scaled canvas `(scaled_w, scaled_h)`. The returned buffer has exact dimensions
+    /// `vp_w * vp_h * 4` top-down BGRA.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resample_viewport(
+        &mut self,
+        src_size: Size,
+        src_bgra: &[u8],
+        stamp: (u64, u64),
+        scaled_w: u32,
+        scaled_h: u32,
+        vp_x: u32,
+        vp_y: u32,
+        vp_w: u32,
+        vp_h: u32,
+        dirty_dst: Option<&[Rect]>,
+    ) -> &[u8] {
         let sw = src_size.w as usize;
         let sh = src_size.h as usize;
-        let dw = dst_w as usize;
-        let dh = dst_h as usize;
-        if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src_bgra.len() < sw * sh * 4 {
+        let dw = scaled_w as usize;
+        let dh = scaled_h as usize;
+        let vx0 = (vp_x as usize).min(dw);
+        let vy0 = (vp_y as usize).min(dh);
+        let vw = (vp_w as usize).min(dw - vx0);
+        let vh = (vp_h as usize).min(dh - vy0);
+        if sw == 0
+            || sh == 0
+            || dw == 0
+            || dh == 0
+            || vw == 0
+            || vh == 0
+            || src_bgra.len() < sw * sh * 4
+        {
             self.output.clear();
+            self.vp = (0, 0, 0, 0);
+            self.stamp = None;
             return &self.output;
         }
 
@@ -195,35 +262,67 @@ impl ScaledSurface {
                 .y_table
                 .as_ref()
                 .is_none_or(|t| t.src_len != sh || t.dst_len != dh);
+        let next_vp = (vx0, vy0, vw, vh);
+        let vp_changed = self.vp != next_vp;
 
         if dims_changed {
             self.x_table = Some(FilterTable::build(sw, dw));
             self.y_table = Some(FilterTable::build(sh, dh));
-            self.scratch.resize(dw * sh * 4, 0);
-            self.output.resize(dw * dh * 4, 0);
-            self.stamp = None;
-        } else if self.stamp == Some(stamp) {
-            return &self.output;
         }
 
         let xt = self.x_table.as_ref().unwrap();
         let yt = self.y_table.as_ref().unwrap();
 
+        if dims_changed || vp_changed {
+            let mut vp_sy0 = sh;
+            let mut vp_sy1 = 0usize;
+            for dy in vy0..vy0 + vh {
+                let st = yt.starts[dy];
+                let end = st + usize::from(yt.counts[dy]);
+                vp_sy0 = vp_sy0.min(st);
+                vp_sy1 = vp_sy1.max(end);
+            }
+            let vp_sh = vp_sy1.saturating_sub(vp_sy0);
+            self.sy_base = vp_sy0;
+            self.vp = next_vp;
+            self.scratch.resize(vw * vp_sh * 4, 0);
+            self.scratch.shrink_to_fit();
+            self.row_acc.resize(vw * 3, 0);
+            self.row_acc.shrink_to_fit();
+            self.output.resize(vw * vh * 4, 0);
+            self.output.shrink_to_fit();
+            self.stamp = None;
+        } else if self.stamp == Some(stamp) {
+            return &self.output;
+        }
+
         let full = [Rect {
-            x: 0,
-            y: 0,
-            size: Size { w: dst_w, h: dst_h },
+            x: vx0 as i32,
+            y: vy0 as i32,
+            size: Size {
+                w: vw as u32,
+                h: vh as u32,
+            },
         }];
         let regions = match (self.stamp, dirty_dst) {
             (Some(_), Some(rects)) => rects,
             _ => &full,
         };
 
+        let vx1 = vx0 + vw;
+        let vy1 = vy0 + vh;
+        let src_stride = sw * 4;
+        let scratch_stride = vw * 4;
+        let out_stride = vw * 4;
+        let sy_base = self.sy_base;
+
         for r in regions {
-            let x0 = r.x.max(0) as usize;
-            let y0 = r.y.max(0) as usize;
+            let x0 = (r.x.max(0) as usize).max(vx0);
+            let y0 = (r.y.max(0) as usize).max(vy0);
             let x1 = (r.x.saturating_add(r.size.w as i32)).clamp(0, dw as i32) as usize;
             let y1 = (r.y.saturating_add(r.size.h as i32)).clamp(0, dh as i32) as usize;
+            let x1 = x1.min(vx1);
+            let y1 = y1.min(vy1);
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
@@ -242,11 +341,10 @@ impl ScaledSurface {
             }
 
             // Pass 1: horizontal resample for source rows [sy0..sy1) and dest cols [x0..x1).
-            let src_stride = sw * 4;
-            let mid_stride = dw * 4;
             for sy in sy0..sy1 {
                 let srow = &src_bgra[sy * src_stride..(sy + 1) * src_stride];
-                let mrow = &mut self.scratch[sy * mid_stride..(sy + 1) * mid_stride];
+                let mrow = &mut self.scratch
+                    [(sy - sy_base) * scratch_stride..(sy - sy_base + 1) * scratch_stride];
                 for dx in x0..x1 {
                     let s_start = xt.starts[dx];
                     let taps = usize::from(xt.counts[dx]);
@@ -262,7 +360,7 @@ impl ScaledSurface {
                         g_acc += i32::from(p[1]) * w;
                         r_acc += i32::from(p[2]) * w;
                     }
-                    let out = &mut mrow[dx * 4..dx * 4 + 4];
+                    let out = &mut mrow[(dx - vx0) * 4..(dx - vx0) * 4 + 4];
                     out[0] = clamp_u8(b_acc >> FP_SHIFT);
                     out[1] = clamp_u8(g_acc >> FP_SHIFT);
                     out[2] = clamp_u8(r_acc >> FP_SHIFT);
@@ -270,30 +368,36 @@ impl ScaledSurface {
                 }
             }
 
-            // Pass 2: vertical resample for dest rows [y0..y1) and dest cols [x0..x1).
+            // Pass 2: vertical resample in row-major cache/SIMD-friendly `for tap { for dx }` order.
+            let lx0 = x0 - vx0;
+            let row_len = x1 - x0;
+            let acc_slice = &mut self.row_acc[..row_len * 3];
             for dy in y0..y1 {
                 let s_start = yt.starts[dy];
                 let taps = usize::from(yt.counts[dy]);
                 let w_off = yt.weight_offsets[dy];
                 let ws = &yt.weights[w_off..w_off + taps];
-                let drow = &mut self.output[dy * mid_stride..(dy + 1) * mid_stride];
-                for dx in x0..x1 {
-                    let mut b_acc = FP_HALF;
-                    let mut g_acc = FP_HALF;
-                    let mut r_acc = FP_HALF;
-                    let col = dx * 4;
-                    for (k, &w_i16) in ws.iter().enumerate() {
-                        let w = i32::from(w_i16);
-                        let row_base = (s_start + k) * mid_stride + col;
-                        let p = &self.scratch[row_base..row_base + 3];
-                        b_acc += i32::from(p[0]) * w;
-                        g_acc += i32::from(p[1]) * w;
-                        r_acc += i32::from(p[2]) * w;
+                acc_slice.fill(FP_HALF);
+                for (k, &w_i16) in ws.iter().enumerate() {
+                    let w = i32::from(w_i16);
+                    let row_start = (s_start + k - sy_base) * scratch_stride + lx0 * 4;
+                    let srow = &self.scratch[row_start..row_start + row_len * 4];
+                    for i in 0..row_len {
+                        let p = &srow[i * 4..i * 4 + 3];
+                        let acc = &mut acc_slice[i * 3..i * 3 + 3];
+                        acc[0] += i32::from(p[0]) * w;
+                        acc[1] += i32::from(p[1]) * w;
+                        acc[2] += i32::from(p[2]) * w;
                     }
-                    let out = &mut drow[col..col + 4];
-                    out[0] = clamp_u8(b_acc >> FP_SHIFT);
-                    out[1] = clamp_u8(g_acc >> FP_SHIFT);
-                    out[2] = clamp_u8(r_acc >> FP_SHIFT);
+                }
+                let drow = &mut self.output[(dy - vy0) * out_stride + lx0 * 4
+                    ..(dy - vy0) * out_stride + (lx0 + row_len) * 4];
+                for i in 0..row_len {
+                    let acc = &acc_slice[i * 3..i * 3 + 3];
+                    let out = &mut drow[i * 4..i * 4 + 4];
+                    out[0] = clamp_u8(acc[0] >> FP_SHIFT);
+                    out[1] = clamp_u8(acc[1] >> FP_SHIFT);
+                    out[2] = clamp_u8(acc[2] >> FP_SHIFT);
                     out[3] = 255;
                 }
             }
@@ -390,5 +494,91 @@ mod tests {
         let mut full = ScaledSurface::default();
         let full_out = full.resample(src_sz, &src, (1, 2), 110, 83, None);
         assert_eq!(inc_out, full_out);
+    }
+
+    #[test]
+    fn resample_viewport_matches_cropped_full_resample_pixel_for_pixel() {
+        let src_sz = Size { w: 180, h: 120 };
+        let mut src = vec![0u8; (src_sz.w * src_sz.h * 4) as usize];
+        for y in 0..src_sz.h as usize {
+            for x in 0..src_sz.w as usize {
+                let i = (y * src_sz.w as usize + x) * 4;
+                src[i] = ((x * 7 + y * 3) & 0xff) as u8;
+                src[i + 1] = ((x * 2 + y * 11) & 0xff) as u8;
+                src[i + 2] = ((x * 13 + y * 5) & 0xff) as u8;
+                src[i + 3] = 255;
+            }
+        }
+        let (sw, sh) = (360u32, 240u32);
+        let mut full = ScaledSurface::default();
+        let full_out = full.resample(src_sz, &src, (1, 1), sw, sh, None).to_vec();
+
+        let (vx, vy, vw, vh) = (73u32, 41u32, 137u32, 89u32);
+        let mut clipped = ScaledSurface::default();
+        let vp_out = clipped
+            .resample_viewport(src_sz, &src, (1, 1), sw, sh, vx, vy, vw, vh, None)
+            .to_vec();
+        assert_eq!(vp_out.len(), (vw * vh * 4) as usize);
+
+        for row in 0..vh as usize {
+            let full_start = ((vy as usize + row) * sw as usize + vx as usize) * 4;
+            let full_row = &full_out[full_start..full_start + vw as usize * 4];
+            let vp_start = row * vw as usize * 4;
+            let vp_row = &vp_out[vp_start..vp_start + vw as usize * 4];
+            assert_eq!(vp_row, full_row, "row {row} mismatch");
+        }
+
+        // Verify incremental dirty-rect update inside viewport also matches full crop.
+        for y in 25..45usize {
+            for x in 45..80usize {
+                let i = (y * src_sz.w as usize + x) * 4;
+                src[i..i + 4].copy_from_slice(&[10, 220, 180, 255]);
+            }
+        }
+        let dirty = [Rect {
+            x: 80,
+            y: 45,
+            size: Size { w: 90, h: 60 },
+        }];
+        let vp_inc = clipped
+            .resample_viewport(src_sz, &src, (1, 2), sw, sh, vx, vy, vw, vh, Some(&dirty))
+            .to_vec();
+        let full_after = full.resample(src_sz, &src, (1, 2), sw, sh, None);
+        for row in 0..vh as usize {
+            let full_start = ((vy as usize + row) * sw as usize + vx as usize) * 4;
+            let full_row = &full_after[full_start..full_start + vw as usize * 4];
+            let vp_start = row * vw as usize * 4;
+            assert_eq!(&vp_inc[vp_start..vp_start + vw as usize * 4], full_row);
+        }
+
+        clipped.clear();
+        assert_eq!(clipped.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn resample_viewport_7680x2160_at_200pct_stays_under_20_mib() {
+        let src_sz = Size { w: 7680, h: 2160 };
+        let src = vec![42u8; (src_sz.w * src_sz.h * 4) as usize];
+        let mut scaler = ScaledSurface::default();
+        let out = scaler.resample_viewport(
+            src_sz,
+            &src,
+            (1, 1),
+            15360,
+            4320,
+            3200,
+            1400,
+            1920,
+            1080,
+            None,
+        );
+        assert_eq!(out.len(), 1920 * 1080 * 4);
+        let bytes = scaler.allocated_bytes();
+        assert!(
+            bytes < 20 * 1024 * 1024,
+            "expected < 20 MiB allocated, got {bytes} bytes"
+        );
+        scaler.clear();
+        assert_eq!(scaler.allocated_bytes(), 0);
     }
 }

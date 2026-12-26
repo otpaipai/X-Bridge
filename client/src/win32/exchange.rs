@@ -557,7 +557,13 @@ impl Actions {
             let _ = stop.send(true);
         }
     }
+    pub fn cancel_transfer(&self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
     pub fn set_ticket(&self, hwnd: HWND, ticket: Option<Ticket>) {
+        self.cancel_transfer();
         self.ticket.replace(ticket);
         self.start_clipboard_watch(hwnd);
     }
@@ -607,7 +613,7 @@ impl Actions {
         }
         *self.last_local_sent.borrow_mut() = Some(local_text.clone());
         *self.last_remote_written.borrow_mut() = None;
-        *self.pending_auto_send.lock().unwrap() = Some(local_text);
+        *ffi::lock_unpoison(&self.pending_auto_send) = Some(local_text);
         if !self.auto_send_active.swap(true, Ordering::AcqRel) {
             let slot = self.pending_auto_send.clone();
             let active = self.auto_send_active.clone();
@@ -615,10 +621,12 @@ impl Actions {
             self.handle.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(60)).await;
-                    let next = slot.lock().unwrap().take();
+                    let next = ffi::lock_unpoison(&slot).take();
                     let Some(text) = next else {
                         active.store(false, Ordering::Release);
-                        if slot.lock().unwrap().is_some() && !active.swap(true, Ordering::AcqRel) {
+                        if ffi::lock_unpoison(&slot).is_some()
+                            && !active.swap(true, Ordering::AcqRel)
+                        {
                             continue;
                         }
                         break;
@@ -731,16 +739,15 @@ impl Actions {
             Some(ShadowAccess::SharedInput) => tr("Shared input", "协同键鼠控制"),
             None => "",
         };
-        let title = [
-            self.combined_banner.borrow().as_str(),
-            role,
-            self.last_status.borrow().as_str(),
-            &self.title,
-        ]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ·  ");
+        let title = {
+            let banner = self.combined_banner.borrow();
+            let last_status = self.last_status.borrow();
+            [banner.as_str(), role, last_status.as_str(), &self.title]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        };
         // SAFETY: the temporary string lives through SetWindowText.
         unsafe {
             SetWindowTextW(hwnd, wide(&title).as_ptr());
@@ -838,9 +845,7 @@ impl Actions {
                 }
             }
             CANCEL => {
-                if let Some(cancel) = self.cancel.take() {
-                    let _ = cancel.send(());
-                }
+                self.cancel_transfer();
             }
             RATE.. => {
                 if let Some(&rate) = self.rates.get(action - RATE) {
