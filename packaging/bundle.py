@@ -118,7 +118,7 @@ def files(platform):
         entries['check-runtime.sh']=(ROOT/'packaging/check-runtime.sh').read_bytes()
         entries['notices/Xorg-COPYING.txt']=(ROOT/'build/xserver/stock/src/COPYING').read_bytes()
         entries['notices/Xorg-Ubuntu.txt']=Path('/usr/share/doc/xorg-server-source/copyright').read_bytes()
-        for name in ('hooks.patch','xb_capture.c','xb_capture.h','build.sh'):
+        for name in ('hooks.patch','xb_abi_limits.h','xb_capture.c','xb_capture.h','build.sh'):
             entries['xserver/'+name]=(ROOT/'xserver'/name).read_bytes()
         for name in ('xbridge-ingress.service','xbridge-session@.service'):
             entries['systemd/'+name]=(ROOT/'packaging/assets/systemd/system'/name).read_bytes()
