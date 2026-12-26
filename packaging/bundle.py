@@ -121,7 +121,7 @@ def files(platform):
         for name in ('hooks.patch','xb_capture.c','xb_capture.h','build.sh'):
             entries['xserver/'+name]=(ROOT/'xserver'/name).read_bytes()
         for name in ('xbridge-ingress.service','xbridge-session@.service'):
-            entries['systemd/'+name]=(ROOT/'packaging/systemd'/name).read_bytes()
+            entries['systemd/'+name]=(ROOT/'packaging/assets/systemd/system'/name).read_bytes()
     documentation(entries)
     sources=[ROOT/'Cargo.toml',ROOT/'Cargo.lock']
     for base in ['client','server','crates','xserver']:

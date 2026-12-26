@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+uid=$(id -u)
+
+find_live_sock() {
+    local sock err rc tmp_base="/tmp/xbridge-run-${uid}"
+    for sock in \
+        "/run/xbridge-${uid}/service.sock" \
+        "/run/user/${uid}/xbridge/service.sock" \
+        "${XDG_RUNTIME_DIR:-/nonexistent}/xbridge/service.sock" \
+        "${tmp_base}/xbridge/service.sock" \
+        "${HOME:-/nonexistent}/.local/share/xbridge/run/xbridge/service.sock"; do
+        if [[ "$sock" == "${tmp_base}/"* ]]; then
+            [[ -d "$tmp_base" && ! -L "$tmp_base" && -O "$tmp_base" ]] || continue
+        fi
+        if [ -S "$sock" ]; then
+            err=""
+            rc=0
+            err=$(/opt/xbridge/xb-server list --socket "$sock" 2>&1 >/dev/null) || rc=$?
+            if [[ "$rc" -eq 0 ]]; then
+                printf '%s\n' "$sock"
+                return 0
+            fi
+            if [[ "$err" == *"X-Bridge version mismatch"* || "$err" == *"version mismatch"* || "$err" == *"Incompatible"* || "$err" == *"incompatible"* ]]; then
+                printf 'xbridge: incompatible live session daemon at %s (%s); refusing to spawn a duplicate daemon.\n' "$sock" "${err%%$'\n'*}" >&2
+                return 2
+            fi
+        fi
+    done
+    return 1
+}
+
+live_rc=0
+sock=$(find_live_sock) || live_rc=$?
+if [[ "$live_rc" -eq 0 ]]; then
+    exec /opt/xbridge/xb-server gateway --socket "$sock"
+elif [[ "$live_rc" -eq 2 ]]; then
+    exit 1
+fi
+
+# On-demand activation via systemd xbridge-activate.socket when multi-user mode is present
+if [[ -S /run/xbridge-activate/activate.sock ]] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$uid" <<'PY' >/dev/null 2>&1 || true
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
+s.connect("/run/xbridge-activate/activate.sock")
+s.sendall((sys.argv[1] + "\n").encode())
+s.recv(64)
+s.close()
+PY
+    for _ in $(seq 1 40); do
+        live_rc=0
+        sock=$(find_live_sock) || live_rc=$?
+        if [[ "$live_rc" -eq 0 ]]; then
+            exec /opt/xbridge/xb-server gateway --socket "$sock"
+        elif [[ "$live_rc" -eq 2 ]]; then
+            exit 1
+        fi
+        sleep 0.05
+    done
+fi
+
+# Fallback: auto-spawn per-user background daemon on node-local runtime storage
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
+    RUN_BASE="${XDG_RUNTIME_DIR}"
+else
+    RUN_BASE="/tmp/xbridge-run-${uid}"
+    if [[ -L "$RUN_BASE" || ( -e "$RUN_BASE" && ! -O "$RUN_BASE" ) ]]; then
+        echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+        exit 1
+    fi
+    install -d -m 0700 "$RUN_BASE"
+    chmod 0700 "$RUN_BASE"
+fi
+if [[ ! -O "$RUN_BASE" || -L "$RUN_BASE" ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+    exit 1
+fi
+SOCK="${RUN_BASE}/xbridge/service.sock"
+XBRIDGE_NO_LISTEN=1 setsid /opt/xbridge/xb-user-serve </dev/null >/dev/null 2>&1 &
+for _ in $(seq 1 50); do
+    if [ -S "$SOCK" ]; then
+        err=""
+        rc=0
+        err=$(/opt/xbridge/xb-server list --socket "$SOCK" 2>&1 >/dev/null) || rc=$?
+        if [[ "$rc" -eq 0 ]]; then
+            exec /opt/xbridge/xb-server gateway --socket "$SOCK"
+        fi
+        if [[ "$err" == *"X-Bridge version mismatch"* || "$err" == *"version mismatch"* || "$err" == *"Incompatible"* || "$err" == *"incompatible"* ]]; then
+            printf 'xbridge: incompatible live session daemon at %s (%s); refusing to connect.\n' "$SOCK" "${err%%$'\n'*}" >&2
+            exit 1
+        fi
+    fi
+    sleep 0.05
+done
+exec /opt/xbridge/xb-server gateway --socket "$SOCK"

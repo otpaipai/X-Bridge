@@ -68,6 +68,10 @@ test:
 	$(CARGO) fmt --all --check
 	$(CARGO) test --workspace --locked
 	$(CARGO) clippy --workspace --locked --all-targets -- -D warnings
+	$(CARGO) clippy --locked --target x86_64-pc-windows-gnu -p xb-client --all-targets -- -D warnings
+	bash -n packaging/assets/bin/xb-gateway packaging/assets/bin/xb-user-serve packaging/assets/bin/xb-session-serve packaging/assets/bin/xb-node-serve
+	sh -n packaging/assets/debian/postinst packaging/assets/debian/prerm packaging/assets/debian/postrm
+	$(PYTHON) -B -m py_compile packaging/assets/bin/xb-activate-daemon.py packaging/deb.py packaging/bundle.py
 
 check: test suite
 

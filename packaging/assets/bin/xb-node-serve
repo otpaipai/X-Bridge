@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -r /etc/xbridge/node.env ]]; then
+    # shellcheck disable=SC1091
+    source /etc/xbridge/node.env
+fi
+
+STATE_DIR="/var/lib/xbridge-node"
+install -d -m 0700 "$STATE_DIR" "$STATE_DIR/tls"
+
+ACTIVATE_ARGS=()
+if [[ -S /run/xbridge-activate/activate.sock ]]; then
+    ACTIVATE_ARGS=(--activate-socket /run/xbridge-activate/activate.sock)
+fi
+
+EXTRA=()
+if [[ -n "${XBRIDGE_NODE_EXTRA_ARGS:-}" ]]; then
+    read -r -a EXTRA <<<"$XBRIDGE_NODE_EXTRA_ARGS"
+fi
+
+exec /opt/xbridge/xb-server node \
+    --listen "${XBRIDGE_NODE_LISTEN:-0.0.0.0:14500}" \
+    --auto-tls \
+    --tls-dir "$STATE_DIR/tls" \
+    --public-cert-out /run/xbridge-node/server.pem \
+    --shared-authorized-root /var/lib/xbridge-auth \
+    --password-auth "${XBRIDGE_PASSWORD_AUTH:-auto}" \
+    --pam-service xbridge \
+    --admin-group "${XBRIDGE_ADMIN_GROUP:-xbridge-admins}" \
+    "${ACTIVATE_ARGS[@]}" \
+    "${EXTRA[@]}"

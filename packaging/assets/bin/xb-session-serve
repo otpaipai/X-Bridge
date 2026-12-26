@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+uid=$(id -u)
+if [[ -r /etc/default/locale ]]; then
+    # shellcheck disable=SC1091
+    source /etc/default/locale || true
+    export LANG="${LANG:-C.UTF-8}"
+fi
+
+parse_user_env() {
+    local file="$1" count=0 line key val sq="'" dq='"' cr=$'\r'
+    local re="^[[:space:]]*(export[[:space:]]+)?(XBRIDGE_PROFILE|XBRIDGE_DESKTOP)=([A-Za-z0-9._-]+|${dq}[A-Za-z0-9._-]+${dq}|${sq}[A-Za-z0-9._-]+${sq})[[:space:]]*(#.*)?$"
+    [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        count=$((count + 1))
+        (( count <= 256 )) || break
+        line="${line:0:512}"
+        line="${line%"$cr"}"
+        if [[ "$line" =~ $re ]]; then
+            key="${BASH_REMATCH[2]}"
+            val="${BASH_REMATCH[3]}"
+            val="${val#"$dq"}"
+            val="${val%"$dq"}"
+            val="${val#"$sq"}"
+            val="${val%"$sq"}"
+            printf -v "$key" '%s' "$val"
+        fi
+    done < "$file" || true
+}
+
+if [[ -n "${HOME:-}" ]]; then
+    parse_user_env "${HOME}/.config/xbridge/user.env"
+fi
+if [[ -r /etc/xbridge/node.env ]]; then
+    # shellcheck disable=SC1091
+    source /etc/xbridge/node.env
+fi
+
+if [[ -n "${HOME:-}" && -d "${HOME}" && -w "${HOME}" ]]; then
+    install -d -m 0700 "${HOME}/.config/xbridge" || true
+fi
+
+PINYIN_ARGS=()
+if [[ -x /usr/bin/fcitx5 && -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; then
+    PINYIN_ARGS=(--pinyin)
+fi
+
+INGRESS_UID_VAL="${INGRESS_UID:-}"
+if [[ -z "$INGRESS_UID_VAL" ]] && id -u xbridge-node >/dev/null 2>&1; then
+    INGRESS_UID_VAL="$(id -u xbridge-node)"
+fi
+INGRESS_ARGS=()
+if [[ -n "$INGRESS_UID_VAL" ]]; then
+    INGRESS_ARGS=(--ingress-uid "$INGRESS_UID_VAL")
+fi
+
+SHARED_AUTH_ARGS=()
+if [[ -d "/var/lib/xbridge-auth/${uid}" ]]; then
+    SHARED_AUTH_ARGS=(--extra-authorized-dir "/var/lib/xbridge-auth/${uid}")
+fi
+
+TLS_PORT="${XBRIDGE_NODE_LISTEN:-0.0.0.0:14500}"
+TLS_PORT="${TLS_PORT##*:}"
+PUB_TLS_ARGS=()
+if [[ "$TLS_PORT" =~ ^[0-9]+$ ]]; then
+    PUB_TLS_ARGS=(
+        --public-tls-cert /run/xbridge-node/server.pem
+        --public-tls-port "$TLS_PORT"
+    )
+fi
+
+EXTRA=()
+if [[ -n "${XBRIDGE_SESSION_EXTRA_ARGS:-}" ]]; then
+    read -r -a EXTRA <<<"$XBRIDGE_SESSION_EXTRA_ARGS"
+fi
+
+exec /opt/xbridge/xb-server serve \
+    --socket "/run/xbridge-${uid}/service.sock" \
+    --profiles "/var/lib/xbridge-${uid}" \
+    --xvfb /opt/xbridge/Xvfb \
+    --real-home \
+    --profile "${XBRIDGE_PROFILE:-eda}" \
+    --desktop "${XBRIDGE_DESKTOP:-auto}" \
+    "${INGRESS_ARGS[@]}" \
+    "${SHARED_AUTH_ARGS[@]}" \
+    "${PUB_TLS_ARGS[@]}" \
+    "${PINYIN_ARGS[@]}" \
+    "${EXTRA[@]}"

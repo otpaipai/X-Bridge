@@ -1,0 +1,6 @@
+# Optional administrator-published X-Bridge desktop profile (ETX-style catalog item).
+# Copy or rename to /etc/xbridge/profiles.d/light-eda.conf (owned by root:root, mode 0644)
+# so users can choose it per session in the Launcher UI or via `--desktop-profile light-eda`.
+id=light-eda
+label=轻量 EDA 环境 (xfwm4 + 终端)
+exec=xfwm4 --compositor=off & if command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal; else exec xterm; fi

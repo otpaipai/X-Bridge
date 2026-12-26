@@ -1,0 +1,79 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent group xbridge-admins >/dev/null 2>&1; then
+        groupadd --system xbridge-admins >/dev/null 2>&1 || true
+    fi
+    if ! getent passwd xbridge-node >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir /var/lib/xbridge-node \
+            --no-create-home --shell /usr/sbin/nologin xbridge-node
+    fi
+    install -d -m 0700 -o xbridge-node -g xbridge-node /var/lib/xbridge-node
+    install -d -m 0751 -o root -g xbridge-node /var/lib/xbridge-auth
+
+    # Ensure shared auth directory exists for any already-active xbridge-session@<uid>
+    for d in /run/xbridge-*; do
+        u=${d#/run/xbridge-}
+        case "$u" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [ "$u" -ge 1000 ] 2>/dev/null; then
+            install -d -m 2750 -o "$u" -g xbridge-node "/var/lib/xbridge-auth/$u" || true
+        fi
+    done
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ -z "${2:-}" ]; then
+            systemctl enable --now xbridge-activate.socket xbridge-pam.service >/dev/null 2>&1 || true
+        else
+            if systemctl is-active --quiet xbridge-activate.socket 2>/dev/null || systemctl is-enabled --quiet xbridge-activate.socket 2>/dev/null; then
+                systemctl restart xbridge-activate.socket >/dev/null 2>&1 || true
+            fi
+            if systemctl is-active --quiet xbridge-pam.service 2>/dev/null || systemctl is-enabled --quiet xbridge-pam.service 2>/dev/null; then
+                systemctl restart xbridge-pam.service >/dev/null 2>&1 || true
+            elif systemctl is-active --quiet xbridge-node.service 2>/dev/null || systemctl is-enabled --quiet xbridge-node.service 2>/dev/null; then
+                systemctl enable --now xbridge-pam.service >/dev/null 2>&1 || true
+            fi
+        fi
+        if systemctl is-active --quiet xbridge-node.service 2>/dev/null || systemctl is-enabled --quiet xbridge-node.service 2>/dev/null; then
+            systemctl restart xbridge-node.service >/dev/null 2>&1 || true
+        fi
+        if [ -n "${2:-}" ]; then
+            active_units=$(systemctl list-units --plain --no-legend --state=active 'xbridge-session@*.service' 2>/dev/null | awk '{printf "%s%s", (NR>1 ? " " : ""), $1}')
+            if [ -n "$active_units" ]; then
+                echo "xbridge: preserved running user session daemon(s) ($active_units); existing desktops stay alive and will pick up the new binary on next session daemon restart." >&2
+            fi
+        fi
+        if systemctl is-active --quiet ssh.service 2>/dev/null; then
+            if [ -x /usr/sbin/sshd ] && /usr/sbin/sshd -t >/dev/null 2>&1; then
+                systemctl reload ssh.service >/dev/null 2>&1 || true
+            fi
+        elif systemctl is-active --quiet sshd.service 2>/dev/null; then
+            if [ -x /usr/sbin/sshd ] && /usr/sbin/sshd -t >/dev/null 2>&1; then
+                systemctl reload sshd.service >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+
+    cat <<'EOF'
+----------------------------------------------------------------------
+X-Bridge installed to /opt/xbridge (/usr/bin/xb-server).
+
+Quickstart (choose ONE mode):
+  1) Personal single-user mode (listens on 127.0.0.1:14501 with auto-TLS;
+     edit /etc/xbridge/user.env or ~/.config/xbridge/user.env to change):
+       systemctl --user enable --now xbridge
+
+  2) Multi-user / HPC node gateway mode (listens on 0.0.0.0:14500 with
+     on-demand per-user sessions):
+       sudo usermod -aG xbridge-admins <admin_user>
+       sudo systemctl enable --now xbridge-node
+
+  Note: If UFW firewall is enabled, open TCP port 14500:
+       sudo ufw allow 14500/tcp
+----------------------------------------------------------------------
+EOF
+fi
+exit 0

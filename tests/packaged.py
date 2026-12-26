@@ -3,6 +3,7 @@
 from pathlib import Path
 import argparse
 import hashlib
+import importlib.machinery
 import importlib.util
 import os
 import re
@@ -15,11 +16,16 @@ from capture import ROOT, BUILD
 from links import require
 
 
-def load_deb_module():
-    spec=importlib.util.spec_from_file_location('xbridge_deb',ROOT/'packaging/deb.py')
+def load_module(name, path):
+    loader=importlib.machinery.SourceFileLoader(name,str(path))
+    spec=importlib.util.spec_from_loader(name,loader)
     mod=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    loader.exec_module(mod)
     return mod
+
+
+def load_deb_module():
+    return load_module('xbridge_deb',ROOT/'packaging/deb.py')
 
 
 def verify_deb_package(dist,work,linux_archive,extracted_linux):
@@ -28,7 +34,7 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     require('PrivateTmp=yes' not in bundled_session,'bundled xbridge-session@.service must not set PrivateTmp=yes')
 
     deb_mod=load_deb_module()
-    require(deb_mod.DEFAULT_DEB_VERSION=='0.7.0~preview-1','expected 0.7.0~preview-1 default deb version')
+    require(deb_mod.DEFAULT_DEB_VERSION=='0.8.0~preview-1','expected 0.8.0~preview-1 default deb version')
 
     tar_version=linux_archive.name.removeprefix('X-Bridge-').removesuffix('-preview-ubuntu-26.04-x64.tar.gz')
     candidate_deb=dist/f'xbridge_{tar_version}~preview-1_amd64.deb'
@@ -51,10 +57,21 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     deb_session=(deb_root/'usr/lib/systemd/system/xbridge-session@.service').read_text()
     deb_user=(deb_root/'usr/lib/systemd/user/xbridge.service').read_text()
     deb_node=(deb_root/'usr/lib/systemd/system/xbridge-node.service').read_text()
+    deb_pam=(deb_root/'usr/lib/systemd/system/xbridge-pam.service').read_text()
     require('PrivateTmp=yes' not in deb_session,'deb xbridge-session@.service must not set PrivateTmp=yes')
     require('PrivateTmp=yes' not in deb_user,'deb user xbridge.service must not set PrivateTmp=yes')
     require('PrivateTmp=yes' in deb_node,'deb xbridge-node.service should retain PrivateTmp=yes')
     require('-/run/faillock' in deb_node,'deb xbridge-node.service missing -/run/faillock in ReadWritePaths')
+
+    # P1-3: True PAM privilege separation via xbridge-pam.service
+    require('SupplementaryGroups=shadow' not in deb_node,
+            'xbridge-node.service must not hold SupplementaryGroups=shadow')
+    require('XB_PAM_SOCKET=/run/xbridge-pam/pam.sock' in deb_node,
+            'xbridge-node.service must set XB_PAM_SOCKET=/run/xbridge-pam/pam.sock')
+    require('xb-pam-auth --daemon-socket /run/xbridge-pam/pam.sock --allowed-uid xbridge-node' in deb_pam,
+            'xbridge-pam.service missing expected ExecStart flags')
+    require('RuntimeDirectory=xbridge-pam' in deb_pam,'xbridge-pam.service missing RuntimeDirectory=xbridge-pam')
+    require('NoNewPrivileges=yes' in deb_pam,'xbridge-pam.service missing NoNewPrivileges=yes')
 
     # P0-5 & P1-16: postinst must not mutate /etc/xbridge/node.env via sed -i or restart active xbridge-session@*
     postinst=(deb_ctrl/'postinst').read_text()
@@ -68,6 +85,8 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
                     f'postinst must not restart running xbridge-session@ units: {stripped}')
     require('preserved running user session daemon(s)' in postinst,
             'postinst missing zero-downtime upgrade preservation notice')
+    require('xbridge-pam.service' in postinst,'postinst must enable/start/restart xbridge-pam.service')
+    require('xbridge-pam.service' in prerm,'prerm must stop xbridge-pam.service on remove')
     require('deconfigure' in prerm and 'upgrade' not in prerm,
             'prerm must only stop services on remove/deconfigure, never on upgrade')
 
@@ -75,12 +94,32 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
         sp.run(['sh','-n',str(deb_ctrl/script)],check=True,timeout=5)
     for helper in ('xb-gateway','xb-user-serve','xb-session-serve','xb-node-serve'):
         sp.run(['bash','-n',str(deb_root/'opt/xbridge'/helper)],check=True,timeout=5)
+    sp.run([sys.executable,'-B','-m','py_compile',str(deb_root/'opt/xbridge/xb-activate-daemon')],check=True,timeout=5)
 
-    # P0-6: Complete headless Xvfb & Mesa llvmpipe runtime dependencies
+    # P0-1, P1-2 & P0-4: xb-gateway mismatch guard & xb-activate-daemon enterprise UIDs + setgid 02750
+    gateway_txt=(deb_root/'opt/xbridge/xb-gateway').read_text()
+    require('version mismatch' in gateway_txt and 'refusing to spawn a duplicate daemon' in gateway_txt,
+            'xb-gateway must abort instead of spawning duplicate daemon on version mismatch')
+
+    activate_path=deb_root/'opt/xbridge/xb-activate-daemon'
+    activate_txt=activate_path.read_text()
+    require('ThreadPoolExecutor(max_workers=8)' in activate_txt,
+            'xb-activate-daemon must use ThreadPoolExecutor(max_workers=8)')
+    require('0o2750' in activate_txt,'xb-activate-daemon must chmod 0o2750 user auth dir')
+    activate_mod=load_module('xb_activate_daemon',activate_path)
+    uid_ok,err_ok=activate_mod.validate_target_uid('100005')
+    require(uid_ok==100005 and err_ok==b'','xb-activate-daemon must allow enterprise UID 100005')
+    for bad_uid in ('0','999','65534','4294967295','²','abc',''):
+        bad_res,_=activate_mod.validate_target_uid(bad_uid)
+        require(bad_res is None,f'xb-activate-daemon must reject UID {bad_uid!r}')
+
+    # P0-6 & P1-14: Complete headless Xvfb & Mesa llvmpipe runtime dependencies
     control_txt=(deb_ctrl/'control').read_text()
     depends_line=next((ln for ln in control_txt.splitlines() if ln.startswith('Depends:')),'')
     for required_pkg in ('libxfont2','libgl1','libglx-mesa0','libgl1-mesa-dri',
-                         'libpixman-1-0','libxau6','libxdmcp6','libssl3t64'):
+                         'libpixman-1-0','libxau6','libxdmcp6','libssl3t64',
+                         'libfreetype6','libfontenc1','libzstd1','libbz2-1.0',
+                         'libpng16-16t64','libbrotli1'):
         require(re.search(rf'\b{re.escape(required_pkg)}\b',depends_line) is not None,
                 f'missing {required_pkg} in DEBIAN/control Depends')
 
@@ -159,12 +198,12 @@ def main():
         if args.full:
             cases.extend([('auxiliary.py',100),('duplex.py',100),('exchange_viewer.py',280),
                           ('slow_link.py',350)])
-            if any(name.startswith(('X-Bridge-0.3.','X-Bridge-0.4.','X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.')) for name in names):
+            if any(name.startswith(('X-Bridge-0.3.','X-Bridge-0.4.','X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.')) for name in names):
                 cases.extend([('provision.py',100),('window.py',130),('paint_viewer.py',160),
                               ('launcher_profiles.py',140),('wake.py',150),
                               ('files.py',180),('scroll.py',200),('navigation.py',180),
                               ('drag_visible.py',200)])
-            if any(name.startswith(('X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.')) for name in names):
+            if any(name.startswith(('X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.')) for name in names):
                 cases.extend([('cluster_auth_shadow.py',150),('launcher_auth.py',200)])
         for name,deadline in cases:
             test=[sys.executable, ROOT/'tests'/name]

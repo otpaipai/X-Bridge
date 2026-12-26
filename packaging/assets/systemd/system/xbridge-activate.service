@@ -1,0 +1,9 @@
+[Unit]
+Description=X-Bridge On-Demand User Session Activator
+Requires=xbridge-activate.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/xbridge/xb-activate-daemon
+NoNewPrivileges=yes
+PrivateTmp=yes

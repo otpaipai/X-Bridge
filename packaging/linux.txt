@@ -12,11 +12,12 @@ X-Bridge Ubuntu 26.04 x86_64 开发预览
 默认启动调优版 XFCE，也可在 profiles/xstartup 放置可执行脚本、用 --desktop / --xstartup 指定默认桌面，
 或在 /etc/xbridge/profiles.d/*.conf 发布多种桌面环境（配合 /etc/xbridge/pre-session.d/*.sh 全局环境钩子）供客户端按会话选择。
 系统级每用户服务通过 /etc/pam.d/xbridge-session 继承 PAM 会话栈（pam_nologin、limits.conf、用户 umask 与 logind 会话）。
-.deb 包升级时仅平滑重启无状态网关 xbridge-node，保留运行中的 xbridge-session@<UID> 用户桌面进程不断线。
+多用户网关 xbridge-node.service 不持有 shadow 组权限，通过独立 xbridge-pam.service（/run/xbridge-pam/pam.sock）执行 PAM 校验。
+.deb 包升级时仅平滑重启无状态网关 xbridge-node 与 PAM 服务 xbridge-pam，保留运行中的 xbridge-session@<UID> 用户桌面进程不断线。
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。请使用同一批 0.7.0 客户端和服务端。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.8.0 客户端和服务端（兼容协商 0.6.0–0.7.0 运行中的旧会话守护进程）。
 客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=X-Bridge Per-User Session Service for UID %i
+After=local-fs.target remote-fs.target systemd-user-sessions.service nss-user-lookup.target
+
+[Service]
+Type=simple
+User=%i
+PAMName=xbridge-session
+LimitNOFILE=524288
+RuntimeDirectory=xbridge-%i
+RuntimeDirectoryMode=0700
+StateDirectory=xbridge-%i
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/xbridge/node.env
+ExecStart=/opt/xbridge/xb-session-serve
+KillMode=mixed
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

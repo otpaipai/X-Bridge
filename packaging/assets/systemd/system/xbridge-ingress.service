@@ -1,0 +1,21 @@
+[Unit]
+Description=X-Bridge native TLS ingress
+After=network.target
+
+[Service]
+Type=simple
+User=xbridge-ingress
+UMask=0077
+ExecStart=/opt/xbridge/xb-server ingress --listen 127.0.0.1:14500 --ca /etc/xbridge/ca.pem --cert /etc/xbridge/server.pem --key /etc/xbridge/server.key --routes /etc/xbridge/routes.json
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

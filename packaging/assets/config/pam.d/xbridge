@@ -1,0 +1,5 @@
+#%PAM-1.0
+# X-Bridge native TLS password authentication (local Unix, NIS, LDAP, SSSD)
+@include common-auth
+account required pam_nologin.so
+@include common-account
