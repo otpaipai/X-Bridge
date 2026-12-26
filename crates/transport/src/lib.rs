@@ -16,9 +16,39 @@ use tokio::process::Child;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use xb_protocol::{
-    HEADER, Packet,
-    control::{Control, MAX_CONTROL, Requirements},
+    HEADER, MAX_BODY, Packet,
+    control::{Control, Denial, MAX_CONTROL, NEGOTIATE, Negotiated, Requirements},
 };
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolFailure {
+    #[error("{0}")]
+    Denied(Denial),
+    #[error(
+        "X-Bridge version mismatch. Client {local}, server {peer}. Install both programs from the same release."
+    )]
+    Incompatible {
+        local: Requirements,
+        peer: Requirements,
+    },
+}
+
+pub fn as_denial(err: &anyhow::Error) -> Option<Denial> {
+    err.chain()
+        .find_map(|cause| match cause.downcast_ref::<ProtocolFailure>() {
+            Some(ProtocolFailure::Denied(d)) => Some(*d),
+            _ => None,
+        })
+}
+
+pub fn is_incompatible(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ProtocolFailure>(),
+            Some(ProtocolFailure::Incompatible { .. })
+        )
+    })
+}
 
 pub const HANDSHAKE: Duration = Duration::from_secs(10);
 pub const TRANSFER: Duration = Duration::from_secs(30);
@@ -29,6 +59,7 @@ pub struct Wire {
     reader: ReadHalf<Box<dyn ByteStream>>,
     writer: Writer,
     child: Option<Child>,
+    negotiated: Option<Negotiated>,
     #[cfg(feature = "portable-ssh")]
     hops: Vec<portable::Connection>,
 }
@@ -61,9 +92,16 @@ impl Wire {
             reader,
             writer: Writer(Arc::new(Mutex::new(writer))),
             child: None,
+            negotiated: None,
             #[cfg(feature = "portable-ssh")]
             hops: Vec::new(),
         }
+    }
+    pub fn negotiated(&self) -> Negotiated {
+        self.negotiated.unwrap_or(Negotiated {
+            features: NEGOTIATE,
+            max_body: MAX_BODY as u32,
+        })
     }
     pub fn writer(&self) -> Writer {
         self.writer.clone()
@@ -88,7 +126,7 @@ impl Wire {
     pub async fn recv(&mut self) -> Result<Control> {
         let m = Control::decode(&self.read(MAX_CONTROL).await?)?;
         if let Control::Denied(reason) = m {
-            bail!("{reason}");
+            return Err(anyhow::Error::new(ProtocolFailure::Denied(reason)));
         }
         Ok(m)
     }
@@ -100,10 +138,20 @@ impl Wire {
         let local = Requirements::local();
         let response = timeout(HANDSHAKE, self.request(Control::Hello(local.clone()))).await??;
         match response {
-            Control::Welcome(peer) if peer == local => Ok(()),
-            Control::Welcome(peer) | Control::Incompatible(peer) => bail!(
-                "X-Bridge version mismatch. Client {local}, server {peer}. Install both programs from the same release."
-            ),
+            Control::Welcome(peer) => {
+                let Some(neg) = local.negotiate(&peer) else {
+                    return Err(anyhow::Error::new(ProtocolFailure::Incompatible {
+                        local,
+                        peer,
+                    }));
+                };
+                self.negotiated = Some(neg);
+                Ok(())
+            }
+            Control::Incompatible(peer) => Err(anyhow::Error::new(ProtocolFailure::Incompatible {
+                local,
+                peer,
+            })),
             _ => bail!("expected X-Bridge welcome"),
         }
     }
@@ -112,11 +160,31 @@ impl Wire {
             bail!("expected X-Bridge hello")
         };
         let local = Requirements::local();
-        if peer != local {
-            self.control(Control::Incompatible(local)).await?;
-            bail!("incompatible X-Bridge client");
-        }
-        self.control(Control::Welcome(local)).await
+        let Some(neg) = local.negotiate(&peer) else {
+            self.control(Control::Incompatible(local.clone())).await?;
+            return Err(anyhow::Error::new(ProtocolFailure::Incompatible {
+                local,
+                peer,
+            }));
+        };
+        self.negotiated = Some(neg);
+        let reply = if (local.features & peer.features) == peer.features
+            && local.max_body >= peer.max_body
+        {
+            // Echo peer's requirements so strict 0.6.0/0.7.0 initiators continue to connect.
+            Requirements {
+                features: peer.features,
+                max_body: peer.max_body,
+                version: peer.version,
+            }
+        } else {
+            Requirements {
+                features: neg.features,
+                max_body: neg.max_body,
+                version: local.version,
+            }
+        };
+        self.control(Control::Welcome(reply)).await
     }
     pub async fn finish(mut self) -> Result<()> {
         timeout(HANDSHAKE, async {
@@ -190,34 +258,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_never_continues_with_different_requirements() -> Result<()> {
+    async fn handshake_negotiates_v06_v07_v08_and_rejects_missing_baseline() -> Result<()> {
+        use xb_protocol::control::{FEAT_DEVICE_MGMT, FEAT_V07_INPUT_CLIP};
+
+        // 0.8.0 <-> 0.8.0
         let (mut left, mut right) = pair();
         tokio::try_join!(left.hello(), right.accept_hello())?;
         let local = Requirements::local();
+        assert_eq!(left.negotiated().features, local.features);
+        assert_eq!(right.negotiated().features, local.features);
+        assert!(left.negotiated().has(FEAT_DEVICE_MGMT));
+
+        // Legacy 0.6.0 and 0.7.0 initiators connecting to 0.8.0 server
+        for legacy in [
+            Requirements {
+                features: 0x7fff,
+                max_body: 36 * 1024 * 1024,
+                version: "0.6.0".into(),
+            },
+            Requirements {
+                features: 0xffff,
+                max_body: 72 * 1024 * 1024,
+                version: "0.7.0".into(),
+            },
+        ] {
+            let (mut client, mut server) = pair();
+            let (reply, srv) = tokio::join!(
+                client.request(Control::Hello(legacy.clone())),
+                server.accept_hello()
+            );
+            srv?;
+            // Server echoes exact legacy requirements so strict `peer == local` clients succeed.
+            assert_eq!(reply?, Control::Welcome(legacy.clone()));
+            assert_eq!(server.negotiated().features, legacy.features);
+            assert_eq!(server.negotiated().max_body, legacy.max_body);
+            assert!(!server.negotiated().has(FEAT_DEVICE_MGMT));
+        }
+
+        // 0.8.0 initiator connecting to capability-negotiated 0.6.0 / 0.7.0 server
         for peer in [
             Requirements {
-                version: "0.1.0".into(),
-                ..local.clone()
+                features: 0x7fff,
+                max_body: 36 * 1024 * 1024,
+                version: "0.6.0".into(),
             },
+            Requirements {
+                features: 0xffff,
+                max_body: 72 * 1024 * 1024,
+                version: "0.7.0".into(),
+            },
+        ] {
+            let (mut client, mut server) = pair();
+            let (cli, srv) = tokio::join!(client.hello(), async {
+                assert_eq!(server.recv().await?, Control::Hello(local.clone()));
+                server.control(Control::Welcome(peer.clone())).await
+            });
+            srv?;
+            cli?;
+            assert_eq!(client.negotiated().features, peer.features);
+            assert_eq!(client.negotiated().max_body, peer.max_body);
+            assert_eq!(
+                client.negotiated().has(FEAT_V07_INPUT_CLIP),
+                peer.features >= 0xffff
+            );
+        }
+
+        // Missing baseline feature bit or max_body < 4 MiB is rejected with typed Incompatible
+        for bad_peer in [
             Requirements {
                 features: local.features ^ 128,
                 ..local.clone()
             },
             Requirements {
-                max_body: local.max_body - 1,
+                max_body: 4 * 1024 * 1024 - 1,
                 ..local.clone()
             },
         ] {
             let (mut left, mut right) = pair();
             let (reply, server) = tokio::join!(
-                left.request(Control::Hello(peer.clone())),
+                left.request(Control::Hello(bad_peer.clone())),
                 right.accept_hello()
             );
-            assert!(server.is_err());
+            let srv_err = server.unwrap_err();
+            assert!(is_incompatible(&srv_err));
             assert_eq!(reply?, Control::Incompatible(local.clone()));
             for response in [
-                Control::Incompatible(peer.clone()),
-                Control::Welcome(peer.clone()),
+                Control::Incompatible(bad_peer.clone()),
+                Control::Welcome(bad_peer.clone()),
             ] {
                 let (mut left, mut right) = pair();
                 let (client, server) = tokio::join!(left.hello(), async {
@@ -225,11 +352,28 @@ mod tests {
                     right.control(response).await
                 });
                 server?;
-                let message = client.unwrap_err().to_string();
-                assert!(message.contains(&peer.to_string()));
+                let err = client.unwrap_err();
+                assert!(is_incompatible(&err));
+                let message = err.to_string();
+                assert!(message.contains(&bad_peer.to_string()));
                 assert!(message.contains(&local.to_string()));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn denial_error_is_preserved_as_typed_protocol_failure() -> Result<()> {
+        let (mut left, mut right) = pair();
+        let send =
+            tokio::spawn(async move { right.control(Control::Denied(Denial::RateLimited)).await });
+        let err = left.recv().await.unwrap_err();
+        send.await??;
+        assert_eq!(as_denial(&err), Some(Denial::RateLimited));
+        assert_eq!(err.to_string(), Denial::RateLimited.to_string());
+        let wrapped = err.context("outer context");
+        assert_eq!(as_denial(&wrapped), Some(Denial::RateLimited));
+        assert!(!is_incompatible(&wrapped));
         Ok(())
     }
 }

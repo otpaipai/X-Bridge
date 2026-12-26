@@ -88,6 +88,154 @@ pub fn generate_server_identity(hosts: &[String], days: u16) -> Result<Generated
     generate_x509(&format!("X-Bridge-server-{primary}"), days, true, hosts)
 }
 
+/// Read a single ASN.1 DER TLV with canonical short, 1-byte, or 2-byte length encoding.
+pub fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, hdr) = if len_byte < 0x80 {
+        (usize::from(len_byte), 2usize)
+    } else if len_byte == 0x81 {
+        let l = usize::from(*input.get(2)?);
+        if l < 0x80 {
+            return None;
+        }
+        (l, 3usize)
+    } else if len_byte == 0x82 {
+        let hi = usize::from(*input.get(2)?);
+        let lo = usize::from(*input.get(3)?);
+        let l = (hi << 8) | lo;
+        if l < 0x100 {
+            return None;
+        }
+        (l, 4usize)
+    } else {
+        return None;
+    };
+    let end = hdr.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr..end], &input[end..]))
+}
+
+fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let doy = (153 * u64::from(if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn max_days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(y) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Parse an ASN.1 UTCTime (`0x17`) or GeneralizedTime (`0x18`) body into UNIX seconds.
+pub fn parse_asn1_time_unix(tag: u8, body: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(body).ok()?;
+    if !s.ends_with('Z') || !s[..s.len() - 1].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (year, rest) = match tag {
+        0x17 if s.len() == 13 => {
+            let yy: i64 = s[0..2].parse().ok()?;
+            let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (y, &s[2..12])
+        }
+        0x18 if s.len() == 15 => {
+            let y: i64 = s[0..4].parse().ok()?;
+            (y, &s[4..14])
+        }
+        _ => return None,
+    };
+    let month: u32 = rest[0..2].parse().ok()?;
+    let day: u32 = rest[2..4].parse().ok()?;
+    let hour: u64 = rest[4..6].parse().ok()?;
+    let min: u64 = rest[6..8].parse().ok()?;
+    let sec: u64 = rest[8..10].parse().ok()?;
+    let max_day = max_days_in_month(year, month);
+    if max_day == 0 || !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+/// Extract `(not_before, not_after)` UNIX timestamps from an X.509 DER certificate.
+pub fn x509_validity_unix(cert_der: &[u8]) -> Option<(u64, u64)> {
+    let (0x30, cert_body, trailing) = read_der_tlv(cert_der)? else {
+        return None;
+    };
+    if !trailing.is_empty() {
+        return None;
+    }
+    let (0x30, mut tbs, _) = read_der_tlv(cert_body)? else {
+        return None;
+    };
+    let (first_tag, _, after_first) = read_der_tlv(tbs)?;
+    if first_tag == 0xa0 {
+        tbs = after_first;
+        let (0x02, _, rest) = read_der_tlv(tbs)? else {
+            return None;
+        };
+        tbs = rest;
+    } else if first_tag == 0x02 {
+        tbs = after_first;
+    } else {
+        return None;
+    }
+    // Skip signature AlgorithmIdentifier (SEQUENCE) and issuer Name (SEQUENCE)
+    let (0x30, _, rest) = read_der_tlv(tbs)? else {
+        return None;
+    };
+    let (0x30, _, rest) = read_der_tlv(rest)? else {
+        return None;
+    };
+    let (0x30, validity, _) = read_der_tlv(rest)? else {
+        return None;
+    };
+    let (nb_tag, nb_body, after_nb) = read_der_tlv(validity)?;
+    let not_before = parse_asn1_time_unix(nb_tag, nb_body)?;
+    let (na_tag, na_body, after_na) = read_der_tlv(after_nb)?;
+    if !after_na.is_empty() {
+        return None;
+    }
+    let not_after = parse_asn1_time_unix(na_tag, na_body)?;
+    if not_before > not_after {
+        return None;
+    }
+    Some((not_before, not_after))
+}
+
+/// Extract the `notAfter` UNIX timestamp from an X.509 DER certificate.
+pub fn x509_not_after_unix(cert_der: &[u8]) -> Option<u64> {
+    x509_validity_unix(cert_der).map(|(_, not_after)| not_after)
+}
+
+/// Check whether `unix_secs` falls within the X.509 DER certificate's `[notBefore, notAfter]` window.
+pub fn is_cert_time_valid(der: &[u8], unix_secs: u64) -> bool {
+    let Some((not_before, not_after)) = x509_validity_unix(der) else {
+        return false;
+    };
+    unix_secs >= not_before && unix_secs <= not_after
+}
+
 fn sanitize_cn(s: &str) -> Result<String> {
     let trimmed = s.trim();
     ensure!(
@@ -369,6 +517,49 @@ mod tests {
         let cli_key = PrivateKeyDer::from_pem_slice(cli.key_pem.as_bytes())?;
         let provider2 = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
         tokio_rustls::rustls::sign::CertifiedKey::from_der(vec![cli_cert], cli_key, &provider2)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cert_time_validity_handles_valid_expired_not_yet_valid_and_generalized_time() -> Result<()> {
+        let cli = generate_client_identity("validity-test", 30)?;
+        let (nb, na) = x509_validity_unix(&cli.cert_der).expect("validity window");
+        assert!(nb < na);
+        assert_eq!(x509_not_after_unix(&cli.cert_der), Some(na));
+
+        assert!(is_cert_time_valid(&cli.cert_der, nb));
+        assert!(is_cert_time_valid(&cli.cert_der, nb + (na - nb) / 2));
+        assert!(is_cert_time_valid(&cli.cert_der, na));
+        assert!(!is_cert_time_valid(&cli.cert_der, nb - 1));
+        assert!(!is_cert_time_valid(&cli.cert_der, na + 1));
+
+        // Corrupt / truncated DER fails closed
+        assert!(!is_cert_time_valid(&[], nb));
+        assert!(!is_cert_time_valid(
+            &cli.cert_der[..cli.cert_der.len() - 1],
+            nb
+        ));
+
+        // GeneralizedTime (year >= 2050) round-trips cleanly
+        let future_unix = 2_556_144_000u64; // 2051-01-01T00:00:00Z
+        let gt_tlv = der_time(future_unix);
+        assert_eq!(gt_tlv[0], 0x18);
+        assert_eq!(
+            parse_asn1_time_unix(gt_tlv[0], &gt_tlv[2..]),
+            Some(future_unix)
+        );
+
+        // UTCTime (year < 2050) round-trips cleanly and rejects invalid calendar dates
+        let past_unix = 1_577_836_800u64; // 2020-01-01T00:00:00Z
+        let ut_tlv = der_time(past_unix);
+        assert_eq!(ut_tlv[0], 0x17);
+        assert_eq!(
+            parse_asn1_time_unix(ut_tlv[0], &ut_tlv[2..]),
+            Some(past_unix)
+        );
+        assert_eq!(parse_asn1_time_unix(0x17, b"250230000000Z"), None);
+        assert!(parse_asn1_time_unix(0x17, b"240229120000Z").is_some());
+        assert_eq!(parse_asn1_time_unix(0x17, b"250229120000Z"), None);
         Ok(())
     }
 }

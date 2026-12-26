@@ -162,6 +162,14 @@ fn sites(path: &Path) -> Result<Vec<Site>> {
     Ok(sites)
 }
 
+fn keyboard_interactive_answers(password: &str, prompts_echo: &[bool]) -> Vec<String> {
+    if prompts_echo.len() == 1 && !prompts_echo[0] {
+        vec![password.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 async fn authenticate_handle(
     handle: &mut Connection,
     user: &str,
@@ -194,11 +202,8 @@ async fn authenticate_handle(
                     KeyboardInteractiveAuthResponse::Success => return Ok(()),
                     KeyboardInteractiveAuthResponse::Failure { .. } => break,
                     KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                        let answers = if prompts.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![password.clone(); prompts.len()]
-                        };
+                        let echo_flags: Vec<bool> = prompts.iter().map(|p| p.echo).collect();
+                        let answers = keyboard_interactive_answers(password, &echo_flags);
                         resp = handle
                             .authenticate_keyboard_interactive_respond(answers)
                             .await?;
@@ -352,4 +357,21 @@ pub(super) async fn open(path: &Path, alias: &str, via: Option<&str>) -> Result<
     let last = connect_site(target, stream).await.context("SSH target")?;
     hops.push(last);
     open_xbridge_channel(hops).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_interactive_only_answers_single_no_echo_prompt() {
+        assert_eq!(
+            keyboard_interactive_answers("s3cret", &[false]),
+            vec!["s3cret".to_owned()]
+        );
+        assert!(keyboard_interactive_answers("s3cret", &[]).is_empty());
+        assert!(keyboard_interactive_answers("s3cret", &[true]).is_empty());
+        assert!(keyboard_interactive_answers("s3cret", &[false, false]).is_empty());
+        assert!(keyboard_interactive_answers("s3cret", &[false, true]).is_empty());
+    }
 }
