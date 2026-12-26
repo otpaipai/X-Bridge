@@ -1,0 +1,6 @@
+/etc/pam.d/xbridge
+/etc/pam.d/xbridge-session
+/etc/ssh/sshd_config.d/xbridge.conf
+/etc/ufw/applications.d/xbridge
+/etc/xbridge/user.env
+/etc/xbridge/node.env

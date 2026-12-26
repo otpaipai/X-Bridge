@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+uid=$(id -u)
+if [[ -r /etc/default/locale ]]; then
+    # shellcheck disable=SC1091
+    source /etc/default/locale || true
+    export LANG="${LANG:-C.UTF-8}"
+fi
+if [[ -r /etc/xbridge/user.env ]]; then
+    # shellcheck disable=SC1091
+    source /etc/xbridge/user.env
+fi
+if [[ -n "${HOME:-}" && -r "${HOME}/.config/xbridge/user.env" ]]; then
+    # shellcheck disable=SC1091
+    source "${HOME}/.config/xbridge/user.env"
+fi
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
+    RUN_BASE="${XDG_RUNTIME_DIR}"
+else
+    RUN_BASE="/tmp/xbridge-run-${uid}"
+    if [[ -L "$RUN_BASE" || ( -e "$RUN_BASE" && ! -O "$RUN_BASE" ) ]]; then
+        echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+        exit 1
+    fi
+    install -d -m 0700 "$RUN_BASE"
+    chmod 0700 "$RUN_BASE"
+fi
+if [[ ! -d "$RUN_BASE" || ! -O "$RUN_BASE" || -L "$RUN_BASE" ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
+    exit 1
+fi
+
+RUN_DIR="${RUN_BASE}/xbridge"
+if [[ -L "$RUN_DIR" || ( -e "$RUN_DIR" && ! -O "$RUN_DIR" ) ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_DIR" >&2
+    exit 1
+fi
+install -d -m 0700 "$RUN_DIR"
+if [[ ! -d "$RUN_DIR" || ! -O "$RUN_DIR" || -L "$RUN_DIR" ]]; then
+    echo "xbridge: unsafe runtime directory $RUN_DIR" >&2
+    exit 1
+fi
+
+PROFILES_DIR="${XBRIDGE_PROFILES_DIR:-/var/tmp/xbridge-${uid}}"
+if [[ -L "$PROFILES_DIR" || ( -e "$PROFILES_DIR" && ! -O "$PROFILES_DIR" ) ]]; then
+    echo "xbridge: unsafe profiles directory $PROFILES_DIR" >&2
+    exit 1
+fi
+install -d -m 0700 "$PROFILES_DIR"
+if [[ ! -d "$PROFILES_DIR" || ! -O "$PROFILES_DIR" || -L "$PROFILES_DIR" ]]; then
+    echo "xbridge: unsafe profiles directory $PROFILES_DIR" >&2
+    exit 1
+fi
+chmod 0700 "$PROFILES_DIR"
+
+if [[ -n "${HOME:-}" && -d "${HOME}" && -w "${HOME}" ]]; then
+    install -d -m 0700 "${HOME}/.config/xbridge" || true
+fi
+
+PINYIN_ARGS=()
+if [[ -x /usr/bin/fcitx5 && -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; then
+    PINYIN_ARGS=(--pinyin)
+fi
+
+LISTEN_ARGS=()
+if [[ "${XBRIDGE_NO_LISTEN:-0}" != "1" && -n "${XBRIDGE_LISTEN-127.0.0.1:14501}" ]]; then
+    LISTEN_ARGS=(
+        --listen "${XBRIDGE_LISTEN-127.0.0.1:14501}"
+        --auto-tls
+        --password-auth "${XBRIDGE_PASSWORD_AUTH:-auto}"
+        --pam-service xbridge
+    )
+fi
+
+EXTRA=()
+if [[ -n "${XBRIDGE_EXTRA_ARGS:-}" ]]; then
+    read -r -a EXTRA <<<"$XBRIDGE_EXTRA_ARGS"
+fi
+
+exec /opt/xbridge/xb-server serve \
+    --socket "$RUN_DIR/service.sock" \
+    --profiles "$PROFILES_DIR" \
+    --xvfb /opt/xbridge/Xvfb \
+    --real-home \
+    --profile "${XBRIDGE_PROFILE:-eda}" \
+    --desktop "${XBRIDGE_DESKTOP:-auto}" \
+    "${LISTEN_ARGS[@]}" \
+    "${PINYIN_ARGS[@]}" \
+    "${EXTRA[@]}"

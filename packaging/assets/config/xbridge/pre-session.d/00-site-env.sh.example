@@ -1,0 +1,14 @@
+# Optional mandatory cluster-wide pre-session environment hook.
+# Copy or rename to /etc/xbridge/pre-session.d/00-site-env.sh (owned by root:root, mode 0644)
+# to pre-load Environment Modules, EDA tool paths, and license servers before every user desktop.
+#
+# if [ -r /etc/profile.d/modules.sh ]; then
+#     . /etc/profile.d/modules.sh
+#     module load eda/base 2>/dev/null || true
+# fi
+# export CDS_LIC_FILE="5280@lic01.internal"
+# export SNPSLMD_LICENSE_FILE="27020@lic01.internal"
+#
+# Optional: protect desktop daemons from incompatible user LD_LIBRARY_PATH
+# (original value is preserved in XB_USER_LD_LIBRARY_PATH for terminal shells)
+# export XBRIDGE_CLEAN_DE_LIBS=1

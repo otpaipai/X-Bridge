@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl is-active --quiet ssh.service 2>/dev/null; then
+        systemctl reload ssh.service >/dev/null 2>&1 || true
+    fi
+fi
+exit 0

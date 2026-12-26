@@ -1,0 +1,13 @@
+#!/bin/sh
+# Optional administrator-wide X-Bridge desktop startup profile template.
+# Copy or rename to /etc/xbridge/xstartup and `chmod 755 /etc/xbridge/xstartup`
+# to enforce a cluster-wide desktop or EDA environment across all users
+# (individual users can still override via ~/.config/xbridge/xstartup).
+#
+# Example 1: Load site EDA modules and start standard XFCE
+# [ -r /etc/profile.d/modules.sh ] && . /etc/profile.d/modules.sh
+# exec startxfce4
+#
+# Example 2: Ultra-lightweight EDA window manager + terminal only
+# xfwm4 --compositor=off &
+# exec xfce4-terminal

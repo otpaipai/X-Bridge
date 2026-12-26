@@ -1,0 +1,19 @@
+[Unit]
+Description=X-Bridge Privileged PAM Authentication Broker
+After=local-fs.target nss-user-lookup.target
+
+[Service]
+Type=simple
+ExecStart=/opt/xbridge/xb-pam-auth --daemon-socket /run/xbridge-pam/pam.sock --allowed-uid xbridge-node
+RuntimeDirectory=xbridge-pam
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=-/run/faillock -/run/xbridge-pam -/var/log
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

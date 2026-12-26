@@ -1,0 +1,14 @@
+[Unit]
+Description=X-Bridge Personal Remote Desktop Service
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/opt/xbridge/xb-user-serve
+KillMode=mixed
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
