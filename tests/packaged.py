@@ -195,7 +195,13 @@ def main():
     args=parser.parse_args()
     dist=args.dist.resolve()
     names=verify(dist)
+    # A release lists the paired Windows/Linux archives and, from 0.9 on,
+    # the .deb and .rpm system packages in the same SHA256SUMS.
+    packages={n for n in names if n.endswith(('.deb','.rpm'))}
+    names-=packages
     require(len(names)==2,'expected paired release')
+    require(not packages or sorted(p.rsplit('.',1)[1] for p in packages)==['deb','rpm'],
+            ('expected one .deb and one .rpm',packages))
     with tempfile.TemporaryDirectory(dir=BUILD,prefix='archives-') as folder:
         work=Path(folder)
         env=os.environ.copy()
