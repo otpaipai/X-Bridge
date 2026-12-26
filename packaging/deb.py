@@ -16,8 +16,18 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'dist'
-VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
-DEB_VERSION = f'{VERSION}~preview-1'
+DEFAULT_VERSION = '0.7.0'
+DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
+
+
+def _resolve_version() -> str:
+    raw = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+    parts = tuple(int(p) for p in raw.split('.')[:3] if p.isdigit())
+    return DEFAULT_VERSION if parts < (0, 7, 0) else raw
+
+
+VERSION = _resolve_version()
+DEB_VERSION = f'{VERSION}~preview-1' if VERSION != DEFAULT_VERSION else DEFAULT_DEB_VERSION
 DEB_NAME = f'xbridge_{DEB_VERSION}_amd64.deb'
 LINUX_TAR = OUT / f'X-Bridge-{VERSION}-preview-ubuntu-26.04-x64.tar.gz'
 
@@ -25,11 +35,13 @@ LINUX_TAR = OUT / f'X-Bridge-{VERSION}-preview-ubuntu-26.04-x64.tar.gz'
 PAM_CONF = """#%PAM-1.0
 # X-Bridge native TLS password authentication (local Unix, NIS, LDAP, SSSD)
 @include common-auth
+account required pam_nologin.so
 @include common-account
 """
 
 PAM_SESSION_CONF = """#%PAM-1.0
 # PAM session stack for X-Bridge per-user desktop services (limits, umask, systemd-logind)
+account required pam_nologin.so
 @include common-account
 @include common-session
 """
@@ -46,7 +58,8 @@ ports=14500/tcp
 
 USER_ENV = """# Default settings for per-user X-Bridge service (systemctl --user start xbridge)
 # Override per-user in ~/.config/xbridge/user.env
-XBRIDGE_LISTEN=0.0.0.0:14500
+# Note: TCP port 14500 is owned by the system-wide xbridge-node.service gateway.
+XBRIDGE_LISTEN=127.0.0.1:14501
 XBRIDGE_PROFILE=eda
 XBRIDGE_DESKTOP=auto
 XBRIDGE_PASSWORD_AUTH=auto
@@ -54,6 +67,8 @@ XBRIDGE_EXTRA_ARGS=
 """
 
 NODE_ENV = """# Settings for multi-user / HPC cluster node gateway (xbridge-node.service)
+# --node-name automatically falls back to the system hostname when omitted.
+# INGRESS_UID automatically resolves the 'xbridge-node' system account UID when empty.
 XBRIDGE_NODE_LISTEN=0.0.0.0:14500
 XBRIDGE_PASSWORD_AUTH=auto
 XBRIDGE_ADMIN_GROUP=xbridge-admins
@@ -240,9 +255,9 @@ if [[ -x /usr/bin/fcitx5 && -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; the
 fi
 
 LISTEN_ARGS=()
-if [[ "${XBRIDGE_NO_LISTEN:-0}" != "1" && -n "${XBRIDGE_LISTEN:-0.0.0.0:14500}" ]]; then
+if [[ "${XBRIDGE_NO_LISTEN:-0}" != "1" && -n "${XBRIDGE_LISTEN-127.0.0.1:14501}" ]]; then
     LISTEN_ARGS=(
-        --listen "${XBRIDGE_LISTEN:-0.0.0.0:14500}"
+        --listen "${XBRIDGE_LISTEN-127.0.0.1:14501}"
         --auto-tls
         --password-auth "${XBRIDGE_PASSWORD_AUTH:-auto}"
         --pam-service xbridge
@@ -313,9 +328,13 @@ if [[ -x /usr/bin/fcitx5 && -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; the
     PINYIN_ARGS=(--pinyin)
 fi
 
+INGRESS_UID_VAL="${INGRESS_UID:-}"
+if [[ -z "$INGRESS_UID_VAL" ]] && id -u xbridge-node >/dev/null 2>&1; then
+    INGRESS_UID_VAL="$(id -u xbridge-node)"
+fi
 INGRESS_ARGS=()
-if [[ -n "${INGRESS_UID:-}" ]]; then
-    INGRESS_ARGS=(--ingress-uid "$INGRESS_UID")
+if [[ -n "$INGRESS_UID_VAL" ]]; then
+    INGRESS_ARGS=(--ingress-uid "$INGRESS_UID_VAL")
 fi
 
 SHARED_AUTH_ARGS=()
@@ -497,7 +516,6 @@ Type=simple
 ExecStart=/opt/xbridge/xb-user-serve
 KillMode=mixed
 TimeoutStopSec=30s
-PrivateTmp=yes
 Restart=on-failure
 RestartSec=3
 
@@ -550,7 +568,11 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/xbridge-node /run/xbridge-node -/run/xbridge-activate
+ReadWritePaths=/var/lib/xbridge-node /run/xbridge-node -/run/xbridge-activate -/run/faillock
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=xbridge-node
+SyslogFacility=authpriv
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 Restart=on-failure
@@ -573,11 +595,10 @@ RuntimeDirectory=xbridge-%i
 RuntimeDirectoryMode=0700
 StateDirectory=xbridge-%i
 StateDirectoryMode=0700
-EnvironmentFile=/etc/xbridge/node.env
+EnvironmentFile=-/etc/xbridge/node.env
 ExecStart=/opt/xbridge/xb-session-serve
 KillMode=mixed
 TimeoutStopSec=30s
-PrivateTmp=yes
 Restart=on-failure
 RestartSec=3
 
@@ -596,12 +617,8 @@ if [ "$1" = "configure" ]; then
         useradd --system --user-group --home-dir /var/lib/xbridge-node \\
             --no-create-home --shell /usr/sbin/nologin xbridge-node
     fi
-    NODE_UID=$(id -u xbridge-node)
     install -d -m 0700 -o xbridge-node -g xbridge-node /var/lib/xbridge-node
     install -d -m 0751 -o root -g xbridge-node /var/lib/xbridge-auth
-    if [ -f /etc/xbridge/node.env ]; then
-        sed -i "s/^INGRESS_UID=.*/INGRESS_UID=${NODE_UID}/" /etc/xbridge/node.env
-    fi
 
     # Ensure shared auth directory exists for any already-active xbridge-session@<uid>
     for d in /run/xbridge-*; do
@@ -616,13 +633,20 @@ if [ "$1" = "configure" ]; then
 
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl enable --now xbridge-activate.socket >/dev/null 2>&1 || true
-        if systemctl is-active --quiet xbridge-node.service 2>/dev/null; then
+        if [ -z "${2:-}" ]; then
+            systemctl enable --now xbridge-activate.socket >/dev/null 2>&1 || true
+        elif systemctl is-active --quiet xbridge-activate.socket 2>/dev/null || systemctl is-enabled --quiet xbridge-activate.socket 2>/dev/null; then
+            systemctl restart xbridge-activate.socket >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet xbridge-node.service 2>/dev/null || systemctl is-enabled --quiet xbridge-node.service 2>/dev/null; then
             systemctl restart xbridge-node.service >/dev/null 2>&1 || true
         fi
-        for unit in $(systemctl list-units --plain --no-legend 'xbridge-session@*.service' 2>/dev/null | awk '{print $1}'); do
-            systemctl restart "$unit" >/dev/null 2>&1 || true
-        done
+        if [ -n "${2:-}" ]; then
+            active_units=$(systemctl list-units --plain --no-legend --state=active 'xbridge-session@*.service' 2>/dev/null | awk '{printf "%s%s", (NR>1 ? " " : ""), $1}')
+            if [ -n "$active_units" ]; then
+                echo "xbridge: preserved running user session daemon(s) ($active_units); existing desktops stay alive and will pick up the new binary on next session daemon restart." >&2
+            fi
+        fi
         if systemctl is-active --quiet ssh.service 2>/dev/null; then
             if [ -x /usr/sbin/sshd ] && /usr/sbin/sshd -t >/dev/null 2>&1; then
                 systemctl reload ssh.service >/dev/null 2>&1 || true
@@ -639,10 +663,12 @@ if [ "$1" = "configure" ]; then
 X-Bridge installed to /opt/xbridge (/usr/bin/xb-server).
 
 Quickstart (choose ONE mode):
-  1) Personal single-user mode (listens on 0.0.0.0:14500 with auto-TLS):
+  1) Personal single-user mode (listens on 127.0.0.1:14501 with auto-TLS;
+     edit /etc/xbridge/user.env or ~/.config/xbridge/user.env to change):
        systemctl --user enable --now xbridge
 
-  2) Multi-user / HPC node gateway mode (with on-demand per-user sessions):
+  2) Multi-user / HPC node gateway mode (listens on 0.0.0.0:14500 with
+     on-demand per-user sessions):
        sudo usermod -aG xbridge-admins <admin_user>
        sudo systemctl enable --now xbridge-node
 
@@ -656,8 +682,17 @@ exit 0
 
 PRERM = """#!/bin/sh
 set -e
-if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
-    systemctl stop xbridge-node.service xbridge-activate.socket xbridge-activate.service >/dev/null 2>&1 || true
+if { [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; } && [ -d /run/systemd/system ]; then
+    systemctl stop 'xbridge-session@*.service' xbridge-activate.socket xbridge-activate.service xbridge-node.service xbridge.service >/dev/null 2>&1 || true
+    for d in /run/user/*; do
+        u=${d#/run/user/}
+        case "$u" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [ -S "$d/systemd/private" ]; then
+            systemctl --user -M "${u}@" stop xbridge.service >/dev/null 2>&1 || true
+        fi
+    done
 fi
 exit 0
 """
@@ -680,19 +715,29 @@ def write_text(path: Path, content: str, mode: int = 0o644):
     path.chmod(mode)
 
 
-def build_deb(rebuild_tar: bool = False) -> Path:
-    if rebuild_tar or not LINUX_TAR.is_file():
+def build_deb(
+    rebuild_tar: bool = False,
+    linux_tar: Path | None = None,
+    out_dir: Path | None = None,
+    deb_version: str | None = None,
+) -> Path:
+    tar_path = linux_tar or LINUX_TAR
+    target_out = out_dir or OUT
+    pkg_version = deb_version or DEB_VERSION
+    pkg_name = f'xbridge_{pkg_version}_amd64.deb'
+    if (rebuild_tar or not tar_path.is_file()) and linux_tar is None:
         sp.run(['bash', str(ROOT / 'packaging/build.sh')], cwd=ROOT, check=True)
-    if not LINUX_TAR.is_file():
-        raise FileNotFoundError(f'Missing Linux bundle {LINUX_TAR}')
+    if not tar_path.is_file():
+        raise FileNotFoundError(f'Missing Linux bundle {tar_path}')
 
-    prefix = f'X-Bridge-{VERSION}-preview-ubuntu-26.04-x64/'
+    tar_stem = tar_path.name.removesuffix('.tar.gz')
+    prefix = f'{tar_stem}/'
     with tempfile.TemporaryDirectory(prefix='xbridge-deb-') as tmp:
         stage = Path(tmp) / 'pkg'
         opt = stage / 'opt/xbridge'
         opt.mkdir(parents=True, mode=0o755)
 
-        with tarfile.open(LINUX_TAR, 'r:gz') as tar:
+        with tarfile.open(tar_path, 'r:gz') as tar:
             for member in tar.getmembers():
                 if not member.name.startswith(prefix):
                     continue
@@ -764,13 +809,13 @@ def build_deb(rebuild_tar: bool = False) -> Path:
         debian = stage / 'DEBIAN'
         debian.mkdir(mode=0o755)
         control = f"""Package: xbridge
-Version: {DEB_VERSION}
+Version: {pkg_version}
 Section: x11
 Priority: optional
 Architecture: amd64
 Installed-Size: {installed_kib}
 Maintainer: X-Bridge Developers <noreply@xbridge.local>
-Depends: libc6 (>= 2.38), libpam0g, python3, dbus-user-session | dbus-x11, x11-common, x11-xserver-utils, xfce4-session, xfwm4, xfce4-settings, xfce4-panel, xfdesktop4, thunar, xterm, x11-xkb-utils, xkb-data, xfonts-base
+Depends: libc6 (>= 2.38), libpam0g, libssl3t64, libxfont2, libgl1, libglx-mesa0, libgl1-mesa-dri, libpixman-1-0, libxau6, libxdmcp6, python3, dbus-user-session | dbus-x11, x11-common, x11-xserver-utils, xfce4-session, xfwm4, xfce4-settings, xfce4-panel, xfdesktop4, thunar, xterm, x11-xkb-utils, xkb-data, xfonts-base
 Recommends: fcitx5, fcitx5-pinyin, fonts-noto-cjk, numactl, openssh-server, openssl
 Description: Lossless X11 remote desktop server and client for EDA and HPC
  X-Bridge provides a persistent, lossless X11 remote desktop optimized for
@@ -800,8 +845,8 @@ Description: Lossless X11 remote desktop server and client for EDA and HPC
             if d.is_dir():
                 d.chmod(0o755)
 
-        OUT.mkdir(exist_ok=True)
-        out_deb = OUT / DEB_NAME
+        target_out.mkdir(parents=True, exist_ok=True)
+        out_deb = target_out / pkg_name
         sp.run(
             ['dpkg-deb', '--root-owner-group', '-Zxz', '--build', str(stage), str(out_deb)],
             check=True,
