@@ -5,7 +5,7 @@ use std::time::Duration;
 use xb_client::live::View;
 use xb_protocol::{
     Frame, Handle, Op, ROOT, Rect, Size, Stamp, applied,
-    control::{Control, Id, Info},
+    control::{ClipboardPolicy, Control, DlpPolicy, FilePolicy, Id, Info, Requirements},
     live::{encode_live, idle, poll},
     window::{Receipt, Window},
 };
@@ -41,6 +41,8 @@ fn full(frame: u64, color: u8) -> Frame {
 }
 
 async fn server(mut wire: Wire) -> Result<()> {
+    assert_eq!(wire.recv().await?, Control::QueryPolicy);
+    wire.control(Control::Policy(DlpPolicy::default())).await?;
     assert_eq!(wire.recv().await?, Control::Attach(ID));
     wire.control(Control::Attached(Info {
         id: ID,
@@ -174,6 +176,8 @@ async fn interleaved_assist_shadow_access_and_remote_resize() -> Result<()> {
     let motion = Input::Motion { x: 5, y: 7 };
     let size = Size { w: 400, h: 300 };
     let server = async {
+        assert_eq!(peer.recv().await?, Control::QueryPolicy);
+        peer.control(Control::Policy(DlpPolicy::default())).await?;
         assert_eq!(
             peer.recv().await?,
             Control::AttachShadow {
@@ -271,6 +275,8 @@ async fn clean_desktop_logout_complete_detaches_without_error() -> Result<()> {
     let mut wire = Wire::new(a);
     let mut peer = Wire::new(b);
     let server = async {
+        assert_eq!(peer.recv().await?, Control::QueryPolicy);
+        peer.control(Control::Policy(DlpPolicy::default())).await?;
         assert_eq!(peer.recv().await?, Control::Attach(ID));
         peer.control(Control::Attached(Info {
             id: ID,
@@ -387,5 +393,69 @@ async fn clipboard_watch_streams_remote_updates_until_stopped() -> Result<()> {
         *received.lock().unwrap(),
         vec!["first-selection".to_owned(), "second-line\ntext".to_owned()]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn view_attach_discovers_dlp_and_skips_query_on_legacy_servers() -> Result<()> {
+    // v0.9 server: negotiates FEAT_MFA_DLP and returns custom DLP policy before Attach
+    let (a, b) = tokio::io::duplex(8192);
+    let mut client = Wire::new(a);
+    let mut server = Wire::new(b);
+    let expected = DlpPolicy {
+        clipboard: ClipboardPolicy::ServerToClientOnly,
+        files: FilePolicy::Disabled,
+    };
+    tokio::try_join!(client.hello(), server.accept_hello())?;
+    let ((), view) = tokio::try_join!(
+        async {
+            assert_eq!(server.recv().await?, Control::QueryPolicy);
+            server.control(Control::Policy(expected)).await?;
+            assert_eq!(server.recv().await?, Control::Attach(ID));
+            server
+                .control(Control::Attached(Info {
+                    id: ID,
+                    name: "dlp-test".into(),
+                    size: SIZE,
+                    epoch: 2,
+                    busy: true,
+                    live: true,
+                }))
+                .await
+        },
+        View::attach(&mut client, ID)
+    )?;
+    assert_eq!(view.dlp, expected);
+
+    // v0.8 server: without FEAT_MFA_DLP, client skips QueryPolicy and defaults to bidirectional
+    let (a, b) = tokio::io::duplex(8192);
+    let mut client = Wire::new(a);
+    let mut server = Wire::new(b);
+    let v08 = Requirements {
+        features: 0x1ffff,
+        max_body: 72 * 1024 * 1024,
+        version: "0.8.0".into(),
+    };
+    tokio::try_join!(client.hello(), async {
+        assert!(matches!(server.recv().await?, Control::Hello(_)));
+        server.control(Control::Welcome(v08.clone())).await
+    })?;
+    let ((), view) = tokio::try_join!(
+        async {
+            assert_eq!(server.recv().await?, Control::Attach(ID));
+            server
+                .control(Control::Attached(Info {
+                    id: ID,
+                    name: "legacy-test".into(),
+                    size: SIZE,
+                    epoch: 2,
+                    busy: true,
+                    live: true,
+                }))
+                .await
+        },
+        View::attach(&mut client, ID)
+    )?;
+    assert_eq!(view.dlp, DlpPolicy::default());
     Ok(())
 }

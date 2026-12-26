@@ -4,12 +4,14 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::{
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use xb_client::{
     clipboard,
-    connection::{self, Connection},
+    connection::{self, Connection, MfaChallenge, MfaPrompter},
     files, info, live, output,
     pairing::Pairing,
 };
@@ -252,6 +254,135 @@ fn password(input: impl std::io::BufRead) -> Result<String> {
     Ok(line)
 }
 
+fn env_otp_fallback(stdin_is_tty: bool, env_value: Option<String>) -> Option<String> {
+    if stdin_is_tty {
+        None
+    } else {
+        env_value.map(|v| v.trim_end_matches(['\r', '\n']).to_owned())
+    }
+}
+
+fn write_challenge_prompt(out: &mut impl Write, challenge: &MfaChallenge) -> Result<()> {
+    if !challenge.header.trim().is_empty() {
+        writeln!(out, "{}", challenge.header.trim())?;
+    }
+    if !challenge.info.trim().is_empty() {
+        writeln!(out, "{}", challenge.info.trim_end_matches('\n'))?;
+    }
+    let prompt = if challenge.prompt.trim().is_empty() {
+        "Verification code: "
+    } else {
+        challenge.prompt.as_str()
+    };
+    write!(out, "{prompt}")?;
+    if !prompt.ends_with([' ', '\t']) {
+        write!(out, " ")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn read_challenge_line(mut input: impl std::io::BufRead) -> Result<Option<String>> {
+    use std::io::{BufRead, Read};
+    let max = xb_protocol::control::MAX_CHALLENGE_RESPONSE;
+    let mut line = String::new();
+    let read = input.by_ref().take(max as u64 + 3).read_line(&mut line)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    ensure!(
+        line.len() <= max && !line.as_bytes().contains(&0),
+        "invalid authentication challenge response"
+    );
+    Ok(Some(line))
+}
+
+#[cfg(unix)]
+struct EchoGuard<F: std::os::fd::AsFd> {
+    fd: F,
+    original: Option<rustix::termios::Termios>,
+}
+
+#[cfg(unix)]
+impl<F: std::os::fd::AsFd> EchoGuard<F> {
+    fn new(fd: F, echo: bool) -> Self {
+        let original = if echo {
+            None
+        } else {
+            rustix::termios::tcgetattr(&fd).ok().and_then(|orig| {
+                let mut masked = orig.clone();
+                masked.local_modes.remove(rustix::termios::LocalModes::ECHO);
+                rustix::termios::tcsetattr(&fd, rustix::termios::OptionalActions::Now, &masked)
+                    .ok()
+                    .map(|()| orig)
+            })
+        };
+        Self { fd, original }
+    }
+}
+
+#[cfg(unix)]
+impl<F: std::os::fd::AsFd> Drop for EchoGuard<F> {
+    fn drop(&mut self) {
+        if let Some(orig) = &self.original {
+            let _ =
+                rustix::termios::tcsetattr(&self.fd, rustix::termios::OptionalActions::Now, orig);
+        }
+    }
+}
+
+fn prompt_terminal(challenge: &MfaChallenge) -> Result<Option<String>> {
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    if let Some(answer) = env_otp_fallback(stdin_is_tty, std::env::var("XB_OTP_RESPONSE").ok()) {
+        return Ok(Some(answer));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+        {
+            write_challenge_prompt(&mut tty, challenge)?;
+            let guard = EchoGuard::new(tty.try_clone()?, challenge.echo);
+            let answer = read_challenge_line(std::io::BufReader::new(&tty))?;
+            let muted = guard.original.is_some();
+            drop(guard);
+            if muted {
+                let _ = writeln!(tty);
+            }
+            return Ok(answer);
+        }
+        let mut err = std::io::stderr().lock();
+        write_challenge_prompt(&mut err, challenge)?;
+        let stdin = std::io::stdin();
+        let guard = EchoGuard::new(&stdin, challenge.echo);
+        let answer = read_challenge_line(stdin.lock())?;
+        let muted = guard.original.is_some();
+        drop(guard);
+        if muted {
+            let _ = writeln!(err);
+        }
+        Ok(answer)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut err = std::io::stderr().lock();
+        write_challenge_prompt(&mut err, challenge)?;
+        read_challenge_line(std::io::stdin().lock())
+    }
+}
+
+fn terminal_mfa_prompter() -> MfaPrompter {
+    Arc::new(prompt_terminal)
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = Options::parse();
@@ -259,6 +390,7 @@ async fn main() -> Result<()> {
     if let Some(user) = args.user {
         connection.password(user, password(std::io::stdin().lock())?)?;
     }
+    connection.set_mfa_prompter(terminal_mfa_prompter());
     if args.route_node.is_some() || args.target_user.is_some() {
         connection.route(args.route_node.unwrap_or_default(), args.target_user);
     }
@@ -419,6 +551,26 @@ mod tests {
         for line in [&b"\n"[..], &b"a\0b"[..], &[b'a'; 257][..]] {
             assert!(password(line).is_err());
         }
+    }
+
+    #[test]
+    fn env_otp_fallback_only_applies_when_stdin_is_not_tty_and_eof_cancels() {
+        assert_eq!(env_otp_fallback(true, Some("123456".into())), None);
+        assert_eq!(
+            env_otp_fallback(false, Some("123456\r\n".into())),
+            Some("123456".into())
+        );
+        assert_eq!(env_otp_fallback(false, None), None);
+        assert_eq!(read_challenge_line(&b""[..]).unwrap(), None);
+        assert_eq!(
+            read_challenge_line(&b"\n"[..]).unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(
+            read_challenge_line(&b"654321\r\nignored"[..]).unwrap(),
+            Some("654321".into())
+        );
+        assert!(read_challenge_line(&b"a\0b\n"[..]).is_err());
     }
 
     #[test]

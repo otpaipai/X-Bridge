@@ -23,7 +23,7 @@ use xb_client::{
 };
 use xb_protocol::{
     Rect, Size,
-    control::{ClusterInfo, Control, Id, ShadowAccess, Ticket},
+    control::{ClipboardPolicy, ClusterInfo, Control, DlpPolicy, Id, ShadowAccess, Ticket},
     live::{AssistNotice, CursorShape, Input, InputStream},
     window::Window as UpdateWindowConfig,
 };
@@ -182,6 +182,7 @@ struct Shared {
     live_access: Mutex<Option<ShadowAccess>>,
     reconnect_banner: Mutex<String>,
     reconnected_ticket: Mutex<Option<Option<Ticket>>>,
+    reconnected_dlp: Mutex<Option<DlpPolicy>>,
     stats: Stats,
     stopped: AtomicBool,
     wake_pending: AtomicBool,
@@ -206,6 +207,7 @@ struct Window {
     paint_buf: RefCell<Vec<u8>>,
     key_hook: RefCell<Option<ffi::KeyboardHookGuard>>,
     access: Cell<Option<ShadowAccess>>,
+    dlp: Cell<DlpPolicy>,
     switching: Cell<bool>,
     modal_depth: Cell<u32>,
     clipboard_listening: Cell<bool>,
@@ -457,8 +459,12 @@ impl Window {
         };
         let codec_detail = format!("{active_codec}  (LZ4: {lz4}, Zstd: {zstd}, Δ: {delta})");
 
+        let dlp = self.dlp.get();
+        let dlp_desc = xb_client::dlp::summary(dlp, launcher::zh());
         let clip_desc = if self.access.get().is_some() {
             launcher::tr("Unavailable in shadow mode", "协助模式下禁用")
+        } else if dlp.clipboard == ClipboardPolicy::Disabled {
+            launcher::tr("Disabled by server policy", "已被服务器策略禁用")
         } else if self.actions.auto_clipboard_enabled() {
             launcher::tr("Auto-sync enabled", "自动同步已开启")
         } else {
@@ -469,7 +475,7 @@ impl Window {
         let id_str = self.shared.session_id.to_string();
         let body = if launcher::zh() {
             format!(
-                "会话名称：{}  (epoch {epoch})\n会话 ID：{id_str}\n接入角色：{role_desc}\n\n远端分辨率：{} × {}\n显示与缩放：{mode_desc}  ·  {scale_desc}\n画面流水：{} 帧窗口  ·  {}\n传输通道：{transport_desc}\n图像编码：{codec_detail}\n累计接收：{frames} 帧  ·  {mib:.2} MiB ({bytes} B)\n估计带宽：{mbps:.1} Mbps\n剪贴板：{clip_desc}  ·  文件限速：{file_cap}\n\n服务器指纹：\n{pin_desc}",
+                "会话名称：{}  (epoch {epoch})\n会话 ID：{id_str}\n接入角色：{role_desc}\n\n远端分辨率：{} × {}\n显示与缩放：{mode_desc}  ·  {scale_desc}\n画面流水：{} 帧窗口  ·  {}\n传输通道：{transport_desc}\n图像编码：{codec_detail}\n累计接收：{frames} 帧  ·  {mib:.2} MiB ({bytes} B)\n估计带宽：{mbps:.1} Mbps\n剪贴板：{clip_desc}  ·  文件限速：{file_cap}\n安全策略 (DLP)：{dlp_desc}\n\n服务器指纹：\n{pin_desc}",
                 self.shared.session_name,
                 size.w,
                 size.h,
@@ -482,7 +488,7 @@ impl Window {
             )
         } else {
             format!(
-                "Session: {}  (epoch {epoch})\nSession ID: {id_str}\nRole: {role_desc}\n\nResolution: {} × {}\nDisplay & scale: {mode_desc}  ·  {scale_desc}\nPipeline: {} frame window  ·  {}\nTransport: {transport_desc}\nCompression: {codec_detail}\nReceived: {frames} frames  ·  {mib:.2} MiB ({bytes} B)\nEstimated link rate: {mbps:.1} Mbps\nClipboard: {clip_desc}  ·  File cap: {file_cap}\n\nPinned fingerprint:\n{pin_desc}",
+                "Session: {}  (epoch {epoch})\nSession ID: {id_str}\nRole: {role_desc}\n\nResolution: {} × {}\nDisplay & scale: {mode_desc}  ·  {scale_desc}\nPipeline: {} frame window  ·  {}\nTransport: {transport_desc}\nCompression: {codec_detail}\nReceived: {frames} frames  ·  {mib:.2} MiB ({bytes} B)\nEstimated link rate: {mbps:.1} Mbps\nClipboard: {clip_desc}  ·  File cap: {file_cap}\nDLP policy: {dlp_desc}\n\nPinned fingerprint:\n{pin_desc}",
                 self.shared.session_name,
                 size.w,
                 size.h,
@@ -1226,6 +1232,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     0
                 }
                 BASELINE_READY => {
+                    if let Some(dlp) = ffi::lock_unpoison(&w.shared.reconnected_dlp).take() {
+                        w.dlp.set(dlp);
+                        w.actions.set_dlp(hwnd, dlp);
+                    }
                     if let Some(ticket) = ffi::lock_unpoison(&w.shared.reconnected_ticket).take() {
                         w.actions.set_ticket(hwnd, ticket);
                     }
@@ -1998,8 +2008,10 @@ async fn stream_with_reconnect(
                     let (next_wire, next_view, next_ticket) = *boxed;
                     let new_size = next_view.session.size;
                     let new_access = next_view.shadow_access;
+                    let new_dlp = next_view.dlp;
                     *ffi::lock_unpoison(&shared.active_desktop) = next_view.desktop.clone();
                     *ffi::lock_unpoison(&shared.live_access) = new_access;
+                    *ffi::lock_unpoison(&shared.reconnected_dlp) = Some(new_dlp);
                     *ffi::lock_unpoison(&shared.reconnected_ticket) = Some(next_ticket);
                     ffi::lock_unpoison(&shared.reconnect_banner).clear();
                     if new_size != previous_size {
@@ -2113,6 +2125,7 @@ pub fn open(
     };
     let size = view.session.size;
     let session_name = view.session.name.clone();
+    let dlp = view.dlp;
     let class = wide("XBridge.Desktop");
     register(&class, Some(wndproc))?;
     let caption = format!("{session_name}  ·  X-Bridge");
@@ -2159,6 +2172,7 @@ pub fn open(
             live_access: Mutex::new(access),
             reconnect_banner: Mutex::default(),
             reconnected_ticket: Mutex::default(),
+            reconnected_dlp: Mutex::default(),
             stats,
             stopped: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
@@ -2168,7 +2182,7 @@ pub fn open(
         wheel: Cell::new(0),
         hwheel: Cell::new(0),
         cursor: cursor::Pointer::default(),
-        actions: exchange::Actions::new(runtime.handle().clone(), endpoint, ticket, caption),
+        actions: exchange::Actions::new(runtime.handle().clone(), endpoint, ticket, dlp, caption),
         layout: layout::Layout::default(),
         bar: menu::Capsule::default(),
         dirty: Cell::new(dirty_paint),
@@ -2177,6 +2191,7 @@ pub fn open(
         paint_buf: RefCell::new(Vec::new()),
         key_hook: RefCell::new(None),
         access: Cell::new(access),
+        dlp: Cell::new(dlp),
         switching: Cell::new(false),
         modal_depth: Cell::new(0),
         clipboard_listening: Cell::new(false),

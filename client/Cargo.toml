@@ -14,6 +14,9 @@ xb-transport = { workspace = true, features = ["portable-ssh"] }
 xb-raster.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["termios"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["time"] }
 

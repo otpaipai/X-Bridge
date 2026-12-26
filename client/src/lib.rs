@@ -7,6 +7,7 @@ use xb_protocol::control::Info;
 pub mod clipboard;
 pub mod connection;
 pub mod damage;
+pub mod dlp;
 pub mod files;
 pub mod i18n;
 pub mod interaction;
