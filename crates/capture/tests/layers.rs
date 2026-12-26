@@ -346,7 +346,7 @@ fn crowded_initial_batch_never_defers_a_stale_snapshot() {
         },
         Op::Create {
             dst: REPLICA,
-            size: Size { w: 4096, h: 4096 },
+            size: Size { w: 8192, h: 4096 },
         },
     ] {
         let mut cache = Underlay::default();

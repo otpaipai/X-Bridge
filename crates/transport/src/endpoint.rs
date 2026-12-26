@@ -392,17 +392,24 @@ impl<R: Send + Sync + 'static> ClientCertVerifier for DynamicClientVerifier<R> {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, TlsError> {
+        if !crate::cert::is_cert_time_valid(end_entity.as_ref(), now.as_secs()) {
+            let err = match crate::cert::x509_validity_unix(end_entity.as_ref()) {
+                Some((not_before, _)) if now.as_secs() < not_before => {
+                    CertificateError::NotValidYet
+                }
+                Some(_) => CertificateError::Expired,
+                None => CertificateError::BadEncoding,
+            };
+            return Err(TlsError::InvalidCertificate(err));
+        }
         // Accept any leaf DER explicitly authorized in hot-reloaded authorized_clients/.
         if (self.resolver)(end_entity.as_ref()).is_some() {
             return Ok(ClientCertVerified::assertion());
         }
-        // If a CA verifier is also configured, delegate CA chain checks; otherwise
-        // if password fallback is enabled (!mandatory), reject unknown client certs cleanly.
+        // If a CA verifier is also configured, delegate CA chain checks so
+        // CA-signed client certificates work properly.
         if let Some(ca) = &self.ca_verifier {
-            let res = ca.verify_client_cert(end_entity, intermediates, now)?;
-            if (self.resolver)(end_entity.as_ref()).is_some() {
-                return Ok(res);
-            }
+            return ca.verify_client_cert(end_entity, intermediates, now);
         }
         Err(TlsError::InvalidCertificate(
             CertificateError::UnknownIssuer,
@@ -1062,6 +1069,80 @@ mod dynamic_tests {
 
         server_task.await?;
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_client_verifier_checks_validity_and_ca_branch() -> Result<()> {
+        let cli = generate_client_identity("expiry-check", 7)?;
+        let cert_der = CertificateDer::from(cli.cert_der.clone());
+        let (nb, na) = crate::cert::x509_validity_unix(&cli.cert_der).unwrap();
+
+        // 1. Resolver-authorized cert: valid inside window, rejected before/after
+        let allowed_der = cli.cert_der.clone();
+        let verifier = DynamicClientVerifier {
+            mandatory: true,
+            ca_verifier: None,
+            resolver: Arc::new(move |der| (der == allowed_der.as_slice()).then_some("alice")),
+        };
+        assert!(
+            verifier
+                .verify_client_cert(
+                    &cert_der,
+                    &[],
+                    UnixTime::since_unix_epoch(Duration::from_secs(nb + 10))
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            verifier.verify_client_cert(
+                &cert_der,
+                &[],
+                UnixTime::since_unix_epoch(Duration::from_secs(nb - 1))
+            ),
+            Err(TlsError::InvalidCertificate(CertificateError::NotValidYet))
+        ));
+        assert!(matches!(
+            verifier.verify_client_cert(
+                &cert_der,
+                &[],
+                UnixTime::since_unix_epoch(Duration::from_secs(na + 1))
+            ),
+            Err(TlsError::InvalidCertificate(CertificateError::Expired))
+        ));
+
+        // 2. CA-verifier branch accepts a CA-trusted cert even when not in resolver
+        let mut ca_roots = RootCertStore::empty();
+        ca_roots.add(cert_der.clone())?;
+        let ca_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(ca_roots), provider()).build()?;
+        let verifier_with_ca = DynamicClientVerifier {
+            mandatory: true,
+            ca_verifier: Some(ca_verifier),
+            resolver: Arc::new(|_| None::<&'static str>),
+        };
+        assert!(
+            verifier_with_ca
+                .verify_client_cert(
+                    &cert_der,
+                    &[],
+                    UnixTime::since_unix_epoch(Duration::from_secs(nb + 10))
+                )
+                .is_ok()
+        );
+
+        let other = generate_client_identity("untrusted", 7)?;
+        let other_der = CertificateDer::from(other.cert_der.clone());
+        let (onb, _) = crate::cert::x509_validity_unix(&other.cert_der).unwrap();
+        assert!(
+            verifier_with_ca
+                .verify_client_cert(
+                    &other_der,
+                    &[],
+                    UnixTime::since_unix_epoch(Duration::from_secs(onb + 10))
+                )
+                .is_err()
+        );
         Ok(())
     }
 }

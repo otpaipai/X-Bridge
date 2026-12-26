@@ -7,16 +7,37 @@ pub const MAX_SESSIONS: usize = 32;
 pub const MAX_CLUSTER_SESSIONS: usize = 256;
 pub const MAX_PROFILES: usize = 32;
 pub const MAX_NODES: usize = 64;
+pub const MAX_DEVICES: usize = 128;
 pub const MAX_CERT_DER: usize = 4096;
 pub const MAX_PASSWORD: usize = 256;
 // Base, raster, masks, opaque XEDA, local cursor, auxiliary streams, resize,
 // asynchronous input, bounded update windows, lossless scroll patches,
-// per-download sender rate, Zstd / row-delta coding, mask history,
-// cluster authentication / shadow co-viewing, and launch catalog / profiles.
-// lock-key sync, clipboard watch stream, ultrawide pixel budget
-pub const NEGOTIATE: u32 =
-    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768;
+// per-download sender rate, Zstd / row-delta coding, and mask history.
+pub const MIN_COMPAT_FEATURES: u32 =
+    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096;
+pub const FEAT_CLUSTER_SHADOW: u32 = 8192;
+pub const FEAT_LAUNCH_CATALOG: u32 = 16384;
+pub const FEAT_V07_INPUT_CLIP: u32 = 32768;
+pub const FEAT_DEVICE_MGMT: u32 = 65536;
+pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
+    | FEAT_CLUSTER_SHADOW
+    | FEAT_LAUNCH_CATALOG
+    | FEAT_V07_INPUT_CLIP
+    | FEAT_DEVICE_MGMT;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Negotiated {
+    pub features: u32,
+    pub max_body: u32,
+}
+
+impl Negotiated {
+    pub fn has(self, bit: u32) -> bool {
+        (self.features & bit) == bit
+    }
+}
+
 /// Public compatibility data only. Peers may supply a version for error
 /// display, never arbitrary text (including invisible control characters).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +54,21 @@ impl Requirements {
             max_body: MAX_BODY as u32,
             version: env!("CARGO_PKG_VERSION").into(),
         }
+    }
+
+    pub fn negotiate(&self, peer: &Self) -> Option<Negotiated> {
+        const MIN_MAX_BODY: u32 = 4 * 1024 * 1024;
+        if (peer.features & MIN_COMPAT_FEATURES) != MIN_COMPAT_FEATURES
+            || (self.features & MIN_COMPAT_FEATURES) != MIN_COMPAT_FEATURES
+            || peer.max_body < MIN_MAX_BODY
+            || self.max_body < MIN_MAX_BODY
+        {
+            return None;
+        }
+        Some(Negotiated {
+            features: self.features & peer.features,
+            max_body: self.max_body.min(peer.max_body),
+        })
     }
 
     fn check(&self) -> Result<()> {
@@ -199,6 +235,12 @@ pub struct LaunchCatalog {
     pub nodes: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct DeviceEntry {
+    pub fingerprint: String,
+    pub label: String,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
 pub enum Channel {
@@ -284,6 +326,10 @@ pub enum Control {
         size: Option<Size>,
         profile: Option<String>,
     },
+    ListDevices,
+    Devices(Vec<DeviceEntry>),
+    RevokeDevice(String),
+    DeviceRevoked(String),
 }
 
 pub fn desktop_size(size: Size) -> Result<Size> {
@@ -390,6 +436,19 @@ fn read_profile_id(r: &mut Reader<'_>) -> Result<String> {
     Ok(std::str::from_utf8(raw)
         .map_err(|_| Error::Unsupported)?
         .to_owned())
+}
+fn fingerprint_str(bytes: &mut Vec<u8>, s: &str) -> Result<()> {
+    if s.is_empty() {
+        return Err(Error::Length);
+    }
+    opt_string(bytes, s, 80)
+}
+fn read_fingerprint_str(r: &mut Reader<'_>) -> Result<String> {
+    let s = read_opt_string(r, 80)?;
+    if s.is_empty() {
+        return Err(Error::Length);
+    }
+    Ok(s)
 }
 fn put_device_pair(v: &mut Vec<u8>, pair: &DevicePair) -> Result<()> {
     string(v, &pair.label)?;
@@ -704,6 +763,26 @@ impl Control {
                 }
                 95
             }
+            ListDevices => 96,
+            Devices(items) => {
+                if items.len() > MAX_DEVICES {
+                    return Err(Error::Limit);
+                }
+                v.push(items.len() as u8);
+                for item in items {
+                    fingerprint_str(&mut v, &item.fingerprint)?;
+                    opt_string(&mut v, &item.label, 64)?;
+                }
+                97
+            }
+            RevokeDevice(fp) => {
+                fingerprint_str(&mut v, fp)?;
+                98
+            }
+            DeviceRevoked(fp) => {
+                fingerprint_str(&mut v, fp)?;
+                99
+            }
         };
         Ok(Packet {
             tag,
@@ -939,6 +1018,23 @@ impl Control {
                     profile,
                 }
             }
+            96 => ListDevices,
+            97 => {
+                let n = r.take(1)?[0] as usize;
+                if n > MAX_DEVICES {
+                    return Err(Error::Limit);
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(DeviceEntry {
+                        fingerprint: read_fingerprint_str(&mut r)?,
+                        label: read_opt_string(&mut r, 64)?,
+                    });
+                }
+                Devices(items)
+            }
+            98 => RevokeDevice(read_fingerprint_str(&mut r)?),
+            99 => DeviceRevoked(read_fingerprint_str(&mut r)?),
             _ => return Err(Error::Unsupported),
         };
         r.end()?;
@@ -1139,5 +1235,129 @@ mod tests {
             body: vec![(MAX_PROFILES as u8) + 1],
         };
         assert_eq!(Control::decode(&bad_cat_pkt), Err(Error::Limit));
+    }
+
+    #[test]
+    fn devices_management_verbs_roundtrip_and_validate() {
+        let fp1 = format!("sha256:{}", "ab".repeat(32));
+        let fp2 = format!("sha256:{}", "cd".repeat(32));
+        let cases = [
+            Control::ListDevices,
+            Control::Devices(vec![]),
+            Control::Devices(vec![
+                DeviceEntry {
+                    fingerprint: fp1.clone(),
+                    label: "workstation-win11".into(),
+                },
+                DeviceEntry {
+                    fingerprint: fp2.clone(),
+                    label: String::new(),
+                },
+            ]),
+            Control::RevokeDevice(fp1.clone()),
+            Control::DeviceRevoked(fp2),
+        ];
+        for msg in cases {
+            let mut pkt = msg.encode().unwrap();
+            assert_eq!(pkt.stamp, PREAUTH);
+            assert_eq!(Control::decode(&pkt), Ok(msg.clone()));
+
+            pkt.body.push(0);
+            assert!(Control::decode(&pkt).is_err());
+
+            let mut bad_stamp = msg.encode().unwrap();
+            bad_stamp.stamp = Stamp { epoch: 2, frame: 0 };
+            assert_eq!(Control::decode(&bad_stamp), Err(Error::Sequence));
+        }
+
+        assert_eq!(Control::ListDevices.encode().unwrap().tag, 96);
+        assert_eq!(Control::Devices(vec![]).encode().unwrap().tag, 97);
+        assert_eq!(Control::RevokeDevice(fp1.clone()).encode().unwrap().tag, 98);
+        assert_eq!(Control::DeviceRevoked(fp1).encode().unwrap().tag, 99);
+
+        // Empty or oversized fingerprints rejected
+        assert_eq!(
+            Control::RevokeDevice(String::new()).encode(),
+            Err(Error::Length)
+        );
+        assert_eq!(
+            Control::DeviceRevoked("a".repeat(81)).encode(),
+            Err(Error::Length)
+        );
+        assert_eq!(
+            Control::Devices(vec![DeviceEntry {
+                fingerprint: String::new(),
+                label: "laptop".into(),
+            }])
+            .encode(),
+            Err(Error::Length)
+        );
+        // Reject trailing / oversized count
+        let too_many = (0..=MAX_DEVICES)
+            .map(|i| DeviceEntry {
+                fingerprint: format!("sha256:{i:064x}"),
+                label: format!("dev-{i}"),
+            })
+            .collect();
+        assert_eq!(Control::Devices(too_many).encode(), Err(Error::Limit));
+        let bad_count = Packet {
+            tag: 97,
+            flags: 0,
+            stamp: PREAUTH,
+            body: vec![(MAX_DEVICES as u8) + 1],
+        };
+        assert_eq!(Control::decode(&bad_count), Err(Error::Limit));
+    }
+
+    #[test]
+    fn requirements_negotiate_ignores_version_and_checks_baseline() {
+        let v06 = Requirements {
+            features: 0x7fff,
+            max_body: 36 * 1024 * 1024,
+            version: "0.6.0".into(),
+        };
+        let v07 = Requirements {
+            features: 0xffff,
+            max_body: 72 * 1024 * 1024,
+            version: "0.7.0".into(),
+        };
+        let v08 = Requirements::local();
+        assert_eq!(v08.features, 0x1ffff);
+        assert_eq!(
+            v08.negotiate(&v06),
+            Some(Negotiated {
+                features: 0x7fff,
+                max_body: 36 * 1024 * 1024
+            })
+        );
+        assert_eq!(
+            v06.negotiate(&v08),
+            Some(Negotiated {
+                features: 0x7fff,
+                max_body: 36 * 1024 * 1024
+            })
+        );
+        assert_eq!(
+            v08.negotiate(&v07),
+            Some(Negotiated {
+                features: 0xffff,
+                max_body: 72 * 1024 * 1024
+            })
+        );
+        let neg = v08.negotiate(&v08).unwrap();
+        assert!(neg.has(FEAT_DEVICE_MGMT));
+        assert!(!v08.negotiate(&v07).unwrap().has(FEAT_DEVICE_MGMT));
+
+        let missing_base = Requirements {
+            features: MIN_COMPAT_FEATURES ^ 128,
+            ..v08.clone()
+        };
+        assert_eq!(v08.negotiate(&missing_base), None);
+
+        let tiny_body = Requirements {
+            max_body: 4 * 1024 * 1024 - 1,
+            ..v08.clone()
+        };
+        assert_eq!(v08.negotiate(&tiny_body), None);
     }
 }
