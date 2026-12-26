@@ -8,12 +8,15 @@ pub mod clipboard;
 pub mod connection;
 pub mod damage;
 pub mod files;
+pub mod i18n;
 pub mod interaction;
 pub mod live;
 pub mod pairing;
 pub mod profiles;
+pub mod reconnect;
 pub mod scaler;
 pub mod site;
+pub mod timing;
 
 pub fn info(item: &Info) -> Value {
     json!({"id":item.id.to_string(),"name":item.name,"epoch":item.epoch,

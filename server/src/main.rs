@@ -1,6 +1,8 @@
 //! Per-user Linux service and fixed OpenSSH subsystem.
 #![forbid(unsafe_code)]
-mod auth;
+mod activator;
+mod authn;
+mod cli;
 mod clipboard;
 mod cluster;
 mod display;
@@ -9,31 +11,40 @@ mod ingress;
 mod live;
 mod node;
 mod provision;
+mod proxy;
 mod sessions;
 mod trace;
 
+use activator::{local_wire, private_dir, resolve_local_socket, uid};
 use anyhow::{Context, Result, bail, ensure};
-use auth::{
-    AuthLimiter, AuthorizedCertCache, PasswordAuthMode, authorized_dir_for_home,
-    current_os_account, default_user_config_dir, ensure_auto_tls, list_paired_devices,
-    log_auth_attempt, revoke_paired_device, save_paired_cert, set_passwd_entry, verify_secret,
+use authn::{
+    AuthLimiter, AuthorizedCertCache, CertIndex, PasswordAuthMode, authorized_dir_for_home,
+    current_os_account, default_user_config_dir, ensure_auto_tls, list_paired_device_entries,
+    list_paired_devices, log_auth_attempt, revoke_paired_device, save_paired_cert,
+    save_paired_cert_shared, scan_dir_certs, set_passwd_entry, verify_secret,
 };
-use clap::{Args, Parser, Subcommand};
-use cluster::{NodePublisher, cluster_nodes_dir, default_node_name, read_user_cluster_sessions};
-use display::{DesktopMode, DesktopSession, Launch, NumaMode, NumaPolicy, RealUser};
+use clap::Parser;
+use cli::{
+    Action, DeviceAction, DevicesOptions, LocalCreate, LocalKill, LocalList, Options,
+    PasswdOptions, Profile, Serve,
+};
+use cluster::{
+    NodePublisher, cluster_nodes_dir, default_node_name, read_user_cluster_sessions_async,
+};
+use display::{DesktopSession, Launch, NumaPolicy, RealUser};
 use serde_json::json;
 use sessions::Registry;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixListener, UnixStream},
     sync::Semaphore,
 };
@@ -48,302 +59,6 @@ use xb_transport::{
     cert::{fingerprint_sha256, parse_pem_cert},
 };
 
-#[derive(Parser)]
-#[command(version)]
-struct Options {
-    #[command(subcommand)]
-    command: Action,
-}
-#[derive(Subcommand)]
-enum Action {
-    /// Create a new private server/client certificate set using local OpenSSL 3.
-    InitTls(provision::Options),
-    /// Run a single-user service. Only a private Unix socket is opened unless --listen is supplied.
-    Serve(Box<Serve>),
-    /// Route authenticated native connections to existing user services.
-    Ingress(ingress::Options),
-    /// Run a multi-user / multi-node HPC cluster gateway with NIS/LDAP admin shadow RBAC.
-    Node(Box<node::Options>),
-    /// Set or update an account password in a private PBKDF2 password file.
-    Passwd(PasswdOptions),
-    /// List or revoke paired client TLS device certificates.
-    Devices(DevicesOptions),
-    /// Fixed stdio entry for the OpenSSH xbridge subsystem.
-    Gateway {
-        /// Defaults to /run/xbridge-<real UID>/service.sock for the systemd template.
-        #[arg(long)]
-        socket: Option<PathBuf>,
-    },
-    /// List active sessions directly on the local server over Unix domain socket.
-    List(LocalList),
-    /// Create a background desktop session directly on the local server.
-    Create(LocalCreate),
-    /// Terminate an idle session directly on the local server by ID, prefix, or name.
-    #[command(visible_alias = "terminate")]
-    Kill(LocalKill),
-}
-
-#[derive(Args)]
-struct LocalSocket {
-    /// Local user service Unix socket. Defaults to $XBRIDGE_SOCKET or /run/xbridge-<UID>/service.sock.
-    #[arg(long)]
-    socket: Option<PathBuf>,
-    /// Optional profile directory to display local :DISPLAY numbers alongside session metadata.
-    #[arg(long)]
-    profiles: Option<PathBuf>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Args)]
-struct LocalList {
-    #[command(flatten)]
-    conn: LocalSocket,
-}
-
-#[derive(Args)]
-struct LocalCreate {
-    /// Human-readable session name (1–64 UTF-8 bytes).
-    name: String,
-    /// Initial desktop resolution, e.g. 2560x1440. Defaults to the server's configured size.
-    #[arg(long, value_parser = xb_protocol::control::parse_size)]
-    size: Option<Size>,
-    /// Optional desktop environment profile ID (e.g. 'auto', 'xfce', 'light-eda', 'xterm').
-    #[arg(long)]
-    desktop_profile: Option<String>,
-    #[command(flatten)]
-    conn: LocalSocket,
-}
-
-#[derive(Args)]
-struct LocalKill {
-    /// Session 32-hex ID, unique hex ID prefix (>=4 chars), or exact session name.
-    target: String,
-    /// Local user service Unix socket. Defaults to $XBRIDGE_SOCKET or /run/xbridge-<UID>/service.sock.
-    #[arg(long)]
-    socket: Option<PathBuf>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Args)]
-struct PasswdOptions {
-    /// Account name (defaults to current OS username).
-    #[arg(long)]
-    user: Option<String>,
-    /// Target PBKDF2 password file (defaults to ~/.config/xbridge/passwd).
-    #[arg(long)]
-    file: Option<PathBuf>,
-    /// Read the password from a single line on stdin.
-    #[arg(long)]
-    stdin: bool,
-}
-
-#[derive(Args)]
-struct DevicesOptions {
-    #[command(subcommand)]
-    action: DeviceAction,
-    /// Authorized client certificates directory (defaults to ~/.config/xbridge/authorized_clients).
-    #[arg(long)]
-    dir: Option<PathBuf>,
-    /// Optional shared node-readable authorized directory (defaults to /var/lib/xbridge-auth/<UID> if present).
-    #[arg(long)]
-    extra_dir: Option<PathBuf>,
-    /// Optional node gateway TLS directory containing paired_clients.json (defaults to ~/.config/xbridge/node-tls).
-    #[arg(long)]
-    node_tls_dir: Option<PathBuf>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Subcommand)]
-enum DeviceAction {
-    /// List all paired device certificates and their SHA-256 fingerprints.
-    List,
-    /// Revoke a paired device certificate by filename or SHA-256 fingerprint prefix.
-    Revoke { target: String },
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Profile {
-    #[default]
-    Default,
-    Eda,
-}
-
-impl std::str::FromStr for Profile {
-    type Err = String;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.trim() {
-            "default" => Ok(Self::Default),
-            "eda" => Ok(Self::Eda),
-            other => Err(format!("expected 'default' or 'eda', got '{other}'")),
-        }
-    }
-}
-
-#[derive(Args)]
-struct Serve {
-    /// Unix socket in a private directory owned by the current user.
-    #[arg(long)]
-    socket: PathBuf,
-    /// Use a synthetic .cap recording for transport verification.
-    #[arg(long, conflicts_with = "xvfb", required_unless_present = "xvfb")]
-    trace: Option<PathBuf>,
-    /// Use the X-Bridge Xvfb binary for persistent XFCE desktops.
-    #[arg(long, requires = "profiles", required_unless_present = "trace")]
-    xvfb: Option<PathBuf>,
-    /// Private persistent profile directory. Files are kept after logout.
-    #[arg(long, requires = "xvfb")]
-    profiles: Option<PathBuf>,
-    #[arg(long, default_value_t = 1920)]
-    width: u32,
-    #[arg(long, default_value_t = 1080)]
-    height: u32,
-    /// Xvfb backing capacity per session, e.g. 5120x1440 for two QHD monitors.
-    #[arg(long,requires="xvfb",value_parser=xb_protocol::control::parse_size)]
-    max_size: Option<Size>,
-    /// Desktop environment to launch: 'auto' (<profiles>/xstartup or XFCE), 'xfce', 'mate', 'gnome', 'openbox', 'xterm', or 'xstartup'.
-    #[arg(long, requires = "xvfb", default_value = "auto")]
-    desktop: DesktopMode,
-    /// Executable VNC-style startup script for new sessions (overrides default XFCE session command).
-    #[arg(long, requires = "xvfb")]
-    xstartup: Option<PathBuf>,
-    /// Enable offline Fcitx5 Pinyin in new desktop profiles (Ctrl+Space).
-    #[arg(long, requires = "xvfb")]
-    pinyin: bool,
-    /// Use the current user's real HOME, USER, SHELL, and native XFCE desktop instead of a synthetic sandbox HOME.
-    #[arg(long, requires = "xvfb")]
-    real_home: bool,
-    /// Preset optimization bundle: 'default' (conservative) or 'eda' (full lossless pipeline).
-    #[arg(
-        long,
-        requires = "xvfb",
-        conflicts_with = "pixels",
-        default_value = "default"
-    )]
-    profile: Profile,
-    /// Disable drawing commands and send only lossless images.
-    #[arg(long, requires = "xvfb")]
-    pixels: bool,
-    /// Split mixed-validity copies into known rectangles and lossless residuals.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    split: bool,
-    /// Combine compatible root copies within a single window movement update.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    merge_moves: bool,
-    /// Enable the experimental window tree and verified underlay. Implies --split.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    layers: bool,
-    /// Cache visible areas of regular pixmaps on the client. Implies --split.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    pixmaps: bool,
-    /// Replay reduced X11 solid raster operations and verified zero-width lines.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    raster: bool,
-    /// Use visible monochrome glyphs and verified binary patterns. Implies --split.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    masks: bool,
-    /// Compare root patches with the ordered client shadow. Costs an extra desktop.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    delta: bool,
-    /// Detect byte-exact axis-aligned translations within root patches. Implies --delta.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    scroll: bool,
-    /// Encode eligible remaining patches as opaque XEDA tiles before frame compression.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    xeda: bool,
-    /// Cache recurring residual root image patches across frames in bounded client surfaces.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
-    image_cache: bool,
-    /// Frame lossless compression policy: 'lz4', 'zstd1', 'zstd4', or 'auto' (rate-based).
-    #[arg(long)]
-    compression: Option<live::CompressionMode>,
-    /// Test only. Grab the isolated X server and compare every tick to GetImage.
-    #[arg(long, requires = "xvfb")]
-    audit: bool,
-    /// Wake idle update windows on X11 damage instead of sending continuous idle replies.
-    #[arg(long, requires = "xvfb")]
-    idle_wake: bool,
-    /// Limit outstanding updates using ordered receipt timings (experimental).
-    #[arg(long, requires = "xvfb")]
-    adaptive_window: bool,
-    /// Minimum spacing of consecutive detents in one direction. Set to 0 to disable.
-    #[arg(long,requires="xvfb",default_value_t=4,value_parser=clap::value_parser!(u8).range(0..=8))]
-    wheel_gap_ms: u8,
-    /// Per-session NUMA socket affinity: 'auto' (round-robin on multi-socket), 'off', or node ID.
-    #[arg(long, requires = "xvfb", default_value = "auto")]
-    numa: NumaMode,
-    /// Diagnostic only. Write local, per-sample counts and timings to a new CSV file.
-    #[arg(long, requires = "xvfb")]
-    capture_stats: Option<PathBuf>,
-    #[arg(long)]
-    listen: Option<SocketAddr>,
-    /// Automatically generate/load server TLS credentials and enable hot-reloaded device pairing.
-    #[arg(long, requires = "listen")]
-    auto_tls: bool,
-    /// Directory for --auto-tls server credentials (defaults to ~/.config/xbridge/tls).
-    #[arg(long, requires = "auto_tls")]
-    tls_dir: Option<PathBuf>,
-    /// Extra DNS/IP SubjectAltNames for --auto-tls server certificate generation.
-    #[arg(long, requires = "auto_tls")]
-    tls_host: Vec<String>,
-    /// Hot-reloaded directory of paired client .pem certificates.
-    #[arg(long)]
-    authorized_dir: Option<PathBuf>,
-    /// Secondary directory where paired client .pem certificates are mirrored (e.g. for xbridge-node when $HOME is 0700).
-    #[arg(long)]
-    extra_authorized_dir: Option<PathBuf>,
-    /// Public server TLS certificate PEM advertised during SSH PairDevice when an external node gateway owns TLS.
-    #[arg(long)]
-    public_tls_cert: Option<PathBuf>,
-    /// Public TLS port advertised during SSH PairDevice when an external node gateway owns TLS.
-    #[arg(long)]
-    public_tls_port: Option<u16>,
-    /// Password login mode on --listen: 'off', 'passwd', 'pam', or 'auto'.
-    #[arg(long)]
-    password_auth: Option<PasswordAuthMode>,
-    /// Linux PAM service name when password-auth uses PAM.
-    #[arg(long, default_value = "xbridge")]
-    pam_service: String,
-    /// Private PBKDF2 password file (defaults to ~/.config/xbridge/passwd).
-    #[arg(long)]
-    passwd_file: Option<PathBuf>,
-    /// Logical owner username (defaults to current OS account name).
-    #[arg(long)]
-    owner_user: Option<String>,
-    /// Logical owner HOME directory override (defaults to current OS account HOME).
-    #[arg(long)]
-    owner_home: Option<PathBuf>,
-    /// Logical node name for cluster session discovery (defaults to hostname).
-    #[arg(long)]
-    node_name: Option<String>,
-    /// Direct P2P host:port advertised for this node in cluster session discovery.
-    #[arg(long)]
-    advertise_endpoint: Option<String>,
-    /// Shared directory for multi-node cluster session discovery.
-    #[arg(long)]
-    cluster_dir: Option<PathBuf>,
-    #[arg(long, requires = "listen")]
-    ca: Option<PathBuf>,
-    #[arg(long, requires = "listen")]
-    cert: Option<PathBuf>,
-    #[arg(long, requires = "listen")]
-    key: Option<PathBuf>,
-    /// Public certificate of an authorized device. Repeat for additional devices.
-    #[arg(long, requires = "listen")]
-    allow_client: Vec<PathBuf>,
-    /// Also accept local connections from the service account running ingress.
-    #[arg(long)]
-    ingress_uid: Option<u32>,
-    /// Name shared with the ingress route, independent of the X11 display.
-    #[arg(long, default_value = "default", requires = "ingress_uid")]
-    channel: String,
-}
-
 #[derive(Clone)]
 struct ConnContext {
     authenticated: bool,
@@ -354,6 +69,12 @@ struct ConnContext {
 
 fn session_capacity(default_cap: Size, requested: Size) -> std::result::Result<Size, Denial> {
     xb_protocol::control::desktop_size(requested).map_err(|_| Denial::Geometry)?;
+    // Super-ultrawide requests (e.g. 5120x1440) keep their native height instead of
+    // inflating Xvfb backing height to 2160, avoiding ~50% unnecessary RAM usage.
+    // Standard displays (<= default_cap) retain full resize headroom up to MAX_PIXELS.
+    if requested.w > default_cap.w && requested.h <= default_cap.h {
+        return Ok(requested);
+    }
     let expanded = Size {
         w: default_cap.w.max(requested.w),
         h: default_cap.h.max(requested.h),
@@ -402,6 +123,7 @@ struct Service {
     public_tls_cert: Option<PathBuf>,
     public_tls_port: Option<u16>,
     cert_cache: AuthorizedCertCache,
+    cert_index: Arc<RwLock<CertIndex<()>>>,
     password_auth: PasswordAuthMode,
     pam_service: String,
     passwd_file: PathBuf,
@@ -412,11 +134,71 @@ struct Service {
     publisher: Option<Arc<NodePublisher>>,
 }
 
-impl Service {
-    fn sync_cluster_snapshot(&self) {
-        if let Some(pub_node) = &self.publisher {
-            let _ = pub_node.publish(&self.registry.list_with_viewers());
+fn build_service_cert_index(
+    static_allowed: &BTreeSet<Vec<u8>>,
+    authorized_dir: &Path,
+    extra_authorized_dir: Option<&Path>,
+    my_uid: u32,
+) -> BTreeMap<Vec<u8>, (String, ())> {
+    let mut map = BTreeMap::new();
+    for der in static_allowed {
+        map.insert(der.clone(), (fingerprint_sha256(der), ()));
+    }
+    for dir in [Some(authorized_dir), extra_authorized_dir]
+        .into_iter()
+        .flatten()
+    {
+        for der in scan_dir_certs(dir, Some(my_uid)) {
+            map.entry(der.clone())
+                .or_insert_with(|| (fingerprint_sha256(&der), ()));
         }
+    }
+    map
+}
+
+impl Service {
+    async fn sync_cluster_snapshot(&self) {
+        if let Some(pub_node) = &self.publisher {
+            let items = self.registry.list_with_viewers();
+            let _ = pub_node.publish_async(items).await;
+        }
+    }
+
+    async fn refresh_cert_index(&self, static_allowed: Arc<BTreeSet<Vec<u8>>>) {
+        let auth_dir = self.authorized_dir.clone();
+        let extra = self.extra_authorized_dir.clone();
+        let my_uid = uid();
+        let index = self.cert_index.clone();
+        if let Ok(fresh) = tokio::task::spawn_blocking(move || {
+            build_service_cert_index(&static_allowed, &auth_dir, extra.as_deref(), my_uid)
+        })
+        .await
+        {
+            index.write().unwrap().replace_all(fresh);
+        }
+    }
+
+    async fn persist_pair(&self, pair: &xb_protocol::control::DevicePair) -> Result<String> {
+        let auth_dir = self.authorized_dir.clone();
+        let extra_dir = self.extra_authorized_dir.clone();
+        let pair_owned = pair.clone();
+        let fp = tokio::task::spawn_blocking(move || -> Result<String> {
+            let fp = save_paired_cert(&auth_dir, &pair_owned)?;
+            if let Some(extra) = &extra_dir {
+                save_paired_cert_shared(extra, &pair_owned)?;
+            }
+            Ok(fp)
+        })
+        .await??;
+        self.cert_cache.invalidate(&self.authorized_dir);
+        if let Some(extra) = &self.extra_authorized_dir {
+            self.cert_cache.invalidate(extra);
+        }
+        self.cert_index
+            .write()
+            .unwrap()
+            .insert(pair.cert_der.clone(), fp.clone(), ());
+        Ok(fp)
     }
 
     fn service_profiles(&self) -> Vec<DesktopProfile> {
@@ -465,6 +247,7 @@ impl Service {
     async fn handle(&self, mut wire: Wire, mut ctx: ConnContext) -> Result<()> {
         use Control::*;
         wire.accept_hello().await?;
+        let mut shadow_conn = false;
         for _ in 0..64 {
             let message = match wire.recv().await {
                 Ok(m) => m,
@@ -516,11 +299,7 @@ impl Service {
                         }
                         log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
                         let fp = match &req.pair {
-                            Some(pair) => {
-                                let saved = save_paired_cert(&self.authorized_dir, pair)?;
-                                self.cert_cache.invalidate(&self.authorized_dir);
-                                Some(saved)
-                            }
+                            Some(pair) => Some(self.persist_pair(pair).await?),
                             None => None,
                         };
                         ctx.authenticated = true;
@@ -547,15 +326,12 @@ impl Service {
                     is_admin: false,
                     paired_fingerprint: ctx.paired_fp.clone(),
                 })),
+                PairDevice(_) if ctx.from_ingress && shadow_conn => Err(Denial::Forbidden),
                 PairDevice(pair) => {
-                    let fp = save_paired_cert(&self.authorized_dir, &pair)?;
-                    self.cert_cache.invalidate(&self.authorized_dir);
-                    if let Some(extra) = &self.extra_authorized_dir {
-                        let _ = save_paired_cert(extra, &pair);
-                        self.cert_cache.invalidate(extra);
-                    }
+                    let fp = self.persist_pair(&pair).await?;
                     ctx.paired_fp = Some(fp);
-                    let boot = match self.tls_info.lock().unwrap().clone() {
+                    let tls_snapshot = self.tls_info.lock().unwrap().clone();
+                    let boot = match tls_snapshot {
                         Some(info) => TlsBootstrap {
                             fingerprint: info.fingerprint,
                             server_cert_der: info.cert_der,
@@ -563,13 +339,17 @@ impl Service {
                         },
                         None => match (&self.public_tls_cert, self.public_tls_port) {
                             (Some(cert_path), Some(port)) if port != 0 => {
-                                let raw = fs::read(cert_path).with_context(|| {
-                                    format!(
-                                        "reading gateway public TLS certificate {}",
-                                        cert_path.display()
-                                    )
-                                })?;
-                                let der = parse_pem_cert(&raw)?;
+                                let cert_path = cert_path.clone();
+                                let der = tokio::task::spawn_blocking(move || {
+                                    let raw = fs::read(&cert_path).with_context(|| {
+                                        format!(
+                                            "reading gateway public TLS certificate {}",
+                                            cert_path.display()
+                                        )
+                                    })?;
+                                    parse_pem_cert(&raw)
+                                })
+                                .await??;
                                 TlsBootstrap {
                                     fingerprint: fingerprint_sha256(&der),
                                     server_cert_der: der,
@@ -580,6 +360,43 @@ impl Service {
                         },
                     };
                     Ok(Paired(boot))
+                }
+                ListDevices => {
+                    let primary = self.authorized_dir.clone();
+                    let extra = self.extra_authorized_dir.clone();
+                    let items = tokio::task::spawn_blocking(move || {
+                        list_paired_device_entries(&primary, extra.as_deref())
+                    })
+                    .await??;
+                    Ok(Devices(items))
+                }
+                RevokeDevice(_) if ctx.from_ingress && shadow_conn => Err(Denial::Forbidden),
+                RevokeDevice(target) => {
+                    let primary = self.authorized_dir.clone();
+                    let extra = self.extra_authorized_dir.clone();
+                    let target_fs = target.clone();
+                    let removed =
+                        tokio::task::spawn_blocking(move || -> Result<BTreeSet<String>> {
+                            let mut out = revoke_paired_device(&primary, &target_fs)?;
+                            if let Some(ex) = &extra {
+                                out.extend(revoke_paired_device(ex, &target_fs)?);
+                            }
+                            Ok(out)
+                        })
+                        .await??;
+                    self.cert_cache.invalidate(&self.authorized_dir);
+                    if let Some(extra) = &self.extra_authorized_dir {
+                        self.cert_cache.invalidate(extra);
+                    }
+                    {
+                        let mut idx = self.cert_index.write().unwrap();
+                        idx.remove_by_fingerprint(&target);
+                        idx.remove_fingerprints(&removed);
+                    }
+                    match removed.into_iter().next() {
+                        Some(fp) => Ok(DeviceRevoked(fp)),
+                        None => Err(Denial::Unavailable),
+                    }
                 }
                 List => Ok(Sessions(self.registry.list())),
                 ListCatalog => {
@@ -611,8 +428,11 @@ impl Service {
                             });
                         }
                         if let Some(cdir) = &self.cluster_dir {
-                            let ex = self.publisher.as_ref().map(|p| p.instance_id.as_str());
-                            for remote in read_user_cluster_sessions(cdir, Some(uid()), ex) {
+                            let ex = self.publisher.as_ref().map(|p| p.instance_id.clone());
+                            for remote in
+                                read_user_cluster_sessions_async(cdir.clone(), Some(uid()), ex)
+                                    .await
+                            {
                                 if remote.owner == self.owner_user
                                     && out.len() < MAX_CLUSTER_SESSIONS
                                 {
@@ -677,7 +497,7 @@ impl Service {
                                     Err(_) => Err(Denial::Capacity),
                                 };
                                 if res.is_ok() {
-                                    self.sync_cluster_snapshot();
+                                    self.sync_cluster_snapshot().await;
                                 }
                                 res
                             }
@@ -714,7 +534,7 @@ impl Service {
                                 Err(_) => Err(Denial::Capacity),
                             };
                             if res.is_ok() {
-                                self.sync_cluster_snapshot();
+                                self.sync_cluster_snapshot().await;
                             }
                             res
                         }
@@ -772,14 +592,14 @@ impl Service {
                     })
                     .await?;
                     if res.is_ok() {
-                        self.sync_cluster_snapshot();
+                        self.sync_cluster_snapshot().await;
                     }
                     res
                 }
                 Attach(id) => match self.registry.attach(id) {
                     Err(denied) => Err(denied),
                     Ok(lease) => {
-                        self.sync_cluster_snapshot();
+                        self.sync_cluster_snapshot().await;
                         wire.control(Attached(lease.info.clone())).await?;
                         let outcome = match &self.trace {
                             Some(trace) => live::LiveOutcome::Detached(
@@ -790,17 +610,17 @@ impl Service {
                         drop(lease);
                         match outcome {
                             live::LiveOutcome::Detached(stamp) => {
-                                self.sync_cluster_snapshot();
+                                self.sync_cluster_snapshot().await;
                                 Ok(Detached(stamp))
                             }
                             live::LiveOutcome::Evicted => {
-                                self.sync_cluster_snapshot();
+                                self.sync_cluster_snapshot().await;
                                 let _ = wire.finish().await;
                                 return Ok(());
                             }
                             live::LiveOutcome::Completed(stamp) => {
                                 self.registry.reap();
-                                self.sync_cluster_snapshot();
+                                self.sync_cluster_snapshot().await;
                                 if drain_after_complete(&mut wire, stamp).await {
                                     continue;
                                 }
@@ -815,7 +635,8 @@ impl Service {
                     access,
                     assistant,
                 } => {
-                    let is_admin = ctx.from_ingress && assistant.contains("(管理员)");
+                    shadow_conn = true;
+                    let is_admin = ctx.from_ingress && assistant.contains(proxy::ADMIN_BADGE);
                     let label = if ctx.from_ingress && !assistant.trim().is_empty() {
                         assistant
                     } else {
@@ -824,23 +645,32 @@ impl Service {
                     match self.registry.attach_shadow(id, access, label, is_admin) {
                         Err(denied) => Err(denied),
                         Ok(lease) => {
-                            self.sync_cluster_snapshot();
+                            self.sync_cluster_snapshot().await;
                             wire.control(Attached(lease.info.clone())).await?;
                             let outcome = live::serve(&mut wire, &lease, &self.render).await?;
                             drop(lease);
                             match outcome {
                                 live::LiveOutcome::Detached(stamp) => {
-                                    self.sync_cluster_snapshot();
+                                    self.sync_cluster_snapshot().await;
+                                    if ctx.from_ingress {
+                                        let _ = wire.control(Detached(stamp)).await;
+                                        let _ = wire.finish().await;
+                                        return Ok(());
+                                    }
                                     Ok(Detached(stamp))
                                 }
                                 live::LiveOutcome::Evicted => {
-                                    self.sync_cluster_snapshot();
+                                    self.sync_cluster_snapshot().await;
                                     let _ = wire.finish().await;
                                     return Ok(());
                                 }
                                 live::LiveOutcome::Completed(stamp) => {
                                     self.registry.reap();
-                                    self.sync_cluster_snapshot();
+                                    self.sync_cluster_snapshot().await;
+                                    if ctx.from_ingress {
+                                        let _ = wire.finish().await;
+                                        return Ok(());
+                                    }
                                     if drain_after_complete(&mut wire, stamp).await {
                                         continue;
                                     }
@@ -859,12 +689,8 @@ impl Service {
     }
 }
 
-fn uid() -> u32 {
-    rustix::process::getuid().as_raw()
-}
-
 async fn drain_after_complete(wire: &mut Wire, stamp: xb_protocol::Stamp) -> bool {
-    let drain_until = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let drain_until = tokio::time::Instant::now() + Duration::from_millis(500);
     while let Ok(Ok(pkt)) =
         tokio::time::timeout_at(drain_until, wire.read(xb_protocol::MAX_BODY)).await
     {
@@ -900,16 +726,6 @@ fn resolve_dynamic_server_tls(
         }
         _ => bail!("supply --auto-tls or both --cert and --key with --listen"),
     }
-}
-
-fn private_dir(path: &Path) -> Result<()> {
-    ensure!(path.is_absolute(), "use an absolute socket path");
-    let m = fs::symlink_metadata(path.parent().context("expected socket directory")?)?;
-    ensure!(
-        m.is_dir() && m.uid() == uid() && m.mode() & 0o077 == 0,
-        "socket directory must be private and owned by this user"
-    );
-    Ok(())
 }
 
 async fn gateway(path: &Path) -> Result<()> {
@@ -1092,6 +908,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         .authorized_dir
         .clone()
         .unwrap_or_else(|| authorized_dir_for_home(&owner_home));
+    let extra_authorized_dir = args.extra_authorized_dir.clone();
     let passwd_file = args
         .passwd_file
         .clone()
@@ -1110,7 +927,25 @@ async fn serve(mut args: Serve) -> Result<()> {
         }
     });
     let cert_cache = AuthorizedCertCache::default();
+    let cert_index: Arc<RwLock<CertIndex<()>>> = Arc::new(RwLock::new(CertIndex::new()));
     let tls_info: Arc<Mutex<Option<TlsBootstrapInfo>>> = Arc::new(Mutex::new(None));
+
+    let mut static_allowed_set = BTreeSet::new();
+    for p in &args.allow_client {
+        static_allowed_set.insert(parse_pem_cert(&fs::read(p)?)?);
+    }
+    let static_allowed = Arc::new(static_allowed_set);
+    {
+        let s_init = static_allowed.clone();
+        let a_init = authorized_dir.clone();
+        let e_init = extra_authorized_dir.clone();
+        let my_uid = uid();
+        let initial = tokio::task::spawn_blocking(move || {
+            build_service_cert_index(&s_init, &a_init, e_init.as_deref(), my_uid)
+        })
+        .await?;
+        cert_index.write().unwrap().replace_all(initial);
+    }
 
     let use_dynamic_tls = args.auto_tls
         || args.authorized_dir.is_some()
@@ -1127,28 +962,13 @@ async fn serve(mut args: Serve) -> Result<()> {
                 &tls_dir,
                 &args.tls_host,
             )?;
-            let mut static_allowed = BTreeSet::new();
-            for p in &args.allow_client {
-                static_allowed.insert(parse_pem_cert(&fs::read(p)?)?);
-            }
-            let static_allowed = Arc::new(static_allowed);
-            let cache_for_gate = cert_cache.clone();
-            let dir_for_gate = authorized_dir.clone();
-            let my_uid = uid();
+            let index_for_gate = cert_index.clone();
             let gate = DynamicTlsGate::new(
                 args.ca.as_deref(),
                 &cert_path,
                 &key_path,
                 effective_pw_auth != PasswordAuthMode::Off,
-                move |der| {
-                    if static_allowed.contains(der)
-                        || cache_for_gate.contains_in_dir(&dir_for_gate, Some(my_uid), der)
-                    {
-                        Some(())
-                    } else {
-                        None
-                    }
-                },
+                move |der| index_for_gate.read().unwrap().lookup(der),
             )?;
             *tls_info.lock().unwrap() = Some(TlsBootstrapInfo {
                 fingerprint: srv_fp,
@@ -1211,10 +1031,11 @@ async fn serve(mut args: Serve) -> Result<()> {
         )?,
         owner_user,
         authorized_dir,
-        extra_authorized_dir: args.extra_authorized_dir,
+        extra_authorized_dir,
         public_tls_cert: args.public_tls_cert,
         public_tls_port: args.public_tls_port,
         cert_cache,
+        cert_index,
         password_auth: effective_pw_auth,
         pam_service: args.pam_service,
         passwd_file,
@@ -1224,7 +1045,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         cluster_dir,
         publisher,
     };
-    service.sync_cluster_snapshot();
+    service.sync_cluster_snapshot().await;
 
     let routed = match args.ingress_uid {
         Some(owner) => {
@@ -1259,7 +1080,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         let registry = service.registry.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let pool = registry.clone();
                 if let Err(e) = tokio::task::spawn_blocking(move || pool.reap()).await {
                     eprintln!("session cleanup failed: {e}");
@@ -1272,8 +1093,18 @@ async fn serve(mut args: Serve) -> Result<()> {
         let bg = service.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                bg.sync_cluster_snapshot();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                bg.sync_cluster_snapshot().await;
+            }
+        });
+    }
+    if use_dynamic_tls {
+        let bg = service.clone();
+        let sa = static_allowed.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                bg.refresh_cert_index(sa.clone()).await;
             }
         });
     }
@@ -1305,7 +1136,7 @@ async fn serve(mut args: Serve) -> Result<()> {
                                 },
                             ),
                             Err(_) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
                                 return;
                             }
                         },
@@ -1329,7 +1160,7 @@ async fn serve(mut args: Serve) -> Result<()> {
                                 },
                             ),
                             Err(_) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
                                 return;
                             }
                         },
@@ -1366,153 +1197,6 @@ fn resolve_owner_home(
         .parent()
         .context("expected socket directory")?
         .to_path_buf())
-}
-
-fn resolve_local_socket_with(
-    explicit: Option<PathBuf>,
-    env_sock: Option<PathBuf>,
-    my_uid: u32,
-    xdg_runtime_dir: Option<PathBuf>,
-    home_dir: Option<PathBuf>,
-) -> PathBuf {
-    if let Some(p) = explicit {
-        return p;
-    }
-    if let Some(sock) = env_sock.filter(|p| !p.as_os_str().is_empty()) {
-        return sock;
-    }
-    let systemd_sock = PathBuf::from(format!("/run/xbridge-{my_uid}/service.sock"));
-    if systemd_sock.exists() {
-        return systemd_sock;
-    }
-    if let Some(xdg) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
-        let candidate = xdg.join("xbridge/service.sock");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    let tmp_sock = PathBuf::from(format!("/tmp/xbridge-run-{my_uid}/xbridge/service.sock"));
-    if tmp_sock.exists() {
-        return tmp_sock;
-    }
-    if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
-        let candidate = home.join(".local/share/xbridge/run/xbridge/service.sock");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    systemd_sock
-}
-
-fn resolve_local_socket(explicit: Option<PathBuf>) -> PathBuf {
-    let env_sock = std::env::var_os("XBRIDGE_SOCKET")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| current_os_account().ok().map(|a| a.home));
-    resolve_local_socket_with(explicit, env_sock, uid(), xdg, home)
-}
-
-const DEFAULT_ACTIVATE_SOCKET: &str = "/run/xbridge-activate/activate.sock";
-
-fn is_cold_start_connect_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
-            matches!(
-                ioe.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            )
-        })
-    })
-}
-
-async fn send_activate_request(activate_sock: &Path, payload: &str) -> Result<bool> {
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        UnixStream::connect(activate_sock),
-    )
-    .await
-    .context("activator socket connect timeout")?
-    .with_context(|| format!("connecting to activator {}", activate_sock.display()))?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        stream.write_all(payload.as_bytes()).await?;
-        stream.flush().await
-    })
-    .await
-    .context("activator write timeout")??;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        reader.read_line(&mut line),
-    )
-    .await
-    .context("activator response timeout")??;
-    Ok(line.trim() == "OK")
-}
-
-async fn try_activate_local_service(activate_sock: &Path, my_uid: u32) -> Result<()> {
-    let uid_req = format!("{my_uid}\n");
-    if send_activate_request(activate_sock, &uid_req).await? {
-        return Ok(());
-    }
-    if send_activate_request(activate_sock, "ACTIVATE\n").await? {
-        return Ok(());
-    }
-    bail!(
-        "local service activation via {} was rejected",
-        activate_sock.display()
-    )
-}
-
-async fn connect_local_socket(path: &Path) -> Result<Wire> {
-    private_dir(path)?;
-    let socket = UnixStream::connect(path)
-        .await
-        .with_context(|| format!("connecting to local service socket {}", path.display()))?;
-    ensure!(socket.peer_cred()?.uid() == uid(), "wrong service owner");
-    let mut wire = Wire::new(socket);
-    wire.hello().await?;
-    Ok(wire)
-}
-
-async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {
-    let has_explicit =
-        explicit.is_some() || std::env::var_os("XBRIDGE_SOCKET").is_some_and(|v| !v.is_empty());
-    let path = resolve_local_socket(explicit);
-    match connect_local_socket(&path).await {
-        Ok(wire) => Ok(wire),
-        Err(first_err) => {
-            let activate_path = Path::new(DEFAULT_ACTIVATE_SOCKET);
-            if has_explicit
-                || !is_cold_start_connect_error(&first_err)
-                || fs::symlink_metadata(activate_path).is_err()
-            {
-                return Err(first_err);
-            }
-            try_activate_local_service(activate_path, uid()).await?;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-            loop {
-                let candidate = resolve_local_socket(None);
-                match connect_local_socket(&candidate).await {
-                    Ok(wire) => return Ok(wire),
-                    Err(err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(
-                                err.context("activated local user service did not become ready")
-                            );
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn parse_display_token(raw: &str) -> Option<String> {
@@ -1726,11 +1410,17 @@ fn run_devices(args: DevicesOptions) -> Result<()> {
     let custom_dir = args.dir.is_some();
     let dir = match args.dir {
         Some(d) => d,
-        None => authorized_dir_for_home(&current_os_account()?.home),
+        None => {
+            ensure!(
+                uid() != 0 || args.extra_dir.is_some(),
+                "when running 'xb-server devices' as root, pass --dir and/or --extra-dir"
+            );
+            authorized_dir_for_home(&current_os_account()?.home)
+        }
     };
     let extra_dir = match args.extra_dir {
         Some(d) => Some(d),
-        None if !custom_dir => {
+        None if !custom_dir && uid() != 0 => {
             let candidate = PathBuf::from(format!("/var/lib/xbridge-auth/{}", uid()));
             candidate.is_dir().then_some(candidate)
         }
@@ -1762,16 +1452,15 @@ fn run_devices(args: DevicesOptions) -> Result<()> {
         }
         DeviceAction::Revoke { target } => {
             let mut revoked_fps = revoke_paired_device(&dir, &target)?;
-            if let Some(extra) = &extra_dir
-                && let Ok(more) = revoke_paired_device(extra, &target)
-            {
-                revoked_fps.extend(more);
+            if let Some(extra) = &extra_dir {
+                revoked_fps.extend(revoke_paired_device(extra, &target)?);
             }
             let node_idx = match args.node_tls_dir {
                 Some(d) => Some(d.join("paired_clients.json")),
-                None => default_user_config_dir()
+                None if uid() != 0 => default_user_config_dir()
                     .ok()
                     .map(|d| d.join("node-tls/paired_clients.json")),
+                None => None,
             };
             if let Some(idx_path) = node_idx {
                 let from_node = node::revoke_from_node_index(&idx_path, &target, &revoked_fps)?;
@@ -1792,29 +1481,47 @@ fn run_devices(args: DevicesOptions) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
-    ensure!(uid() != 0, "use an unprivileged desktop account");
-    match Options::parse().command {
-        Action::InitTls(args) => provision::create(args),
-        Action::Serve(args) => serve(*args).await,
-        Action::Ingress(args) => ingress::run(args).await,
-        Action::Node(args) => node::run(*args).await,
-        Action::Passwd(args) => run_passwd(args),
-        Action::Devices(args) => run_devices(args),
-        Action::Gateway { socket } => {
-            let path = resolve_local_socket(socket);
-            gateway(&path).await
-        }
-        Action::List(args) => local_list(args).await,
-        Action::Create(args) => local_create(args).await,
-        Action::Kill(args) => local_kill(args).await,
+fn daemon_worker_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 16))
+}
+
+fn main() -> Result<()> {
+    let options = Options::parse();
+    let is_devices = matches!(options.command, Action::Devices(_));
+    if !is_devices {
+        ensure!(uid() != 0, "use an unprivileged desktop account");
     }
+    let workers = match &options.command {
+        Action::Node(_) | Action::Serve(_) | Action::Ingress(_) => daemon_worker_threads(),
+        _ => 2,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        match options.command {
+            Action::InitTls(args) => provision::create(args),
+            Action::Serve(args) => serve(*args).await,
+            Action::Ingress(args) => ingress::run(args).await,
+            Action::Node(args) => node::run(*args).await,
+            Action::Passwd(args) => run_passwd(args),
+            Action::Devices(args) => run_devices(args),
+            Action::Gateway { socket } => {
+                let path = resolve_local_socket(socket);
+                gateway(&path).await
+            }
+            Action::List(args) => local_list(args).await,
+            Action::Create(args) => local_create(args).await,
+            Action::Kill(args) => local_kill(args).await,
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use activator::resolve_local_socket_with;
     use std::os::unix::fs::DirBuilderExt;
 
     #[test]
@@ -1828,7 +1535,6 @@ mod tests {
             resolve_owner_home(None, Some(PathBuf::from("/home/bob")), true, sock).unwrap(),
             PathBuf::from("/home/bob")
         );
-        // Xvfb mode must fail rather than silently using /tmp when HOME cannot be determined.
         let err = resolve_owner_home(None, None, true, sock).unwrap_err();
         assert!(
             err.to_string()
@@ -1841,7 +1547,6 @@ mod tests {
                 .to_string()
                 .contains("cannot determine user HOME directory")
         );
-        // Trace mode falls back to socket.parent(), never /tmp.
         assert_eq!(
             resolve_owner_home(None, None, false, sock).unwrap(),
             PathBuf::from("/run/xbridge-1000")
@@ -1855,13 +1560,11 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let fake_uid = 4_294_967_290;
 
-        // 1. Default when nothing exists: /run/xbridge-<uid>/service.sock
         assert_eq!(
             resolve_local_socket_with(None, None, fake_uid, None, None),
             PathBuf::from(format!("/run/xbridge-{fake_uid}/service.sock"))
         );
 
-        // 2. $HOME/.local/share/xbridge/run/xbridge/service.sock
         let fake_home = root.join("home");
         let home_sock = fake_home.join(".local/share/xbridge/run/xbridge/service.sock");
         fs::create_dir_all(home_sock.parent().unwrap())?;
@@ -1871,7 +1574,6 @@ mod tests {
             home_sock
         );
 
-        // 3. /tmp/xbridge-run-<uid>/xbridge/service.sock takes precedence over $HOME fallback
         let tmp_run_dir = PathBuf::from(format!("/tmp/xbridge-run-{fake_uid}/xbridge"));
         fs::DirBuilder::new()
             .recursive(true)
@@ -1884,13 +1586,12 @@ mod tests {
             tmp_sock
         );
 
-        // 4. $XDG_RUNTIME_DIR/xbridge/service.sock takes precedence over /tmp fallback
         let fake_xdg = root.join("xdg");
         let xdg_sock = fake_xdg.join("xbridge/service.sock");
         fs::create_dir_all(xdg_sock.parent().unwrap())?;
         fs::write(&xdg_sock, b"")?;
         assert_eq!(
-            resolve_local_socket_with(None, None, fake_uid, Some(fake_xdg), Some(fake_home),),
+            resolve_local_socket_with(None, None, fake_uid, Some(fake_xdg), Some(fake_home)),
             xdg_sock
         );
 
@@ -1900,10 +1601,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_handles_list_catalog_and_create_desktop() -> Result<()> {
+    async fn service_handles_catalog_create_and_device_management() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("xb-srv-cat-{}", getrandom::u64().unwrap_or(13)));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let extra_dir = dir.join("shared-auth");
+        let pub_cert = xb_transport::cert::generate_server_identity(&["localhost".into()], 30)?;
+        let pub_cert_path = dir.join("srv.pem");
+        fs::write(&pub_cert_path, pub_cert.cert_pem.as_bytes())?;
+        let cert_index = Arc::new(RwLock::new(CertIndex::new()));
+
         let svc = Service {
             registry: Registry::default(),
             trace: None,
@@ -1922,10 +1629,11 @@ mod tests {
             )?,
             owner_user: "alice".into(),
             authorized_dir: dir.join("auth"),
-            extra_authorized_dir: None,
-            public_tls_cert: None,
-            public_tls_port: None,
+            extra_authorized_dir: Some(extra_dir.clone()),
+            public_tls_cert: Some(pub_cert_path),
+            public_tls_port: Some(14500),
             cert_cache: AuthorizedCertCache::default(),
+            cert_index: cert_index.clone(),
             password_auth: PasswordAuthMode::Off,
             pam_service: "xbridge".into(),
             passwd_file: dir.join("passwd"),
@@ -1978,6 +1686,46 @@ mod tests {
         assert_eq!(created.name, "EDA-Profiled");
         assert_eq!(created.size, Size { w: 1600, h: 900 });
 
+        // PairDevice writes to both private and 02750/0640 shared dirs and updates CertIndex immediately.
+        let dev = xb_transport::cert::generate_client_identity("win11-box", 30)?;
+        let Control::Paired(boot) = client
+            .request(Control::PairDevice(xb_protocol::control::DevicePair {
+                label: "win11-box".into(),
+                cert_der: dev.cert_der.clone(),
+            }))
+            .await?
+        else {
+            bail!("expected Paired response");
+        };
+        assert_eq!(boot.tls_port, 14500);
+        assert_eq!(cert_index.read().unwrap().lookup(&dev.cert_der), Some(()));
+        assert_eq!(fs::symlink_metadata(&extra_dir)?.mode() & 0o7777, 0o2750);
+
+        // ListDevices returns the paired device.
+        let Control::Devices(devices) = client.request(Control::ListDevices).await? else {
+            bail!("expected Devices response");
+        };
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].fingerprint, dev.fingerprint);
+        assert_eq!(devices[0].label, "win11-box");
+
+        // RevokeDevice removes from BOTH dirs and CertIndex immediately.
+        let Control::DeviceRevoked(rev_fp) = client
+            .request(Control::RevokeDevice(dev.fingerprint[..16].to_owned()))
+            .await?
+        else {
+            bail!("expected DeviceRevoked response");
+        };
+        assert_eq!(rev_fp, dev.fingerprint);
+        assert_eq!(cert_index.read().unwrap().lookup(&dev.cert_der), None);
+        assert!(list_paired_devices(&dir.join("auth"))?.is_empty());
+        assert!(list_paired_devices(&extra_dir)?.is_empty());
+
+        let Control::Devices(after) = client.request(Control::ListDevices).await? else {
+            bail!("expected Devices response");
+        };
+        assert!(after.is_empty());
+
         client.finish().await?;
         srv_task.await??;
         let _ = fs::remove_dir_all(&dir);
@@ -1987,15 +1735,14 @@ mod tests {
     #[test]
     fn dynamic_session_capacity_handles_ultrawide_portrait_and_dual_4k() {
         let def = Size { w: 4096, h: 2160 };
-        // Standard 1080p preserves full 4096x2160 resize headroom
         assert_eq!(
             session_capacity(def, Size { w: 1920, h: 1080 }),
             Ok(Size { w: 4096, h: 2160 })
         );
-        // 32:9 Super-Ultrawide 5120x1440 -> expands to 5120x2160 (11.06 MP <= 16.58 MP)
+        // 32:9 Super-Ultrawide 5120x1440 keeps 1440 height instead of inflating to 2160.
         let uw = session_capacity(def, Size { w: 5120, h: 1440 }).unwrap();
-        assert!(uw.w >= 5120 && uw.h >= 1440 && uw.pixels().unwrap() <= MAX_PIXELS);
-        assert_eq!(uw, Size { w: 5120, h: 2160 });
+        assert_eq!(uw, Size { w: 5120, h: 1440 });
+        assert!(uw.pixels().unwrap() <= MAX_PIXELS);
         // Portrait QHD 1440x2560 -> expands to 4096x2560 (10.48 MP <= 16.58 MP)
         let portrait = session_capacity(def, Size { w: 1440, h: 2560 }).unwrap();
         assert_eq!(portrait, Size { w: 4096, h: 2560 });
@@ -2022,7 +1769,6 @@ mod tests {
             std::env::temp_dir().join(format!("xb-main-ops-{}", getrandom::u64().unwrap_or(77)));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
 
-        // 1. Explicit --cert and --key prioritize over --auto-tls
         let explicit = xb_transport::cert::generate_server_identity(&["localhost".into()], 30)?;
         let cert_p = root.join("explicit.pem");
         let key_p = root.join("explicit.key");
@@ -2036,7 +1782,6 @@ mod tests {
         assert_eq!(fp_out, explicit.fingerprint);
         assert!(!auto_dir.exists());
 
-        // 2. read_display_number prefers .run/display and falls back to .run/status and XDG profiles
         let id = xb_protocol::control::Id([0xab; 16]);
         let xdg = root.join("xdg-run");
         let run_dir = xdg
@@ -2064,55 +1809,6 @@ mod tests {
             read_display_number_in(&xdg.join("xbridge/profiles"), id).as_deref(),
             Some(":7")
         );
-
-        let _ = fs::remove_dir_all(&root);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cold_start_activator_supports_uid_and_activate_handshakes() -> Result<()> {
-        let root =
-            std::env::temp_dir().join(format!("xb-act-test-{}", getrandom::u64().unwrap_or(88)));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-
-        // Mock 1: standard systemd xb-activate (<uid>\n -> OK\n)
-        let sock1 = root.join("activate1.sock");
-        let listener1 = UnixListener::bind(&sock1)?;
-        let expected_uid = uid();
-        let t1 = tokio::spawn(async move {
-            let (stream, _) = listener1.accept().await?;
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            assert_eq!(line, format!("{expected_uid}\n"));
-            let mut s = reader.into_inner();
-            s.write_all(b"OK\n").await?;
-            Ok::<_, anyhow::Error>(())
-        });
-        try_activate_local_service(&sock1, expected_uid).await?;
-        t1.await??;
-
-        // Mock 2: fallback "ACTIVATE\n" protocol
-        let sock2 = root.join("activate2.sock");
-        let listener2 = UnixListener::bind(&sock2)?;
-        let t2 = tokio::spawn(async move {
-            for attempt in 0..2 {
-                let (stream, _) = listener2.accept().await?;
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).await?;
-                let mut s = reader.into_inner();
-                if attempt == 0 {
-                    s.write_all(b"ERR unknown\n").await?;
-                } else {
-                    assert_eq!(line, "ACTIVATE\n");
-                    s.write_all(b"OK\n").await?;
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        });
-        try_activate_local_service(&sock2, expected_uid).await?;
-        t2.await??;
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

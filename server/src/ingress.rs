@@ -13,12 +13,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UnixStream},
     sync::Semaphore,
     time::timeout,
 };
-use xb_transport::{ByteStream, HANDSHAKE, TRANSFER, TlsGate};
+use xb_transport::{ByteStream, HANDSHAKE, TlsGate, Wire};
 
 #[derive(Args)]
 pub struct Options {
@@ -105,36 +104,13 @@ fn gate(args: &Options) -> Result<TlsGate<Backend>> {
     TlsGate::new(&args.ca, &args.cert, &args.key, routes)
 }
 
-async fn pump(mut src: impl AsyncRead + Unpin, mut dst: impl AsyncWrite + Unpin) -> Result<()> {
-    // One bounded buffer per direction. A stalled receiver cannot hold a
-    // controller lease indefinitely. Sessions send polls even when idle.
-    let mut buf = vec![0; 64 * 1024];
-    loop {
-        let n = timeout(TRANSFER + HANDSHAKE, src.read(&mut buf)).await??;
-        if n == 0 {
-            timeout(HANDSHAKE, dst.shutdown()).await??;
-            return Ok(());
-        }
-        timeout(TRANSFER, async {
-            dst.write_all(&buf[..n]).await?;
-            dst.flush().await
-        })
-        .await??;
-    }
-}
-
-async fn relay(stream: impl ByteStream, target: Backend) -> Result<()> {
+async fn relay(stream: impl ByteStream + 'static, target: Backend) -> Result<()> {
     let socket = timeout(HANDSHAKE, UnixStream::connect(&target.addr)).await??;
     ensure!(
         socket.peer_cred()?.uid() == target.uid,
         "unexpected backend UID"
     );
-    let (from_remote, to_remote) = tokio::io::split(stream);
-    let (from_backend, to_backend) = socket.into_split();
-    tokio::select! {
-        r = pump(from_remote, to_backend) => r,
-        r = pump(from_backend, to_remote) => r,
-    }
+    crate::proxy::splice_strip_admin(Wire::new(stream), Wire::new(socket)).await
 }
 
 pub async fn run(args: Options) -> Result<()> {

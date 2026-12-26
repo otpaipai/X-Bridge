@@ -242,34 +242,65 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
         paced.tick().await;
         let writer = wire.writer();
         let (expect_ack, decision) = tokio::sync::oneshot::channel();
-        let transmit = async {
-            let (renderer, update) = renderer
-                .prepare(
-                    lease,
-                    previous,
-                    resized,
-                    events,
-                    render::Sample::Poll(expect_ack),
-                )
-                .await?;
-            let bytes = update.bytes();
-            let started = std::time::Instant::now();
-            update.send(&writer).await?;
-            Ok::<_, anyhow::Error>((renderer, update.image.stamp, update.reset, bytes, started))
-        };
-        let acknowledgement = async {
-            // A no-change poll has no ACK. Its next upstream packet belongs
-            // to the normal control loop and must never be read speculatively.
-            if decision.await.is_err() {
-                return Ok::<_, anyhow::Error>(AckOutcome::NoChange);
+        let outcome = {
+            let transmit = async {
+                let (renderer, update) = renderer
+                    .prepare(
+                        lease,
+                        previous,
+                        resized,
+                        events,
+                        render::Sample::Poll(expect_ack),
+                    )
+                    .await?;
+                let bytes = update.bytes();
+                let started = std::time::Instant::now();
+                update.send(&writer).await?;
+                Ok::<_, anyhow::Error>((renderer, update.image.stamp, update.reset, bytes, started))
+            };
+            let acknowledgement = async {
+                // A no-change poll has no ACK. Its next upstream packet belongs
+                // to the normal control loop and must never be read speculatively.
+                if decision.await.is_err() {
+                    return Ok::<_, anyhow::Error>(AckOutcome::NoChange);
+                }
+                match receive(wire, lease, &mut inputs, size, ready, false, None).await? {
+                    ReceiveEvent::Packet(packet) => Ok(AckOutcome::Ack(parse_applied(&packet)?)),
+                    ReceiveEvent::Evicted | ReceiveEvent::Finished => Ok(AckOutcome::Evicted),
+                }
+            };
+            let mut active_evict = lease.active.clone();
+            let mut tx_done = None;
+            let mut ack_done = None;
+            tokio::pin!(transmit);
+            tokio::pin!(acknowledgement);
+            loop {
+                if tx_done.is_some()
+                    && ack_done.is_some()
+                    && let (Some(tx), Some(ack)) = (tx_done.take(), ack_done.take())
+                {
+                    break Ok((tx, ack));
+                }
+                tokio::select! {
+                    biased;
+                    changed = active_evict.changed() => {
+                        if changed.is_err() || !*active_evict.borrow() {
+                            return Ok(LiveOutcome::Evicted);
+                        }
+                    }
+                    res = &mut transmit, if tx_done.is_none() => match res {
+                        Ok(val) => tx_done = Some(val),
+                        Err(e) => break Err(e),
+                    },
+                    res = &mut acknowledgement, if ack_done.is_none() => match res {
+                        Ok(AckOutcome::Evicted) => return Ok(LiveOutcome::Evicted),
+                        Ok(ack) => ack_done = Some(ack),
+                        Err(e) => break Err(e),
+                    },
+                }
             }
-            match receive(wire, lease, &mut inputs, size, ready, false, None).await? {
-                ReceiveEvent::Packet(packet) => Ok(AckOutcome::Ack(parse_applied(&packet)?)),
-                ReceiveEvent::Evicted | ReceiveEvent::Finished => Ok(AckOutcome::Evicted),
-            }
         };
-        let joined = tokio::try_join!(transmit, acknowledgement);
-        let ((next, sent, reset, bytes, started), ack) = match joined {
+        let ((next, sent, reset, bytes, started), ack) = match outcome {
             Ok(pair) => pair,
             Err(e) => {
                 if !*lease.active.borrow() {

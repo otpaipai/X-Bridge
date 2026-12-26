@@ -52,31 +52,33 @@ impl Template {
 }
 
 unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> isize {
-    // SAFETY: standard modal messages with integer command IDs. Enter defaults
-    // to the non-destructive choice, Escape and the title close button cancel.
-    unsafe {
-        match msg {
-            WM_INITDIALOG => {
-                let cancel = GetDlgItem(h, IDNO);
-                SetFocus(if cancel.is_null() {
-                    GetDlgItem(h, IDOK)
-                } else {
-                    cancel
-                });
-                0
-            }
-            WM_CLOSE => EndDialog(h, IDCANCEL as isize) as isize,
-            WM_COMMAND => {
-                let id = (wp & 0xffff) as i32;
-                if matches!(id, IDNO | IDYES | IDOK | IDCANCEL) {
-                    EndDialog(h, id as isize) as isize
-                } else {
+    ffi::callback_guard(0, || {
+        // SAFETY: standard modal messages with integer command IDs. Enter defaults
+        // to the non-destructive choice, Escape and the title close button cancel.
+        unsafe {
+            match msg {
+                WM_INITDIALOG => {
+                    let cancel = GetDlgItem(h, IDNO);
+                    SetFocus(if cancel.is_null() {
+                        GetDlgItem(h, IDOK)
+                    } else {
+                        cancel
+                    });
                     0
                 }
+                WM_CLOSE => EndDialog(h, IDCANCEL as isize) as isize,
+                WM_COMMAND => {
+                    let id = (wp & 0xffff) as i32;
+                    if matches!(id, IDNO | IDYES | IDOK | IDCANCEL) {
+                        EndDialog(h, id as isize) as isize
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
             }
-            _ => 0,
         }
-    }
+    })
 }
 
 fn fallback(owner: HWND, title: &str, body: &str, action: Option<&str>) -> Option<isize> {

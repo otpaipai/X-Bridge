@@ -112,17 +112,23 @@ pub async fn serve(
             stream.send(Names(names)).await
         }
         Upload(name, size) => {
-            let (pending, file) = folders.create(&name)?;
+            let create_name = name.clone();
+            let create_folders = folders.clone();
+            let (pending, file) =
+                tokio::task::spawn_blocking(move || create_folders.create(&create_name)).await??;
             let mut output = tokio::fs::File::from_std(file);
             stream.send(Ready(size)).await?;
             stream.collect(&mut output, size, |_, _| {}).await?;
             output.sync_all().await?;
             drop(output);
-            pending.commit(&name, active)?;
+            let active_rx = active.clone();
+            tokio::task::spawn_blocking(move || pending.commit(&name, &active_rx)).await??;
             stream.send(Stored(size)).await
         }
         Download(name, mbps) => {
-            let (file, size) = folders.open(&name)?;
+            let open_folders = folders.clone();
+            let (file, size) =
+                tokio::task::spawn_blocking(move || open_folders.open(&name)).await??;
             let mut input = tokio::fs::File::from_std(file);
             stream.send(Ready(size)).await?;
             stream.transmit(&mut input, size, mbps, |_, _| {}).await?;
