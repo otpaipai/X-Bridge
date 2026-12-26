@@ -21,7 +21,7 @@ use authn::{
     AuthLimiter, AuthorizedCertCache, CertIndex, PasswordAuthMode, authorized_dir_for_home,
     current_os_account, default_user_config_dir, ensure_auto_tls, list_paired_device_entries,
     list_paired_devices, log_auth_attempt, revoke_paired_device, save_paired_cert,
-    save_paired_cert_shared, scan_dir_certs, set_passwd_entry, verify_secret,
+    save_paired_cert_shared, set_passwd_entry, verify_secret,
 };
 use clap::Parser;
 use cli::{
@@ -136,6 +136,7 @@ struct Service {
 
 fn build_service_cert_index(
     static_allowed: &BTreeSet<Vec<u8>>,
+    cert_cache: &AuthorizedCertCache,
     authorized_dir: &Path,
     extra_authorized_dir: Option<&Path>,
     my_uid: u32,
@@ -148,7 +149,7 @@ fn build_service_cert_index(
         .into_iter()
         .flatten()
     {
-        for der in scan_dir_certs(dir, Some(my_uid)) {
+        for der in cert_cache.list_dir_certs(dir, Some(my_uid)) {
             map.entry(der.clone())
                 .or_insert_with(|| (fingerprint_sha256(&der), ()));
         }
@@ -167,10 +168,11 @@ impl Service {
     async fn refresh_cert_index(&self, static_allowed: Arc<BTreeSet<Vec<u8>>>) {
         let auth_dir = self.authorized_dir.clone();
         let extra = self.extra_authorized_dir.clone();
+        let cache = self.cert_cache.clone();
         let my_uid = uid();
         let index = self.cert_index.clone();
         if let Ok(fresh) = tokio::task::spawn_blocking(move || {
-            build_service_cert_index(&static_allowed, &auth_dir, extra.as_deref(), my_uid)
+            build_service_cert_index(&static_allowed, &cache, &auth_dir, extra.as_deref(), my_uid)
         })
         .await
         {
@@ -937,11 +939,12 @@ async fn serve(mut args: Serve) -> Result<()> {
     let static_allowed = Arc::new(static_allowed_set);
     {
         let s_init = static_allowed.clone();
+        let c_init = cert_cache.clone();
         let a_init = authorized_dir.clone();
         let e_init = extra_authorized_dir.clone();
         let my_uid = uid();
         let initial = tokio::task::spawn_blocking(move || {
-            build_service_cert_index(&s_init, &a_init, e_init.as_deref(), my_uid)
+            build_service_cert_index(&s_init, &c_init, &a_init, e_init.as_deref(), my_uid)
         })
         .await?;
         cert_index.write().unwrap().replace_all(initial);
@@ -1122,6 +1125,7 @@ async fn serve(mut args: Serve) -> Result<()> {
                 let Ok(ticket)=auth.clone().try_acquire_owned() else {continue;};
                 let gate=native.as_ref().unwrap().1.clone();
                 let worker=service.clone();
+                let sa_conn=static_allowed.clone();
                 let connections=connections.clone();
                 tokio::spawn(async move{
                     let (wire, ctx) = match gate {
@@ -1140,7 +1144,11 @@ async fn serve(mut args: Serve) -> Result<()> {
                                 return;
                             }
                         },
-                        NativeGate::Dynamic(g) => match g.accept(stream).await {
+                        NativeGate::Dynamic(g) => {
+                            // Sync external CLI additions/revocations off the Tokio worker
+                            // thread before entering rustls's zero-I/O verifier callback.
+                            worker.refresh_cert_index(sa_conn).await;
+                            match g.accept(stream).await {
                             Ok((s, Some(((), fp)))) => (
                                 Wire::new(s),
                                 ConnContext {
@@ -1159,9 +1167,10 @@ async fn serve(mut args: Serve) -> Result<()> {
                                     from_ingress: false,
                                 },
                             ),
-                            Err(_) => {
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                                return;
+                                Err(_) => {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    return;
+                                }
                             }
                         },
                     };

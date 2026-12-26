@@ -16,6 +16,8 @@ pub use catalog::{ProfileOption, XsessionSpec};
 pub use numa::{NumaMode, NumaPolicy};
 #[allow(unused_imports)]
 pub use seed::sweep_orphan_profiles;
+#[cfg(test)]
+pub(crate) use supervisor::ProfileCleanup;
 pub use wake::Wake;
 
 use catalog::LaunchTarget;
@@ -31,8 +33,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+#[cfg(not(test))]
+use supervisor::ProfileCleanup;
 use supervisor::{
-    Group, ProfileCleanup, RuntimeFiles, X11SocketCleanup, command, connect, launch_xvfb_displayfd,
+    Group, RuntimeFiles, X11SocketCleanup, command, connect, launch_xvfb_displayfd,
     launch_xvfb_fallback,
 };
 use x11::{

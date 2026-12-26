@@ -2,7 +2,6 @@ use crate::display::{Display, Launch};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
-    path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -43,33 +42,15 @@ impl Default for Registry {
 
 pub type SharedDisplay = Arc<Mutex<Display>>;
 
-struct ProfileCleanup(Option<PathBuf>);
-
-impl Drop for ProfileCleanup {
-    fn drop(&mut self) {
-        let Some(dir) = &self.0 else {
-            return;
-        };
-        for attempt in 0..5 {
-            if fs::remove_dir_all(dir).is_ok() || fs::symlink_metadata(dir).is_err() {
-                break;
-            }
-            if attempt < 4 {
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-}
-
 struct Entry {
     info: Info,
     primary_busy: bool,
     shadows: BTreeMap<u64, ShadowSlot>,
     hub: Arc<MirrorHub>,
-    // Field order guarantees `Display` drops (stopping desktop & Xvfb processes)
-    // before `_cleanup` removes `<profiles>/<id>` in `--real-home` mode.
+    // `Display` owns `ProfileCleanup` as its final drop field, so `<profiles>/<id>`
+    // is removed strictly after Xvfb/XFCE have exited and been waitpid'd (even if
+    // an active Lease outlives Registry removal).
     display: Option<SharedDisplay>,
-    _cleanup: ProfileCleanup,
     grant: Option<Grant>,
     _permit: OwnedSemaphorePermit,
 }
@@ -575,7 +556,7 @@ impl Registry {
         let mut buf = [0; 16];
         getrandom::fill(&mut buf).map_err(|_| Denial::Unavailable)?;
         let id = Id(buf);
-        let (display, cleanup_dir) = match live {
+        let display = match live {
             None => {
                 if let Some(pid) = profile.map(str::trim)
                     && !pid.is_empty()
@@ -583,7 +564,7 @@ impl Registry {
                 {
                     return Err(Denial::Unavailable);
                 }
-                (None, None)
+                None
             }
             Some(cfg) => {
                 xb_protocol::control::desktop_size(size).map_err(|_| Denial::Geometry)?;
@@ -599,7 +580,7 @@ impl Registry {
                     .real_home
                     .is_some()
                     .then(|| effective.profiles.join(id.to_string()));
-                let launched = match Display::launch(&effective, id) {
+                let mut launched = match Display::launch(&effective, id) {
                     Ok(d) => d,
                     Err(e) => {
                         if let Some(dir) = &cleanup {
@@ -609,7 +590,10 @@ impl Registry {
                         return Err(Denial::Unavailable);
                     }
                 };
-                (Some(Arc::new(Mutex::new(launched))), cleanup)
+                if let Some(dir) = cleanup {
+                    launched.attach_cleanup_dir(dir);
+                }
+                Some(Arc::new(Mutex::new(launched)))
             }
         };
         let mut sessions = self.entries.lock().unwrap();
@@ -632,7 +616,6 @@ impl Registry {
                 shadows: BTreeMap::new(),
                 hub: Arc::new(MirrorHub::default()),
                 display,
-                _cleanup: ProfileCleanup(cleanup_dir),
                 grant: None,
                 _permit: permit,
             },
@@ -1322,7 +1305,9 @@ mod tests {
         fs::create_dir_all(session_dir.join(".config")).unwrap();
         std::os::unix::fs::symlink(&real_app, session_dir.join(".config/my-app")).unwrap();
 
-        drop(ProfileCleanup(Some(session_dir.clone())));
+        let mut cleanup = crate::display::ProfileCleanup::empty();
+        cleanup.attach(session_dir.clone());
+        drop(cleanup);
         assert!(!session_dir.exists());
         assert_eq!(
             fs::read_to_string(real_app.join("precious.conf")).unwrap(),

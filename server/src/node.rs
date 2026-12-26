@@ -592,6 +592,9 @@ pub async fn run(args: Options) -> Result<()> {
                 let gw = gateway.clone();
                 let connections = connections.clone();
                 tokio::spawn(async move {
+                    // Sync external CLI revocations/additions off the Tokio worker thread
+                    // before entering rustls's zero-I/O verifier callback.
+                    gw.refresh_cert_index().await;
                     let Ok((tls, initial_auth)) = gate.accept(stream).await else {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         return;

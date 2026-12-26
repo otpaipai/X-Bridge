@@ -118,14 +118,14 @@ impl Drop for RuntimeFiles {
 /// **final** field of `Display` so `std::fs::remove_dir_all` executes strictly
 /// after `desktop`, `_xauth_sync`, `server`, and `_socket_cleanup` have exited
 /// and been reaped via `waitpid`.
-pub(super) struct ProfileCleanup(Option<PathBuf>);
+pub(crate) struct ProfileCleanup(Option<PathBuf>);
 
 impl ProfileCleanup {
-    pub(super) fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self(None)
     }
 
-    pub(super) fn attach(&mut self, dir: PathBuf) {
+    pub(crate) fn attach(&mut self, dir: PathBuf) {
         self.0 = Some(dir);
     }
 }

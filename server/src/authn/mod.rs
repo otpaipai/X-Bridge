@@ -11,7 +11,6 @@ pub use pam::{log_auth_attempt, set_passwd_entry, verify_pam, verify_passwd_entr
 pub use store::{
     AuthorizedCertCache, CertIndex, fingerprint_matches, list_paired_device_entries,
     list_paired_devices, revoke_paired_device, save_paired_cert, save_paired_cert_shared,
-    scan_dir_certs,
 };
 
 use anyhow::{Context, Result, ensure};
