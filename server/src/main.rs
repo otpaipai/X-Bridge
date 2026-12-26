@@ -1,11 +1,13 @@
 //! Per-user Linux service and fixed OpenSSH subsystem.
 #![forbid(unsafe_code)]
 mod activator;
+mod audit;
 mod authn;
 mod cli;
 mod clipboard;
 mod cluster;
 mod display;
+mod dlp;
 mod files;
 mod ingress;
 mod live;
@@ -17,11 +19,13 @@ mod trace;
 
 use activator::{local_wire, private_dir, resolve_local_socket, uid};
 use anyhow::{Context, Result, bail, ensure};
+use audit::AuditLogger;
 use authn::{
-    AuthLimiter, AuthorizedCertCache, CertIndex, PasswordAuthMode, authorized_dir_for_home,
-    current_os_account, default_user_config_dir, ensure_auto_tls, list_paired_device_entries,
+    AuthLimiter, AuthorizedCertCache, CertIndex, MFA_CONVERSATION_TTL, PamStep, PasswordAuthMode,
+    PendingMfa, SecretAuthStart, authorized_dir_for_home, current_os_account,
+    default_user_config_dir, ensure_auto_tls, generate_challenge_token, list_paired_device_entries,
     list_paired_devices, log_auth_attempt, revoke_paired_device, save_paired_cert,
-    save_paired_cert_shared, set_passwd_entry, verify_secret,
+    save_paired_cert_shared, set_passwd_entry, start_secret_auth,
 };
 use clap::Parser;
 use cli::{
@@ -32,6 +36,7 @@ use cluster::{
     NodePublisher, cluster_nodes_dir, default_node_name, read_user_cluster_sessions_async,
 };
 use display::{DesktopSession, Launch, NumaPolicy, RealUser};
+use dlp::DlpAuditContext;
 use serde_json::json;
 use sessions::Registry;
 use std::{
@@ -50,8 +55,9 @@ use tokio::{
 };
 use trace::Trace;
 use xb_protocol::control::{
-    AuthState, Channel, ClusterInfo, Control, Denial, DesktopProfile, LaunchCatalog,
-    MAX_CLUSTER_SESSIONS, TlsBootstrap,
+    AuthState, Channel, ClipboardPolicy, ClusterInfo, Control, Denial, DesktopProfile, DlpPolicy,
+    FEAT_MFA_DLP, FilePolicy, LaunchCatalog, MAX_CLUSTER_SESSIONS, ShadowAccess, TlsBootstrap,
+    sanitize_challenge_text,
 };
 use xb_protocol::{MAX_PIXELS, MAX_SIDE, Size};
 use xb_transport::{
@@ -126,12 +132,16 @@ struct Service {
     cert_index: Arc<RwLock<CertIndex<()>>>,
     password_auth: PasswordAuthMode,
     pam_service: String,
+    pam_socket: Option<PathBuf>,
+    mfa_ttl: Duration,
     passwd_file: PathBuf,
     limiter: AuthLimiter,
     tls_info: Arc<Mutex<Option<TlsBootstrapInfo>>>,
     node_name: String,
     cluster_dir: Option<PathBuf>,
     publisher: Option<Arc<NodePublisher>>,
+    dlp_policy: DlpPolicy,
+    audit: AuditLogger,
 }
 
 fn build_service_cert_index(
@@ -249,8 +259,13 @@ impl Service {
     async fn handle(&self, mut wire: Wire, mut ctx: ConnContext) -> Result<()> {
         use Control::*;
         wire.accept_hello().await?;
+        let peer_label = ctx
+            .peer_ip
+            .map_or_else(|| "local".to_owned(), |ip| ip.to_string());
         let mut shadow_conn = false;
-        for _ in 0..64 {
+        let mut pending_mfa: Option<PendingMfa<()>> = None;
+        let mut session_dlp_hint: Option<DlpPolicy> = None;
+        for _ in 0..96 {
             let message = match wire.recv().await {
                 Ok(m) => m,
                 Err(e)
@@ -273,46 +288,297 @@ impl Service {
                         .await?;
                     }
                     Authenticate(req) => {
+                        if let Some(mut prev) = pending_mfa.take() {
+                            prev.session.cancel().await;
+                        }
                         if let Err(denied) = self.limiter.check_allowed(ctx.peer_ip, &req.user) {
                             log_auth_attempt(&req.user, ctx.peer_ip, "rate_limited");
+                            self.audit.emit(
+                                "auth_login",
+                                Some(&req.user),
+                                Some(&peer_label),
+                                None,
+                                "rate_limited",
+                                json!({"reason": "rate_limited"}),
+                            );
                             wire.control(Denied(denied)).await?;
                             continue;
                         }
-                        let ok = if req.user == self.owner_user {
-                            verify_secret(
-                                self.password_auth,
-                                Some(&self.passwd_file),
-                                None,
-                                &self.pam_service,
-                                &req.user,
-                                &req.password,
-                                ctx.peer_ip,
-                            )
-                            .await
-                            .unwrap_or(false)
-                        } else {
-                            false
-                        };
-                        self.limiter.record(ctx.peer_ip, &req.user, ok);
-                        if !ok {
+                        if req.user != self.owner_user {
+                            self.limiter.record(ctx.peer_ip, &req.user, false);
                             log_auth_attempt(&req.user, ctx.peer_ip, "fail");
+                            self.audit.emit(
+                                "auth_login",
+                                Some(&req.user),
+                                Some(&peer_label),
+                                None,
+                                "denied",
+                                json!({"reason": "unknown_user"}),
+                            );
                             wire.control(Denied(Denial::Unauthorized)).await?;
                             continue;
                         }
-                        log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
-                        let fp = match &req.pair {
-                            Some(pair) => Some(self.persist_pair(pair).await?),
-                            None => None,
+                        let start = start_secret_auth(
+                            self.password_auth,
+                            Some(&self.passwd_file),
+                            None,
+                            &self.pam_service,
+                            &req.user,
+                            &req.password,
+                            ctx.peer_ip,
+                            self.pam_socket.as_deref(),
+                        )
+                        .await;
+                        match start {
+                            Ok(SecretAuthStart::Approved { method }) => {
+                                self.limiter.record(ctx.peer_ip, &req.user, true);
+                                log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
+                                let fp = match &req.pair {
+                                    Some(pair) => {
+                                        let f = self.persist_pair(pair).await?;
+                                        self.audit.emit(
+                                            "device_pair",
+                                            Some(&self.owner_user),
+                                            Some(&peer_label),
+                                            None,
+                                            "ok",
+                                            json!({"fingerprint": f, "label": pair.label}),
+                                        );
+                                        Some(f)
+                                    }
+                                    None => None,
+                                };
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&self.owner_user),
+                                    Some(&peer_label),
+                                    None,
+                                    "ok",
+                                    json!({"method": method, "paired": fp.is_some()}),
+                                );
+                                ctx.authenticated = true;
+                                ctx.paired_fp = fp.clone();
+                                wire.control(Identity(AuthState {
+                                    authenticated: true,
+                                    user: self.owner_user.clone(),
+                                    is_admin: false,
+                                    paired_fingerprint: fp,
+                                }))
+                                .await?;
+                            }
+                            Ok(SecretAuthStart::Challenge {
+                                prompt,
+                                echo,
+                                info,
+                                mut session,
+                            }) => {
+                                if !wire.negotiated().has(FEAT_MFA_DLP) {
+                                    session.cancel().await;
+                                    self.limiter.record(ctx.peer_ip, &req.user, false);
+                                    log_auth_attempt(&req.user, ctx.peer_ip, "fail");
+                                    self.audit.emit(
+                                        "auth_login",
+                                        Some(&req.user),
+                                        Some(&peer_label),
+                                        None,
+                                        "denied",
+                                        json!({"reason": "client_lacks_mfa"}),
+                                    );
+                                    wire.control(Denied(Denial::Unauthorized)).await?;
+                                    continue;
+                                }
+                                let token = generate_challenge_token()?;
+                                let (prompt, info) = sanitize_challenge_text(&prompt, &info);
+                                self.audit.emit(
+                                    "auth_mfa_challenge",
+                                    Some(&req.user),
+                                    Some(&peer_label),
+                                    None,
+                                    "challenge",
+                                    json!({"round": 1, "echo": echo}),
+                                );
+                                pending_mfa = Some(PendingMfa {
+                                    token: token.clone(),
+                                    user: req.user,
+                                    account: (),
+                                    pair: req.pair,
+                                    started_at: std::time::Instant::now(),
+                                    round: 1,
+                                    session,
+                                });
+                                wire.control(AuthChallenge {
+                                    token,
+                                    prompt,
+                                    echo,
+                                    info,
+                                })
+                                .await?;
+                            }
+                            Ok(SecretAuthStart::Denied) | Err(_) => {
+                                self.limiter.record(ctx.peer_ip, &req.user, false);
+                                log_auth_attempt(&req.user, ctx.peer_ip, "fail");
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&req.user),
+                                    Some(&peer_label),
+                                    None,
+                                    "denied",
+                                    json!({"reason": "invalid_credentials"}),
+                                );
+                                wire.control(Denied(Denial::Unauthorized)).await?;
+                            }
+                        }
+                    }
+                    AuthRespond { token, response } => {
+                        let Some(mut mfa) = pending_mfa.take() else {
+                            self.audit.emit(
+                                "auth_login",
+                                None,
+                                Some(&peer_label),
+                                None,
+                                "denied",
+                                json!({"reason": "no_pending_mfa"}),
+                            );
+                            wire.control(Denied(Denial::Unauthorized)).await?;
+                            continue;
                         };
-                        ctx.authenticated = true;
-                        ctx.paired_fp = fp.clone();
-                        wire.control(Identity(AuthState {
-                            authenticated: true,
-                            user: self.owner_user.clone(),
-                            is_admin: false,
-                            paired_fingerprint: fp,
-                        }))
-                        .await?;
+                        if !mfa.matches_token(&token) {
+                            mfa.session.cancel().await;
+                            self.limiter.record(ctx.peer_ip, &mfa.user, false);
+                            log_auth_attempt(&mfa.user, ctx.peer_ip, "fail");
+                            self.audit.emit(
+                                "auth_login",
+                                Some(&mfa.user),
+                                Some(&peer_label),
+                                None,
+                                "denied",
+                                json!({"reason": "token_mismatch"}),
+                            );
+                            wire.control(Denied(Denial::Unauthorized)).await?;
+                            continue;
+                        }
+                        if mfa.is_expired_after(self.mfa_ttl) {
+                            mfa.session.cancel().await;
+                            self.limiter.record(ctx.peer_ip, &mfa.user, false);
+                            log_auth_attempt(&mfa.user, ctx.peer_ip, "fail");
+                            self.audit.emit(
+                                "auth_login",
+                                Some(&mfa.user),
+                                Some(&peer_label),
+                                None,
+                                "denied",
+                                json!({"reason": "mfa_expired"}),
+                            );
+                            wire.control(Denied(Denial::Unauthorized)).await?;
+                            continue;
+                        }
+                        if let Err(denied) = self.limiter.check_allowed(ctx.peer_ip, &mfa.user) {
+                            mfa.session.cancel().await;
+                            log_auth_attempt(&mfa.user, ctx.peer_ip, "rate_limited");
+                            self.audit.emit(
+                                "auth_login",
+                                Some(&mfa.user),
+                                Some(&peer_label),
+                                None,
+                                "rate_limited",
+                                json!({"reason": "rate_limited"}),
+                            );
+                            wire.control(Denied(denied)).await?;
+                            continue;
+                        }
+                        match mfa.session.respond(&response).await {
+                            Ok(PamStep::Challenge { prompt, echo, info })
+                                if !mfa.is_expired_after(self.mfa_ttl) =>
+                            {
+                                let next_token = generate_challenge_token()?;
+                                let (prompt, info) = sanitize_challenge_text(&prompt, &info);
+                                mfa.round += 1;
+                                mfa.token = next_token.clone();
+                                self.audit.emit(
+                                    "auth_mfa_challenge",
+                                    Some(&mfa.user),
+                                    Some(&peer_label),
+                                    None,
+                                    "challenge",
+                                    json!({"round": mfa.round, "echo": echo}),
+                                );
+                                pending_mfa = Some(mfa);
+                                wire.control(AuthChallenge {
+                                    token: next_token,
+                                    prompt,
+                                    echo,
+                                    info,
+                                })
+                                .await?;
+                            }
+                            Ok(PamStep::Challenge { .. }) => {
+                                mfa.session.cancel().await;
+                                self.limiter.record(ctx.peer_ip, &mfa.user, false);
+                                log_auth_attempt(&mfa.user, ctx.peer_ip, "fail");
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&mfa.user),
+                                    Some(&peer_label),
+                                    None,
+                                    "denied",
+                                    json!({"reason": "mfa_expired"}),
+                                );
+                                wire.control(Denied(Denial::Unauthorized)).await?;
+                            }
+                            Ok(PamStep::Approved) => {
+                                self.limiter.record(ctx.peer_ip, &mfa.user, true);
+                                log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
+                                let fp = match &mfa.pair {
+                                    Some(pair) => {
+                                        let f = self.persist_pair(pair).await?;
+                                        self.audit.emit(
+                                            "device_pair",
+                                            Some(&self.owner_user),
+                                            Some(&peer_label),
+                                            None,
+                                            "ok",
+                                            json!({"fingerprint": f, "label": pair.label}),
+                                        );
+                                        Some(f)
+                                    }
+                                    None => None,
+                                };
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&self.owner_user),
+                                    Some(&peer_label),
+                                    None,
+                                    "ok",
+                                    json!({
+                                        "method": "pam_mfa",
+                                        "rounds": mfa.round,
+                                        "paired": fp.is_some(),
+                                    }),
+                                );
+                                ctx.authenticated = true;
+                                ctx.paired_fp = fp.clone();
+                                wire.control(Identity(AuthState {
+                                    authenticated: true,
+                                    user: self.owner_user.clone(),
+                                    is_admin: false,
+                                    paired_fingerprint: fp,
+                                }))
+                                .await?;
+                            }
+                            Ok(PamStep::Denied) | Err(_) => {
+                                self.limiter.record(ctx.peer_ip, &mfa.user, false);
+                                log_auth_attempt(&mfa.user, ctx.peer_ip, "fail");
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&mfa.user),
+                                    Some(&peer_label),
+                                    None,
+                                    "denied",
+                                    json!({"method": "pam_mfa", "rounds": mfa.round}),
+                                );
+                                wire.control(Denied(Denial::Unauthorized)).await?;
+                            }
+                        }
                     }
                     _ => {
                         wire.control(Denied(Denial::Unauthorized)).await?;
@@ -328,9 +594,29 @@ impl Service {
                     is_admin: false,
                     paired_fingerprint: ctx.paired_fp.clone(),
                 })),
+                QueryPolicy => {
+                    let pol = if ctx.from_ingress && shadow_conn {
+                        DlpPolicy {
+                            clipboard: ClipboardPolicy::Disabled,
+                            files: FilePolicy::Disabled,
+                        }
+                    } else {
+                        self.dlp_policy
+                            .stricter(session_dlp_hint.unwrap_or_default())
+                    };
+                    Ok(Policy(pol))
+                }
                 PairDevice(_) if ctx.from_ingress && shadow_conn => Err(Denial::Forbidden),
                 PairDevice(pair) => {
                     let fp = self.persist_pair(&pair).await?;
+                    self.audit.emit(
+                        "device_pair",
+                        Some(&self.owner_user),
+                        Some(&peer_label),
+                        None,
+                        "ok",
+                        json!({"fingerprint": fp, "label": pair.label}),
+                    );
                     ctx.paired_fp = Some(fp);
                     let tls_snapshot = self.tls_info.lock().unwrap().clone();
                     let boot = match tls_snapshot {
@@ -396,8 +682,28 @@ impl Service {
                         idx.remove_fingerprints(&removed);
                     }
                     match removed.into_iter().next() {
-                        Some(fp) => Ok(DeviceRevoked(fp)),
-                        None => Err(Denial::Unavailable),
+                        Some(fp) => {
+                            self.audit.emit(
+                                "device_revoke",
+                                Some(&self.owner_user),
+                                Some(&peer_label),
+                                None,
+                                "ok",
+                                json!({"fingerprint": fp, "target": target}),
+                            );
+                            Ok(DeviceRevoked(fp))
+                        }
+                        None => {
+                            self.audit.emit(
+                                "device_revoke",
+                                Some(&self.owner_user),
+                                Some(&peer_label),
+                                None,
+                                "not_found",
+                                json!({"target": target}),
+                            );
+                            Err(Denial::Unavailable)
+                        }
                     }
                 }
                 List => Ok(Sessions(self.registry.list())),
@@ -481,6 +787,7 @@ impl Service {
                         match cap_res {
                             Err(denied) => Err(denied),
                             Ok(()) => {
+                                let profile_audit = profile.clone();
                                 let pool = self.registry.clone();
                                 let res = match self.launch_limit.clone().try_acquire_owned() {
                                     Ok(ticket) => {
@@ -498,7 +805,21 @@ impl Service {
                                     }
                                     Err(_) => Err(Denial::Capacity),
                                 };
-                                if res.is_ok() {
+                                if let Ok(Details(ref info)) = res {
+                                    session_dlp_hint = self.registry.session_dlp(info.id);
+                                    self.audit.emit(
+                                        "session_create",
+                                        Some(&self.owner_user),
+                                        Some(&peer_label),
+                                        Some(&info.id.to_string()),
+                                        "ok",
+                                        json!({
+                                            "name": info.name,
+                                            "width": info.size.w,
+                                            "height": info.size.h,
+                                            "profile": profile_audit,
+                                        }),
+                                    );
                                     self.sync_cluster_snapshot().await;
                                 }
                                 res
@@ -535,14 +856,33 @@ impl Service {
                                 }
                                 Err(_) => Err(Denial::Capacity),
                             };
-                            if res.is_ok() {
+                            if let Ok(Details(ref info)) = res {
+                                session_dlp_hint = self.registry.session_dlp(info.id);
+                                self.audit.emit(
+                                    "session_create",
+                                    Some(&self.owner_user),
+                                    Some(&peer_label),
+                                    Some(&info.id.to_string()),
+                                    "ok",
+                                    json!({
+                                        "name": info.name,
+                                        "width": info.size.w,
+                                        "height": info.size.h,
+                                    }),
+                                );
                                 self.sync_cluster_snapshot().await;
                             }
                             res
                         }
                     }
                 }
-                Get(id) => self.registry.get(id).map(Details),
+                Get(id) => {
+                    let res = self.registry.get(id).map(Details);
+                    if res.is_ok() {
+                        session_dlp_hint = self.registry.session_dlp(id);
+                    }
+                    res
+                }
                 Bind(ticket, channel) if self.live.is_some() => {
                     match self.registry.bind(&ticket, channel) {
                         Err(reason) => Err(reason),
@@ -550,6 +890,13 @@ impl Service {
                             let Some(display) = binding.display.upgrade() else {
                                 wire.control(Denied(Denial::Unavailable)).await?;
                                 return Ok(());
+                            };
+                            let effective_dlp = self.dlp_policy.stricter(binding.dlp_policy);
+                            let dlp_ctx = DlpAuditContext {
+                                audit: self.audit.clone(),
+                                user: Some(self.owner_user.clone()),
+                                peer: Some(peer_label.clone()),
+                                session: Some(binding.session_id.to_string()),
                             };
                             let epoch = ticket.epoch;
                             let mut cancelled = binding.active.clone();
@@ -565,7 +912,7 @@ impl Service {
                                     let result = tokio::select! {
                                         biased;
                                         _=cancelled.changed()=>return Ok(()),
-                                        result=files::serve(&mut stream,folders,&binding.active)=>result,
+                                        result=files::serve_with_policy(&mut stream,folders,&binding.active,effective_dlp,&dlp_ctx)=>result,
                                     };
                                     if result.is_err() {
                                         let _ = stream
@@ -577,11 +924,21 @@ impl Service {
                                 Channel::Clipboard => {
                                     let clipboard = display.lock().unwrap().clipboard.clone();
                                     drop(display);
-                                    return tokio::select! {
+                                    let res = tokio::select! {
                                         biased;
                                         _ = cancelled.changed() => Ok(()),
-                                        result = clipboard.serve(&mut wire, epoch, binding.active.clone()) => result,
+                                        result = clipboard.serve_with_policy(
+                                            &mut wire,
+                                            epoch,
+                                            binding.active.clone(),
+                                            effective_dlp,
+                                            &dlp_ctx,
+                                        ) => result,
                                     };
+                                    if res.is_ok() {
+                                        let _ = wire.finish().await;
+                                    }
+                                    return res;
                                 }
                             }
                         }
@@ -594,6 +951,14 @@ impl Service {
                     })
                     .await?;
                     if res.is_ok() {
+                        self.audit.emit(
+                            "session_terminate",
+                            Some(&self.owner_user),
+                            Some(&peer_label),
+                            Some(&id.to_string()),
+                            "ok",
+                            json!({"expected_epoch": expected}),
+                        );
                         self.sync_cluster_snapshot().await;
                     }
                     res
@@ -601,6 +966,15 @@ impl Service {
                 Attach(id) => match self.registry.attach(id) {
                     Err(denied) => Err(denied),
                     Ok(lease) => {
+                        session_dlp_hint = self.registry.session_dlp(id);
+                        self.audit.emit(
+                            "session_attach",
+                            Some(&self.owner_user),
+                            Some(&peer_label),
+                            Some(&id.to_string()),
+                            "ok",
+                            json!({"epoch": lease.info.epoch}),
+                        );
                         self.sync_cluster_snapshot().await;
                         wire.control(Attached(lease.info.clone())).await?;
                         let outcome = match &self.trace {
@@ -644,9 +1018,28 @@ impl Service {
                     } else {
                         format!("{} (协同)", self.owner_user)
                     };
-                    match self.registry.attach_shadow(id, access, label, is_admin) {
+                    match self
+                        .registry
+                        .attach_shadow(id, access, label.clone(), is_admin)
+                    {
                         Err(denied) => Err(denied),
                         Ok(lease) => {
+                            let mode_str = match access {
+                                ShadowAccess::ViewOnly => "view-only",
+                                ShadowAccess::SharedInput => "shared-input",
+                            };
+                            self.audit.emit(
+                                "shadow_attach",
+                                Some(&self.owner_user),
+                                Some(&peer_label),
+                                Some(&id.to_string()),
+                                "ok",
+                                json!({
+                                    "access": mode_str,
+                                    "assistant": label,
+                                    "is_admin": is_admin,
+                                }),
+                            );
                             self.sync_cluster_snapshot().await;
                             wire.control(Attached(lease.info.clone())).await?;
                             let outcome = live::serve(&mut wire, &lease, &self.render).await?;
@@ -853,6 +1246,12 @@ async fn serve(mut args: Serve) -> Result<()> {
     } else {
         None
     };
+    let dlp_policy = DlpPolicy {
+        clipboard: args.clipboard_policy,
+        files: args.file_policy,
+    };
+    let node_name = args.node_name.clone().unwrap_or_else(default_node_name);
+    let audit = AuditLogger::open(&args.audit_log, Some(node_name.clone()))?;
     let live = if let Some(server) = args.xvfb {
         if args.pinyin {
             ensure!(
@@ -897,6 +1296,7 @@ async fn serve(mut args: Serve) -> Result<()> {
             wheel_gap_ms: args.wheel_gap_ms,
             capture_stats: args.capture_stats.is_some(),
             numa: NumaPolicy::resolve(args.numa)?,
+            dlp_policy,
         })
     } else {
         None
@@ -920,7 +1320,6 @@ async fn serve(mut args: Serve) -> Result<()> {
     } else {
         PasswordAuthMode::Off
     });
-    let node_name = args.node_name.clone().unwrap_or_else(default_node_name);
     let cluster_dir = args.cluster_dir.clone().or_else(|| {
         if live.is_some() {
             Some(cluster_nodes_dir(&owner_home))
@@ -1041,12 +1440,16 @@ async fn serve(mut args: Serve) -> Result<()> {
         cert_index,
         password_auth: effective_pw_auth,
         pam_service: args.pam_service,
+        pam_socket: None,
+        mfa_ttl: MFA_CONVERSATION_TTL,
         passwd_file,
         limiter: AuthLimiter::default(),
         tls_info: tls_info.clone(),
         node_name,
         cluster_dir,
         publisher,
+        dlp_policy,
+        audit,
     };
     service.sync_cluster_snapshot().await;
 
@@ -1645,12 +2048,16 @@ mod tests {
             cert_index: cert_index.clone(),
             password_auth: PasswordAuthMode::Off,
             pam_service: "xbridge".into(),
+            pam_socket: None,
+            mfa_ttl: MFA_CONVERSATION_TTL,
             passwd_file: dir.join("passwd"),
             limiter: AuthLimiter::default(),
             tls_info: Arc::new(Mutex::new(None)),
             node_name: "cad09".into(),
             cluster_dir: None,
             publisher: None,
+            dlp_policy: DlpPolicy::default(),
+            audit: AuditLogger::noop(),
         };
 
         let (c_stream, s_stream) = UnixStream::pair()?;
@@ -1820,6 +2227,237 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_mfa_2round_token_mismatch_and_query_policy() -> Result<()> {
+        use serde_json::Value;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use xb_protocol::control::LoginRequest;
+
+        let dir =
+            std::env::temp_dir().join(format!("xb-srv-mfa-{}", getrandom::u64().unwrap_or(81)));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let pam_sock = dir.join("pam.sock");
+        let listener = UnixListener::bind(&pam_sock)?;
+
+        let broker = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (stream, _) = listener.accept().await?;
+                let mut reader = BufReader::new(stream);
+                for _ in 0..5 {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await?;
+                }
+                reader
+                    .get_mut()
+                    .write_all(b"CHALLENGE\t0\t4f54503a20\t\n")
+                    .await?;
+                let mut resp = String::new();
+                reader.read_line(&mut resp).await?;
+                if attempt < 2 {
+                    assert_eq!(resp, "CANCEL\n");
+                } else {
+                    assert_eq!(resp, "RESPOND\t363534333231\n");
+                    reader.get_mut().write_all(b"OK\n").await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let (audit, audit_buf) = AuditLogger::memory(Some("cad09"));
+        let expected_dlp = DlpPolicy {
+            clipboard: ClipboardPolicy::ClientToServerOnly,
+            files: FilePolicy::UploadOnly,
+        };
+        let svc = Service {
+            registry: Registry::default(),
+            trace: None,
+            live: None,
+            size: Size { w: 1600, h: 900 },
+            launch_limit: Arc::new(Semaphore::new(2)),
+            render: live::RenderOptions::new(
+                false,
+                false,
+                false,
+                false,
+                live::CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            owner_user: "alice".into(),
+            authorized_dir: dir.join("auth"),
+            extra_authorized_dir: None,
+            public_tls_cert: None,
+            public_tls_port: None,
+            cert_cache: AuthorizedCertCache::default(),
+            cert_index: Arc::new(RwLock::new(CertIndex::new())),
+            password_auth: PasswordAuthMode::Pam,
+            pam_service: "xbridge".into(),
+            pam_socket: Some(pam_sock.clone()),
+            mfa_ttl: MFA_CONVERSATION_TTL,
+            passwd_file: dir.join("passwd"),
+            limiter: AuthLimiter::default(),
+            tls_info: Arc::new(Mutex::new(None)),
+            node_name: "cad09".into(),
+            cluster_dir: None,
+            publisher: None,
+            dlp_policy: expected_dlp,
+            audit,
+        };
+
+        let svc_for_expiry = svc.clone();
+        let (c_stream, s_stream) = UnixStream::pair()?;
+        let srv_task = tokio::spawn(async move {
+            svc.handle(
+                Wire::new(s_stream),
+                ConnContext {
+                    authenticated: false,
+                    paired_fp: None,
+                    peer_ip: Some("10.0.0.12".parse().unwrap()),
+                    from_ingress: false,
+                },
+            )
+            .await
+        });
+
+        let mut client = Wire::new(c_stream);
+        client.hello().await?;
+
+        // Attempt 1: Token mismatch on AuthRespond -> Denied(Unauthorized) + CANCEL
+        let Control::AuthChallenge {
+            token: tok1,
+            prompt: p1,
+            echo: e1,
+            ..
+        } = client
+            .request(Control::Authenticate(LoginRequest {
+                user: "alice".into(),
+                password: "pw1".into(),
+                pair: None,
+            }))
+            .await?
+        else {
+            bail!("expected AuthChallenge");
+        };
+        assert_eq!(p1, "OTP: ");
+        assert!(!e1);
+        let mismatch_err = client
+            .request(Control::AuthRespond {
+                token: format!("{tok1}_wrong"),
+                response: "654321".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            xb_transport::as_denial(&mismatch_err),
+            Some(Denial::Unauthorized)
+        );
+
+        // Attempt 1b (separate short-TTL connection): Expired AuthRespond -> Denied(Unauthorized) + CANCEL
+        {
+            let mut short_svc = svc_for_expiry.clone();
+            short_svc.mfa_ttl = Duration::from_millis(20);
+            let (exp_c, exp_s) = UnixStream::pair()?;
+            let exp_task = tokio::spawn(async move {
+                short_svc
+                    .handle(
+                        Wire::new(exp_s),
+                        ConnContext {
+                            authenticated: false,
+                            paired_fp: None,
+                            peer_ip: Some("10.0.0.13".parse().unwrap()),
+                            from_ingress: false,
+                        },
+                    )
+                    .await
+            });
+            let mut exp_cli = Wire::new(exp_c);
+            exp_cli.hello().await?;
+            let Control::AuthChallenge { token: exp_tok, .. } = exp_cli
+                .request(Control::Authenticate(LoginRequest {
+                    user: "alice".into(),
+                    password: "pw1".into(),
+                    pair: None,
+                }))
+                .await?
+            else {
+                bail!("expected AuthChallenge");
+            };
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let exp_err = exp_cli
+                .request(Control::AuthRespond {
+                    token: exp_tok,
+                    response: "654321".into(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                xb_transport::as_denial(&exp_err),
+                Some(Denial::Unauthorized)
+            );
+            drop(exp_cli);
+            exp_task.await??;
+        }
+
+        // Attempt 2: Valid OTP -> Identity, then QueryPolicy -> (ClientToServerOnly, UploadOnly)
+        let Control::AuthChallenge { token: tok2, .. } = client
+            .request(Control::Authenticate(LoginRequest {
+                user: "alice".into(),
+                password: "pw1".into(),
+                pair: None,
+            }))
+            .await?
+        else {
+            bail!("expected AuthChallenge");
+        };
+        assert_ne!(tok1, tok2);
+        let Control::Identity(id_state) = client
+            .request(Control::AuthRespond {
+                token: tok2,
+                response: "654321".into(),
+            })
+            .await?
+        else {
+            bail!("expected Identity");
+        };
+        assert!(id_state.authenticated);
+        assert_eq!(id_state.user, "alice");
+
+        let Control::Policy(pol) = client.request(Control::QueryPolicy).await? else {
+            bail!("expected Policy");
+        };
+        assert_eq!(pol, expected_dlp);
+
+        client.finish().await?;
+        srv_task.await??;
+        broker.await??;
+
+        let raw = String::from_utf8(audit_buf.lock().unwrap().clone())?;
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(events.iter().any(|e| e["event"] == "auth_mfa_challenge"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "auth_login" && e["details"]["reason"] == "token_mismatch")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "auth_login" && e["details"]["reason"] == "mfa_expired")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "auth_login" && e["outcome"] == "ok")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

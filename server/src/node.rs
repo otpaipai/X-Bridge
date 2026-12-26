@@ -9,20 +9,24 @@
 //! - Multi-node cluster session aggregation (`ListCluster`) and P2P fallback relay (`RouteNode`).
 use crate::{
     activator::send_activate_request,
+    audit::{AuditLogTarget, AuditLogger},
     authn::{
-        AccountDirectory, AuthLimiter, AuthorizedCertCache, CertIndex, NssAccount,
-        PasswordAuthMode, check_admin_shadow_policy, default_user_config_dir, ensure_auto_tls,
-        fingerprint_matches, list_paired_device_entries, log_auth_attempt, revoke_paired_device,
-        save_paired_cert, save_paired_cert_shared, verify_secret,
+        AccountDirectory, AuthLimiter, AuthorizedCertCache, CertIndex, NssAccount, PamStep,
+        PasswordAuthMode, PendingMfa, SecretAuthStart, check_admin_shadow_policy,
+        default_user_config_dir, ensure_auto_tls, fingerprint_matches, generate_challenge_token,
+        list_paired_device_entries, log_auth_attempt, revoke_paired_device, save_paired_cert,
+        save_paired_cert_shared, start_secret_auth,
     },
     cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions_async},
+    dlp::{self, DlpAuditContext},
     ingress,
-    proxy::{splice_packets, splice_strip_admin},
+    proxy::splice_packets,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -42,8 +46,9 @@ use tokio::{
 use xb_protocol::{
     MAX_BODY,
     control::{
-        AuthState, ClusterInfo, Control, Denial, DesktopProfile, DevicePair, LaunchCatalog,
-        MAX_CLUSTER_SESSIONS, MAX_NODES, MAX_PROFILES, TlsBootstrap,
+        AuthState, ClipboardPolicy, ClusterInfo, Control, Denial, DesktopProfile, DevicePair,
+        DlpPolicy, FEAT_MFA_DLP, FilePolicy, LaunchCatalog, MAX_CLUSTER_SESSIONS, MAX_NODES,
+        MAX_PROFILES, ShadowAccess, TlsBootstrap, sanitize_challenge_text,
     },
 };
 use xb_transport::{
@@ -122,6 +127,23 @@ pub struct Options {
     /// Optional executable (`<cmd> <uid> <user>`) for on-demand per-user daemon startup.
     #[arg(long)]
     pub activate_cmd: Option<PathBuf>,
+    /// Clipboard data-loss-prevention policy: 'bidirectional', 'c2s-only', 's2c-only', or 'off'.
+    #[arg(
+        long,
+        default_value = "bidirectional",
+        value_parser = crate::dlp::parse_clipboard_policy
+    )]
+    pub clipboard_policy: ClipboardPolicy,
+    /// File-transfer data-loss-prevention policy: 'bidirectional', 'upload-only', 'download-only', or 'off'.
+    #[arg(
+        long,
+        default_value = "bidirectional",
+        value_parser = crate::dlp::parse_file_policy
+    )]
+    pub file_policy: FilePolicy,
+    /// Structured JSON SIEM audit log destination: 'stderr', 'off', or file path.
+    #[arg(long, default_value = "stderr")]
+    pub audit_log: AuditLogTarget,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -361,6 +383,7 @@ struct NodeGateway {
     admin_groups: Arc<BTreeSet<String>>,
     password_auth: PasswordAuthMode,
     pam_service: String,
+    pam_socket: Option<PathBuf>,
     passwd_file: Option<PathBuf>,
     limiter: AuthLimiter,
     cert_cache: AuthorizedCertCache,
@@ -379,6 +402,8 @@ struct NodeGateway {
     server_cert_der: Vec<u8>,
     server_fingerprint: String,
     tls_port: u16,
+    dlp_policy: DlpPolicy,
+    audit: AuditLogger,
 }
 
 fn parse_peers(specs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -529,6 +554,11 @@ pub async fn run(args: Options) -> Result<()> {
     let listener = TcpListener::bind(args.listen).await?;
     let local_addr = listener.local_addr()?;
     let node_name = args.node_name.unwrap_or_else(default_node_name);
+    let dlp_policy = DlpPolicy {
+        clipboard: args.clipboard_policy,
+        files: args.file_policy,
+    };
+    let audit = AuditLogger::open(&args.audit_log, Some(node_name.clone()))?;
     let advertise_endpoint = args.advertise_endpoint.unwrap_or_default();
     let peer_identity = match (args.peer_cert, args.peer_key) {
         (Some(c), Some(k)) => Some((c, k)),
@@ -539,6 +569,7 @@ pub async fn run(args: Options) -> Result<()> {
         admin_groups: Arc::new(args.admin_groups.into_iter().collect()),
         password_auth: args.password_auth,
         pam_service: args.pam_service,
+        pam_socket: None,
         passwd_file: args.passwd_file,
         limiter: AuthLimiter::default(),
         cert_cache,
@@ -557,6 +588,8 @@ pub async fn run(args: Options) -> Result<()> {
         server_cert_der: gate.server_cert_der().to_vec(),
         server_fingerprint: gate.server_fingerprint().to_owned(),
         tls_port: local_addr.port(),
+        dlp_policy,
+        audit,
     };
 
     println!("ready tls={local_addr}");
@@ -872,9 +905,10 @@ impl NodeGateway {
         initial: Option<(TlsPeerIdentity, String)>,
     ) -> Result<()> {
         wire.accept_hello().await?;
+        let peer_str = peer_ip.to_string();
 
         if let Some((TlsPeerIdentity::TrustedGateway, _)) = initial {
-            return self.serve_trusted_peer_hop(wire).await;
+            return self.serve_trusted_peer_hop(wire, &peer_str).await;
         }
         let initial_user = match initial {
             Some((TlsPeerIdentity::User(acct), fp)) => Some((acct, fp)),
@@ -884,9 +918,13 @@ impl NodeGateway {
         let (caller, mut paired_fp) = match initial_user {
             Some((acct, fp)) => (acct, Some(fp)),
             None => {
-                // Pre-authentication phase: ONLY WhoAmI and Authenticate are permitted.
+                // Pre-authentication phase: ONLY WhoAmI, Authenticate, and AuthRespond are permitted.
                 let mut authed = None;
-                for _ in 0..8 {
+                let mut pending_mfa: Option<PendingMfa<NssAccount>> = None;
+                let mut preauth_reqs = 0usize;
+                let mut wire_frames = 0usize;
+                while preauth_reqs < 16 && wire_frames < 32 {
+                    wire_frames += 1;
                     let msg = match wire.recv().await {
                         Ok(m) => m,
                         Err(e)
@@ -900,6 +938,7 @@ impl NodeGateway {
                     };
                     match msg {
                         Control::WhoAmI => {
+                            preauth_reqs += 1;
                             wire.control(Control::Identity(AuthState {
                                 authenticated: false,
                                 user: String::new(),
@@ -909,64 +948,346 @@ impl NodeGateway {
                             .await?;
                         }
                         Control::Authenticate(req) => {
+                            preauth_reqs += 1;
+                            if let Some(mut prev) = pending_mfa.take() {
+                                prev.session.cancel().await;
+                            }
                             if let Err(denied) =
                                 self.limiter.check_allowed(Some(peer_ip), &req.user)
                             {
                                 log_auth_attempt(&req.user, Some(peer_ip), "rate_limited");
                                 eprintln!("AUDIT RATE_LIMIT user={} peer={peer_ip}", req.user);
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&req.user),
+                                    Some(&peer_str),
+                                    None,
+                                    "rate_limited",
+                                    json!({"reason": "rate_limited"}),
+                                );
                                 wire.control(Control::Denied(denied)).await?;
                                 continue;
                             }
-                            let acct_opt = self.accounts.resolve_user(&req.user).ok();
-                            let home_pw = acct_opt
-                                .as_ref()
-                                .map(|a| a.home.join(".config/xbridge/passwd"));
-                            let ok = if acct_opt.is_some() {
-                                verify_secret(
-                                    self.password_auth,
-                                    self.passwd_file.as_deref(),
-                                    home_pw.as_deref(),
-                                    &self.pam_service,
-                                    &req.user,
-                                    &req.password,
-                                    Some(peer_ip),
-                                )
-                                .await
-                                .unwrap_or(false)
-                            } else {
-                                false
-                            };
-                            self.limiter.record(Some(peer_ip), &req.user, ok);
-                            let Some(acct) = acct_opt.filter(|_| ok) else {
+                            let Some(acct) = self.accounts.resolve_user(&req.user).ok() else {
+                                self.limiter.record(Some(peer_ip), &req.user, false);
                                 log_auth_attempt(&req.user, Some(peer_ip), "fail");
                                 eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", req.user);
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&req.user),
+                                    Some(&peer_str),
+                                    None,
+                                    "denied",
+                                    json!({"reason": "unknown_user"}),
+                                );
                                 wire.control(Control::Denied(Denial::Unauthorized)).await?;
                                 continue;
                             };
-                            log_auth_attempt(&acct.user, Some(peer_ip), "ok");
-                            let fp = match &req.pair {
-                                Some(pair) => Some(self.persist_device_pair(&acct, pair).await?),
-                                None => None,
+                            let home_pw = acct.home.join(".config/xbridge/passwd");
+                            let start = start_secret_auth(
+                                self.password_auth,
+                                self.passwd_file.as_deref(),
+                                Some(home_pw.as_path()),
+                                &self.pam_service,
+                                &req.user,
+                                &req.password,
+                                Some(peer_ip),
+                                self.pam_socket.as_deref(),
+                            )
+                            .await;
+                            match start {
+                                Ok(SecretAuthStart::Approved { method }) => {
+                                    self.limiter.record(Some(peer_ip), &req.user, true);
+                                    log_auth_attempt(&acct.user, Some(peer_ip), "ok");
+                                    let fp = match &req.pair {
+                                        Some(pair) => {
+                                            let f = self.persist_device_pair(&acct, pair).await?;
+                                            self.audit.emit(
+                                                "device_pair",
+                                                Some(&acct.user),
+                                                Some(&peer_str),
+                                                None,
+                                                "ok",
+                                                json!({"fingerprint": f, "label": pair.label}),
+                                            );
+                                            Some(f)
+                                        }
+                                        None => None,
+                                    };
+                                    let is_admin = acct.is_admin(&self.admin_groups);
+                                    eprintln!(
+                                        "AUDIT AUTH_OK user={} uid={} admin={} paired={} peer={peer_ip}",
+                                        acct.user,
+                                        acct.uid,
+                                        is_admin,
+                                        fp.is_some()
+                                    );
+                                    self.audit.emit(
+                                        "auth_login",
+                                        Some(&acct.user),
+                                        Some(&peer_str),
+                                        None,
+                                        "ok",
+                                        json!({
+                                            "method": method,
+                                            "is_admin": is_admin,
+                                            "paired": fp.is_some(),
+                                        }),
+                                    );
+                                    wire.control(Control::Identity(AuthState {
+                                        authenticated: true,
+                                        user: acct.user.clone(),
+                                        is_admin,
+                                        paired_fingerprint: fp.clone(),
+                                    }))
+                                    .await?;
+                                    authed = Some((acct, fp));
+                                    break;
+                                }
+                                Ok(SecretAuthStart::Challenge {
+                                    prompt,
+                                    echo,
+                                    info,
+                                    mut session,
+                                }) => {
+                                    if !wire.negotiated().has(FEAT_MFA_DLP) {
+                                        session.cancel().await;
+                                        self.limiter.record(Some(peer_ip), &req.user, false);
+                                        log_auth_attempt(&req.user, Some(peer_ip), "fail");
+                                        eprintln!(
+                                            "AUDIT AUTH_FAIL user={} peer={peer_ip}",
+                                            req.user
+                                        );
+                                        self.audit.emit(
+                                            "auth_login",
+                                            Some(&req.user),
+                                            Some(&peer_str),
+                                            None,
+                                            "denied",
+                                            json!({"reason": "client_lacks_mfa"}),
+                                        );
+                                        wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                        continue;
+                                    }
+                                    let token = generate_challenge_token()?;
+                                    let (prompt, info) = sanitize_challenge_text(&prompt, &info);
+                                    self.audit.emit(
+                                        "auth_mfa_challenge",
+                                        Some(&acct.user),
+                                        Some(&peer_str),
+                                        None,
+                                        "challenge",
+                                        json!({"round": 1, "echo": echo}),
+                                    );
+                                    pending_mfa = Some(PendingMfa {
+                                        token: token.clone(),
+                                        user: req.user,
+                                        account: acct,
+                                        pair: req.pair,
+                                        started_at: std::time::Instant::now(),
+                                        round: 1,
+                                        session,
+                                    });
+                                    wire.control(Control::AuthChallenge {
+                                        token,
+                                        prompt,
+                                        echo,
+                                        info,
+                                    })
+                                    .await?;
+                                }
+                                Ok(SecretAuthStart::Denied) | Err(_) => {
+                                    self.limiter.record(Some(peer_ip), &req.user, false);
+                                    log_auth_attempt(&req.user, Some(peer_ip), "fail");
+                                    eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", req.user);
+                                    self.audit.emit(
+                                        "auth_login",
+                                        Some(&req.user),
+                                        Some(&peer_str),
+                                        None,
+                                        "denied",
+                                        json!({"reason": "invalid_credentials"}),
+                                    );
+                                    wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                }
+                            }
+                        }
+                        Control::AuthRespond { token, response } => {
+                            let Some(mut mfa) = pending_mfa.take() else {
+                                preauth_reqs += 1;
+                                self.audit.emit(
+                                    "auth_login",
+                                    None,
+                                    Some(&peer_str),
+                                    None,
+                                    "denied",
+                                    json!({"reason": "no_pending_mfa"}),
+                                );
+                                wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                continue;
                             };
-                            let is_admin = acct.is_admin(&self.admin_groups);
-                            eprintln!(
-                                "AUDIT AUTH_OK user={} uid={} admin={} paired={} peer={peer_ip}",
-                                acct.user,
-                                acct.uid,
-                                is_admin,
-                                fp.is_some()
-                            );
-                            wire.control(Control::Identity(AuthState {
-                                authenticated: true,
-                                user: acct.user.clone(),
-                                is_admin,
-                                paired_fingerprint: fp.clone(),
-                            }))
-                            .await?;
-                            authed = Some((acct, fp));
-                            break;
+                            if !mfa.matches_token(&token) {
+                                preauth_reqs += 1;
+                                mfa.session.cancel().await;
+                                self.limiter.record(Some(peer_ip), &mfa.user, false);
+                                log_auth_attempt(&mfa.user, Some(peer_ip), "fail");
+                                eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", mfa.user);
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&mfa.user),
+                                    Some(&peer_str),
+                                    None,
+                                    "denied",
+                                    json!({"reason": "token_mismatch"}),
+                                );
+                                wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                continue;
+                            }
+                            if mfa.is_expired() {
+                                preauth_reqs += 1;
+                                mfa.session.cancel().await;
+                                self.limiter.record(Some(peer_ip), &mfa.user, false);
+                                log_auth_attempt(&mfa.user, Some(peer_ip), "fail");
+                                eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", mfa.user);
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&mfa.user),
+                                    Some(&peer_str),
+                                    None,
+                                    "denied",
+                                    json!({"reason": "mfa_expired"}),
+                                );
+                                wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                continue;
+                            }
+                            if let Err(denied) =
+                                self.limiter.check_allowed(Some(peer_ip), &mfa.user)
+                            {
+                                preauth_reqs += 1;
+                                mfa.session.cancel().await;
+                                log_auth_attempt(&mfa.user, Some(peer_ip), "rate_limited");
+                                eprintln!("AUDIT RATE_LIMIT user={} peer={peer_ip}", mfa.user);
+                                self.audit.emit(
+                                    "auth_login",
+                                    Some(&mfa.user),
+                                    Some(&peer_str),
+                                    None,
+                                    "rate_limited",
+                                    json!({"reason": "rate_limited"}),
+                                );
+                                wire.control(Control::Denied(denied)).await?;
+                                continue;
+                            }
+                            match mfa.session.respond(&response).await {
+                                Ok(PamStep::Challenge { prompt, echo, info })
+                                    if !mfa.is_expired() =>
+                                {
+                                    let next_token = generate_challenge_token()?;
+                                    let (prompt, info) = sanitize_challenge_text(&prompt, &info);
+                                    mfa.round += 1;
+                                    mfa.token = next_token.clone();
+                                    self.audit.emit(
+                                        "auth_mfa_challenge",
+                                        Some(&mfa.account.user),
+                                        Some(&peer_str),
+                                        None,
+                                        "challenge",
+                                        json!({"round": mfa.round, "echo": echo}),
+                                    );
+                                    pending_mfa = Some(mfa);
+                                    wire.control(Control::AuthChallenge {
+                                        token: next_token,
+                                        prompt,
+                                        echo,
+                                        info,
+                                    })
+                                    .await?;
+                                }
+                                Ok(PamStep::Challenge { .. }) => {
+                                    preauth_reqs += 1;
+                                    mfa.session.cancel().await;
+                                    self.limiter.record(Some(peer_ip), &mfa.user, false);
+                                    log_auth_attempt(&mfa.user, Some(peer_ip), "fail");
+                                    eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", mfa.user);
+                                    self.audit.emit(
+                                        "auth_login",
+                                        Some(&mfa.user),
+                                        Some(&peer_str),
+                                        None,
+                                        "denied",
+                                        json!({"reason": "mfa_expired"}),
+                                    );
+                                    wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                }
+                                Ok(PamStep::Approved) => {
+                                    let acct = mfa.account;
+                                    self.limiter.record(Some(peer_ip), &mfa.user, true);
+                                    log_auth_attempt(&acct.user, Some(peer_ip), "ok");
+                                    let fp = match &mfa.pair {
+                                        Some(pair) => {
+                                            let f = self.persist_device_pair(&acct, pair).await?;
+                                            self.audit.emit(
+                                                "device_pair",
+                                                Some(&acct.user),
+                                                Some(&peer_str),
+                                                None,
+                                                "ok",
+                                                json!({"fingerprint": f, "label": pair.label}),
+                                            );
+                                            Some(f)
+                                        }
+                                        None => None,
+                                    };
+                                    let is_admin = acct.is_admin(&self.admin_groups);
+                                    eprintln!(
+                                        "AUDIT AUTH_OK user={} uid={} admin={} paired={} peer={peer_ip}",
+                                        acct.user,
+                                        acct.uid,
+                                        is_admin,
+                                        fp.is_some()
+                                    );
+                                    self.audit.emit(
+                                        "auth_login",
+                                        Some(&acct.user),
+                                        Some(&peer_str),
+                                        None,
+                                        "ok",
+                                        json!({
+                                            "method": "pam_mfa",
+                                            "rounds": mfa.round,
+                                            "is_admin": is_admin,
+                                            "paired": fp.is_some(),
+                                        }),
+                                    );
+                                    wire.control(Control::Identity(AuthState {
+                                        authenticated: true,
+                                        user: acct.user.clone(),
+                                        is_admin,
+                                        paired_fingerprint: fp.clone(),
+                                    }))
+                                    .await?;
+                                    authed = Some((acct, fp));
+                                    break;
+                                }
+                                Ok(PamStep::Denied) | Err(_) => {
+                                    preauth_reqs += 1;
+                                    self.limiter.record(Some(peer_ip), &mfa.user, false);
+                                    log_auth_attempt(&mfa.user, Some(peer_ip), "fail");
+                                    eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", mfa.user);
+                                    self.audit.emit(
+                                        "auth_login",
+                                        Some(&mfa.user),
+                                        Some(&peer_str),
+                                        None,
+                                        "denied",
+                                        json!({"method": "pam_mfa", "rounds": mfa.round}),
+                                    );
+                                    wire.control(Control::Denied(Denial::Unauthorized)).await?;
+                                }
+                            }
                         }
                         _ => {
+                            preauth_reqs += 1;
                             wire.control(Control::Denied(Denial::Unauthorized)).await?;
                         }
                     }
@@ -979,9 +1300,15 @@ impl NodeGateway {
         };
 
         let is_admin = caller.is_admin(&self.admin_groups);
+        let dlp_ctx = DlpAuditContext {
+            audit: self.audit.clone(),
+            user: Some(caller.user.clone()),
+            peer: Some(peer_str.clone()),
+            session: None,
+        };
         let mut own_backend: Option<Wire> = None;
 
-        for _ in 0..64 {
+        for _ in 0..96 {
             let msg = match wire.recv().await {
                 Ok(m) => m,
                 Err(e)
@@ -1006,8 +1333,38 @@ impl NodeGateway {
                     }))
                     .await?;
                 }
+                Control::QueryPolicy => {
+                    if own_backend.is_none()
+                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                    {
+                        own_backend = Some(b);
+                    }
+                    let mut effective = self.dlp_policy;
+                    if let Some(backend) = own_backend.as_mut()
+                        && backend.negotiated().has(FEAT_MFA_DLP)
+                    {
+                        if backend.control(Control::QueryPolicy).await.is_ok()
+                            && let Ok(reply) = backend.read(MAX_BODY).await
+                        {
+                            if let Ok(Control::Policy(backend_pol)) = Control::decode(&reply) {
+                                effective = backend_pol.stricter(self.dlp_policy);
+                            }
+                        } else {
+                            own_backend = None;
+                        }
+                    }
+                    wire.control(Control::Policy(effective)).await?;
+                }
                 Control::PairDevice(pair) => {
-                    let _fp = self.persist_device_pair(&caller, &pair).await?;
+                    let fp = self.persist_device_pair(&caller, &pair).await?;
+                    self.audit.emit(
+                        "device_pair",
+                        Some(&caller.user),
+                        Some(&peer_str),
+                        None,
+                        "ok",
+                        json!({"fingerprint": fp, "label": pair.label}),
+                    );
                     paired_fp = Some(fingerprint_sha256(&pair.cert_der));
                     wire.control(Control::Paired(TlsBootstrap {
                         fingerprint: self.server_fingerprint.clone(),
@@ -1097,8 +1454,24 @@ impl NodeGateway {
                         idx.remove_fingerprints(&revoked);
                     }
                     if let Some(fp) = revoked.into_iter().next() {
+                        self.audit.emit(
+                            "device_revoke",
+                            Some(&caller.user),
+                            Some(&peer_str),
+                            None,
+                            "ok",
+                            json!({"fingerprint": fp, "target": target}),
+                        );
                         wire.control(Control::DeviceRevoked(fp)).await?;
                     } else {
+                        self.audit.emit(
+                            "device_revoke",
+                            Some(&caller.user),
+                            Some(&peer_str),
+                            None,
+                            "not_found",
+                            json!({"target": target}),
+                        );
                         wire.control(Control::Denied(Denial::Unavailable)).await?;
                     }
                 }
@@ -1205,10 +1578,18 @@ impl NodeGateway {
                                 backend,
                                 &caller.user,
                                 &target_acct.user,
+                                &self.audit,
+                                &peer_str,
                             )
                             .await;
                         } else {
-                            return splice_strip_admin(wire, backend).await;
+                            return dlp::splice_routed_with_dlp(
+                                wire,
+                                backend,
+                                self.dlp_policy,
+                                &dlp_ctx,
+                            )
+                            .await;
                         }
                     } else {
                         let Some(peer_ep) = self.resolve_allowed_peer(&node) else {
@@ -1253,7 +1634,16 @@ impl NodeGateway {
                             "AUDIT RELAY caller={} target={} peer={}",
                             caller.user, target_acct.user, peer_ep
                         );
-                        return splice_packets(wire, peer_wire, cross_user).await;
+                        if cross_user {
+                            return splice_packets(wire, peer_wire, true).await;
+                        }
+                        return dlp::splice_routed_with_dlp(
+                            wire,
+                            peer_wire,
+                            self.dlp_policy,
+                            &dlp_ctx,
+                        )
+                        .await;
                     }
                 }
                 other => {
@@ -1269,33 +1659,81 @@ impl NodeGateway {
                     }
                     let backend = own_backend.as_mut().unwrap();
                     match other {
-                        Control::List
-                        | Control::ListCatalog
-                        | Control::Create(_)
-                        | Control::CreateSized(_, _)
-                        | Control::CreateDesktop { .. }
-                        | Control::Get(_)
-                        | Control::Terminate(_, _) => {
+                        Control::List | Control::ListCatalog | Control::Get(_) => {
                             backend.control(other).await?;
                             let reply = backend.read(MAX_BODY).await?;
+                            wire.send(&reply).await?;
+                        }
+                        Control::Create(_)
+                        | Control::CreateSized(_, _)
+                        | Control::CreateDesktop { .. } => {
+                            backend.control(other).await?;
+                            let reply = backend.read(MAX_BODY).await?;
+                            if let Ok(Control::Details(ref info)) = Control::decode(&reply) {
+                                self.audit.emit(
+                                    "session_create",
+                                    Some(&caller.user),
+                                    Some(&peer_str),
+                                    Some(&info.id.to_string()),
+                                    "ok",
+                                    json!({
+                                        "name": info.name,
+                                        "width": info.size.w,
+                                        "height": info.size.h,
+                                    }),
+                                );
+                            }
+                            wire.send(&reply).await?;
+                        }
+                        Control::Terminate(id, expected) => {
+                            backend.control(Control::Terminate(id, expected)).await?;
+                            let reply = backend.read(MAX_BODY).await?;
+                            if matches!(Control::decode(&reply), Ok(Control::Terminated(_))) {
+                                self.audit.emit(
+                                    "session_terminate",
+                                    Some(&caller.user),
+                                    Some(&peer_str),
+                                    Some(&id.to_string()),
+                                    "ok",
+                                    json!({"expected_epoch": expected}),
+                                );
+                            }
                             wire.send(&reply).await?;
                         }
                         Control::Attach(id) => {
                             backend.control(Control::Attach(id)).await?;
                             let reply = backend.read(MAX_BODY).await?;
-                            let attached =
-                                matches!(Control::decode(&reply), Ok(Control::Attached(_)));
+                            let attached_epoch = match Control::decode(&reply) {
+                                Ok(Control::Attached(ref info)) => Some(info.epoch),
+                                _ => None,
+                            };
                             wire.send(&reply).await?;
-                            if attached {
-                                return splice_strip_admin(wire, own_backend.take().unwrap()).await;
+                            if let Some(ep) = attached_epoch {
+                                self.audit.emit(
+                                    "session_attach",
+                                    Some(&caller.user),
+                                    Some(&peer_str),
+                                    Some(&id.to_string()),
+                                    "ok",
+                                    json!({"epoch": ep}),
+                                );
+                                let ctx = dlp_ctx.with_session(id.to_string());
+                                return dlp::splice_routed_with_dlp(
+                                    wire,
+                                    own_backend.take().unwrap(),
+                                    self.dlp_policy,
+                                    &ctx,
+                                )
+                                .await;
                             }
                         }
                         Control::AttachShadow { id, access, .. } => {
+                            let assistant = format!("{} (协同)", caller.user);
                             backend
                                 .control(Control::AttachShadow {
                                     id,
                                     access,
-                                    assistant: format!("{} (协同)", caller.user),
+                                    assistant: assistant.clone(),
                                 })
                                 .await?;
                             let reply = backend.read(MAX_BODY).await?;
@@ -1303,17 +1741,44 @@ impl NodeGateway {
                                 matches!(Control::decode(&reply), Ok(Control::Attached(_)));
                             wire.send(&reply).await?;
                             if attached {
+                                let mode_str = match access {
+                                    ShadowAccess::ViewOnly => "view-only",
+                                    ShadowAccess::SharedInput => "shared-input",
+                                };
+                                self.audit.emit(
+                                    "shadow_attach",
+                                    Some(&caller.user),
+                                    Some(&peer_str),
+                                    Some(&id.to_string()),
+                                    "ok",
+                                    json!({
+                                        "access": mode_str,
+                                        "assistant": assistant,
+                                        "is_admin": false,
+                                    }),
+                                );
                                 return splice_packets(wire, own_backend.take().unwrap(), true)
                                     .await;
                             }
                         }
                         Control::Bind(ticket, channel) => {
+                            let sid = ticket.id.to_string();
+                            let epoch = ticket.epoch;
                             backend.control(Control::Bind(ticket, channel)).await?;
                             let reply = backend.read(MAX_BODY).await?;
                             let bound = matches!(Control::decode(&reply), Ok(Control::Bound(..)));
                             wire.send(&reply).await?;
                             if bound {
-                                return splice_strip_admin(wire, own_backend.take().unwrap()).await;
+                                let ctx = dlp_ctx.with_session(sid);
+                                return dlp::proxy_bound_channel(
+                                    wire,
+                                    own_backend.take().unwrap(),
+                                    epoch,
+                                    channel,
+                                    self.dlp_policy,
+                                    &ctx,
+                                )
+                                .await;
                             }
                         }
                         _ => {
@@ -1332,7 +1797,7 @@ impl NodeGateway {
         self.peers.get(requested).cloned()
     }
 
-    async fn serve_trusted_peer_hop(&self, mut wire: Wire) -> Result<()> {
+    async fn serve_trusted_peer_hop(&self, mut wire: Wire, peer_str: &str) -> Result<()> {
         let Control::RouteNode {
             target_user: Some(spec),
             ..
@@ -1366,9 +1831,23 @@ impl NodeGateway {
                 "AUDIT ALLOW admin={} target={} node={} action=peer_hop_shadow",
                 caller_acct.user, target_acct.user, self.node_name
             );
-            serve_admin_shadow_proxy(wire, backend, &caller_acct.user, &target_acct.user).await
+            serve_admin_shadow_proxy(
+                wire,
+                backend,
+                &caller_acct.user,
+                &target_acct.user,
+                &self.audit,
+                peer_str,
+            )
+            .await
         } else {
-            splice_strip_admin(wire, backend).await
+            let dlp_ctx = DlpAuditContext {
+                audit: self.audit.clone(),
+                user: Some(caller_acct.user),
+                peer: Some(peer_str.to_owned()),
+                session: None,
+            };
+            dlp::splice_routed_with_dlp(wire, backend, self.dlp_policy, &dlp_ctx).await
         }
     }
 }
@@ -1381,6 +1860,8 @@ async fn serve_admin_shadow_proxy(
     mut user_backend: Wire,
     admin_user: &str,
     target_user: &str,
+    audit: &AuditLogger,
+    peer_str: &str,
 ) -> Result<()> {
     for _ in 0..32 {
         let pkt = match admin_wire.read(MAX_BODY).await {
@@ -1404,6 +1885,14 @@ async fn serve_admin_shadow_proxy(
                     }))
                     .await?;
             }
+            Control::QueryPolicy => {
+                admin_wire
+                    .control(Control::Policy(DlpPolicy {
+                        clipboard: ClipboardPolicy::Disabled,
+                        files: FilePolicy::Disabled,
+                    }))
+                    .await?;
+            }
             Control::List | Control::Get(_) => {
                 user_backend.control(cmd).await?;
                 let reply = user_backend.read(MAX_BODY).await?;
@@ -1415,13 +1904,30 @@ async fn serve_admin_shadow_proxy(
                     .control(Control::AttachShadow {
                         id,
                         access,
-                        assistant: badge,
+                        assistant: badge.clone(),
                     })
                     .await?;
                 let reply = user_backend.read(MAX_BODY).await?;
                 let attached = matches!(Control::decode(&reply), Ok(Control::Attached(_)));
                 admin_wire.send(&reply).await?;
                 if attached {
+                    let mode_str = match access {
+                        ShadowAccess::ViewOnly => "view-only",
+                        ShadowAccess::SharedInput => "shared-input",
+                    };
+                    audit.emit(
+                        "shadow_attach",
+                        Some(admin_user),
+                        Some(peer_str),
+                        Some(&id.to_string()),
+                        "ok",
+                        json!({
+                            "target_user": target_user,
+                            "access": mode_str,
+                            "assistant": badge,
+                            "is_admin": true,
+                        }),
+                    );
                     eprintln!(
                         "AUDIT ATTACH_SHADOW admin={admin_user} target={target_user} session={id} access={access:?}"
                     );
@@ -1574,6 +2080,8 @@ mod tests {
                 Wire::new(b_client),
                 "admin_wang",
                 "alice",
+                &AuditLogger::noop(),
+                "10.0.0.1",
             )
             .await
         });
@@ -1715,6 +2223,7 @@ mod tests {
             admin_groups: Arc::new(BTreeSet::new()),
             password_auth: PasswordAuthMode::Off,
             pam_service: "xbridge".into(),
+            pam_socket: None,
             passwd_file: None,
             limiter: AuthLimiter::default(),
             cert_cache: AuthorizedCertCache::default(),
@@ -1733,6 +2242,8 @@ mod tests {
             server_cert_der: vec![0x30; 64],
             server_fingerprint: "sha256:test".into(),
             tls_port: 14500,
+            dlp_policy: DlpPolicy::default(),
+            audit: AuditLogger::noop(),
         };
 
         let (c_stream, s_stream) = UnixStream::pair()?;
@@ -1869,6 +2380,465 @@ mod tests {
         cache.invalidate(&shared_root.join(my_uid.to_string()));
         let idx_map = build_cert_index(&accounts, &cache, &store, Some(&shared_root));
         assert!(!idx_map.contains_key(&dev.cert_der));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_mfa_3round_pairing_token_mismatch_and_disconnect_cleanup() -> Result<()> {
+        use serde_json::Value;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+        use xb_protocol::control::LoginRequest;
+
+        let root =
+            std::env::temp_dir().join(format!("xb-node-mfa-{}", getrandom::u64().unwrap_or(88)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let alice_home = root.join("home-alice");
+        fs::DirBuilder::new().mode(0o700).create(&alice_home)?;
+        let my_uid = rustix::process::getuid().as_raw();
+        let acct = NssAccount {
+            uid: my_uid,
+            gid: rustix::process::getgid().as_raw(),
+            user: "alice".into(),
+            home: alice_home.clone(),
+            shell: PathBuf::from("/bin/bash"),
+            groups: BTreeSet::new(),
+            channel: format!("mfa_{:08x}", getrandom::u32().unwrap_or(2)),
+        };
+        let acct_file = root.join("accounts.json");
+        fs::write(&acct_file, serde_json::to_vec(&vec![acct])?)?;
+        fs::set_permissions(&acct_file, fs::Permissions::from_mode(0o600))?;
+
+        let pam_sock = root.join("pam.sock");
+        let pam_listener = UnixListener::bind(&pam_sock)?;
+        let (drop_cancel_tx, drop_cancel_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        let duo_menu = hex(b"1. Duo Push\n2. Passcode\nChoose (1-2): ");
+        let duo_banner = hex(b"Duo MFA");
+        let otp_prompt = hex(b"Enter OTP: ");
+
+        let broker = tokio::spawn(async move {
+            let mut drop_tx = Some(drop_cancel_tx);
+            // Connection 0: abrupt client disconnect mid-MFA -> broker receives CANCEL\n
+            {
+                let (s, _) = pam_listener.accept().await?;
+                let mut r = BufReader::new(s);
+                for _ in 0..5 {
+                    let mut l = String::new();
+                    r.read_line(&mut l).await?;
+                }
+                let ch = format!("CHALLENGE\t0\t{otp_prompt}\t\n");
+                r.get_mut().write_all(ch.as_bytes()).await?;
+                let mut line = String::new();
+                r.read_line(&mut line).await?;
+                if let Some(tx) = drop_tx.take() {
+                    let _ = tx.send(line);
+                }
+            }
+            // Connection 1: wrong OTP -> DENY, then 3-round Duo + 1-click pairing -> OK
+            for attempt in 0..2 {
+                let (s, _) = pam_listener.accept().await?;
+                let mut r = BufReader::new(s);
+                for _ in 0..5 {
+                    let mut l = String::new();
+                    r.read_line(&mut l).await?;
+                }
+                if attempt == 0 {
+                    let ch = format!("CHALLENGE\t0\t{otp_prompt}\t\n");
+                    r.get_mut().write_all(ch.as_bytes()).await?;
+                    let mut ans = String::new();
+                    r.read_line(&mut ans).await?;
+                    r.get_mut().write_all(b"DENY\n").await?;
+                } else {
+                    let ch1 = format!("CHALLENGE\t1\t{duo_menu}\t{duo_banner}\n");
+                    r.get_mut().write_all(ch1.as_bytes()).await?;
+                    let mut ans1 = String::new();
+                    r.read_line(&mut ans1).await?;
+                    assert_eq!(ans1, "RESPOND\t32\n");
+
+                    let ch2 = format!("CHALLENGE\t0\t{otp_prompt}\t\n");
+                    r.get_mut().write_all(ch2.as_bytes()).await?;
+                    let mut ans2 = String::new();
+                    r.read_line(&mut ans2).await?;
+                    assert_eq!(ans2, "RESPOND\t373738383939\n");
+                    r.get_mut().write_all(b"OK\n").await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let (audit, audit_buf) = AuditLogger::memory(Some("cad01"));
+        let cert_index = Arc::new(RwLock::new(CertIndex::new()));
+        let gw = NodeGateway {
+            accounts: AccountDirectory::with_shared_auth(Some(acct_file), None)?,
+            admin_groups: Arc::new(BTreeSet::new()),
+            password_auth: PasswordAuthMode::Pam,
+            pam_service: "xbridge".into(),
+            pam_socket: Some(pam_sock),
+            passwd_file: None,
+            limiter: AuthLimiter::default(),
+            cert_cache: AuthorizedCertCache::default(),
+            cert_index: cert_index.clone(),
+            pairing_store: Arc::new(NodePairingStore::open(&root)?),
+            shared_authorized_root: None,
+            activate_socket: None,
+            activate_cmd: None,
+            activating: Arc::new(Mutex::new(BTreeMap::new())),
+            node_name: "cad01".into(),
+            advertise_endpoint: String::new(),
+            cluster_dir: None,
+            peers: Arc::new(BTreeMap::new()),
+            peer_ca: None,
+            peer_identity: None,
+            server_cert_der: vec![0x30; 64],
+            server_fingerprint: "sha256:test".into(),
+            tls_port: 14500,
+            dlp_policy: DlpPolicy::default(),
+            audit,
+        };
+
+        // Connection 0: abrupt client disconnect mid-challenge cancels PAM immediately.
+        {
+            let (c_s, s_s) = UnixStream::pair()?;
+            let gw0 = gw.clone();
+            let t0 = tokio::spawn(async move {
+                gw0.serve_client(Wire::new(s_s), "10.0.0.50".parse().unwrap(), None)
+                    .await
+            });
+            let mut c0 = Wire::new(c_s);
+            c0.hello().await?;
+            let reply = c0
+                .request(Control::Authenticate(LoginRequest {
+                    user: "alice".into(),
+                    password: "pw".into(),
+                    pair: None,
+                }))
+                .await?;
+            assert!(matches!(reply, Control::AuthChallenge { .. }));
+            drop(c0);
+            t0.await??;
+            assert_eq!(
+                timeout(Duration::from_secs(2), drop_cancel_rx).await??,
+                "CANCEL\n"
+            );
+        }
+
+        // Connection 1: wrong OTP -> Denied(Unauthorized), then 3-round Duo + pairing -> Identity!
+        let (c_s, s_s) = UnixStream::pair()?;
+        let gw1 = gw.clone();
+        let t1 = tokio::spawn(async move {
+            gw1.serve_client(Wire::new(s_s), "10.0.0.51".parse().unwrap(), None)
+                .await
+        });
+        let mut client = Wire::new(c_s);
+        client.hello().await?;
+
+        let Control::AuthChallenge { token: bad_tok, .. } = client
+            .request(Control::Authenticate(LoginRequest {
+                user: "alice".into(),
+                password: "pw".into(),
+                pair: None,
+            }))
+            .await?
+        else {
+            bail!("expected challenge");
+        };
+        let wrong_err = client
+            .request(Control::AuthRespond {
+                token: bad_tok,
+                response: "000000".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(as_denial(&wrong_err), Some(Denial::Unauthorized));
+
+        let dev = generate_client_identity("win11-2fa-pc", 30)?;
+        let Control::AuthChallenge {
+            token: r1_tok,
+            prompt: r1_prompt,
+            echo: r1_echo,
+            info: r1_info,
+        } = client
+            .request(Control::Authenticate(LoginRequest {
+                user: "alice".into(),
+                password: "pw".into(),
+                pair: Some(DevicePair {
+                    label: "win11-2fa-pc".into(),
+                    cert_der: dev.cert_der.clone(),
+                }),
+            }))
+            .await?
+        else {
+            bail!("expected Duo round 1");
+        };
+        assert_eq!(r1_prompt, "Choose (1-2): ");
+        assert!(r1_echo);
+        assert!(r1_info.contains("Duo MFA") && r1_info.contains("1. Duo Push"));
+
+        let Control::AuthChallenge {
+            token: r2_tok,
+            prompt: r2_prompt,
+            echo: r2_echo,
+            ..
+        } = client
+            .request(Control::AuthRespond {
+                token: r1_tok.clone(),
+                response: "2".into(),
+            })
+            .await?
+        else {
+            bail!("expected Duo round 2");
+        };
+        assert_ne!(r1_tok, r2_tok);
+        assert_eq!(r2_prompt, "Enter OTP: ");
+        assert!(!r2_echo);
+
+        let Control::Identity(ident) = client
+            .request(Control::AuthRespond {
+                token: r2_tok,
+                response: "778899".into(),
+            })
+            .await?
+        else {
+            bail!("expected Identity");
+        };
+        assert!(ident.authenticated);
+        assert_eq!(ident.user, "alice");
+        assert_eq!(
+            ident.paired_fingerprint.as_deref(),
+            Some(dev.fingerprint.as_str())
+        );
+        assert!(cert_index.read().unwrap().lookup(&dev.cert_der).is_some());
+
+        client.finish().await?;
+        t1.await??;
+        broker.await??;
+
+        let raw = String::from_utf8(audit_buf.lock().unwrap().clone())?;
+        let records: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(records.iter().any(|r| r["event"] == "device_pair"));
+        assert!(records.iter().any(|r| r["event"] == "auth_login"
+            && r["outcome"] == "ok"
+            && r["details"]["rounds"] == 2));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_enforces_stricter_node_dlp_over_looser_backend() -> Result<()> {
+        use serde_json::Value;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::UnixListener;
+        use xb_protocol::{
+            control::{Channel, Id, Ticket},
+            exchange::{CHUNK, Clipboard, FileMessage, TEXT_LIMIT},
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("xb-node-dlp-{}", getrandom::u64().unwrap_or(92)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let alice_home = root.join("home-alice");
+        fs::DirBuilder::new().mode(0o700).create(&alice_home)?;
+        let my_uid = rustix::process::getuid().as_raw();
+        let chan = format!("dlp_{:08x}", getrandom::u32().unwrap_or(3));
+        let acct = NssAccount {
+            uid: my_uid,
+            gid: rustix::process::getgid().as_raw(),
+            user: "alice".into(),
+            home: alice_home,
+            shell: PathBuf::from("/bin/bash"),
+            groups: BTreeSet::new(),
+            channel: chan.clone(),
+        };
+        let acct_file = root.join("accounts.json");
+        fs::write(&acct_file, serde_json::to_vec(&vec![acct.clone()])?)?;
+        fs::set_permissions(&acct_file, fs::Permissions::from_mode(0o600))?;
+
+        // Mock looser user backend: reports (Bidirectional, DownloadOnly) on QueryPolicy,
+        // and accepts Bind(Clipboard | Files).
+        let listener = UnixListener::bind(ingress::address(my_uid, &chan)?)?;
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut w = Wire::new(stream);
+                    w.accept_hello().await?;
+                    while let Ok(msg) = w.recv().await {
+                        match msg {
+                            Control::QueryPolicy => {
+                                w.control(Control::Policy(DlpPolicy {
+                                    clipboard: ClipboardPolicy::Bidirectional,
+                                    files: FilePolicy::DownloadOnly,
+                                }))
+                                .await?;
+                            }
+                            Control::Bind(tk, ch) => {
+                                w.control(Control::Bound(tk.epoch, ch)).await?;
+                                if ch == Channel::Clipboard
+                                    && let Ok(pkt) = w.read(TEXT_LIMIT).await
+                                    && let Ok(Clipboard::Write(_)) =
+                                        Clipboard::decode(pkt, tk.epoch)
+                                {
+                                    w.send(&Clipboard::Done.encode(tk.epoch)?).await?;
+                                }
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                            _ => break,
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+        });
+
+        let (audit, audit_buf) = AuditLogger::memory(Some("cad01"));
+        let gw = NodeGateway {
+            accounts: AccountDirectory::with_shared_auth(Some(acct_file), None)?,
+            admin_groups: Arc::new(BTreeSet::new()),
+            password_auth: PasswordAuthMode::Off,
+            pam_service: "xbridge".into(),
+            pam_socket: None,
+            passwd_file: None,
+            limiter: AuthLimiter::default(),
+            cert_cache: AuthorizedCertCache::default(),
+            cert_index: Arc::new(RwLock::new(CertIndex::new())),
+            pairing_store: Arc::new(NodePairingStore::open(&root)?),
+            shared_authorized_root: None,
+            activate_socket: None,
+            activate_cmd: None,
+            activating: Arc::new(Mutex::new(BTreeMap::new())),
+            node_name: "cad01".into(),
+            advertise_endpoint: String::new(),
+            cluster_dir: None,
+            peers: Arc::new(BTreeMap::new()),
+            peer_ca: None,
+            peer_identity: None,
+            server_cert_der: vec![0x30; 64],
+            server_fingerprint: "sha256:test".into(),
+            tls_port: 14500,
+            // Node policy: c2s-only + upload-only!
+            // Intersection with backend (bidirectional + download-only) => (c2s-only, off)!
+            dlp_policy: DlpPolicy {
+                clipboard: ClipboardPolicy::ClientToServerOnly,
+                files: FilePolicy::UploadOnly,
+            },
+            audit,
+        };
+
+        let connect_authed = || async {
+            let (c_s, s_s) = UnixStream::pair()?;
+            let gw_c = gw.clone();
+            let acct_c = acct.clone();
+            let task = tokio::spawn(async move {
+                gw_c.serve_client(
+                    Wire::new(s_s),
+                    "10.0.0.60".parse().unwrap(),
+                    Some((TlsPeerIdentity::User(acct_c), "sha256:dev".into())),
+                )
+                .await
+            });
+            let mut cli = Wire::new(c_s);
+            cli.hello().await?;
+            Ok::<_, anyhow::Error>((cli, task))
+        };
+
+        // 1. QueryPolicy intersects backend (Bidirectional, DownloadOnly) with node (ClientToServerOnly, UploadOnly)
+        //    -> (ClientToServerOnly, Disabled)!
+        {
+            let (mut cli, task) = connect_authed().await?;
+            let Control::Policy(pol) = cli.request(Control::QueryPolicy).await? else {
+                bail!("expected Policy");
+            };
+            assert_eq!(
+                pol,
+                DlpPolicy {
+                    clipboard: ClipboardPolicy::ClientToServerOnly,
+                    files: FilePolicy::Disabled,
+                }
+            );
+            cli.finish().await?;
+            task.await??;
+        }
+
+        let tk = Ticket {
+            id: Id([0x55; 16]),
+            epoch: 2,
+            key: [0x11; 32],
+        };
+
+        // 2. Bind(Clipboard): Write succeeds (c2s allowed), Read -> Unsupported (s2c blocked by node!)
+        {
+            let (mut cli, task) = connect_authed().await?;
+            assert_eq!(
+                cli.request(Control::Bind(tk.clone(), Channel::Clipboard))
+                    .await?,
+                Control::Bound(2, Channel::Clipboard)
+            );
+            cli.send(&Clipboard::Write("allowed-c2s".into()).encode(2)?)
+                .await?;
+            assert_eq!(
+                Clipboard::decode(cli.read(TEXT_LIMIT).await?, 2)?,
+                Clipboard::Done
+            );
+            cli.finish().await?;
+            task.await??;
+        }
+        {
+            let (mut cli, task) = connect_authed().await?;
+            assert_eq!(
+                cli.request(Control::Bind(tk.clone(), Channel::Clipboard))
+                    .await?,
+                Control::Bound(2, Channel::Clipboard)
+            );
+            cli.send(&Clipboard::Read.encode(2)?).await?;
+            assert_eq!(
+                Clipboard::decode(cli.read(TEXT_LIMIT).await?, 2)?,
+                Clipboard::Unsupported
+            );
+            task.await??;
+        }
+
+        // 3. Bind(Files): List blocked at gateway by node upload-only policy -> Rejected!
+        {
+            let (mut cli, task) = connect_authed().await?;
+            assert_eq!(
+                cli.request(Control::Bind(tk.clone(), Channel::Files))
+                    .await?,
+                Control::Bound(2, Channel::Files)
+            );
+            cli.send(&FileMessage::List.encode(2)?).await?;
+            assert_eq!(
+                FileMessage::decode(cli.read(CHUNK).await?, 2)?,
+                FileMessage::Rejected
+            );
+            task.await??;
+        }
+
+        backend_task.abort();
+        let raw = String::from_utf8(audit_buf.lock().unwrap().clone())?;
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["event"], "dlp_blocked");
+        assert_eq!(events[0]["details"]["channel"], "clipboard");
+        assert_eq!(events[0]["details"]["operation"], "read");
+        assert_eq!(events[1]["event"], "dlp_blocked");
+        assert_eq!(events[1]["details"]["channel"], "files");
+        assert_eq!(events[1]["details"]["operation"], "list");
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

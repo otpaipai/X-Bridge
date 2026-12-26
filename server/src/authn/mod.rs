@@ -7,7 +7,11 @@ pub mod pam;
 pub mod store;
 
 pub use nss::{AccountDirectory, NssAccount, check_admin_shadow_policy, current_os_account};
-pub use pam::{log_auth_attempt, set_passwd_entry, verify_pam, verify_passwd_entry_async};
+pub use pam::{
+    MFA_CONVERSATION_TTL, PamConversationSession, PamStartOutcome, PamStep,
+    generate_challenge_token, log_auth_attempt, set_passwd_entry, tokens_match_ct, verify_pam,
+    verify_passwd_entry_async,
+};
 pub use store::{
     AuthorizedCertCache, CertIndex, fingerprint_matches, list_paired_device_entries,
     list_paired_devices, revoke_paired_device, save_paired_cert, save_paired_cert_shared,
@@ -117,6 +121,146 @@ pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub enum SecretAuthStart {
+    Approved {
+        method: &'static str,
+    },
+    Denied,
+    Challenge {
+        prompt: String,
+        echo: bool,
+        info: String,
+        session: Box<PamConversationSession>,
+    },
+}
+
+/// Connection-local pending 2FA / MFA state. Strictly bound to a single TCP/TLS
+/// connection so dropping the connection immediately cancels the PAM conversation.
+pub struct PendingMfa<A> {
+    pub token: String,
+    pub user: String,
+    pub account: A,
+    pub pair: Option<xb_protocol::control::DevicePair>,
+    pub started_at: Instant,
+    pub round: usize,
+    pub session: Box<PamConversationSession>,
+}
+
+impl<A> PendingMfa<A> {
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_after(MFA_CONVERSATION_TTL)
+    }
+
+    pub fn is_expired_after(&self, ttl: Duration) -> bool {
+        self.started_at.elapsed() > ttl
+    }
+
+    pub fn matches_token(&self, candidate: &str) -> bool {
+        tokens_match_ct(&self.token, candidate)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_secret_auth(
+    mode: PasswordAuthMode,
+    passwd_file: Option<&Path>,
+    user_home_passwd: Option<&Path>,
+    pam_service: &str,
+    user: &str,
+    password: &str,
+    peer_ip: Option<IpAddr>,
+    pam_socket_override: Option<&Path>,
+) -> Result<SecretAuthStart> {
+    let peer_str = peer_ip.map(|ip| ip.to_string());
+    let run_pam = || async {
+        match pam_socket_override {
+            Some(sock) => {
+                PamConversationSession::start_socket(
+                    sock,
+                    pam_service,
+                    user,
+                    password,
+                    peer_str.as_deref(),
+                )
+                .await
+            }
+            None => {
+                PamConversationSession::start(pam_service, user, password, peer_str.as_deref())
+                    .await
+            }
+        }
+    };
+    match mode {
+        PasswordAuthMode::Off => Ok(SecretAuthStart::Denied),
+        PasswordAuthMode::Passwd => {
+            for candidate in [passwd_file, user_home_passwd].into_iter().flatten() {
+                if let Some(matched) = verify_passwd_entry_async(
+                    candidate.to_path_buf(),
+                    user.to_owned(),
+                    password.to_owned(),
+                )
+                .await?
+                {
+                    return Ok(if matched {
+                        SecretAuthStart::Approved { method: "passwd" }
+                    } else {
+                        SecretAuthStart::Denied
+                    });
+                }
+            }
+            Ok(SecretAuthStart::Denied)
+        }
+        PasswordAuthMode::Pam => match run_pam().await? {
+            PamStartOutcome::Approved => Ok(SecretAuthStart::Approved { method: "pam" }),
+            PamStartOutcome::Denied => Ok(SecretAuthStart::Denied),
+            PamStartOutcome::Challenge {
+                prompt,
+                echo,
+                info,
+                session,
+            } => Ok(SecretAuthStart::Challenge {
+                prompt,
+                echo,
+                info,
+                session,
+            }),
+        },
+        PasswordAuthMode::Auto => {
+            for candidate in [passwd_file, user_home_passwd].into_iter().flatten() {
+                if let Some(matched) = verify_passwd_entry_async(
+                    candidate.to_path_buf(),
+                    user.to_owned(),
+                    password.to_owned(),
+                )
+                .await?
+                {
+                    return Ok(if matched {
+                        SecretAuthStart::Approved { method: "passwd" }
+                    } else {
+                        SecretAuthStart::Denied
+                    });
+                }
+            }
+            match run_pam().await {
+                Ok(PamStartOutcome::Approved) => Ok(SecretAuthStart::Approved { method: "pam" }),
+                Ok(PamStartOutcome::Challenge {
+                    prompt,
+                    echo,
+                    info,
+                    session,
+                }) => Ok(SecretAuthStart::Challenge {
+                    prompt,
+                    echo,
+                    info,
+                    session,
+                }),
+                Ok(PamStartOutcome::Denied) | Err(_) => Ok(SecretAuthStart::Denied),
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub async fn verify_secret(
     mode: PasswordAuthMode,
     passwd_file: Option<&Path>,

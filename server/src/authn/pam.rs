@@ -19,15 +19,20 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     process::Command,
     time::timeout,
 };
-use xb_protocol::control::MAX_PASSWORD;
+use xb_protocol::control::{MAX_CHALLENGE_RESPONSE, MAX_PASSWORD};
 
 const PBKDF2_ITERATIONS: u32 = 120_000;
 pub const DEFAULT_PAM_SOCKET: &str = "/run/xbridge-pam/pam.sock";
+pub const PAM_ROUND_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_PAM_ROUNDS: usize = 6;
+pub const MFA_CONVERSATION_TTL: Duration = Duration::from_secs(90);
+const PAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PAM_LINE_BYTES: usize = 8192;
 
 #[derive(Default, Serialize, Deserialize)]
 struct PasswdFile {
@@ -254,6 +259,440 @@ pub async fn verify_pam(
     Ok(status.success())
 }
 
+fn validate_pam_interactive_inputs(
+    pam_service: &str,
+    user: &str,
+    password: &str,
+    rhost: Option<&str>,
+) -> Result<()> {
+    validate_username(user)?;
+    ensure!(
+        !pam_service.is_empty()
+            && pam_service.len() <= 64
+            && pam_service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid PAM service name"
+    );
+    ensure!(
+        password.len() <= MAX_PASSWORD && !password.contains('\0'),
+        "invalid password characters"
+    );
+    if let Some(ip) = rhost {
+        ensure!(
+            ip.len() <= 255
+                && !ip.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !ip.contains('\0'),
+            "invalid PAM remote host"
+        );
+    }
+    Ok(())
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut out = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(String::from_utf8(out)?);
+        }
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            ensure!(
+                out.len() + nl_pos < max_bytes,
+                "PAM broker reply line exceeded maximum length"
+            );
+            out.extend_from_slice(&chunk[..=nl_pos]);
+            reader.consume(nl_pos + 1);
+            return Ok(String::from_utf8(out)?);
+        }
+        ensure!(
+            out.len() + chunk.len() <= max_bytes,
+            "PAM broker reply line exceeded maximum length"
+        );
+        let len = chunk.len();
+        out.extend_from_slice(chunk);
+        reader.consume(len);
+    }
+}
+
+pub fn generate_challenge_token() -> Result<String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|_| anyhow::anyhow!("RNG unavailable"))?;
+    Ok(to_hex(&raw))
+}
+
+pub fn tokens_match_ct(expected: &str, provided: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    expected.as_bytes().ct_eq(provided.as_bytes()).into()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PamStep {
+    Challenge {
+        prompt: String,
+        echo: bool,
+        info: String,
+    },
+    Approved,
+    Denied,
+}
+
+pub enum PamStartOutcome {
+    Approved,
+    Denied,
+    Challenge {
+        prompt: String,
+        echo: bool,
+        info: String,
+        session: Box<PamConversationSession>,
+    },
+}
+
+enum PamTransport {
+    Socket {
+        reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: tokio::net::unix::OwnedWriteHalf,
+        cancel_guard: Option<std::os::unix::net::UnixStream>,
+    },
+    Subprocess {
+        child: Box<tokio::process::Child>,
+        reader: BufReader<tokio::process::ChildStdout>,
+        writer: tokio::process::ChildStdin,
+    },
+}
+
+pub struct PamConversationSession {
+    transport: PamTransport,
+    rounds: usize,
+    finished: bool,
+}
+
+impl PamConversationSession {
+    pub async fn start(
+        pam_service: &str,
+        user: &str,
+        password: &str,
+        peer_ip: Option<&str>,
+    ) -> Result<PamStartOutcome> {
+        validate_pam_interactive_inputs(pam_service, user, password, peer_ip)?;
+        if let Some(explicit) = std::env::var_os("XB_PAM_SOCKET").filter(|v| !v.is_empty()) {
+            return Self::start_socket(Path::new(&explicit), pam_service, user, password, peer_ip)
+                .await;
+        }
+        let default_sock = Path::new(DEFAULT_PAM_SOCKET);
+        match timeout(PAM_IO_TIMEOUT, UnixStream::connect(default_sock)).await {
+            Ok(Ok(stream)) => {
+                return Self::start_connected_socket(stream, pam_service, user, password, peer_ip)
+                    .await;
+            }
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Ok(Err(e)) => {
+                return Err(e).with_context(|| {
+                    format!("connecting to PAM broker {}", default_sock.display())
+                });
+            }
+            Err(_) => anyhow::bail!("PAM broker connect timeout"),
+        }
+
+        let exe = std::env::current_exe().context("locate xb-server executable")?;
+        let helper = exe
+            .parent()
+            .context("executable directory")?
+            .join("xb-pam-auth");
+        Self::start_stdio_helper(&helper, pam_service, user, password, peer_ip).await
+    }
+
+    pub async fn start_socket(
+        sock_path: &Path,
+        pam_service: &str,
+        user: &str,
+        password: &str,
+        peer_ip: Option<&str>,
+    ) -> Result<PamStartOutcome> {
+        validate_pam_interactive_inputs(pam_service, user, password, peer_ip)?;
+        let stream = timeout(PAM_IO_TIMEOUT, UnixStream::connect(sock_path))
+            .await
+            .context("PAM broker connect timeout")?
+            .with_context(|| format!("connecting to PAM broker {}", sock_path.display()))?;
+        Self::start_connected_socket(stream, pam_service, user, password, peer_ip).await
+    }
+
+    async fn start_connected_socket(
+        tokio_stream: UnixStream,
+        pam_service: &str,
+        user: &str,
+        password: &str,
+        peer_ip: Option<&str>,
+    ) -> Result<PamStartOutcome> {
+        let std_stream = tokio_stream.into_std()?;
+        let _ = std_stream.set_nonblocking(true);
+        let cancel_guard = std_stream.try_clone().ok();
+        let stream = UnixStream::from_std(std_stream)?;
+        let (read_half, mut write_half) = stream.into_split();
+        let rhost = peer_ip.unwrap_or("");
+        let header = format!(
+            "INTERACTIVE\n{pam_service}\n{user}\n{rhost}\n{}\n",
+            to_hex(password.as_bytes())
+        );
+        timeout(PAM_IO_TIMEOUT, async {
+            write_half.write_all(header.as_bytes()).await?;
+            write_half.flush().await
+        })
+        .await
+        .context("PAM broker write timeout")??;
+
+        let session = Self {
+            transport: PamTransport::Socket {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+                cancel_guard,
+            },
+            rounds: 0,
+            finished: false,
+        };
+        session.into_start_outcome().await
+    }
+
+    async fn start_stdio_helper(
+        helper: &Path,
+        pam_service: &str,
+        user: &str,
+        password: &str,
+        peer_ip: Option<&str>,
+    ) -> Result<PamStartOutcome> {
+        ensure!(
+            helper.is_file(),
+            "PAM helper binary missing at {}",
+            helper.display()
+        );
+        let mut cmd = Command::new(helper);
+        cmd.arg("--interactive-stdio")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .context("spawning xb-pam-auth --interactive-stdio")?;
+        let mut stdin = child.stdin.take().context("missing xb-pam-auth stdin")?;
+        let stdout = child.stdout.take().context("missing xb-pam-auth stdout")?;
+        let rhost = peer_ip.unwrap_or("");
+        let header = format!(
+            "INTERACTIVE\n{pam_service}\n{user}\n{rhost}\n{}\n",
+            to_hex(password.as_bytes())
+        );
+        timeout(PAM_IO_TIMEOUT, async {
+            stdin.write_all(header.as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await
+        .context("PAM stdio helper write timeout")??;
+
+        let session = Self {
+            transport: PamTransport::Subprocess {
+                child: Box::new(child),
+                reader: BufReader::new(stdout),
+                writer: stdin,
+            },
+            rounds: 0,
+            finished: false,
+        };
+        session.into_start_outcome().await
+    }
+
+    async fn into_start_outcome(mut self) -> Result<PamStartOutcome> {
+        match self.read_next_step().await? {
+            PamStep::Approved => Ok(PamStartOutcome::Approved),
+            PamStep::Denied => Ok(PamStartOutcome::Denied),
+            PamStep::Challenge { prompt, echo, info } => Ok(PamStartOutcome::Challenge {
+                prompt,
+                echo,
+                info,
+                session: Box::new(self),
+            }),
+        }
+    }
+
+    pub async fn respond(&mut self, answer: &str) -> Result<PamStep> {
+        ensure!(!self.finished, "PAM conversation already finished");
+        ensure!(
+            answer.len() <= MAX_CHALLENGE_RESPONSE && !answer.contains('\0'),
+            "invalid PAM challenge response"
+        );
+        let payload = format!("RESPOND\t{}\n", to_hex(answer.as_bytes()));
+        let write_res = match &mut self.transport {
+            PamTransport::Socket { writer, .. } => {
+                timeout(PAM_IO_TIMEOUT, async {
+                    writer.write_all(payload.as_bytes()).await?;
+                    writer.flush().await
+                })
+                .await
+            }
+            PamTransport::Subprocess { writer, .. } => {
+                timeout(PAM_IO_TIMEOUT, async {
+                    writer.write_all(payload.as_bytes()).await?;
+                    writer.flush().await
+                })
+                .await
+            }
+        };
+        if let Err(e) = write_res.context("PAM response write timeout")? {
+            self.finished = true;
+            return Err(e.into());
+        }
+        self.read_next_step().await
+    }
+
+    async fn read_next_step(&mut self) -> Result<PamStep> {
+        let raw_line = match &mut self.transport {
+            PamTransport::Socket { reader, .. } => timeout(
+                PAM_ROUND_TIMEOUT,
+                read_bounded_line(reader, MAX_PAM_LINE_BYTES),
+            )
+            .await
+            .context("PAM conversation round timed out")??,
+            PamTransport::Subprocess { reader, .. } => timeout(
+                PAM_ROUND_TIMEOUT,
+                read_bounded_line(reader, MAX_PAM_LINE_BYTES),
+            )
+            .await
+            .context("PAM conversation round timed out")??,
+        };
+        if raw_line.is_empty() {
+            self.finish_clean().await;
+            return Ok(PamStep::Denied);
+        }
+        let trimmed = raw_line
+            .strip_suffix('\n')
+            .unwrap_or(&raw_line)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(&raw_line));
+
+        match trimmed {
+            "OK" => {
+                self.finish_clean().await;
+                Ok(PamStep::Approved)
+            }
+            "DENY" => {
+                self.finish_clean().await;
+                Ok(PamStep::Denied)
+            }
+            _ => {
+                let Some(rest) = trimmed.strip_prefix("CHALLENGE\t") else {
+                    self.cancel().await;
+                    anyhow::bail!("unexpected PAM interactive reply");
+                };
+                let mut parts = rest.split('\t');
+                let (Some(echo_str), Some(hex_prompt), Some(hex_info), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    self.cancel().await;
+                    anyhow::bail!("malformed PAM CHALLENGE fields");
+                };
+                let echo = match echo_str {
+                    "0" => false,
+                    "1" => true,
+                    _ => {
+                        self.cancel().await;
+                        anyhow::bail!("invalid PAM CHALLENGE echo flag");
+                    }
+                };
+                let prompt_bytes = match from_hex(hex_prompt) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.cancel().await;
+                        return Err(e);
+                    }
+                };
+                let info_bytes = match from_hex(hex_info) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.cancel().await;
+                        return Err(e);
+                    }
+                };
+                self.rounds += 1;
+                if self.rounds > MAX_PAM_ROUNDS {
+                    self.cancel().await;
+                    return Ok(PamStep::Denied);
+                }
+                Ok(PamStep::Challenge {
+                    prompt: String::from_utf8_lossy(&prompt_bytes).into_owned(),
+                    echo,
+                    info: String::from_utf8_lossy(&info_bytes).into_owned(),
+                })
+            }
+        }
+    }
+
+    async fn finish_clean(&mut self) {
+        self.finished = true;
+        match &mut self.transport {
+            PamTransport::Socket { cancel_guard, .. } => {
+                cancel_guard.take();
+            }
+            PamTransport::Subprocess { child, .. } => {
+                let _ = timeout(Duration::from_secs(1), child.wait()).await;
+            }
+        }
+    }
+
+    pub async fn cancel(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        match &mut self.transport {
+            PamTransport::Socket {
+                writer,
+                cancel_guard,
+                ..
+            } => {
+                cancel_guard.take();
+                let _ = timeout(Duration::from_millis(500), async {
+                    writer.write_all(b"CANCEL\n").await?;
+                    writer.shutdown().await
+                })
+                .await;
+            }
+            PamTransport::Subprocess { child, writer, .. } => {
+                let _ = timeout(Duration::from_millis(500), async {
+                    writer.write_all(b"CANCEL\n").await?;
+                    writer.shutdown().await
+                })
+                .await;
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
+impl Drop for PamConversationSession {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let PamTransport::Socket { cancel_guard, .. } = &mut self.transport
+            && let Some(mut sock) = cancel_guard.take()
+        {
+            use std::io::Write;
+            let _ = sock.write_all(b"CANCEL\n");
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 pub fn log_auth_attempt(user: &str, peer_ip: Option<IpAddr>, outcome: &str) {
     let clean_user: String = if user.is_empty() {
         "<empty>".to_owned()
@@ -338,6 +777,253 @@ mod tests {
                 .await?,
             Some(true)
         );
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interactive_pam_2round_3round_wrong_otp_round_cap_and_cancel_on_drop() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "xb-pam-mfa-sock-{}",
+            getrandom::u64().unwrap_or(71)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let sock = root.join("pam-mfa.sock");
+        let listener = UnixListener::bind(&sock)?;
+        let (cancel_seen_tx, cancel_seen_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let server = tokio::spawn(async move {
+            let mut cancel_tx = Some(cancel_seen_tx);
+            for case in 0..5 {
+                let (stream, _) = listener.accept().await?;
+                let mut reader = BufReader::new(stream);
+                let mut magic = String::new();
+                let mut service = String::new();
+                let mut user = String::new();
+                let mut rhost = String::new();
+                let mut hex_pw = String::new();
+                reader.read_line(&mut magic).await?;
+                reader.read_line(&mut service).await?;
+                reader.read_line(&mut user).await?;
+                reader.read_line(&mut rhost).await?;
+                reader.read_line(&mut hex_pw).await?;
+                assert_eq!(magic, "INTERACTIVE\n");
+                assert_eq!(service, "xbridge\n");
+                assert_eq!(user, "alice\n");
+                assert_eq!(rhost, "10.0.0.77\n");
+                let pw = String::from_utf8(from_hex(hex_pw.trim())?)?;
+                assert_eq!(pw, "first-factor-pw");
+
+                match case {
+                    // Case 0: 2-round Password + TOTP -> OK
+                    0 => {
+                        let ch = format!(
+                            "CHALLENGE\t0\t{}\t{}\n",
+                            to_hex(b"Verification code: "),
+                            to_hex(b"Enter 6-digit TOTP")
+                        );
+                        reader.get_mut().write_all(ch.as_bytes()).await?;
+                        let mut resp = String::new();
+                        reader.read_line(&mut resp).await?;
+                        let ans = String::from_utf8(from_hex(
+                            resp.trim().strip_prefix("RESPOND\t").unwrap(),
+                        )?)?;
+                        assert_eq!(ans, "123456");
+                        reader.get_mut().write_all(b"OK\n").await?;
+                    }
+                    // Case 1: 3-round Duo banner + option (echo=1) + OTP (echo=0) -> OK
+                    1 => {
+                        let duo_menu = "1. Duo Push to +1-XXX-555-0199\n2. SMS passcodes\nPasscode or option (1-2): ";
+                        let ch1 = format!(
+                            "CHALLENGE\t1\t{}\t{}\n",
+                            to_hex(duo_menu.as_bytes()),
+                            to_hex(b"Duo Two-Factor Login")
+                        );
+                        reader.get_mut().write_all(ch1.as_bytes()).await?;
+                        let mut r1 = String::new();
+                        reader.read_line(&mut r1).await?;
+                        let a1 = String::from_utf8(from_hex(
+                            r1.trim().strip_prefix("RESPOND\t").unwrap(),
+                        )?)?;
+                        assert_eq!(a1, "2");
+
+                        let ch2 = format!(
+                            "CHALLENGE\t0\t{}\t{}\n",
+                            to_hex(b"SMS passcode: "),
+                            to_hex(b"Passcodes sent via SMS")
+                        );
+                        reader.get_mut().write_all(ch2.as_bytes()).await?;
+                        let mut r2 = String::new();
+                        reader.read_line(&mut r2).await?;
+                        let a2 = String::from_utf8(from_hex(
+                            r2.trim().strip_prefix("RESPOND\t").unwrap(),
+                        )?)?;
+                        assert_eq!(a2, "998877");
+                        reader.get_mut().write_all(b"OK\n").await?;
+                    }
+                    // Case 2: Wrong OTP -> DENY
+                    2 => {
+                        let ch = format!("CHALLENGE\t0\t{}\t\n", to_hex(b"Verification code: "));
+                        reader.get_mut().write_all(ch.as_bytes()).await?;
+                        let mut resp = String::new();
+                        reader.read_line(&mut resp).await?;
+                        let ans = String::from_utf8(from_hex(
+                            resp.trim().strip_prefix("RESPOND\t").unwrap(),
+                        )?)?;
+                        assert_eq!(ans, "000000");
+                        reader.get_mut().write_all(b"DENY\n").await?;
+                    }
+                    // Case 3: Abrupt Drop of PamConversationSession sends CANCEL\n immediately
+                    3 => {
+                        let ch =
+                            format!("CHALLENGE\t0\t{}\t\n", to_hex(b"Push approval waiting: "));
+                        reader.get_mut().write_all(ch.as_bytes()).await?;
+                        let mut abort_line = String::new();
+                        reader.read_line(&mut abort_line).await?;
+                        if let Some(tx) = cancel_tx.take() {
+                            let _ = tx.send(abort_line);
+                        }
+                    }
+                    // Case 4: > 6 rounds capped and cancelled
+                    4 => {
+                        for r in 1..=7 {
+                            let ch = format!(
+                                "CHALLENGE\t0\t{}\t\n",
+                                to_hex(format!("Round {r}: ").as_bytes())
+                            );
+                            if reader.get_mut().write_all(ch.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await? == 0 || line == "CANCEL\n" {
+                                break;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        // Case 0: 2-round
+        let PamStartOutcome::Challenge {
+            prompt,
+            echo,
+            info,
+            mut session,
+        } = PamConversationSession::start_socket(
+            &sock,
+            "xbridge",
+            "alice",
+            "first-factor-pw",
+            Some("10.0.0.77"),
+        )
+        .await?
+        else {
+            panic!("expected 2FA challenge");
+        };
+        assert_eq!(prompt, "Verification code: ");
+        assert!(!echo);
+        assert_eq!(info, "Enter 6-digit TOTP");
+        assert_eq!(session.respond("123456").await?, PamStep::Approved);
+
+        // Case 1: 3-round Duo menu + sanitize_challenge_text check
+        let PamStartOutcome::Challenge {
+            prompt,
+            echo,
+            info,
+            mut session,
+        } = PamConversationSession::start_socket(
+            &sock,
+            "xbridge",
+            "alice",
+            "first-factor-pw",
+            Some("10.0.0.77"),
+        )
+        .await?
+        else {
+            panic!("expected Duo round 1 challenge");
+        };
+        assert!(echo);
+        let (clean_prompt, clean_info) =
+            xb_protocol::control::sanitize_challenge_text(&prompt, &info);
+        assert_eq!(clean_prompt, "Passcode or option (1-2): ");
+        assert!(clean_info.contains("Duo Two-Factor Login"));
+        assert!(clean_info.contains("1. Duo Push"));
+        let PamStep::Challenge {
+            prompt: p2,
+            echo: e2,
+            info: i2,
+        } = session.respond("2").await?
+        else {
+            panic!("expected Duo round 2 challenge");
+        };
+        assert_eq!(p2, "SMS passcode: ");
+        assert!(!e2);
+        assert_eq!(i2, "Passcodes sent via SMS");
+        assert_eq!(session.respond("998877").await?, PamStep::Approved);
+
+        // Case 2: Wrong OTP -> Denied
+        let PamStartOutcome::Challenge { mut session, .. } = PamConversationSession::start_socket(
+            &sock,
+            "xbridge",
+            "alice",
+            "first-factor-pw",
+            Some("10.0.0.77"),
+        )
+        .await?
+        else {
+            panic!("expected challenge");
+        };
+        assert_eq!(session.respond("000000").await?, PamStep::Denied);
+
+        // Case 3: Abrupt Drop -> broker observes CANCEL\n
+        {
+            let PamStartOutcome::Challenge { session, .. } = PamConversationSession::start_socket(
+                &sock,
+                "xbridge",
+                "alice",
+                "first-factor-pw",
+                Some("10.0.0.77"),
+            )
+            .await?
+            else {
+                panic!("expected challenge");
+            };
+            drop(session);
+        }
+        let cancel_msg = timeout(Duration::from_secs(2), cancel_seen_rx).await??;
+        assert_eq!(cancel_msg, "CANCEL\n");
+
+        // Case 4: > 6 rounds -> Denied on 7th challenge
+        let PamStartOutcome::Challenge { mut session, .. } = PamConversationSession::start_socket(
+            &sock,
+            "xbridge",
+            "alice",
+            "first-factor-pw",
+            Some("10.0.0.77"),
+        )
+        .await?
+        else {
+            panic!("expected round 1");
+        };
+        for expected_round in 2..=6 {
+            let step = session.respond("next").await?;
+            assert!(
+                matches!(step, PamStep::Challenge { ref prompt, .. } if prompt.contains(&expected_round.to_string()))
+            );
+        }
+        assert_eq!(session.respond("next").await?, PamStep::Denied);
+
+        // Constant-time token checks
+        let tok = generate_challenge_token()?;
+        assert_eq!(tok.len(), 32);
+        assert!(tokens_match_ct(&tok, &tok));
+        assert!(!tokens_match_ct(&tok, "00000000000000000000000000000000"));
+        assert!(!tokens_match_ct(&tok, &tok[..31]));
+
+        server.await??;
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

@@ -301,4 +301,21 @@ pub struct Serve {
     /// Name shared with the ingress route, independent of the X11 display.
     #[arg(long, default_value = "default", requires = "ingress_uid")]
     pub channel: String,
+    /// Clipboard data-loss-prevention policy: 'bidirectional', 'c2s-only', 's2c-only', or 'off'.
+    #[arg(
+        long,
+        default_value = "bidirectional",
+        value_parser = crate::dlp::parse_clipboard_policy
+    )]
+    pub clipboard_policy: xb_protocol::control::ClipboardPolicy,
+    /// File-transfer data-loss-prevention policy: 'bidirectional', 'upload-only', 'download-only', or 'off'.
+    #[arg(
+        long,
+        default_value = "bidirectional",
+        value_parser = crate::dlp::parse_file_policy
+    )]
+    pub file_policy: xb_protocol::control::FilePolicy,
+    /// Structured JSON SIEM audit log destination: 'stderr', 'off', or file path.
+    #[arg(long, default_value = "off")]
+    pub audit_log: crate::audit::AuditLogTarget,
 }

@@ -14,7 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use xb_capture::{Capture, RESET, layers::Underlay, metrics::Coverage};
 use xb_protocol::{
     Frame, Op, ROOT, Rect, Size, Stamp,
-    control::{Channel, Denial, Id, Info, MAX_SESSIONS, ShadowAccess, Ticket},
+    control::{Channel, Denial, DlpPolicy, Id, Info, MAX_SESSIONS, ShadowAccess, Ticket},
     live::{AssistEntry, AssistNotice, CursorShape, Input, MAX_ASSISTANTS},
 };
 use xb_raster::Desktop;
@@ -51,6 +51,7 @@ struct Entry {
     // is removed strictly after Xvfb/XFCE have exited and been waitpid'd (even if
     // an active Lease outlives Registry removal).
     display: Option<SharedDisplay>,
+    dlp_policy: DlpPolicy,
     grant: Option<Grant>,
     _permit: OwnedSemaphorePermit,
 }
@@ -70,7 +71,9 @@ struct Grant {
 }
 
 pub struct Binding {
+    pub session_id: Id,
     pub display: Weak<Mutex<Display>>,
+    pub dlp_policy: DlpPolicy,
     pub active: watch::Receiver<bool>,
     _permit: OwnedSemaphorePermit,
 }
@@ -535,6 +538,10 @@ impl Registry {
             .ok_or(Denial::Unavailable)
     }
 
+    pub fn session_dlp(&self, id: Id) -> Option<DlpPolicy> {
+        self.entries.lock().unwrap().get(&id).map(|e| e.dlp_policy)
+    }
+
     pub fn create(&self, name: String, size: Size, live: Option<&Launch>) -> Result<Info> {
         self.create_with_profile(name, size, live, None)
     }
@@ -556,7 +563,7 @@ impl Registry {
         let mut buf = [0; 16];
         getrandom::fill(&mut buf).map_err(|_| Denial::Unavailable)?;
         let id = Id(buf);
-        let display = match live {
+        let (display, dlp_policy) = match live {
             None => {
                 if let Some(pid) = profile.map(str::trim)
                     && !pid.is_empty()
@@ -564,7 +571,7 @@ impl Registry {
                 {
                     return Err(Denial::Unavailable);
                 }
-                None
+                (None, DlpPolicy::default())
             }
             Some(cfg) => {
                 xb_protocol::control::desktop_size(size).map_err(|_| Denial::Geometry)?;
@@ -593,7 +600,7 @@ impl Registry {
                 if let Some(dir) = cleanup {
                     launched.attach_cleanup_dir(dir);
                 }
-                Some(Arc::new(Mutex::new(launched)))
+                (Some(Arc::new(Mutex::new(launched))), effective.dlp_policy)
             }
         };
         let mut sessions = self.entries.lock().unwrap();
@@ -616,6 +623,7 @@ impl Registry {
                 shadows: BTreeMap::new(),
                 hub: Arc::new(MirrorHub::default()),
                 display,
+                dlp_policy,
                 grant: None,
                 _permit: permit,
             },
@@ -755,10 +763,12 @@ impl Registry {
             Channel::Files => &grant.files,
         };
         Ok(Binding {
+            session_id: t.id,
             display: entry
                 .display
                 .as_ref()
                 .map_or_else(Weak::new, Arc::downgrade),
+            dlp_policy: entry.dlp_policy,
             active: grant.alive.subscribe(),
             _permit: limit
                 .clone()

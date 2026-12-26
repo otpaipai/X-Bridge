@@ -1,5 +1,6 @@
 //! Text-only X11 CLIPBOARD + PRIMARY bridge with XFixes streaming watch.
 //! The owner belongs to the session, not to a connection.
+use crate::dlp::DlpAuditContext;
 use anyhow::{Result, bail, ensure};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -24,7 +25,10 @@ use x11rb::{
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
-use xb_protocol::exchange::{Clipboard, TEXT_LIMIT, text};
+use xb_protocol::{
+    control::DlpPolicy,
+    exchange::{Clipboard, TEXT_LIMIT, text},
+};
 use xb_transport::Wire;
 
 const SELECTION_WAIT: Duration = Duration::from_secs(3);
@@ -74,13 +78,41 @@ impl Service {
         })
     }
 
+    #[cfg(test)]
     pub async fn serve(
         &self,
         wire: &mut Wire,
         epoch: u64,
         active: watch::Receiver<bool>,
     ) -> Result<()> {
+        self.serve_with_policy(
+            wire,
+            epoch,
+            active,
+            DlpPolicy::default(),
+            &DlpAuditContext::noop(),
+        )
+        .await
+    }
+
+    pub async fn serve_with_policy(
+        &self,
+        wire: &mut Wire,
+        epoch: u64,
+        active: watch::Receiver<bool>,
+        policy: DlpPolicy,
+        audit: &DlpAuditContext,
+    ) -> Result<()> {
         let request = Clipboard::decode(wire.read(TEXT_LIMIT).await?, epoch)?;
+        if !audit.allow_clipboard(policy, &request) {
+            return match request {
+                Clipboard::Write(_) | Clipboard::Read => {
+                    wire.send(&Clipboard::Unsupported.encode(epoch)?).await
+                }
+                Clipboard::Watch => Ok(()),
+                _ => bail!("unexpected clipboard response"),
+            };
+        }
         if request == Clipboard::Watch {
             let mut rx = self.updates.clone();
             // Mark pre-existing state as seen so attaching never overwrites
@@ -1047,5 +1079,107 @@ mod tests {
         let _ = xvfb.kill();
         let _ = xvfb.wait();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn dlp_clipboard_policies_enforce_c2s_s2c_and_disabled() -> Result<()> {
+        use crate::audit::AuditLogger;
+        use serde_json::Value;
+        use xb_protocol::control::{ClipboardPolicy, FilePolicy};
+
+        let (jobs, _rx) = mpsc::sync_channel(8);
+        let (wake, _read) = UnixStream::pair()?;
+        let (_updates_tx, updates) = watch::channel((0u64, String::new()));
+        let svc = Service {
+            jobs,
+            wake: Arc::new(wake),
+            updates,
+        };
+        let (_alive_tx, active_rx) = watch::channel(true);
+        let (audit, buf) = AuditLogger::memory(Some("cad01"));
+        let ctx = DlpAuditContext {
+            audit,
+            user: Some("alice".into()),
+            peer: Some("10.0.0.2".into()),
+            session: Some("11111111111111111111111111111111".into()),
+        };
+        let epoch = 9u64;
+
+        // c2s-only blocks Read -> Unsupported and Watch -> immediate clean Ok(())
+        let c2s = DlpPolicy {
+            clipboard: ClipboardPolicy::ClientToServerOnly,
+            files: FilePolicy::Bidirectional,
+        };
+        {
+            let (c_io, s_io) = tokio::io::duplex(4096);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let svc_r = svc.clone();
+            let act_r = active_rx.clone();
+            let ctx_r = ctx.clone();
+            let fut = tokio::spawn(async move {
+                svc_r
+                    .serve_with_policy(&mut s_wire, epoch, act_r, c2s, &ctx_r)
+                    .await
+            });
+            c_wire.send(&Clipboard::Read.encode(epoch)?).await?;
+            let resp = Clipboard::decode(c_wire.read(TEXT_LIMIT).await?, epoch)?;
+            assert_eq!(resp, Clipboard::Unsupported);
+            fut.await??;
+        }
+        {
+            let (c_io, s_io) = tokio::io::duplex(4096);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let svc_w = svc.clone();
+            let act_w = active_rx.clone();
+            let ctx_w = ctx.clone();
+            let fut = tokio::spawn(async move {
+                let res = svc_w
+                    .serve_with_policy(&mut s_wire, epoch, act_w, c2s, &ctx_w)
+                    .await;
+                let _ = s_wire.finish().await;
+                res
+            });
+            c_wire.send(&Clipboard::Watch.encode(epoch)?).await?;
+            assert!(c_wire.read(TEXT_LIMIT).await.is_err());
+            fut.await??;
+        }
+
+        // s2c-only blocks Write -> Unsupported
+        let s2c = DlpPolicy {
+            clipboard: ClipboardPolicy::ServerToClientOnly,
+            files: FilePolicy::Bidirectional,
+        };
+        {
+            let (c_io, s_io) = tokio::io::duplex(4096);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let svc_wr = svc.clone();
+            let act_wr = active_rx.clone();
+            let ctx_wr = ctx.clone();
+            let fut = tokio::spawn(async move {
+                svc_wr
+                    .serve_with_policy(&mut s_wire, epoch, act_wr, s2c, &ctx_wr)
+                    .await
+            });
+            c_wire
+                .send(&Clipboard::Write("secret".into()).encode(epoch)?)
+                .await?;
+            let resp = Clipboard::decode(c_wire.read(TEXT_LIMIT).await?, epoch)?;
+            assert_eq!(resp, Clipboard::Unsupported);
+            fut.await??;
+        }
+
+        let raw = String::from_utf8(buf.lock().unwrap().clone())?;
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["details"]["operation"], "read");
+        assert_eq!(lines[0]["details"]["policy"], "c2s-only");
+        assert_eq!(lines[1]["details"]["operation"], "watch");
+        assert_eq!(lines[1]["details"]["policy"], "c2s-only");
+        assert_eq!(lines[2]["details"]["operation"], "write");
+        assert_eq!(lines[2]["details"]["policy"], "s2c-only");
+        Ok(())
     }
 }

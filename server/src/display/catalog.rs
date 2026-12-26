@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-use xb_protocol::Size;
+use xb_protocol::{
+    Size,
+    control::{ClipboardPolicy, DlpPolicy, FilePolicy},
+};
 
 use super::numa::NumaPolicy;
 
@@ -727,6 +730,7 @@ struct AdminProfileConf {
     id: String,
     label: String,
     action: AdminProfileAction,
+    dlp: DlpPolicy,
 }
 
 fn strip_matching_quotes(val: &str) -> &str {
@@ -745,6 +749,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
     let mut label: Option<String> = None;
     let mut exec_cmd: Option<String> = None;
     let mut desktop_ref: Option<String> = None;
+    let mut dlp = DlpPolicy::default();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -768,6 +773,8 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
             "label" => label = Some(val.to_owned()),
             "exec" => exec_cmd = Some(val.to_owned()),
             "desktop" => desktop_ref = Some(val.to_owned()),
+            "clipboard_policy" => dlp.clipboard = val.parse::<ClipboardPolicy>().ok()?,
+            "file_policy" => dlp.files = val.parse::<FilePolicy>().ok()?,
             _ => {}
         }
     }
@@ -794,6 +801,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
         id: resolved_id,
         label: resolved_label,
         action,
+        dlp,
     })
 }
 
@@ -1063,6 +1071,7 @@ pub struct Launch {
     pub wheel_gap_ms: u8,
     pub capture_stats: bool,
     pub numa: NumaPolicy,
+    pub dlp_policy: DlpPolicy,
 }
 
 impl Launch {
@@ -1173,6 +1182,7 @@ impl Launch {
 
         for conf in load_admin_profiles_from_dir(profiles_d, require_root_conf) {
             if conf.id == pid {
+                cloned.dlp_policy = self.dlp_policy.stricter(conf.dlp);
                 cloned.desktop = match conf.action {
                     AdminProfileAction::Exec(shell_body) => DesktopSession::InlineScript {
                         label: "X-Bridge".to_owned(),
@@ -1389,7 +1399,12 @@ Exec=FOO=1 /bin/sh -c true\n";
 
         fs::write(
             profiles_d.join("01-cad.conf"),
-            "id=cad-env\nlabel=轻量 EDA 环境 (xfwm4 + 终端) — 超长标签测试截断安全边界验证文字文字文字文字\nexec=/bin/sh -c true\n",
+            "id=cad-env\nlabel=轻量 EDA 环境 (xfwm4 + 终端) — 超长标签测试截断安全边界验证文字文字文字文字\nexec=/bin/sh -c true\nclipboard_policy=c2s-only\nfile_policy=upload-only\n",
+        )
+        .unwrap();
+        fs::write(
+            profiles_d.join("02-bad-dlp.conf"),
+            "id=bad-dlp\nlabel=Invalid DLP\nexec=/bin/sh -c true\nclipboard_policy=bogus\n",
         )
         .unwrap();
         fs::write(
@@ -1427,6 +1442,10 @@ Exec=FOO=1 /bin/sh -c true\n";
             wheel_gap_ms: 4,
             capture_stats: false,
             numa: NumaPolicy::resolve(NumaMode::Off).unwrap(),
+            dlp_policy: DlpPolicy {
+                clipboard: ClipboardPolicy::ServerToClientOnly,
+                files: FilePolicy::Bidirectional,
+            },
         };
 
         let host_catalog = launch.available_profiles();
@@ -1439,6 +1458,7 @@ Exec=FOO=1 /bin/sh -c true\n";
         assert!(cad.label.len() <= 64);
         assert!(catalog.iter().any(|p| p.id == "custom-wm"));
         assert!(!catalog.iter().any(|p| p.id.contains("compiz")));
+        assert!(!catalog.iter().any(|p| p.id == "bad-dlp"));
         assert!(catalog.iter().any(|p| p.id == "xstartup"));
 
         assert!(
@@ -1451,10 +1471,16 @@ Exec=FOO=1 /bin/sh -c true\n";
                 .with_profile_in(Some("auto"), &profiles_d, &xsessions_d, false)
                 .is_ok()
         );
-        assert!(
-            launch
-                .with_profile_in(Some("cad-env"), &profiles_d, &xsessions_d, false)
-                .is_ok()
+        let cad_launch = launch
+            .with_profile_in(Some("cad-env"), &profiles_d, &xsessions_d, false)
+            .unwrap();
+        // Global s2c-only + profile c2s-only => Disabled; global bidirectional + profile upload-only => UploadOnly!
+        assert_eq!(
+            cad_launch.dlp_policy,
+            DlpPolicy {
+                clipboard: ClipboardPolicy::Disabled,
+                files: FilePolicy::UploadOnly,
+            }
         );
         assert!(
             launch

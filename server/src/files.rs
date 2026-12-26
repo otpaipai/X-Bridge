@@ -1,10 +1,25 @@
 //! File operations are relative to directory descriptors opened on creation
 //! of this private session. A transfer never evaluates a peer-supplied path.
+use crate::dlp::DlpAuditContext;
 use anyhow::{Result, bail, ensure};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
-use std::{fs::File, os::unix::fs::MetadataExt, sync::Arc};
-use tokio::sync::watch;
-use xb_protocol::exchange::{ENTRIES, FILE_LIMIT, FileMessage, check_name};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io,
+    os::unix::fs::MetadataExt,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::watch,
+};
+use xb_protocol::{
+    control::DlpPolicy,
+    exchange::{ENTRIES, FILE_LIMIT, FileMessage, check_name},
+};
 use xb_transport::transfer::Stream;
 
 #[derive(Clone)]
@@ -100,13 +115,117 @@ impl Drop for Pending {
     }
 }
 
-pub async fn serve(
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn into_parts(self) -> (W, String) {
+        (self.inner, hex_digest(&self.hasher.finalize()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.hasher.update(&buf[..n]);
+                }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    remaining: u64,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R, expected_size: u64) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            remaining: expected_size,
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        hex_digest(&self.hasher.finalize())
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for HashingReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let filled = buf.filled();
+                if filled.len() > before && this.remaining > 0 {
+                    let newly_read = &filled[before..];
+                    let take = (newly_read.len() as u64).min(this.remaining) as usize;
+                    this.hasher.update(&newly_read[..take]);
+                    this.remaining -= take as u64;
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub async fn serve_with_policy(
     stream: &mut Stream<'_>,
     folders: Folders,
     active: &watch::Receiver<bool>,
+    policy: DlpPolicy,
+    audit: &DlpAuditContext,
 ) -> Result<()> {
     use FileMessage::*;
-    match stream.receive().await? {
+    let msg = stream.receive().await?;
+    if let Err(reason) = audit.allow_file(policy, &msg) {
+        bail!("{reason}");
+    }
+    match msg {
         List => {
             let names = tokio::task::spawn_blocking(move || folders.list()).await??;
             stream.send(Names(names)).await
@@ -116,27 +235,235 @@ pub async fn serve(
             let create_folders = folders.clone();
             let (pending, file) =
                 tokio::task::spawn_blocking(move || create_folders.create(&create_name)).await??;
-            let mut output = tokio::fs::File::from_std(file);
+            let mut output = HashingWriter::new(tokio::fs::File::from_std(file));
             stream.send(Ready(size)).await?;
             stream.collect(&mut output, size, |_, _| {}).await?;
-            output.sync_all().await?;
-            drop(output);
+            let (raw_output, sha256_hex) = output.into_parts();
+            raw_output.sync_all().await?;
+            drop(raw_output);
+            let commit_name = name.clone();
             let active_rx = active.clone();
-            tokio::task::spawn_blocking(move || pending.commit(&name, &active_rx)).await??;
+            tokio::task::spawn_blocking(move || pending.commit(&commit_name, &active_rx)).await??;
+            audit.log_file_transfer("file_upload", &name, size, &sha256_hex);
             stream.send(Stored(size)).await
         }
         Download(name, mbps) => {
+            let open_name = name.clone();
             let open_folders = folders.clone();
             let (file, size) =
-                tokio::task::spawn_blocking(move || open_folders.open(&name)).await??;
-            let mut input = tokio::fs::File::from_std(file);
+                tokio::task::spawn_blocking(move || open_folders.open(&open_name)).await??;
+            let mut input = HashingReader::new(tokio::fs::File::from_std(file), size);
             stream.send(Ready(size)).await?;
             stream.transmit(&mut input, size, mbps, |_, _| {}).await?;
+            let sha256_hex = input.finalize_hex();
+            audit.log_file_transfer("file_download", &name, size, &sha256_hex);
             // A portable SSH client can tear down the channel immediately
             // on exit. Echo the receipt so the last upload of control bytes
             // is known to have reached this endpoint before it disconnects.
             stream.send(Stored(size)).await
         }
         _ => bail!("expected a file request"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::AuditLogger;
+    use serde_json::Value;
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    use xb_protocol::control::{ClipboardPolicy, FilePolicy};
+    use xb_transport::Wire;
+
+    #[tokio::test]
+    async fn file_policy_enforces_directions_and_records_streaming_sha256() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("xb-files-dlp-{}", getrandom::u64().unwrap_or(55)));
+        let inbox_dir = root.join("Inbox");
+        let outbox_dir = root.join("Outbox");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&inbox_dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&outbox_dir)?;
+
+        // Seed an outbox file spanning >1 chunk (> 64 KiB) to test multi-chunk streaming SHA-256.
+        let out_payload: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        let expected_out_sha = format!("sha256:{}", hex_digest(&Sha256::digest(&out_payload)));
+        fs::write(outbox_dir.join("netlist.sp"), &out_payload)?;
+
+        let folders = Folders {
+            inbox: Arc::new(File::open(&inbox_dir)?),
+            outbox: Arc::new(File::open(&outbox_dir)?),
+        };
+        let (_alive_tx, active_rx) = watch::channel(true);
+        let (audit, buf) = AuditLogger::memory(Some("cad01"));
+        let ctx = DlpAuditContext {
+            audit,
+            user: Some("alice".into()),
+            peer: Some("10.0.0.8".into()),
+            session: Some("22222222222222222222222222222222".into()),
+        };
+        let epoch = 5u64;
+
+        // 1) upload-only: Upload succeeds + logs exact SHA-256; List & Download fail + log dlp_blocked
+        let upload_only = DlpPolicy {
+            clipboard: ClipboardPolicy::Bidirectional,
+            files: FilePolicy::UploadOnly,
+        };
+        let in_payload: Vec<u8> = (0..140_000u32).map(|i| ((i * 7) % 253) as u8).collect();
+        let expected_in_sha = format!("sha256:{}", hex_digest(&Sha256::digest(&in_payload)));
+        {
+            let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let f_cl = folders.clone();
+            let a_cl = active_rx.clone();
+            let ctx_cl = ctx.clone();
+            let srv = tokio::spawn(async move {
+                let mut st = Stream {
+                    wire: &mut s_wire,
+                    epoch,
+                };
+                serve_with_policy(&mut st, f_cl, &a_cl, upload_only, &ctx_cl).await
+            });
+            let mut cli = Stream {
+                wire: &mut c_wire,
+                epoch,
+            };
+            cli.send(FileMessage::Upload(
+                "layout.gds".into(),
+                in_payload.len() as u64,
+            ))
+            .await?;
+            assert_eq!(
+                cli.receive().await?,
+                FileMessage::Ready(in_payload.len() as u64)
+            );
+            let mut cursor = io::Cursor::new(in_payload.clone());
+            cli.transmit(&mut cursor, in_payload.len() as u64, 0, |_, _| {})
+                .await?;
+            srv.await??;
+            assert_eq!(fs::read(inbox_dir.join("layout.gds"))?, in_payload);
+        }
+
+        for blocked_msg in [
+            FileMessage::List,
+            FileMessage::Download("netlist.sp".into(), 0),
+        ] {
+            let (c_io, s_io) = tokio::io::duplex(16 * 1024);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let f_cl = folders.clone();
+            let a_cl = active_rx.clone();
+            let ctx_cl = ctx.clone();
+            let srv = tokio::spawn(async move {
+                let mut st = Stream {
+                    wire: &mut s_wire,
+                    epoch,
+                };
+                let res = serve_with_policy(&mut st, f_cl, &a_cl, upload_only, &ctx_cl).await;
+                if res.is_err() {
+                    let _ = st.send(FileMessage::Rejected).await;
+                }
+                res
+            });
+            let mut cli = Stream {
+                wire: &mut c_wire,
+                epoch,
+            };
+            cli.send(blocked_msg).await?;
+            assert!(cli.receive().await.is_err());
+            assert!(srv.await?.is_err());
+        }
+
+        // 2) download-only: Upload blocked; List & Download succeed + log exact SHA-256
+        let download_only = DlpPolicy {
+            clipboard: ClipboardPolicy::Bidirectional,
+            files: FilePolicy::DownloadOnly,
+        };
+        {
+            let (c_io, s_io) = tokio::io::duplex(16 * 1024);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let f_cl = folders.clone();
+            let a_cl = active_rx.clone();
+            let ctx_cl = ctx.clone();
+            let srv = tokio::spawn(async move {
+                let mut st = Stream {
+                    wire: &mut s_wire,
+                    epoch,
+                };
+                let res = serve_with_policy(&mut st, f_cl, &a_cl, download_only, &ctx_cl).await;
+                if res.is_err() {
+                    let _ = st.send(FileMessage::Rejected).await;
+                }
+                res
+            });
+            let mut cli = Stream {
+                wire: &mut c_wire,
+                epoch,
+            };
+            cli.send(FileMessage::Upload("blocked.txt".into(), 4))
+                .await?;
+            assert!(cli.receive().await.is_err());
+            assert!(srv.await?.is_err());
+        }
+        {
+            let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let f_cl = folders.clone();
+            let a_cl = active_rx.clone();
+            let ctx_cl = ctx.clone();
+            let srv = tokio::spawn(async move {
+                let mut st = Stream {
+                    wire: &mut s_wire,
+                    epoch,
+                };
+                serve_with_policy(&mut st, f_cl, &a_cl, download_only, &ctx_cl).await
+            });
+            let mut cli = Stream {
+                wire: &mut c_wire,
+                epoch,
+            };
+            cli.send(FileMessage::Download("netlist.sp".into(), 0))
+                .await?;
+            let FileMessage::Ready(sz) = cli.receive().await? else {
+                panic!("expected Ready");
+            };
+            assert_eq!(sz, out_payload.len() as u64);
+            let mut collected = Vec::new();
+            cli.collect(&mut collected, sz, |_, _| {}).await?;
+            cli.send(FileMessage::Stored(sz)).await?;
+            assert_eq!(cli.receive().await?, FileMessage::Stored(sz));
+            srv.await??;
+            assert_eq!(collected, out_payload);
+        }
+
+        let raw = String::from_utf8(buf.lock().unwrap().clone())?;
+        let records: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[0]["event"], "file_upload");
+        assert_eq!(records[0]["details"]["filename"], "layout.gds");
+        assert_eq!(records[0]["details"]["bytes"], in_payload.len());
+        assert_eq!(records[0]["details"]["sha256"], expected_in_sha);
+
+        assert_eq!(records[1]["event"], "dlp_blocked");
+        assert_eq!(records[1]["details"]["operation"], "list");
+        assert_eq!(records[2]["event"], "dlp_blocked");
+        assert_eq!(records[2]["details"]["operation"], "download");
+        assert_eq!(records[3]["event"], "dlp_blocked");
+        assert_eq!(records[3]["details"]["operation"], "upload");
+
+        assert_eq!(records[4]["event"], "file_download");
+        assert_eq!(records[4]["details"]["filename"], "netlist.sp");
+        assert_eq!(records[4]["details"]["bytes"], out_payload.len());
+        assert_eq!(records[4]["details"]["sha256"], expected_out_sha);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }
