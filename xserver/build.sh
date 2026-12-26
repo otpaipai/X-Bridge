@@ -43,7 +43,7 @@ for v in "${variants[@]}"; do
             patch --batch -d "$src" -p1 --fuzz=0 < xserver/hooks.patch
             cp xserver/hooks.patch "$root/patch.applied"
         fi
-        for f in xserver/xb_capture.{c,h}; do
+        for f in xserver/xb_abi_limits.h xserver/xb_capture.{c,h}; do
             dest="$src/include/${f##*/}"
             cmp -s "$f" "$dest" || cp "$f" "$dest"
         done

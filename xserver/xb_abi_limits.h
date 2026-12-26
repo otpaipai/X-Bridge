@@ -1,0 +1,10 @@
+#ifndef XB_ABI_LIMITS_H
+#define XB_ABI_LIMITS_H
+
+#define XB_MAX_SIDE (8192U)
+#define XB_MAX_PIXELS (7680U * 2160U)
+#define XB_MAX_OPS (4096U)
+#define XB_MAX_CAPTURE_SURFACES (129U)
+#define XB_RESOURCE_BUDGET (128U * 1024U * 1024U)
+
+#endif /* XB_ABI_LIMITS_H */

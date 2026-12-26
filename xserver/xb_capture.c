@@ -26,17 +26,18 @@
 #include <X11/Xproto.h>
 #include "privates.h"
 #include "randrstr.h"
+#include "xb_abi_limits.h"
 #include "xb_capture.h"
 
-#define MAX_OBJECTS 129
-#define MAX_OPS 4096
-#define MAX_PIXELS (7680U * 2160U)
+#define MAX_OBJECTS XB_MAX_CAPTURE_SURFACES
+#define MAX_OPS XB_MAX_OPS
+#define MAX_PIXELS XB_MAX_PIXELS
 #define MAX_WORK (16U * MAX_PIXELS)
 #define MAX_TREE_BYTES (192U * 1024U)
 #define MAX_MASK_ROWS (16U * 1024U)
 #define MAX_NODES 1024
 #define MAX_LEARNS 128
-#define RESOURCE_BUDGET (64U * 1024 * 1024)
+#define RESOURCE_BUDGET XB_RESOURCE_BUDGET
 #define RGB 0x00ffffffU
 enum { XB_CREATE = 1, XB_DROP, XB_FILL, XB_COPY, XB_MOVE, XB_PATCH, XB_SAVE,
        XB_LOGIC, XB_LINE, XB_GLYPH };
@@ -65,6 +66,7 @@ typedef struct {
 } Object;
 
 static Slot *slot;
+static size_t slot_len;
 static Object objects[MAX_OBJECTS];
 static uint32_t generation = 1, flags, count, group, examined, accepted, rejected;
 static uint32_t accepted_area, rejected_area, w, h, limit = MAX_OPS;
@@ -74,6 +76,8 @@ static Op ops[MAX_OPS];
 static Bool publishing;
 static int enabled = -1;
 static int live_memfd = -1;
+static int live_notify_fd = -1;
+static CloseScreenProcPtr orig_close_screen;
 /* Private control bit, never part of the publication flags. */
 enum { ARM_WAKE = 64 };
 static int live_wake = -1;
@@ -180,7 +184,10 @@ object_limit(void)
 static inline size_t
 pixmap_budget(void)
 {
-    return RESOURCE_BUDGET - (with_tree ? (size_t)w * h * 4 : 0);
+    if (!with_tree)
+        return RESOURCE_BUDGET;
+    size_t reserve = (size_t)w * (size_t)h * 4U;
+    return reserve >= RESOURCE_BUDGET ? 0 : RESOURCE_BUDGET - reserve;
 }
 
 /* One hint at most between armed publications, even if an operation
@@ -257,14 +264,27 @@ lookup(DrawablePtr d)
     return NULL;
 }
 
+static void
+on_damage_destroy(DamagePtr dmg, void *closure)
+{
+    Object *o = closure;
+    if (!o || o->damage != dmg)
+        return;
+    cancel_learns(o, NULL, NULL);
+    if (o->id && o->pix)
+        tracked_bytes -= (size_t)o->pix->drawable.width * o->pix->drawable.height * 4;
+    RegionUninit(&o->invalid);
+    *o = (Object){0};
+}
+
 static Bool
 track(Object *o, PixmapPtr p, uint32_t id, uint32_t gen)
 {
     BoxRec full = { 0, 0, p->drawable.width, p->drawable.height };
     Bool watch = o == objects && (live_wake >= 0 || with_metrics);
-    DamagePtr dmg = DamageCreate(watch ? root_nonempty : NULL, NULL,
+    DamagePtr dmg = DamageCreate(watch ? root_nonempty : NULL, on_damage_destroy,
                                  watch ? DamageReportNonEmpty : DamageReportNone, FALSE,
-                                 p->drawable.pScreen, NULL);
+                                 p->drawable.pScreen, o);
     if (!dmg)
         return FALSE;
     DamageRegister(&p->drawable, dmg);
@@ -277,12 +297,14 @@ static void
 forget(Object *o)
 {
     if (o->pix) {
+        DamagePtr dmg = o->damage;
         cancel_learns(o, NULL, NULL);
         if (o->id)
             tracked_bytes -= (size_t)o->pix->drawable.width * o->pix->drawable.height * 4;
-        DamageDestroy(o->damage);
         RegionUninit(&o->invalid);
         *o = (Object){0};
+        if (dmg)
+            DamageDestroy(dmg);
     }
 }
 
@@ -320,9 +342,10 @@ xb_create(PixmapPtr p)
         p->drawable.bitsPerPixel != 32 || !p->drawable.id)
         return;
     unsigned width = p->drawable.width, height = p->drawable.height;
-    size_t size = (size_t)width * height * 4;
-    if (width > 8192 || height > 8192 || tracked_bytes + size > RESOURCE_BUDGET ||
-        generation == UINT32_MAX)
+    if (width > XB_MAX_SIDE || height > XB_MAX_SIDE || generation == UINT32_MAX)
+        return;
+    size_t size = (size_t)width * (size_t)height * 4U;
+    if (size > RESOURCE_BUDGET || tracked_bytes > RESOURCE_BUDGET - size)
         return;
     for (unsigned i = 1; i < MAX_OBJECTS; ++i) {
         Object *o = &objects[i];
@@ -359,10 +382,12 @@ static Object *
 visible_source(PixmapPtr p)
 {
     unsigned width = p->drawable.width, height = p->drawable.height;
-    size_t size = (size_t)width * height * 4;
-    if (width > 8192 || height > 8192 || size < 4096U * 4 ||
-        size > pixmap_budget() || generation == UINT32_MAX ||
+    if (width > XB_MAX_SIDE || height > XB_MAX_SIDE || generation == UINT32_MAX ||
         !p->devPrivates || dixGetPrivate(&p->devPrivates, &ordinary_key) != p)
+        return NULL;
+    size_t size = (size_t)width * (size_t)height * 4U;
+    size_t budget = pixmap_budget();
+    if (size < 4096U * 4U || size > budget)
         return NULL;
     for (;;) {
         Object *victim = NULL, *empty = NULL;
@@ -375,7 +400,7 @@ visible_source(PixmapPtr p)
                 victim = o;
             }
         }
-        if (empty && tracked_bytes + size <= pixmap_budget()) {
+        if (empty && tracked_bytes <= budget && budget - tracked_bytes >= size) {
             if (!track(empty, p, empty - objects, 0))
                 return NULL;
             tracked_bytes += size;
@@ -667,7 +692,7 @@ xb_segment_run(int x, int y, int dx, int dy, int error, int len)
     int major = max(abs(dx), abs(dy));
     if (line_batch.used == 1024 || !inside(objects, x, y, 1, 1) ||
         dx < -65535 || dx > 65535 || dy < -65535 || dy > 65535 ||
-        len < 0 || len > 8192 || len > major + 1 ||
+        len < 0 || len > (int)XB_MAX_SIDE || len > major + 1 ||
         (major ? (error >= 0 || error < -2*major) : (error > 0 || error < -1))) {
         line_batch.active = FALSE;
         return;
@@ -977,6 +1002,23 @@ xb_request_done(void)
     }
 }
 
+static void xb_reset_state(void);
+
+static Bool
+xb_close_screen(ScreenPtr screen)
+{
+    CloseScreenProcPtr close_fn = orig_close_screen;
+    orig_close_screen = NULL;
+    if (live_notify_fd >= 0)
+        RemoveNotifyFd(live_notify_fd);
+    xb_reset_state();
+    if (close_fn) {
+        screen->CloseScreen = close_fn;
+        return (*close_fn)(screen);
+    }
+    return TRUE;
+}
+
 static Bool
 open_slot(WindowPtr root)
 {
@@ -989,16 +1031,18 @@ open_slot(WindowPtr root)
     long fd = live_memfd >= 0 ? live_memfd : strtol(env, &end, 10);
     w = root->drawable.width;
     h = root->drawable.height;
-    size_t len = sizeof(Slot) + (size_t)w * h * 4;
+    if (fd < 3 || fd > INT32_MAX || (live_memfd < 0 && *end) || !w || !h ||
+        w > XB_MAX_SIDE || h > XB_MAX_SIDE ||
+        (uint64_t)w * (uint64_t)h > MAX_PIXELS)
+        return FALSE;
+    size_t len = sizeof(Slot) + (size_t)w * (size_t)h * 4U;
     if (with_tree)
         len += MAX_TREE_BYTES;
     if (with_masks)
         len += sizeof(mask_data);
     if (with_metrics)
         len += sizeof(metrics);
-    if (fd < 3 || fd > INT32_MAX || (live_memfd < 0 && *end) || !w || !h || w > 8192 || h > 8192 ||
-        w * h > MAX_PIXELS || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-        st.st_size != (off_t)len)
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != (off_t)len)
         return FALSE;
     int seals = fcntl(fd, F_GET_SEALS);
     if (seals < 0 || !(seals & F_SEAL_SHRINK) || !(seals & F_SEAL_GROW))
@@ -1017,6 +1061,11 @@ open_slot(WindowPtr root)
     split_copies = with_tree || raster_ops || visible_pixmaps || with_masks ||
         getenv("XB_SPLIT_COPIES") != NULL;
     slot = ptr;
+    slot_len = len;
+    if (!orig_close_screen) {
+        orig_close_screen = screen->CloseScreen;
+        screen->CloseScreen = xb_close_screen;
+    }
     force_reset(0);
     return TRUE;
 }
@@ -1413,25 +1462,50 @@ live_size(ScreenPtr screen, unsigned width, unsigned height)
     if (!mode)
         return FALSE;
     RRModePtr old = output->modes[0];
-    /* Pin the previous mode through both output and CRTC updates. */
+    RRModePtr old_crtc_mode = crtc->mode;
+    int old_crtc_x = crtc->x, old_crtc_y = crtc->y;
+    Rotation old_rotation = crtc->rotation;
+    int old_num_outputs = crtc->numOutputs;
+    CARD16 old_min_w = priv->minWidth, old_min_h = priv->minHeight;
+    CARD16 old_max_w = priv->maxWidth, old_max_h = priv->maxHeight;
+    /* Pin the previous modes through output, CRTC, and screen-size updates. */
     old->refcnt++;
+    if (old_crtc_mode && old_crtc_mode != old)
+        old_crtc_mode->refcnt++;
     if (!RROutputSetModes(output, &mode, 1, 1)) {
         RRModeDestroy(mode);
         RRModeDestroy(old);
+        if (old_crtc_mode && old_crtc_mode != old)
+            RRModeDestroy(old_crtc_mode);
         return FALSE;
     }
     Bool ok = RRCrtcNotify(crtc, mode, 0, 0, RR_Rotate_0, NULL, 1, &output);
+    if (ok) {
+        RRScreenSetSizeRange(screen, width, height, width, height);
+        ok = RRScreenSizeSet(screen, width, height,
+                             dpi_to_mm(width, dpi_x), dpi_to_mm(height, dpi_y));
+    }
+    if (!ok) {
+        RRScreenSetSizeRange(screen, old_min_w, old_min_h, old_max_w, old_max_h);
+        RRCrtcNotify(crtc, old_crtc_mode, old_crtc_x, old_crtc_y, old_rotation,
+                     NULL, old_num_outputs, old_num_outputs ? &output : NULL);
+        old->refcnt++;
+        if (!RROutputSetModes(output, &old, 1, 1))
+            RRModeDestroy(old);
+        if (old != mode && !mode->userScreen && mode->refcnt == 1)
+            FreeResource(mode->mode.id, RT_NONE);
+        RRModeDestroy(old);
+        if (old_crtc_mode && old_crtc_mode != old)
+            RRModeDestroy(old_crtc_mode);
+        return FALSE;
+    }
     /* Release the server-created resource when no output uses it. Avoid
      * unbounded mode growth while dragging a local window edge. */
     if (old != mode && !old->userScreen && old->refcnt == 2)
         FreeResource(old->mode.id, RT_NONE);
     RRModeDestroy(old);
-    if (!ok)
-        return FALSE;
-    RRScreenSetSizeRange(screen, width, height, width, height);
-    if (!RRScreenSizeSet(screen, width, height,
-                         dpi_to_mm(width, dpi_x), dpi_to_mm(height, dpi_y)))
-        return FALSE;
+    if (old_crtc_mode && old_crtc_mode != old)
+        RRModeDestroy(old_crtc_mode);
     screen_dpi_x = dpi_x;
     screen_dpi_y = dpi_y;
     last_mm_w = screen->mmWidth;
@@ -1477,6 +1551,27 @@ live_notify(int fd, int ready, void *data)
     }
 }
 
+static void
+close_cmsg_fds(struct msghdr *msg)
+{
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg); cmsg;
+         cmsg = CMSG_NXTHDR(msg, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
+            continue;
+        if (cmsg->cmsg_len < CMSG_LEN(0))
+            continue;
+        size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
+        size_t nfds = payload / sizeof(int);
+        const unsigned char *cmsg_data = CMSG_DATA(cmsg);
+        for (size_t i = 0; i < nfds; ++i) {
+            int rfd;
+            memcpy(&rfd, cmsg_data + i * sizeof(int), sizeof(rfd));
+            if (rfd >= 0)
+                close(rfd);
+        }
+    }
+}
+
 /* Optional one-time transfer on the private SOCK_SEQPACKET channel, before
  * any requests. No filesystem name or inherited display is involved. */
 static int
@@ -1494,19 +1589,63 @@ receive_wake(int fd)
     do {
         n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
     } while (n < 0 && errno == EINTR);
-    if (n != 1 || marker != 'W' || msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+    if (n < 0)
         return -1;
+    if (n != 1 || marker != 'W' || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+        close_cmsg_fds(&msg);
+        return -1;
+    }
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
-        cmsg->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(&msg, cmsg))
+        cmsg->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(&msg, cmsg)) {
+        close_cmsg_fds(&msg);
         return -1;
+    }
     int result;
     memcpy(&result, CMSG_DATA(cmsg), sizeof(result));
+    if (result < 0)
+        return -1;
     int descriptor_flags = fcntl(result, F_GETFL);
     int type;
     socklen_t len = sizeof(type);
-    return descriptor_flags >= 0 && (descriptor_flags & O_NONBLOCK) &&
-        !getsockopt(result, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_DGRAM ? result : -1;
+    if (descriptor_flags >= 0 && (descriptor_flags & O_NONBLOCK) &&
+        !getsockopt(result, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_DGRAM)
+        return result;
+    close(result);
+    return -1;
+}
+
+static void
+xb_reset_state(void)
+{
+    for (unsigned i = 0; i < MAX_OBJECTS; ++i)
+        forget(&objects[i]);
+    tracked_bytes = 0;
+    nlearns = 0;
+    memset(learns, 0, sizeof(learns));
+    if (slot) {
+        munmap(slot, slot_len);
+        slot = NULL;
+        slot_len = 0;
+    }
+    RegionUninit(&dirty);
+    RegionNull(&dirty);
+    count = group = examined = accepted = rejected = 0;
+    accepted_area = rejected_area = 0;
+    flags = 0;
+    w = h = 0;
+    limit = MAX_OPS;
+    publishing = FALSE;
+    wake_armed = FALSE;
+    mask_rows = mask_count = 0;
+    memset(&text_batch, 0, sizeof(text_batch));
+    span_request = filled_screen = FALSE;
+    memset(&line_batch, 0, sizeof(line_batch));
+    screen_dpi_x = screen_dpi_y = 0;
+    last_mm_w = last_mm_h = 0;
+    memset(metrics, 0, sizeof(metrics));
+    damage_opcode = damage_minor = 0;
+    next_serial = 0;
 }
 
 void
@@ -1535,20 +1674,29 @@ xb_live_init(ScreenPtr screen)
 {
     if (!getenv("XB_LIVE_CAPTURE"))
         return;
-    /* stdio is used solely for capability transfer at exec. Duplicate to
-       private close-on-exec descriptors, then restore stdin/out to /dev/null. */
-    live_memfd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
-    int notify = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
-    int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
-    int type;
-    socklen_t len = sizeof(type);
-    if (live_memfd < 0 || notify < 0 || nullfd < 0 ||
-        getsockopt(notify, SOL_SOCKET, SO_TYPE, &type, &len) ||
-        type != SOCK_SEQPACKET || dup2(nullfd, STDIN_FILENO) == -1 ||
-        dup2(nullfd, STDOUT_FILENO) == -1 ||
-        !SetNotifyFd(notify, live_notify, X_NOTIFY_READ, screen))
+    if (serverGeneration == 1) {
+        /* stdio is used solely for capability transfer at exec. Duplicate to
+           private close-on-exec descriptors, then restore stdin/out to /dev/null. */
+        live_memfd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        live_notify_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        int type;
+        socklen_t len = sizeof(type);
+        if (live_memfd < 0 || live_notify_fd < 0 || nullfd < 0 ||
+            getsockopt(live_notify_fd, SOL_SOCKET, SO_TYPE, &type, &len) ||
+            type != SOCK_SEQPACKET || dup2(nullfd, STDIN_FILENO) == -1 ||
+            dup2(nullfd, STDOUT_FILENO) == -1)
+            FatalError("X-Bridge: invalid capture descriptors\n");
+        close(nullfd);
+        if (getenv("XB_IDLE_WAKE") && (live_wake = receive_wake(live_notify_fd)) < 0)
+            FatalError("X-Bridge: missing nonblocking wake descriptor\n");
+    } else {
+        xb_reset_state();
+        if (live_memfd < 0 || live_notify_fd < 0)
+            FatalError("X-Bridge: invalid capture descriptors\n");
+    }
+    if (!SetNotifyFd(live_notify_fd, live_notify, X_NOTIFY_READ, screen))
         FatalError("X-Bridge: invalid capture descriptors\n");
-    close(nullfd);
-    if (getenv("XB_IDLE_WAKE") && (live_wake = receive_wake(notify)) < 0)
-        FatalError("X-Bridge: missing nonblocking wake descriptor\n");
+    orig_close_screen = screen->CloseScreen;
+    screen->CloseScreen = xb_close_screen;
 }
