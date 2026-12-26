@@ -30,7 +30,7 @@
 
 #define MAX_OBJECTS 129
 #define MAX_OPS 4096
-#define MAX_PIXELS (4096U * 2160U)
+#define MAX_PIXELS (7680U * 2160U)
 #define MAX_WORK (16U * MAX_PIXELS)
 #define MAX_TREE_BYTES (192U * 1024U)
 #define MAX_MASK_ROWS (16U * 1024U)

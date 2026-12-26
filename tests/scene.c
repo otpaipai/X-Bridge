@@ -789,12 +789,12 @@ int main(int argc, char **argv)
     else if (argc == 2 && !strcmp(argv[1], "images"))
         image_cases();
     else if (argc == 2 && !strcmp(argv[1], "budget")) {
-        /* 68 full-size fills fit in 16 * 4096 * 2160 pixels. The next
+        /* 128 full-size fills fit in 16 * 7680 * 2160 pixels. The next
          * whole fill crosses the bound, far below the record count cap. */
-        for (unsigned i = 0; i < 68; ++i)
+        for (unsigned i = 0; i < 128; ++i)
             fill(root, 0, 0, WIDTH, HEIGHT, random32() >> 8);
         barrier("work-below");
-        for (unsigned i = 0; i < 69; ++i)
+        for (unsigned i = 0; i < 129; ++i)
             fill(root, 0, 0, WIDTH, HEIGHT, random32() >> 8);
         barrier("work-overflow");
         copy(root, root, 0, 0, 50, 50, 32, 12);
