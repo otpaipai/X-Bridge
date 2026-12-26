@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use xb_protocol::control::{Denial, DevicePair, MAX_CERT_DER, MAX_PASSWORD};
@@ -438,7 +438,41 @@ pub fn verify_passwd_entry(path: &Path, user: &str, password: &str) -> Result<Op
     Ok(Some(ok))
 }
 
-pub async fn verify_pam(pam_service: &str, user: &str, password: &str) -> Result<bool> {
+pub async fn verify_passwd_entry_async(
+    path: PathBuf,
+    user: String,
+    password: String,
+) -> Result<Option<bool>> {
+    tokio::task::spawn_blocking(move || verify_passwd_entry(&path, &user, &password))
+        .await
+        .context("PBKDF2 verification worker panicked")?
+}
+
+pub fn log_auth_attempt(user: &str, peer_ip: Option<IpAddr>, outcome: &str) {
+    let clean_user: String = if user.is_empty() {
+        "<empty>".to_owned()
+    } else {
+        user.chars()
+            .take(64)
+            .map(|c| {
+                if c.is_control() || c.is_whitespace() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
+    let peer = peer_ip.map_or_else(|| "local".to_owned(), |ip| ip.to_string());
+    eprintln!("xbridge-auth: user={clean_user} peer={peer} outcome={outcome}");
+}
+
+pub async fn verify_pam(
+    pam_service: &str,
+    user: &str,
+    password: &str,
+    peer_ip: Option<&str>,
+) -> Result<bool> {
     validate_username(user)?;
     ensure!(
         !pam_service.is_empty()
@@ -462,14 +496,16 @@ pub async fn verify_pam(pam_service: &str, user: &str, password: &str) -> Result
         "PAM helper binary missing at {}",
         helper.display()
     );
-    let mut child = Command::new(&helper)
-        .env_clear()
+    let mut cmd = Command::new(&helper);
+    cmd.env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawning xb-pam-auth")?;
+        .kill_on_drop(true);
+    if let Some(ip) = peer_ip.filter(|s| !s.is_empty() && !s.contains('\0')) {
+        cmd.env("XB_PAM_RHOST", ip);
+    }
+    let mut child = cmd.spawn().context("spawning xb-pam-auth")?;
     let payload = format!("{pam_service}\n{user}\n{password}\n");
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(payload.as_bytes()).await?;
@@ -488,25 +524,41 @@ pub async fn verify_secret(
     pam_service: &str,
     user: &str,
     password: &str,
+    peer_ip: Option<IpAddr>,
 ) -> Result<bool> {
+    let peer_str = peer_ip.map(|ip| ip.to_string());
     match mode {
         PasswordAuthMode::Off => Ok(false),
         PasswordAuthMode::Passwd => {
             for candidate in [passwd_file, user_home_passwd].into_iter().flatten() {
-                if let Some(matched) = verify_passwd_entry(candidate, user, password)? {
+                if let Some(matched) = verify_passwd_entry_async(
+                    candidate.to_path_buf(),
+                    user.to_owned(),
+                    password.to_owned(),
+                )
+                .await?
+                {
                     return Ok(matched);
                 }
             }
             Ok(false)
         }
-        PasswordAuthMode::Pam => verify_pam(pam_service, user, password).await,
+        PasswordAuthMode::Pam => verify_pam(pam_service, user, password, peer_str.as_deref()).await,
         PasswordAuthMode::Auto => {
             for candidate in [passwd_file, user_home_passwd].into_iter().flatten() {
-                if let Some(matched) = verify_passwd_entry(candidate, user, password)? {
+                if let Some(matched) = verify_passwd_entry_async(
+                    candidate.to_path_buf(),
+                    user.to_owned(),
+                    password.to_owned(),
+                )
+                .await?
+                {
                     return Ok(matched);
                 }
             }
-            verify_pam(pam_service, user, password).await.or(Ok(false))
+            verify_pam(pam_service, user, password, peer_str.as_deref())
+                .await
+                .or(Ok(false))
         }
     }
 }
@@ -545,22 +597,33 @@ impl AuthLimiter {
         let now = Instant::now();
         let mut map = self.entries.lock().unwrap();
         if map.len() >= MAX_TRACKED_FAILURES {
-            map.retain(|_, v| now.duration_since(v.last_failure) < Duration::from_secs(300));
+            map.retain(|_, v| {
+                now.saturating_duration_since(v.last_failure) < Duration::from_secs(300)
+                    || v.blocked_until.is_some_and(|until| now < until)
+            });
         }
         if success {
             map.remove(&format!("u:{user}"));
             return;
         }
-        if map.len() >= MAX_TRACKED_FAILURES {
-            return;
-        }
         for key in Self::keys(peer_ip, user) {
+            if !map.contains_key(&key) && map.len() >= MAX_TRACKED_FAILURES {
+                let victim = map
+                    .iter()
+                    .filter(|(_, v)| v.blocked_until.is_none_or(|until| now >= until))
+                    .min_by_key(|(_, v)| v.last_failure)
+                    .or_else(|| map.iter().min_by_key(|(_, v)| v.last_failure))
+                    .map(|(k, _)| k.clone());
+                if let Some(victim) = victim {
+                    map.remove(&victim);
+                }
+            }
             let entry = map.entry(key).or_insert(FailureState {
                 failures: 0,
                 last_failure: now,
                 blocked_until: None,
             });
-            if now.duration_since(entry.last_failure) > Duration::from_secs(120) {
+            if now.saturating_duration_since(entry.last_failure) > Duration::from_secs(120) {
                 entry.failures = 0;
             }
             entry.failures = entry.failures.saturating_add(1);
@@ -589,8 +652,119 @@ pub struct AutoTlsBundle {
     pub cert_der: Vec<u8>,
 }
 
+const AUTO_TLS_MAX_AGE_SECS: u64 = 330 * 86_400;
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, hdr) = if len_byte < 0x80 {
+        (usize::from(len_byte), 2usize)
+    } else if len_byte == 0x81 {
+        let l = usize::from(*input.get(2)?);
+        if l < 0x80 {
+            return None;
+        }
+        (l, 3usize)
+    } else if len_byte == 0x82 {
+        let hi = usize::from(*input.get(2)?);
+        let lo = usize::from(*input.get(3)?);
+        let l = (hi << 8) | lo;
+        if l < 0x100 {
+            return None;
+        }
+        (l, 4usize)
+    } else {
+        return None;
+    };
+    let end = hdr.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr..end], &input[end..]))
+}
+
+fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let doy = (153 * u64::from(if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_asn1_time_unix(tag: u8, body: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(body).ok()?;
+    if !s.ends_with('Z') || !s[..s.len() - 1].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (year, rest) = match tag {
+        0x17 if s.len() == 13 => {
+            let yy: i64 = s[0..2].parse().ok()?;
+            let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (y, &s[2..12])
+        }
+        0x18 if s.len() == 15 => {
+            let y: i64 = s[0..4].parse().ok()?;
+            (y, &s[4..14])
+        }
+        _ => return None,
+    };
+    let month: u32 = rest[0..2].parse().ok()?;
+    let day: u32 = rest[2..4].parse().ok()?;
+    let hour: u64 = rest[4..6].parse().ok()?;
+    let min: u64 = rest[6..8].parse().ok()?;
+    let sec: u64 = rest[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+pub fn x509_not_after_unix(cert_der: &[u8]) -> Option<u64> {
+    let (0x30, cert_body, _) = read_der_tlv(cert_der)? else {
+        return None;
+    };
+    let (0x30, mut tbs, _) = read_der_tlv(cert_body)? else {
+        return None;
+    };
+    let (first_tag, _, after_first) = read_der_tlv(tbs)?;
+    if first_tag == 0xa0 {
+        tbs = after_first;
+        let (0x02, _, rest) = read_der_tlv(tbs)? else {
+            return None;
+        };
+        tbs = rest;
+    } else if first_tag == 0x02 {
+        tbs = after_first;
+    } else {
+        return None;
+    }
+    // Skip signature AlgorithmIdentifier (SEQUENCE) and issuer Name (SEQUENCE)
+    let (0x30, _, rest) = read_der_tlv(tbs)? else {
+        return None;
+    };
+    let (0x30, _, rest) = read_der_tlv(rest)? else {
+        return None;
+    };
+    let (0x30, validity, _) = read_der_tlv(rest)? else {
+        return None;
+    };
+    let (nb_tag, nb_body, after_nb) = read_der_tlv(validity)?;
+    let _not_before = parse_asn1_time_unix(nb_tag, nb_body)?;
+    let (na_tag, na_body, _) = read_der_tlv(after_nb)?;
+    parse_asn1_time_unix(na_tag, na_body)
+}
+
 /// Load existing server certificate in `tls_dir` or automatically generate a
 /// self-signed P-256 server certificate with localhost + machine hostname SANs.
+/// Automatically regenerates if `server.pem` is invalid DER, older than 330 days,
+/// or past its X.509 `notAfter` timestamp.
 pub fn ensure_auto_tls(tls_dir: &Path, extra_hosts: &[String]) -> Result<AutoTlsBundle> {
     ensure!(
         tls_dir.is_absolute(),
@@ -605,14 +779,39 @@ pub fn ensure_auto_tls(tls_dir: &Path, extra_hosts: &[String]) -> Result<AutoTls
             km.is_file() && km.mode() & 0o007 == 0,
             "server.key must be a private file"
         );
-        let der = parse_pem_cert(&fs::read(&cert_path)?)?;
-        let fingerprint = fingerprint_sha256(&der);
-        return Ok(AutoTlsBundle {
-            cert_path,
-            key_path,
-            fingerprint,
-            cert_der: der,
-        });
+        let cm = fs::symlink_metadata(&cert_path)?;
+        ensure!(cm.is_file(), "server.pem must be a regular file");
+        let now_sys = SystemTime::now();
+        let now_unix = now_sys
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        let too_old = cm
+            .modified()
+            .ok()
+            .and_then(|m| now_sys.duration_since(m).ok())
+            .is_some_and(|age| age > Duration::from_secs(AUTO_TLS_MAX_AGE_SECS));
+        let key_ok =
+            fs::read_to_string(&key_path).is_ok_and(|k| k.contains("-----BEGIN PRIVATE KEY-----"));
+        if !too_old
+            && key_ok
+            && let Ok(raw_pem) = fs::read(&cert_path)
+            && let Ok(der) = parse_pem_cert(&raw_pem)
+            && let Some(not_after) = x509_not_after_unix(&der)
+            && now_unix < not_after
+        {
+            let fingerprint = fingerprint_sha256(&der);
+            return Ok(AutoTlsBundle {
+                cert_path,
+                key_path,
+                fingerprint,
+                cert_der: der,
+            });
+        }
+        eprintln!(
+            "xbridge-tls: regenerating expired or invalid auto-TLS certificate in {}",
+            tls_dir.display()
+        );
     }
     let mut hosts = vec![
         "localhost".to_owned(),
@@ -949,6 +1148,95 @@ mod tests {
             limiter.check_allowed(Some(ip), "alice"),
             Err(Denial::RateLimited)
         );
+
+        // Spraying > MAX_TRACKED_FAILURES keys must evict oldest unblocked entries
+        // without losing active blocks or ignoring new brute-force targets!
+        for i in 0..(MAX_TRACKED_FAILURES + 512) {
+            limiter.record(None, &format!("spray_user_{i}"), false);
+        }
+        assert!(limiter.entries.lock().unwrap().len() <= MAX_TRACKED_FAILURES);
+        assert_eq!(
+            limiter.check_allowed(Some(ip), "alice"),
+            Err(Denial::RateLimited)
+        );
+        let ip2: IpAddr = "10.0.0.99".parse()?;
+        for _ in 0..5 {
+            limiter.record(Some(ip2), "target_after_spray", false);
+        }
+        assert_eq!(
+            limiter.check_allowed(Some(ip2), "target_after_spray"),
+            Err(Denial::RateLimited)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_pbkdf2_and_auto_tls_expiry_regeneration_work() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("xb-autotls-{}", getrandom::u64().unwrap_or(17)));
+        DirBuilder::new().mode(0o700).create(&root)?;
+
+        let pw_file = root.join("passwd");
+        set_passwd_entry(&pw_file, "carol", "Async-PBKDF2-Ok!")?;
+        assert_eq!(
+            verify_passwd_entry_async(pw_file.clone(), "carol".into(), "Async-PBKDF2-Ok!".into())
+                .await?,
+            Some(true)
+        );
+        assert_eq!(
+            verify_passwd_entry_async(pw_file.clone(), "carol".into(), "wrong".into()).await?,
+            Some(false)
+        );
+
+        let tls_dir = root.join("tls");
+        let b1 = ensure_auto_tls(&tls_dir, &[])?;
+        let not_after = x509_not_after_unix(&b1.cert_der).expect("valid DER notAfter");
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(not_after > now_unix + 360 * 86_400);
+
+        // Second call reuses the valid cert
+        let b2 = ensure_auto_tls(&tls_dir, &[])?;
+        assert_eq!(b1.fingerprint, b2.fingerprint);
+
+        // Corrupt server.pem -> automatically regenerates
+        write_atomic_0600(&b1.cert_path, b"not a valid pem")?;
+        let b3 = ensure_auto_tls(&tls_dir, &[])?;
+        assert_ne!(b1.fingerprint, b3.fingerprint);
+        assert!(x509_not_after_unix(&b3.cert_der).is_some());
+
+        // Rewrite notAfter inside DER to an expired 2020 timestamp (`200101000000Z`) -> regenerates!
+        let mut expired_der = b3.cert_der.clone();
+        let needle_len = 13usize; // UTCTime YYMMDDHHMMSSZ
+        let mut patched = false;
+        for idx in 0..expired_der.len().saturating_sub(2 + needle_len) {
+            if expired_der[idx] == 0x17 && usize::from(expired_der[idx + 1]) == needle_len {
+                // Replace second UTCTime (notAfter) with 200101000000Z (Jan 1, 2020)
+                let next_idx = idx + 2 + needle_len;
+                if next_idx + 2 + needle_len <= expired_der.len()
+                    && expired_der[next_idx] == 0x17
+                    && usize::from(expired_der[next_idx + 1]) == needle_len
+                {
+                    expired_der[next_idx + 2..next_idx + 2 + needle_len]
+                        .copy_from_slice(b"200101000000Z");
+                    patched = true;
+                    break;
+                }
+            }
+        }
+        assert!(patched, "expected two UTCTime fields in generated cert");
+        assert!(x509_not_after_unix(&expired_der).unwrap() < now_unix);
+        write_atomic_0600(&b3.cert_path, encode_pem_cert(&expired_der)?.as_bytes())?;
+        let b4 = ensure_auto_tls(&tls_dir, &[])?;
+        assert_ne!(
+            encode_pem_cert(&expired_der)?,
+            fs::read_to_string(&b4.cert_path)?
+        );
+        assert!(x509_not_after_unix(&b4.cert_der).unwrap() > now_unix + 360 * 86_400);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

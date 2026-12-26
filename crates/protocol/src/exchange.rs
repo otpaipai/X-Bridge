@@ -218,6 +218,7 @@ pub enum Clipboard {
     Value(String),
     Unsupported,
     Done,
+    Watch,
 }
 impl fmt::Debug for Clipboard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -227,6 +228,7 @@ impl fmt::Debug for Clipboard {
             Self::Value(_) => "Value",
             Self::Unsupported => "Unsupported",
             Self::Done => "Done",
+            Self::Watch => "Watch",
         })
     }
 }
@@ -241,6 +243,7 @@ impl Clipboard {
             Self::Value(s) => (42, s.into_bytes()),
             Self::Unsupported => (43, vec![]),
             Self::Done => (44, vec![]),
+            Self::Watch => (45, vec![]),
         };
         text(&body)?;
         Ok(Packet {
@@ -261,6 +264,7 @@ impl Clipboard {
             42 => Ok(Self::Value(data.into())),
             43 if data.is_empty() => Ok(Self::Unsupported),
             44 if data.is_empty() => Ok(Self::Done),
+            45 if data.is_empty() => Ok(Self::Watch),
             _ => Err(Error::Unsupported),
         }
     }

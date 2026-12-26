@@ -15,12 +15,17 @@ use xb_protocol::{
     HEADER, MAX_BODY, Op, ROOT, Stamp, applied,
     control::{Control, Denial, Id, Info, MAX_CONTROL, ShadowAccess, Ticket},
     live::{
-        ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, decode_live, idle, poll,
+        ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, RateEstimator, decode_live,
+        idle, poll,
     },
     window::{Receipt, Window},
 };
 use xb_raster::Desktop;
 use xb_transport::Wire;
+
+/// Maximum silence permitted on an active live desktop stream before treating
+/// the peer or network path as stalled (`Window` sends ~128 ms idle heartbeats).
+pub const LIVE_READ_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Local monotonic timestamps only. No input, server identity or pixels.
 pub struct FrameTiming {
@@ -50,6 +55,11 @@ pub struct View {
     pub restored_pixels: u64,
     pub resets: usize,
     pub compressed: usize,
+    pub lz4_frames: u64,
+    pub zstd_frames: u64,
+    pub delta_frames: u64,
+    pub last_flags: u32,
+    pub rate: RateEstimator,
     pub cursor: Option<CursorShape>,
     pub assist: AssistNotice,
     pub shadow_access: Option<ShadowAccess>,
@@ -57,6 +67,7 @@ pub struct View {
     pub cursor_bytes: usize,
     pub measure: bool,
     pub timing: Option<FrameTiming>,
+    completed: bool,
 }
 
 impl View {
@@ -117,6 +128,11 @@ impl View {
             restored_pixels: 0,
             resets: 0,
             compressed: 0,
+            lz4_frames: 0,
+            zstd_frames: 0,
+            delta_frames: 0,
+            last_flags: 0,
+            rate: RateEstimator::default(),
             cursor: None,
             assist: AssistNotice::default(),
             shadow_access: access,
@@ -124,7 +140,12 @@ impl View {
             cursor_bytes: 0,
             measure: false,
             timing: None,
+            completed: false,
         })
+    }
+
+    pub fn completed(&self) -> bool {
+        self.completed
     }
     /// A policy refusal leaves the connection and the confirmed access intact.
     pub async fn set_shadow_access(
@@ -259,13 +280,16 @@ impl View {
         renew: bool,
     ) -> Result<bool> {
         self.timing = None;
+        let read_started = Instant::now();
         let windowed = self.pending > 0;
         let invalid = windowed && self.base.frame == 0;
         let previous = if windowed { self.tail } else { self.base };
         // Both side messages belong to the same previous stamp. Neither one
         // consumes a window credit; a notice may accompany an idle response.
         let p = loop {
-            let p = wire.read(MAX_BODY).await?;
+            let p = tokio::time::timeout(LIVE_READ_TIMEOUT, wire.read(MAX_BODY))
+                .await
+                .context("live stream timed out")??;
             match p.tag {
                 CURSOR => {
                     let cursor = CursorShape::parse(&p, previous)?;
@@ -282,7 +306,17 @@ impl View {
                 _ => break p,
             }
         };
-        self.bytes += HEADER + p.body.len();
+        if let Ok(Control::Complete(stamp)) = Control::decode(&p) {
+            let _ = wire.control(Control::Detach(stamp)).await;
+            self.completed = true;
+            self.pending = 0;
+            self.draining = false;
+            return Ok(false);
+        }
+        let wire_bytes = HEADER + p.body.len();
+        self.bytes += wire_bytes;
+        self.rate
+            .observe(wire_bytes, read_started.elapsed().as_micros() as u64);
         if p == idle(previous) {
             ensure!(previous.frame != 0, "missing baseline");
             if windowed {
@@ -338,6 +372,15 @@ impl View {
         self.frames += 1;
         self.resets += usize::from(frame.base == 0);
         self.compressed += usize::from(p.flags != 0);
+        self.last_flags = p.flags;
+        match p.flags & 0b11 {
+            1 => self.lz4_frames += 1,
+            2 => self.zstd_frames += 1,
+            _ => {}
+        }
+        if p.flags & 4 != 0 {
+            self.delta_frames += 1;
+        }
         for op in &frame.ops {
             match op {
                 Op::Copy {
@@ -626,6 +669,9 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
         } else {
             view.step(wire, &batch).await?
         };
+        if view.completed() {
+            break;
+        }
         if let Some(log) = &mut timings {
             let at = start.elapsed().as_micros();
             writeln!(
@@ -678,7 +724,7 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
         let wait = Duration::from_millis(args.hold_ms);
         let since = Instant::now();
         let mut polls = 0u64;
-        while since.elapsed() < wait {
+        while since.elapsed() < wait && !view.completed() {
             tokio::time::sleep(
                 wait.saturating_sub(since.elapsed())
                     .min(Duration::from_millis(500)),
@@ -697,7 +743,9 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
     summary["viewers"] = json!(view.assist.viewers.iter().map(|item|
         json!({"name":item.name,"is_admin":item.is_admin,"access":access_name(item.access)})
     ).collect::<Vec<_>>());
-    view.detach(wire).await?;
+    if !view.completed() {
+        view.detach(wire).await?;
+    }
     super::output(summary)
 }
 

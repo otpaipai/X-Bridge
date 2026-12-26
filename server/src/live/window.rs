@@ -2,7 +2,7 @@
 //! only. No past packet bodies or desktop snapshots are retained for retries.
 mod feedback;
 use super::{
-    receive,
+    ReceiveEvent, receive,
     render::{Renderer, Sample, Update},
     stats::Flow,
 };
@@ -20,6 +20,7 @@ use tokio::{
 };
 use xb_protocol::{
     Size, Stamp,
+    control::Control,
     live::{InputStream, RateEstimator},
     window::{Receipt, Window},
 };
@@ -295,6 +296,12 @@ impl Queue {
     }
 }
 
+pub(super) enum WindowOutcome {
+    Drained(Box<Renderer>, Stamp, u64),
+    Evicted,
+    Completed(Stamp),
+}
+
 pub(super) struct Stream {
     pub config: Window,
     pub adaptive: bool,
@@ -310,7 +317,11 @@ impl Stream {
         lease: &Lease,
         inputs: &mut InputStream,
         mut renderer: Renderer,
-    ) -> Result<(Renderer, Stamp, u64)> {
+    ) -> Result<WindowOutcome> {
+        let mut active_watch = lease.active.clone();
+        if !*active_watch.borrow() {
+            return Ok(WindowOutcome::Evicted);
+        }
         let mut queue = Queue::new(self.config, self.base, self.serial);
         queue.rate = renderer.rate_tracker();
         if self.adaptive && self.config.depth > 2 {
@@ -440,7 +451,15 @@ impl Stream {
         };
         let confirm = async {
             loop {
-                let msg = receive(wire, lease, inputs, self.size, true, Some(&activity)).await?;
+                let msg =
+                    match receive(wire, lease, inputs, self.size, true, false, Some(&activity))
+                        .await?
+                    {
+                        ReceiveEvent::Packet(pkt) => pkt,
+                        ReceiveEvent::Evicted | ReceiveEvent::Finished => {
+                            return Ok::<_, anyhow::Error>(None);
+                        }
+                    };
                 let ack = Receipt::parse(&msg)?;
                 let mut q = queue.lock().unwrap();
                 q.acknowledge(ack)?;
@@ -449,12 +468,74 @@ impl Stream {
                     activity.notify_one();
                 }
                 if q.credits == 0 {
-                    return Ok::<_, anyhow::Error>((q.confirmed, q.serial));
+                    return Ok(Some((q.confirmed, q.serial)));
                 }
             }
         };
-        let (renderer, (confirmed, serial)) = tokio::try_join!(produce, confirm)?;
-        Ok((renderer, confirmed, serial))
+        tokio::pin!(produce);
+        tokio::pin!(confirm);
+        let mut prod_renderer = None;
+        let mut conf_done = None;
+        while prod_renderer.is_none() || conf_done.is_none() {
+            tokio::select! {
+                biased;
+                changed = active_watch.changed() => {
+                    if changed.is_err() || !*active_watch.borrow() {
+                        return Ok(WindowOutcome::Evicted);
+                    }
+                }
+                res = &mut produce, if prod_renderer.is_none() => {
+                    match res {
+                        Ok(r) => prod_renderer = Some(r),
+                        Err(e) => {
+                            if !*active_watch.borrow() {
+                                return Ok(WindowOutcome::Evicted);
+                            }
+                            if lease
+                                .display
+                                .as_ref()
+                                .is_some_and(|d| d.lock().unwrap().finished())
+                            {
+                                let final_stamp = {
+                                    let q = queue.lock().unwrap();
+                                    if q.invalid {
+                                        Stamp {
+                                            epoch: self.base.epoch,
+                                            frame: 0,
+                                        }
+                                    } else {
+                                        q.tail
+                                    }
+                                };
+                                let _ = writer
+                                    .send(&Control::Complete(final_stamp).encode()?)
+                                    .await;
+                                return Ok(WindowOutcome::Completed(final_stamp));
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                res = &mut confirm, if conf_done.is_none() => {
+                    match res {
+                        Ok(Some(pair)) => conf_done = Some(pair),
+                        Ok(None) => return Ok(WindowOutcome::Evicted),
+                        Err(e) => {
+                            if !*active_watch.borrow() {
+                                return Ok(WindowOutcome::Evicted);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        let (confirmed, serial) = conf_done.unwrap();
+        Ok(WindowOutcome::Drained(
+            Box::new(prod_renderer.unwrap()),
+            confirmed,
+            serial,
+        ))
     }
 }
 

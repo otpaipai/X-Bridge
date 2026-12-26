@@ -15,9 +15,21 @@ fn input_batches_are_validated_before_delivery() {
             down: false,
         },
         Input::ReleaseAll,
+        Input::SyncLocks {
+            caps: true,
+            num: false,
+        },
+        Input::SyncLocks {
+            caps: false,
+            num: true,
+        },
     ];
     let p = poll(BASE, &events).unwrap();
     assert_eq!(parse_poll(&p, BASE, SIZE).unwrap(), events);
+    let mut tx = InputStream::new(BASE.epoch);
+    let mut rx = InputStream::new(BASE.epoch);
+    let async_pkt = tx.encode(&events).unwrap();
+    assert_eq!(rx.decode(&async_pkt, SIZE).unwrap(), events);
     for bad in [Stamp { epoch: 1, ..BASE }, Stamp { frame: 0, ..BASE }] {
         assert_eq!(parse_poll(&p, bad, SIZE), Err(Error::Sequence));
     }
@@ -52,6 +64,10 @@ fn input_batches_are_validated_before_delivery() {
         vec![3, 7, 1],
         vec![3, 8, 3],
         vec![5],
+        vec![5, 0],
+        vec![5, 2, 0],
+        vec![5, 0, 2],
+        vec![6],
         vec![4; MAX_INPUT],
     ] {
         let mut bad = p.clone();
@@ -141,10 +157,10 @@ fn indexed_patch_roundtrips_and_has_a_cumulative_expansion_bound() {
         tile.extend([0, 0, 0, 0, 255]);
     }
     hostile.body.truncate(8);
-    for i in [size.w, size.h, 3] {
+    for i in [size.w, size.h, 5] {
         hostile.body.extend(i.to_le_bytes());
     }
-    for _ in 0..3 {
+    for _ in 0..5 {
         for i in [10, 0, 1, 0, 0, size.w, size.h, tile.len() as u32] {
             hostile.body.extend(i.to_le_bytes());
         }
@@ -178,11 +194,26 @@ fn cursor_hotspot_dimensions_and_epoch_are_bounded() {
         )
         .is_err()
     );
-    for (index, v) in [(0, 0), (0, 129), (2, 0), (4, 2), (6, 1)] {
+    for (index, v) in [(0, 0), (2, 0), (4, 2), (6, 1)] {
         let mut bad = p.clone();
         bad.body[index] = v;
         assert!(CursorShape::parse(&bad, BASE).is_err());
     }
+    let mut oversized_cursor = p.clone();
+    oversized_cursor.body[0..2].copy_from_slice(&(CURSOR_LIMIT + 1).to_le_bytes());
+    assert_eq!(
+        CursorShape::parse(&oversized_cursor, BASE),
+        Err(Error::Bounds)
+    );
+    let max_cursor = CursorShape {
+        width: CURSOR_LIMIT,
+        height: CURSOR_LIMIT,
+        xhot: CURSOR_LIMIT - 1,
+        yhot: CURSOR_LIMIT - 1,
+        argb: vec![0xff112233; usize::from(CURSOR_LIMIT) * usize::from(CURSOR_LIMIT)],
+    };
+    let max_pkt = max_cursor.packet(BASE).unwrap();
+    assert_eq!(CursorShape::parse(&max_pkt, BASE).unwrap(), max_cursor);
     for n in 0..p.body.len() {
         let mut bad = p.clone();
         bad.body.truncate(n);

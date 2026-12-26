@@ -13,8 +13,9 @@ pub const MAX_PASSWORD: usize = 256;
 // asynchronous input, bounded update windows, lossless scroll patches,
 // per-download sender rate, Zstd / row-delta coding, mask history,
 // cluster authentication / shadow co-viewing, and launch catalog / profiles.
+// lock-key sync, clipboard watch stream, ultrawide pixel budget
 pub const NEGOTIATE: u32 =
-    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384;
+    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 /// Public compatibility data only. Peers may supply a version for error
 /// display, never arbitrary text (including invisible control characters).

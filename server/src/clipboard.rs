@@ -1,7 +1,7 @@
-//! Text-only X11 CLIPBOARD bridge. The owner belongs to the session, not to
-//! a connection. No PRIMARY access, clipboard history, or automatic reads.
+//! Text-only X11 CLIPBOARD + PRIMARY bridge with XFixes streaming watch.
+//! The owner belongs to the session, not to a connection.
 use anyhow::{Result, bail, ensure};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -12,7 +12,11 @@ use tokio::sync::{oneshot, watch};
 use x11rb::{
     CURRENT_TIME, NONE,
     connection::{Connection, RequestConnection},
-    protocol::{Event, xproto::*},
+    protocol::{
+        Event,
+        xfixes::{ConnectionExt as _, SelectionEvent, SelectionEventMask},
+        xproto::*,
+    },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
@@ -20,10 +24,13 @@ use xb_protocol::exchange::{Clipboard, TEXT_LIMIT, text};
 use xb_transport::Wire;
 
 const SELECTION_WAIT: Duration = Duration::from_secs(3);
+const WATCH_READ_WAIT: Duration = Duration::from_millis(800);
+const CLIPBOARD_DEBOUNCE: Duration = Duration::from_millis(10);
+const PRIMARY_DEBOUNCE: Duration = Duration::from_millis(150);
 
 x11rb::atom_manager! {
     Atoms: Cookie {
-        CLIPBOARD, TARGETS, TIMESTAMP, UTF8_STRING, TEXT, INCR,
+        PRIMARY, CLIPBOARD, TARGETS, TIMESTAMP, UTF8_STRING, TEXT, INCR,
         PLAIN: b"text/plain",
         PLAIN_UTF8: b"text/plain;charset=utf-8",
         _XBRIDGE_DATA,
@@ -34,6 +41,7 @@ x11rb::atom_manager! {
 pub struct Service {
     jobs: mpsc::SyncSender<Job>,
     wake: Arc<UnixStream>,
+    updates: watch::Receiver<(u64, String)>,
 }
 struct Job {
     request: Clipboard,
@@ -42,9 +50,10 @@ struct Job {
 }
 impl Service {
     pub fn start(conn: RustConnection) -> Result<Self> {
-        let (jobs, rx) = mpsc::sync_channel(2);
+        let (jobs, rx) = mpsc::sync_channel(8);
         let (wake, read) = UnixStream::pair()?;
-        let mut owner = Owner::new(conn)?;
+        let (updates_tx, updates) = watch::channel((0u64, String::new()));
+        let mut owner = Owner::new(conn, updates_tx)?;
         std::thread::Builder::new()
             .name("xb-clipboard".into())
             .spawn(move || {
@@ -55,6 +64,7 @@ impl Service {
         Ok(Self {
             jobs,
             wake: Arc::new(wake),
+            updates,
         })
     }
 
@@ -65,6 +75,34 @@ impl Service {
         active: watch::Receiver<bool>,
     ) -> Result<()> {
         let request = Clipboard::decode(wire.read(TEXT_LIMIT).await?, epoch)?;
+        if request == Clipboard::Watch {
+            let mut rx = self.updates.clone();
+            // Mark pre-existing state as seen so attaching never overwrites
+            // the viewer's local clipboard until a new remote copy occurs.
+            rx.borrow_and_update();
+            let mut active = active;
+            loop {
+                if !*active.borrow() {
+                    return Ok(());
+                }
+                tokio::select! {
+                    biased;
+                    changed_active = active.changed() => {
+                        if changed_active.is_err() || !*active.borrow() {
+                            return Ok(());
+                        }
+                    }
+                    changed_clip = rx.changed() => {
+                        if changed_clip.is_err() {
+                            return Ok(());
+                        }
+                        let text = rx.borrow_and_update().1.clone();
+                        let pkt = Clipboard::Value(text).encode(epoch)?;
+                        wire.send(&pkt).await?;
+                    }
+                }
+            }
+        }
         ensure!(
             matches!(request, Clipboard::Read | Clipboard::Write(_)),
             "unexpected clipboard response"
@@ -88,7 +126,14 @@ struct Owner {
     atoms: Atoms,
     window: Window,
     content: Option<String>,
+    owns_clipboard: bool,
+    owns_primary: bool,
     timestamp: Timestamp,
+    updates_tx: watch::Sender<(u64, String)>,
+    seq: u64,
+    last_pushed_text: Option<String>,
+    pending_clipboard_at: Option<Instant>,
+    pending_primary_at: Option<Instant>,
 }
 
 fn hidden(conn: &RustConnection) -> Result<Window> {
@@ -113,7 +158,7 @@ fn hidden(conn: &RustConnection) -> Result<Window> {
 }
 
 impl Owner {
-    fn new(conn: RustConnection) -> Result<Self> {
+    fn new(conn: RustConnection, updates_tx: watch::Sender<(u64, String)>) -> Result<Self> {
         let atoms = Atoms::new(&conn)?.reply()?;
         let window = hidden(&conn)?;
         // This private Xvfb supports BIG-REQUESTS. A maximum-sized outgoing
@@ -122,13 +167,80 @@ impl Owner {
             conn.maximum_request_bytes() >= TEXT_LIMIT + 32,
             "X11 request bound too small"
         );
+        conn.xfixes_query_version(5, 0)?.reply()?;
+        conn.xfixes_select_selection_input(
+            window,
+            atoms.CLIPBOARD,
+            SelectionEventMask::SET_SELECTION_OWNER,
+        )?
+        .check()?;
+        conn.xfixes_select_selection_input(
+            window,
+            Atom::from(AtomEnum::PRIMARY),
+            SelectionEventMask::SET_SELECTION_OWNER,
+        )?
+        .check()?;
         Ok(Self {
             conn,
             window,
             atoms,
             content: None,
+            owns_clipboard: false,
+            owns_primary: false,
             timestamp: CURRENT_TIME,
+            updates_tx,
+            seq: 0,
+            last_pushed_text: None,
+            pending_clipboard_at: None,
+            pending_primary_at: None,
         })
+    }
+
+    fn primary_atom(&self) -> Atom {
+        let _ = self.atoms.PRIMARY;
+        Atom::from(AtomEnum::PRIMARY)
+    }
+
+    fn next_watch_deadline(&self) -> Option<Instant> {
+        match (self.pending_clipboard_at, self.pending_primary_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn process_due_watches(&mut self) {
+        let now = Instant::now();
+        if self.pending_clipboard_at.is_some_and(|due| now >= due) {
+            self.pending_clipboard_at = None;
+            self.push_selection_if_changed(self.atoms.CLIPBOARD);
+        }
+        let now = Instant::now();
+        if self.pending_primary_at.is_some_and(|due| now >= due) {
+            self.pending_primary_at = None;
+            let primary = self.primary_atom();
+            self.push_selection_if_changed(primary);
+        }
+    }
+
+    fn push_selection_if_changed(&mut self, selection: Atom) {
+        let Ok(owner) = self.owner_of(selection) else {
+            return;
+        };
+        if owner == NONE || owner == self.window {
+            return;
+        }
+        let end = Instant::now() + WATCH_READ_WAIT;
+        let Ok(text) = self.read_from_owner(selection, owner, end) else {
+            return;
+        };
+        if text.is_empty() || self.last_pushed_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.seq += 1;
+        self.last_pushed_text = Some(text.clone());
+        self.updates_tx.send_replace((self.seq, text));
     }
 
     fn run(&mut self, mut wake: UnixStream, rx: mpsc::Receiver<Job>) -> Result<()> {
@@ -136,12 +248,26 @@ impl Owner {
             while let Some(e) = self.conn.poll_for_event()? {
                 self.dispatch(e)?;
             }
+            self.process_due_watches();
+            while let Some(e) = self.conn.poll_for_event()? {
+                self.dispatch(e)?;
+            }
             self.conn.flush()?;
+            let timeout: Option<Timespec> = match self.next_watch_deadline() {
+                Some(due) => {
+                    let wait = due.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        continue;
+                    }
+                    Some(wait.try_into()?)
+                }
+                None => None,
+            };
             let mut fds = [
                 PollFd::new(self.conn.stream(), PollFlags::IN),
                 PollFd::new(&wake, PollFlags::IN),
             ];
-            rustix::io::retry_on_intr(|| poll(&mut fds, None))?;
+            rustix::io::retry_on_intr(|| poll(&mut fds, timeout.as_ref()))?;
             if !fds[1].revents().is_empty() {
                 if wake.read(&mut [0])? == 0 {
                     return Ok(());
@@ -170,14 +296,21 @@ impl Owner {
     }
 
     fn dispatch(&mut self, event: Event) -> Result<()> {
+        let primary = self.primary_atom();
         match event {
-            Event::SelectionClear(e)
-                if e.owner == self.window && e.selection == self.atoms.CLIPBOARD =>
-            {
-                self.content = None;
+            Event::SelectionClear(e) if e.owner == self.window => {
+                if e.selection == self.atoms.CLIPBOARD {
+                    self.owns_clipboard = false;
+                } else if e.selection == primary {
+                    self.owns_primary = false;
+                }
+                if !self.owns_clipboard && !self.owns_primary {
+                    self.content = None;
+                }
             }
             Event::SelectionRequest(e)
-                if e.owner == self.window && e.selection == self.atoms.CLIPBOARD =>
+                if e.owner == self.window
+                    && (e.selection == self.atoms.CLIPBOARD || e.selection == primary) =>
             {
                 let property = if e.property == NONE {
                     e.target
@@ -199,6 +332,29 @@ impl Owner {
                     .send_event(false, e.requestor, EventMask::NO_EVENT, reply)?
                     .ignore_error();
                 self.conn.flush()?;
+            }
+            Event::XfixesSelectionNotify(ev)
+                if ev.subtype == SelectionEvent::SET_SELECTION_OWNER =>
+            {
+                if ev.owner == NONE || ev.owner == self.window {
+                    if ev.selection == self.atoms.CLIPBOARD {
+                        self.pending_clipboard_at = None;
+                    } else if ev.selection == primary {
+                        self.pending_primary_at = None;
+                    }
+                } else if ev.selection == self.atoms.CLIPBOARD {
+                    self.owns_clipboard = false;
+                    if !self.owns_primary {
+                        self.content = None;
+                    }
+                    self.pending_clipboard_at = Some(Instant::now() + CLIPBOARD_DEBOUNCE);
+                } else if ev.selection == primary {
+                    self.owns_primary = false;
+                    if !self.owns_clipboard {
+                        self.content = None;
+                    }
+                    self.pending_primary_at = Some(Instant::now() + PRIMARY_DEBOUNCE);
+                }
             }
             _ => {}
         }
@@ -271,12 +427,8 @@ impl Owner {
         }
     }
 
-    fn owner(&self) -> Result<Window> {
-        Ok(self
-            .conn
-            .get_selection_owner(self.atoms.CLIPBOARD)?
-            .reply()?
-            .owner)
+    fn owner_of(&self, selection: Atom) -> Result<Window> {
+        Ok(self.conn.get_selection_owner(selection)?.reply()?.owner)
     }
 
     fn claim(
@@ -288,6 +440,7 @@ impl Owner {
     ) -> Result<()> {
         let w = self.window;
         let prop = self.atoms._XBRIDGE_DATA;
+        let primary = self.primary_atom();
         self.conn
             .change_property8(PropMode::REPLACE, w, prop, AtomEnum::STRING, b"")?
             .check()?;
@@ -299,46 +452,96 @@ impl Owner {
             unreachable!()
         };
         // Do not hold the lease guard across an X server round trip.
-        let set = {
+        let (set_clip, set_prim) = {
             let current = active.borrow();
             ensure!(*current && !reply.is_closed(), "clipboard request expired");
-            self.conn
-                .set_selection_owner(w, self.atoms.CLIPBOARD, event.time)?
+            (
+                self.conn
+                    .set_selection_owner(w, self.atoms.CLIPBOARD, event.time)?,
+                self.conn.set_selection_owner(w, primary, event.time)?,
+            )
         };
-        set.check()?;
-        ensure!(self.owner()? == w, "lost clipboard ownership");
+        set_clip.check()?;
+        set_prim.check()?;
+        ensure!(
+            self.owner_of(self.atoms.CLIPBOARD)? == w,
+            "lost clipboard ownership"
+        );
+        self.owns_clipboard = true;
+        self.owns_primary = self.owner_of(primary)? == w;
+        self.pending_clipboard_at = None;
+        self.pending_primary_at = None;
         self.timestamp = event.time;
-        self.content = Some(s.replace("\r\n", "\n"));
+        let normalized = s.replace("\r\n", "\n");
+        self.last_pushed_text = Some(normalized.clone());
+        self.content = Some(normalized);
         Ok(())
     }
 
     fn read(&mut self, end: Instant) -> Result<String> {
-        let owner = self.owner()?;
-        ensure!(owner != NONE, "no clipboard owner");
-        if owner == self.window {
+        let clipboard = self.atoms.CLIPBOARD;
+        let primary = self.primary_atom();
+        let clip_owner = self.owner_of(clipboard)?;
+        if clip_owner == self.window {
+            if let Some(s) = self.content.clone() {
+                if !s.is_empty() {
+                    return Ok(s);
+                }
+                let prim_owner = self.owner_of(primary)?;
+                if prim_owner == NONE || prim_owner == self.window {
+                    return Ok(s);
+                }
+            }
+        } else if clip_owner != NONE
+            && let Ok(s) = self.read_from_owner(clipboard, clip_owner, end)
+        {
+            if !s.is_empty() {
+                return Ok(s);
+            }
+            let prim_owner = self.owner_of(primary)?;
+            if prim_owner == NONE || prim_owner == self.window {
+                return Ok(s);
+            }
+        }
+
+        // Fall back to PRIMARY if CLIPBOARD was unowned, or if PRIMARY is
+        // currently owned by an external X11 application.
+        let prim_owner = self.owner_of(primary)?;
+        if clip_owner != NONE && clip_owner != self.window && prim_owner == self.window {
+            bail!("clipboard selection unsupported");
+        }
+        ensure!(prim_owner != NONE, "no clipboard owner");
+        if prim_owner == self.window {
             return self
                 .content
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("empty selection"));
         }
+        self.read_from_owner(primary, prim_owner, end)
+    }
+
+    fn read_from_owner(&mut self, selection: Atom, owner: Window, end: Instant) -> Result<String> {
         // One fresh requestor per read. Late replies or abandoned INCR chunks
         // from a previous owner cannot be mistaken for a subsequent response.
         let w = hidden(&self.conn)?;
-        let result = self.read_external(w, end);
-        self.conn.destroy_window(w)?.check()?;
-        ensure!(self.owner()? == owner, "owner changed while reading");
+        let result = self.read_external(w, selection, end);
+        let _ = self.conn.destroy_window(w)?.check();
+        ensure!(
+            self.owner_of(selection)? == owner,
+            "owner changed while reading"
+        );
         result
     }
 
     fn convert(
         &mut self,
         w: Window,
+        selection: Atom,
         target: Atom,
         end: Instant,
         limit: usize,
     ) -> Result<GetPropertyReply> {
         let prop = self.atoms._XBRIDGE_DATA;
-        let selection = self.atoms.CLIPBOARD;
         self.conn
             .convert_selection(w, selection, target, prop, CURRENT_TIME)?;
         let Event::SelectionNotify(e) = self.wait(end, |e| {
@@ -371,8 +574,8 @@ impl Owner {
         Ok(reply)
     }
 
-    fn read_external(&mut self, w: Window, end: Instant) -> Result<String> {
-        let targets = self.convert(w, self.atoms.TARGETS, end, 4096)?;
+    fn read_external(&mut self, w: Window, selection: Atom, end: Instant) -> Result<String> {
+        let targets = self.convert(w, selection, self.atoms.TARGETS, end, 4096)?;
         ensure!(
             targets.type_ == u32::from(AtomEnum::ATOM) && targets.format == 32,
             "invalid targets"
@@ -389,7 +592,7 @@ impl Owner {
         .into_iter()
         .find(|t| offered.contains(t))
         .ok_or_else(|| anyhow::anyhow!("no text target"))?;
-        let mut data = self.convert(w, target, end, TEXT_LIMIT)?;
+        let mut data = self.convert(w, selection, target, end, TEXT_LIMIT)?;
         if data.type_ == self.atoms.INCR {
             // xclip supplies a format-32 INCR marker without a length hint.
             // Never reserve from this estimate. Bound each chunk and the sum.
@@ -435,5 +638,264 @@ impl Owner {
             text(&data.value)?.to_owned()
         };
         Ok(s.replace("\r\n", "\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use std::{
+        os::fd::AsRawFd,
+        path::Path,
+        process::{Command, Stdio},
+    };
+    use x11rb::rust_connection::DefaultStream;
+
+    fn read_x11_selection(
+        conn: &RustConnection,
+        selection: Atom,
+        utf8: Atom,
+        prop: Atom,
+    ) -> String {
+        let w = hidden(conn).unwrap();
+        conn.convert_selection(w, selection, utf8, prop, CURRENT_TIME)
+            .unwrap();
+        conn.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline, "timed out reading selection");
+            if let Some(Event::SelectionNotify(ev)) = conn.poll_for_event().unwrap()
+                && ev.requestor == w
+                && ev.selection == selection
+            {
+                assert_eq!(ev.property, prop, "selection conversion declined");
+                let reply = conn
+                    .get_property(true, w, prop, AtomEnum::ANY, 0, 1024)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                let _ = conn.destroy_window(w).unwrap().check();
+                return String::from_utf8(reply.value).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_clipboard_primary_sync_and_debounced_watch_stream() {
+        if !Path::new("/usr/bin/Xvfb").is_file() {
+            return;
+        }
+        let (mut r_pipe, w_pipe) = std::io::pipe().unwrap();
+        let wfd = w_pipe.as_raw_fd();
+        fcntl_setfd(&w_pipe, FdFlags::empty()).unwrap();
+        let mut xvfb = Command::new("/usr/bin/Xvfb")
+            .args([
+                "-displayfd",
+                &wfd.to_string(),
+                "-nolisten",
+                "tcp",
+                "-noreset",
+                "-screen",
+                "0",
+                "320x240x24",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(w_pipe);
+        let mut disp_buf = String::new();
+        r_pipe.read_to_string(&mut disp_buf).unwrap();
+        let disp: u32 = disp_buf.trim().parse().unwrap();
+        let sock_path = format!("/tmp/.X11-unix/X{disp}");
+
+        let connect_x11 = || {
+            let stream = UnixStream::connect(&sock_path).unwrap();
+            let (ds, _) = DefaultStream::from_unix_stream(stream).unwrap();
+            RustConnection::connect_to_stream(ds, 0).unwrap()
+        };
+
+        let svc = Service::start(connect_x11()).unwrap();
+        let peer_x11 = connect_x11();
+        let atoms = Atoms::new(&peer_x11).unwrap().reply().unwrap();
+        let primary = Atom::from(AtomEnum::PRIMARY);
+        let (_alive_tx, active_rx) = watch::channel(true);
+        let epoch = 7u64;
+
+        // 1) Start a persistent Clipboard::Watch stream first
+        let (watch_client_io, watch_server_io) = tokio::io::duplex(65536);
+        let mut watch_client = Wire::new(watch_client_io);
+        let mut watch_server = Wire::new(watch_server_io);
+        let svc_watch = svc.clone();
+        let active_watch = active_rx.clone();
+        let watch_task = tokio::spawn(async move {
+            svc_watch
+                .serve(&mut watch_server, epoch, active_watch)
+                .await
+        });
+        watch_client
+            .send(&Clipboard::Watch.encode(epoch).unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 2) Client -> Server Write("win\r\nmiddle") claims BOTH CLIPBOARD and PRIMARY without echoing on Watch
+        {
+            let (c_io, s_io) = tokio::io::duplex(65536);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let svc_w = svc.clone();
+            let act_w = active_rx.clone();
+            let serve_fut =
+                tokio::spawn(async move { svc_w.serve(&mut s_wire, epoch, act_w).await });
+            c_wire
+                .send(
+                    &Clipboard::Write("win\r\nmiddle".into())
+                        .encode(epoch)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let resp = Clipboard::decode(c_wire.read(TEXT_LIMIT).await.unwrap(), epoch).unwrap();
+            assert_eq!(resp, Clipboard::Done);
+            serve_fut.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            read_x11_selection(
+                &peer_x11,
+                atoms.CLIPBOARD,
+                atoms.UTF8_STRING,
+                atoms._XBRIDGE_DATA
+            ),
+            "win\nmiddle"
+        );
+        assert_eq!(
+            read_x11_selection(&peer_x11, primary, atoms.UTF8_STRING, atoms._XBRIDGE_DATA),
+            "win\nmiddle"
+        );
+
+        // Ensure our own Write was NOT echoed to Watch!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), watch_client.read(TEXT_LIMIT))
+                .await
+                .is_err(),
+            "X-Bridge echoed its own Clipboard::Write onto Watch stream"
+        );
+
+        // 3) Spawn an X11 owner thread simulating rapid PRIMARY drag updates ("drag-1", "drag-2", "drag-final")
+        //    followed by clearing CLIPBOARD so Read falls back to PRIMARY.
+        let sock_for_thread = sock_path.clone();
+        let owner_handle = std::thread::spawn(move || {
+            let stream = UnixStream::connect(&sock_for_thread).unwrap();
+            let (ds, _) = DefaultStream::from_unix_stream(stream).unwrap();
+            let c = RustConnection::connect_to_stream(ds, 0).unwrap();
+            let a = Atoms::new(&c).unwrap().reply().unwrap();
+            let w = hidden(&c).unwrap();
+            let prim = Atom::from(AtomEnum::PRIMARY);
+
+            // Clear CLIPBOARD so only PRIMARY is owned externally
+            c.set_selection_owner(NONE, a.CLIPBOARD, CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+
+            let mut current_text = String::new();
+            for step in ["drag-1", "drag-2", "drag-final"] {
+                current_text = step.to_owned();
+                c.set_selection_owner(w, prim, CURRENT_TIME)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            let until = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < until {
+                while let Some(ev) = c.poll_for_event().unwrap() {
+                    if let Event::SelectionRequest(req) = ev {
+                        let prop = if req.property == NONE {
+                            req.target
+                        } else {
+                            req.property
+                        };
+                        let ok = if req.target == a.TARGETS {
+                            let types = [a.TARGETS, a.UTF8_STRING];
+                            c.change_property32(
+                                PropMode::REPLACE,
+                                req.requestor,
+                                prop,
+                                AtomEnum::ATOM,
+                                &types,
+                            )
+                            .unwrap()
+                            .check()
+                            .is_ok()
+                        } else if req.target == a.UTF8_STRING {
+                            c.change_property8(
+                                PropMode::REPLACE,
+                                req.requestor,
+                                prop,
+                                a.UTF8_STRING,
+                                current_text.as_bytes(),
+                            )
+                            .unwrap()
+                            .check()
+                            .is_ok()
+                        } else {
+                            false
+                        };
+                        let notify = SelectionNotifyEvent {
+                            response_type: SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: req.time,
+                            requestor: req.requestor,
+                            selection: req.selection,
+                            target: req.target,
+                            property: if ok { prop } else { NONE },
+                        };
+                        c.send_event(false, req.requestor, EventMask::NO_EVENT, notify)
+                            .unwrap()
+                            .ignore_error();
+                        c.flush().unwrap();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        // Watch should receive ONLY the settled debounced PRIMARY value "drag-final"!
+        let pushed_pkt =
+            tokio::time::timeout(Duration::from_secs(2), watch_client.read(TEXT_LIMIT))
+                .await
+                .expect("timed out waiting for Watch push")
+                .unwrap();
+        let pushed = Clipboard::decode(pushed_pkt, epoch).unwrap();
+        assert_eq!(pushed, Clipboard::Value("drag-final".into()));
+
+        // Manual Clipboard::Read should also fall back to PRIMARY ("drag-final") since CLIPBOARD is unowned!
+        {
+            let (c_io, s_io) = tokio::io::duplex(65536);
+            let (mut c_wire, mut s_wire) = (Wire::new(c_io), Wire::new(s_io));
+            let svc_r = svc.clone();
+            let act_r = active_rx.clone();
+            let serve_fut =
+                tokio::spawn(async move { svc_r.serve(&mut s_wire, epoch, act_r).await });
+            c_wire
+                .send(&Clipboard::Read.encode(epoch).unwrap())
+                .await
+                .unwrap();
+            let resp = Clipboard::decode(c_wire.read(TEXT_LIMIT).await.unwrap(), epoch).unwrap();
+            assert_eq!(resp, Clipboard::Value("drag-final".into()));
+            serve_fut.await.unwrap().unwrap();
+        }
+
+        owner_handle.join().unwrap();
+        drop(_alive_tx);
+        let _ = watch_task.await;
+        let _ = xvfb.kill();
+        let _ = xvfb.wait();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

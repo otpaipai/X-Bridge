@@ -2,8 +2,11 @@
 use crate::connection::Connection;
 use crate::{files::Pending, live::View};
 use anyhow::{Result, bail, ensure};
-use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::{path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+};
 use xb_protocol::{
     control::{Channel, Id, Ticket},
     exchange::{Clipboard, TEXT_LIMIT, text},
@@ -31,6 +34,60 @@ pub async fn exchange(
             bail!("no supported clipboard text, invalid size, or selection timeout")
         }
         _ => bail!("unexpected clipboard response"),
+    }
+}
+
+/// Maintain a background `Clipboard::Watch` subscription while `stop` is false,
+/// automatically re-subscribing across idle read timeouts without clobbering
+/// the local clipboard on initial attach.
+pub async fn watch(
+    endpoint: &Connection,
+    ticket: &Ticket,
+    mut stop: watch::Receiver<bool>,
+    mut on_value: impl FnMut(String),
+) {
+    while !*stop.borrow() {
+        let run_once = async {
+            let mut channel = endpoint.bind(ticket, Channel::Clipboard).await?;
+            channel
+                .send(&Clipboard::Watch.encode(ticket.epoch)?)
+                .await?;
+            loop {
+                let packet = channel.read(TEXT_LIMIT).await?;
+                if let Clipboard::Value(s) = Clipboard::decode(packet, ticket.epoch)? {
+                    on_value(s);
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    break;
+                }
+                Ok(())
+            }
+            res = run_once => res,
+        };
+        if *stop.borrow() {
+            break;
+        }
+        let retry_delay = match outcome {
+            Err(ref e) if format!("{e:#}").contains("elapsed") => Duration::from_millis(50),
+            Ok(()) => Duration::from_millis(50),
+            Err(_) => Duration::from_secs(1),
+        };
+        tokio::select! {
+            biased;
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(retry_delay) => {}
+        }
     }
 }
 

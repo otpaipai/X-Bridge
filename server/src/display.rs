@@ -5,8 +5,9 @@ mod wake;
 use anyhow::{Context, Result, ensure};
 pub use numa::{NumaMode, NumaPolicy};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{AtFlags, MemfdFlags, SealFlags, fcntl_add_seals, memfd_create, unlinkat},
-    io::{Errno, retry_on_intr},
+    io::{Errno, FdFlags, fcntl_setfd, retry_on_intr},
     net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt::socket_peercred},
     process::{
         Pid, Signal, WaitId, WaitIdOptions, getgid, getuid, kill_process_group,
@@ -16,21 +17,25 @@ use rustix::{
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        net::UnixStream,
-        process::CommandExt,
+    io::{IoSlice, PipeReader, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 pub use wake::Wake;
 use x11rb::{
-    connection::Connection,
+    connection::{Connection, RequestConnection},
+    errors::ParseError,
     protocol::{
         Event,
         xfixes::{ConnectionExt as _, CursorNotifyMask},
@@ -41,6 +46,7 @@ use x11rb::{
         xtest::ConnectionExt as _,
     },
     rust_connection::{DefaultStream, RustConnection},
+    x11_utils::TryParse,
 };
 use xb_capture::{Capture, FORCED, HEADER_SIZE, IMAGE_OFFSET, OP_SIZE, PIXELS, scene::MAX_TREE};
 use xb_protocol::{
@@ -69,6 +75,16 @@ const REAL_HOME_BLOCKED_AUTOSTARTS: &[&str] = &[
     "tracker-miner-fs-3.desktop",
     "tracker-miner-fs.desktop",
     "baloo_file.desktop",
+    "xiccd.desktop",
+    "update-notifier.desktop",
+    "spice-vdagent.desktop",
+];
+
+const MASKED_SCREENSAVER_DBUS_SERVICES: &[&str] = &[
+    "org.xfce.ScreenSaver",
+    "org.freedesktop.ScreenSaver",
+    "org.mate.ScreenSaver",
+    "org.gnome.ScreenSaver",
 ];
 
 #[allow(dead_code)]
@@ -1326,9 +1342,11 @@ impl Drop for RuntimeFiles {
     fn drop(&mut self) {
         for name in [
             "status",
+            "display",
             "numa",
             "desktop",
             "Xauthority",
+            "Xauthority.tmp",
             "ICEauthority",
             "xsession-errors",
             "xbridge-login.sh",
@@ -1500,23 +1518,338 @@ fn private_directory(path: &Path) -> Result<()> {
     DirBuilder::new().mode(0o700).create(path)?;
     Ok(())
 }
-fn authority(file: &Path, display: u16, cookie: &[u8; 16]) -> Result<()> {
+
+fn write_authority_record(out: &mut File, display_field: &[u8], cookie: &[u8; 16]) -> Result<()> {
+    out.write_all(&0xffffu16.to_be_bytes())?; // FamilyWild on a local-only X server
+    for field in [&[][..], display_field, b"MIT-MAGIC-COOKIE-1", cookie] {
+        out.write_all(&(field.len() as u16).to_be_bytes())?;
+        out.write_all(field)?;
+    }
+    Ok(())
+}
+
+fn authority_wildcard(file: &Path, cookie: &[u8; 16]) -> Result<()> {
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(file)?;
-    out.write_all(&0xffffu16.to_be_bytes())?; // FamilyWild on a local-only X server
-    for field in [
-        &[][..],
-        display.to_string().as_bytes(),
-        b"MIT-MAGIC-COOKIE-1",
-        cookie,
-    ] {
-        out.write_all(&(field.len() as u16).to_be_bytes())?;
-        out.write_all(field)?;
-    }
+    write_authority_record(&mut out, b"", cookie)?;
+    out.sync_all()?;
     Ok(())
+}
+
+fn authority(file: &Path, display: u32, cookie: &[u8; 16]) -> Result<()> {
+    let tmp = file.with_file_name("Xauthority.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let disp_str = display.to_string();
+    write_authority_record(&mut out, disp_str.as_bytes(), cookie)?;
+    out.sync_all()?;
+    drop(out);
+    fs::rename(&tmp, file)?;
+    Ok(())
+}
+
+fn write_lock_screen_guards(session_dir: &Path) -> Result<PathBuf> {
+    let xdg_data_dir = session_dir.join(".local/share");
+    ensure_private_directory(&xdg_data_dir.join("applications"))?;
+    ensure_private_directory(&xdg_data_dir.join("dbus-1/services"))?;
+    fs::write(
+        xdg_data_dir.join("applications/xfce4-lock-screen.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Lock Screen\nExec=/bin/true\nHidden=true\nNoDisplay=true\n",
+    )?;
+    for svc in MASKED_SCREENSAVER_DBUS_SERVICES {
+        fs::write(
+            xdg_data_dir
+                .join("dbus-1/services")
+                .join(format!("{svc}.service")),
+            format!("[D-BUS Service]\nName={svc}\nExec=/bin/true\n"),
+        )?;
+    }
+    Ok(xdg_data_dir)
+}
+
+fn is_pid_alive_for_uid(pid: u32, uid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let Ok(meta) = fs::symlink_metadata(&proc_dir) else {
+        return false;
+    };
+    if meta.uid() != uid {
+        return false;
+    }
+    if let Ok(status) = fs::read_to_string(proc_dir.join("status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("State:") {
+                return !rest.trim_start().starts_with('Z');
+            }
+        }
+    }
+    true
+}
+
+fn unlink_stale_x11_endpoints(display_num: u32, my_uid: u32) {
+    let lock_path = PathBuf::from(format!("/tmp/.X{display_num}-lock"));
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.uid() == my_uid
+    {
+        let foreign_live = fs::read_to_string(&lock_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|pid| is_pid_alive_for_uid(pid, my_uid));
+        if !foreign_live {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+    let sock_path = PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
+    if let Ok(meta) = fs::symlink_metadata(&sock_path)
+        && meta.uid() == my_uid
+        && UnixStream::connect(&sock_path).is_err()
+    {
+        let _ = fs::remove_file(&sock_path);
+    }
+}
+
+struct X11SocketCleanup {
+    display_num: u32,
+}
+
+impl Drop for X11SocketCleanup {
+    fn drop(&mut self) {
+        unlink_stale_x11_endpoints(self.display_num, getuid().as_raw());
+    }
+}
+
+fn local_hostname() -> Option<String> {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn run_xauth_stdin(xauth_bin: &Path, xauth_file: &Path, script: &str) -> bool {
+    for attempt in 0..3 {
+        let child = Command::new(xauth_bin)
+            .args(["-q", "-f"])
+            .arg(xauth_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut ok = false;
+        let mut finished = false;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    ok = status.success();
+                    finished = true;
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if !finished {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if ok {
+            return true;
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    false
+}
+
+struct RealHomeXauthGuard {
+    xauth_bin: PathBuf,
+    xauth_file: PathBuf,
+    display_num: u32,
+    hostname: Option<String>,
+}
+
+impl RealHomeXauthGuard {
+    fn sync_add(real_home: &Path, display_num: u32, cookie: &[u8; 16]) -> Option<Self> {
+        let my_uid = getuid().as_raw();
+        let meta = fs::symlink_metadata(real_home).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != my_uid {
+            return None;
+        }
+        let xauth_file = real_home.join(".Xauthority");
+        match fs::symlink_metadata(&xauth_file) {
+            Ok(xm) => {
+                if xm.file_type().is_symlink() || !xm.is_file() || xm.uid() != my_uid {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&xauth_file)
+                    .ok()?;
+            }
+            Err(_) => return None,
+        }
+        let xauth_bin = find_in_std_path("xauth")?;
+        let hex: String = cookie.iter().map(|b| format!("{b:02x}")).collect();
+        let hostname = local_hostname();
+        let mut cmds = format!("add :{display_num} MIT-MAGIC-COOKIE-1 {hex}\n");
+        if let Some(h) = &hostname {
+            cmds.push_str(&format!(
+                "add {h}/unix:{display_num} MIT-MAGIC-COOKIE-1 {hex}\n"
+            ));
+        }
+        if !run_xauth_stdin(&xauth_bin, &xauth_file, &cmds) {
+            return None;
+        }
+        Some(Self {
+            xauth_bin,
+            xauth_file,
+            display_num,
+            hostname,
+        })
+    }
+}
+
+impl Drop for RealHomeXauthGuard {
+    fn drop(&mut self) {
+        let my_uid = getuid().as_raw();
+        let Ok(xm) = fs::symlink_metadata(&self.xauth_file) else {
+            return;
+        };
+        if xm.file_type().is_symlink() || !xm.is_file() || xm.uid() != my_uid {
+            return;
+        }
+        let mut cmds = format!("remove :{}\n", self.display_num);
+        if let Some(h) = &self.hostname {
+            cmds.push_str(&format!("remove {h}/unix:{}\n", self.display_num));
+        }
+        let _ = run_xauth_stdin(&self.xauth_bin, &self.xauth_file, &cmds);
+    }
+}
+
+fn parse_orphan_status(dir: &Path) -> Option<(u32, u32)> {
+    let text = fs::read_to_string(dir.join(".run/status")).ok()?;
+    let mut parts = text.split_whitespace();
+    let display = parts.next()?.parse::<u32>().ok()?;
+    let xvfb_pid = parts.next()?.parse::<u32>().ok()?;
+    Some((display, xvfb_pid))
+}
+
+fn parse_orphan_display(dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(dir.join(".run/display")).ok()?;
+    text.trim().strip_prefix(':')?.parse::<u32>().ok()
+}
+
+/// Non-destructively remove leftover `<profiles_root>/xb-rh-*` or crashed/ephemeral
+/// `<profiles_root>/<32-hex>` runtime directories whose `Xvfb` PID is no longer alive.
+/// Never touches a user's real `$HOME` or symlinks.
+#[allow(dead_code)]
+pub fn sweep_orphan_profiles(profiles_root: &Path) {
+    let my_uid = getuid().as_raw();
+    let Ok(root_meta) = fs::symlink_metadata(profiles_root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() || root_meta.uid() != my_uid {
+        return;
+    }
+    if let Some(env_home) = std::env::var_os("HOME").map(PathBuf::from)
+        && !env_home.as_os_str().is_empty()
+        && (profiles_root == env_home
+            || (profiles_root.canonicalize().ok() == env_home.canonicalize().ok()
+                && env_home.canonicalize().is_ok()))
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(profiles_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.uid() != my_uid {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_xb_rh = name.starts_with("xb-rh-");
+        let is_hex32 = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_xb_rh && !is_hex32 {
+            continue;
+        }
+        let status_info = parse_orphan_status(&path);
+        if let Some((_, xvfb_pid)) = status_info
+            && is_pid_alive_for_uid(xvfb_pid, my_uid)
+        {
+            continue;
+        }
+        let is_ephemeral_or_crashed = is_xb_rh
+            || status_info.is_some()
+            || path.join(".xbridge-ephemeral").exists()
+            || path.join(".run/xbridge-login.sh").exists();
+        if !is_ephemeral_or_crashed {
+            continue;
+        }
+        if let Some(disp) = status_info
+            .map(|(d, _)| d)
+            .or_else(|| parse_orphan_display(&path))
+        {
+            unlink_stale_x11_endpoints(disp, my_uid);
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+}
+
+fn sweep_orphan_profiles_once(profiles_root: &Path) {
+    static SWEPT: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    let set = SWEPT.get_or_init(|| Mutex::new(BTreeSet::new()));
+    if set
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(profiles_root.to_path_buf())
+    {
+        sweep_orphan_profiles(profiles_root);
+    }
 }
 fn ensure_private_directory(path: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
@@ -2033,7 +2366,7 @@ fi";
 fn build_real_user_session_scripts(
     session_dir: &Path,
     real: &RealUser,
-    display: u16,
+    display: u32,
     auth: &Path,
     target: &LaunchTarget,
     pinyin: bool,
@@ -2041,6 +2374,7 @@ fn build_real_user_session_scripts(
     let run_dir = session_dir.join(".run");
     let cfg_dir = session_dir.join(".config");
     let cache_dir = session_dir.join(".cache");
+    let xdg_data_dir = session_dir.join(".local/share");
     let xsession_script = run_dir.join("xbridge-xsession.sh");
     let login_script = run_dir.join("xbridge-login.sh");
 
@@ -2185,6 +2519,11 @@ fn build_real_user_session_scripts(
          export XDG_RUNTIME_DIR={run_dir}\n\
          export XDG_CONFIG_HOME={cfg_dir}\n\
          export XDG_CACHE_HOME={cache_dir}\n\
+         case \":${{XDG_DATA_DIRS:-}}:\" in\n\
+           *:{xdg_data}:*) ;;\n\
+           \"::\") export XDG_DATA_DIRS={xdg_data}:'/usr/local/share:/usr/share' ;;\n\
+           *) export XDG_DATA_DIRS={xdg_data}:\"$XDG_DATA_DIRS\" ;;\n\
+         esac\n\
          export ERRFILE=\"$XDG_RUNTIME_DIR/xsession-errors\"\n\
          export ICEAUTHORITY=\"$XDG_RUNTIME_DIR/ICEauthority\"\n\
          if [ \"${{XBRIDGE_CLEAN_DE_LIBS:-0}}\" = \"1\" ]; then\n\
@@ -2210,6 +2549,9 @@ fn build_real_user_session_scripts(
              )\n\
            fi\n\
          fi\n\
+         if [ -n \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ] && command -v xfconf-query >/dev/null 2>&1; then\n\
+           (xfconf-query -c xfce4-session -p /general/LockCommand -n -t string -s /bin/true >/dev/null 2>&1 || true) &\n\
+         fi\n\
          {launch_tail}\n",
         home = sh_quote(&real.home.to_string_lossy()),
         user = sh_quote(&real.user),
@@ -2220,6 +2562,7 @@ fn build_real_user_session_scripts(
         run_dir = sh_quote(&run_dir.to_string_lossy()),
         cfg_dir = sh_quote(&cfg_dir.to_string_lossy()),
         cache_dir = sh_quote(&cache_dir.to_string_lossy()),
+        xdg_data = sh_quote(&xdg_data_dir.to_string_lossy()),
         ds = sh_quote(&desktop_session),
         xdg_cur = sh_quote(&xdg_current),
         pinyin_block = pinyin_block,
@@ -2275,7 +2618,7 @@ fn command(
     program: &Path,
     session_dir: &Path,
     real_user: Option<&RealUser>,
-    display: u16,
+    display: Option<u32>,
     auth: &Path,
     numa_node: Option<u32>,
 ) -> Result<Command> {
@@ -2294,6 +2637,10 @@ fn command(
         .append(true)
         .mode(0o600)
         .open(session_dir.join(".run/session.log"))?;
+    let xdg_data_dirs = format!(
+        "{}:/usr/local/share:/usr/share",
+        session_dir.join(".local/share").display()
+    );
     cmd.env_clear();
     cmd.env("TERM", "xterm-256color");
     if let Some(real) = real_user
@@ -2314,6 +2661,7 @@ fn command(
             )
             .env("LANG", &real.lang)
             .env("SHELL", &real.shell)
+            .env("XDG_DATA_DIRS", &xdg_data_dirs)
             .env("XDG_CONFIG_HOME", session_dir.join(".config"))
             .env("XDG_CACHE_HOME", session_dir.join(".cache"));
     } else {
@@ -2322,12 +2670,14 @@ fn command(
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
             .env("SHELL", "/bin/bash")
-            .env("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+            .env("XDG_DATA_DIRS", &xdg_data_dirs)
             .env("XDG_CONFIG_DIRS", session_dir.join(".config-defaults"))
             .env("XDG_CURRENT_DESKTOP", "XFCE");
     }
-    cmd.env("DISPLAY", format!(":{display}"))
-        .env("XAUTHORITY", auth)
+    if let Some(d) = display {
+        cmd.env("DISPLAY", format!(":{d}"));
+    }
+    cmd.env("XAUTHORITY", auth)
         .env("XDG_RUNTIME_DIR", session_dir.join(".run"))
         .env("ICEAUTHORITY", session_dir.join(".run/ICEauthority"))
         .env("ERRFILE", session_dir.join(".run/xsession-errors"))
@@ -2347,7 +2697,121 @@ fn command(
     Ok(cmd)
 }
 
-fn connect(server: &mut Group, display: u16, cookie: &[u8; 16]) -> Result<RustConnection> {
+fn read_displayfd(mut reader: PipeReader, server: &Group, timeout: Duration) -> Result<u32> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(16);
+    loop {
+        let now = Instant::now();
+        ensure!(now < deadline, "timed out waiting for Xvfb -displayfd");
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        let ts: Timespec = step.try_into()?;
+        let mut fds = [PollFd::new(&reader, PollFlags::IN)];
+        retry_on_intr(|| poll(&mut fds, Some(&ts)))?;
+        if fds[0].revents().is_empty() {
+            server.alive()?;
+            continue;
+        }
+        let mut byte = [0u8; 16];
+        let n = reader.read(&mut byte)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&byte[..n]);
+        ensure!(buf.len() <= 32, "oversized -displayfd response");
+        if buf.contains(&b'\n') {
+            break;
+        }
+    }
+    let line = std::str::from_utf8(&buf).context("non-UTF8 -displayfd output")?;
+    let trimmed = line.lines().next().unwrap_or("").trim();
+    ensure!(!trimmed.is_empty(), "Xvfb exited before writing -displayfd");
+    trimmed
+        .parse::<u32>()
+        .with_context(|| format!("invalid display number '{trimmed}' from -displayfd"))
+}
+
+fn launch_xvfb_displayfd(
+    config: &Launch,
+    home: &Path,
+    real_user: Option<&RealUser>,
+    auth: &Path,
+    numa_node: Option<u32>,
+) -> Result<(Group, Slot, u32)> {
+    static DISPLAYFD_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+    let (read_end, write_end) = std::io::pipe()?;
+    let raw_wfd = write_end.as_raw_fd();
+    ensure!(raw_wfd >= 3, "unexpected low pipe descriptor {raw_wfd}");
+    let mut cmd = command(&config.server, home, real_user, None, auth, numa_node)?;
+    if config.split {
+        cmd.env("XB_SPLIT_COPIES", "1");
+    }
+    cmd.args(["-displayfd", &raw_wfd.to_string()])
+        .args(["-nolisten", "tcp", "-noreset", "-s", "0", "-dpms", "-auth"])
+        .arg(auth)
+        .args(["-screen", "0"])
+        .arg(format!("{}x{}x24", config.capacity.w, config.capacity.h))
+        .arg("-nocursor");
+    let slot = Slot::new(config.size, &mut cmd, config)?;
+    let server = {
+        let _guard = DISPLAYFD_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        fcntl_setfd(&write_end, FdFlags::empty())?;
+        let started = Group::start(&mut cmd);
+        drop(write_end);
+        started?
+    };
+    drop(cmd);
+    let display = read_displayfd(read_end, &server, WAIT)?;
+    Ok((server, slot, display))
+}
+
+fn launch_xvfb_fallback(
+    config: &Launch,
+    home: &Path,
+    real_user: Option<&RealUser>,
+    auth: &Path,
+    cookie: &[u8; 16],
+    numa_node: Option<u32>,
+) -> Result<(Group, Slot, u32)> {
+    let mut display = 0u32;
+    for _ in 0..64 {
+        let n = 300
+            + (getrandom::u32().map_err(|_| anyhow::anyhow!("random source unavailable"))? % 2700);
+        if fs::symlink_metadata(format!("/tmp/.X11-unix/X{n}")).is_err()
+            && fs::symlink_metadata(format!("/tmp/.X{n}-lock")).is_err()
+        {
+            display = n;
+            break;
+        }
+    }
+    ensure!(display >= 300, "no available display number");
+    authority(auth, display, cookie)?;
+    let mut cmd = command(
+        &config.server,
+        home,
+        real_user,
+        Some(display),
+        auth,
+        numa_node,
+    )?;
+    if config.split {
+        cmd.env("XB_SPLIT_COPIES", "1");
+    }
+    cmd.arg(format!(":{display}"))
+        .args(["-nolisten", "tcp", "-noreset", "-s", "0", "-dpms", "-auth"])
+        .arg(auth)
+        .args(["-screen", "0"])
+        .arg(format!("{}x{}x24", config.capacity.w, config.capacity.h))
+        .arg("-nocursor");
+    let slot = Slot::new(config.size, &mut cmd, config)?;
+    let server = Group::start(&mut cmd)?;
+    Ok((server, slot, display))
+}
+
+fn connect(server: &mut Group, display: u32, cookie: &[u8; 16]) -> Result<RustConnection> {
     let end = Instant::now() + WAIT;
     let path = format!("/tmp/.X11-unix/X{display}");
     loop {
@@ -2374,6 +2838,158 @@ fn connect(server: &mut Group, display: u16, cookie: &[u8; 16]) -> Result<RustCo
     }
 }
 
+const XKB_CAPS_LOCK_MASK: u8 = 0x02;
+const XKB_DEFAULT_NUM_LOCK_MASK: u8 = 0x10;
+const XK_NUM_LOCK: u32 = 0xff7f;
+const XKB_USE_CORE_KBD: u16 = 0x0100;
+const XKB_USE_EXTENSION_REQ: u8 = 0;
+const XKB_LATCH_LOCK_STATE_REQ: u8 = 5;
+
+#[derive(Clone, Copy)]
+enum XkbLockSync {
+    Unprobed,
+    Ready { major_opcode: u8, num_mask: u8 },
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+struct RawXkbUseExtensionReply {
+    supported: bool,
+}
+
+impl TryParse for RawXkbUseExtensionReply {
+    fn try_parse(value: &[u8]) -> std::result::Result<(Self, &[u8]), ParseError> {
+        if value.len() < 32 || value[0] != 1 {
+            return Err(ParseError::InvalidValue);
+        }
+        Ok((
+            Self {
+                supported: value[1] != 0,
+            },
+            &value[32..],
+        ))
+    }
+}
+
+fn resolve_num_lock_mask(conn: &RustConnection) -> Option<u8> {
+    let setup = conn.setup();
+    let min_kc = setup.min_keycode;
+    let max_kc = setup.max_keycode;
+    if max_kc < min_kc {
+        return None;
+    }
+    let count = max_kc.wrapping_sub(min_kc).saturating_add(1);
+    let kb_cookie = conn.get_keyboard_mapping(min_kc, count).ok()?;
+    let mod_cookie = conn.get_modifier_mapping().ok()?;
+    let kb = kb_cookie.reply().ok()?;
+    let mods = mod_cookie.reply().ok()?;
+    let syms_per_kc = usize::from(kb.keysyms_per_keycode);
+    let kpm = usize::from(mods.keycodes_per_modifier());
+    if syms_per_kc == 0 || kpm == 0 {
+        return None;
+    }
+    for mod_idx in 0..8usize {
+        if mod_idx == 1 {
+            continue; // Lock is reserved for Caps_Lock
+        }
+        let slice_start = mod_idx * kpm;
+        let slice_end = slice_start + kpm;
+        let Some(mod_kcs) = mods.keycodes.get(slice_start..slice_end) else {
+            continue;
+        };
+        for &kc in mod_kcs {
+            if kc < min_kc || kc > max_kc {
+                continue;
+            }
+            let kc_offset = usize::from(kc - min_kc) * syms_per_kc;
+            if let Some(syms) = kb.keysyms.get(kc_offset..kc_offset + syms_per_kc)
+                && syms.contains(&XK_NUM_LOCK)
+            {
+                return Some(1u8 << mod_idx);
+            }
+        }
+    }
+    None
+}
+
+fn init_xkb_lock_sync(conn: &RustConnection) -> XkbLockSync {
+    let Ok(Some(ext)) = conn.extension_information("XKEYBOARD") else {
+        return XkbLockSync::Unavailable;
+    };
+    let len = 2u16.to_ne_bytes();
+    let maj = 1u16.to_ne_bytes();
+    let min = 0u16.to_ne_bytes();
+    let req = [
+        ext.major_opcode,
+        XKB_USE_EXTENSION_REQ,
+        len[0],
+        len[1],
+        maj[0],
+        maj[1],
+        min[0],
+        min[1],
+    ];
+    let Ok(cookie) =
+        conn.send_request_with_reply::<RawXkbUseExtensionReply>(&[IoSlice::new(&req)], Vec::new())
+    else {
+        return XkbLockSync::Unavailable;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return XkbLockSync::Unavailable;
+    };
+    if !reply.supported {
+        return XkbLockSync::Unavailable;
+    }
+    let num_mask = resolve_num_lock_mask(conn).unwrap_or(XKB_DEFAULT_NUM_LOCK_MASK);
+    XkbLockSync::Ready {
+        major_opcode: ext.major_opcode,
+        num_mask,
+    }
+}
+
+fn apply_xkb_lock_state(
+    conn: &RustConnection,
+    xkb: &mut XkbLockSync,
+    caps: bool,
+    num: bool,
+) -> Result<()> {
+    if matches!(*xkb, XkbLockSync::Unprobed) {
+        *xkb = init_xkb_lock_sync(conn);
+    }
+    let XkbLockSync::Ready {
+        major_opcode,
+        num_mask,
+    } = *xkb
+    else {
+        return Ok(());
+    };
+    let affect_mod_locks = XKB_CAPS_LOCK_MASK | num_mask;
+    let mod_locks = (if caps { XKB_CAPS_LOCK_MASK } else { 0 }) | (if num { num_mask } else { 0 });
+    let len = 4u16.to_ne_bytes();
+    let dev = XKB_USE_CORE_KBD.to_ne_bytes();
+    let req = [
+        major_opcode,
+        XKB_LATCH_LOCK_STATE_REQ,
+        len[0],
+        len[1],
+        dev[0],
+        dev[1],
+        affect_mod_locks,
+        mod_locks,
+        0, // lock_group
+        0, // group_lock
+        0, // affect_mod_latches
+        0, // mod_latches
+        0, // pad
+        0, // latch_group
+        0, // group_latch lo
+        0, // group_latch hi
+    ];
+    conn.send_request_without_reply(&[IoSlice::new(&req)], Vec::new())?
+        .check()?;
+    Ok(())
+}
+
 // A network burst can give two scroll detents the same X11 timestamp.
 // Some toolkits then invoke just one action. Only space consecutive presses
 // in the same direction. Never delay a release, a key, or an ordinary click.
@@ -2396,16 +3012,24 @@ impl WheelPacing {
 }
 
 pub struct Display {
-    // Declaration order ensures the desktop stops before its X server.
+    // Declaration order ensures:
+    // 1. desktop stops first
+    // 2. ~/.Xauthority entry is removed while our Xvfb still reserves :display_num
+    // 3. Xvfb stops
+    // 4. stale /tmp/.X<N>-lock & /tmp/.X11-unix/X<N> left by SIGKILL are unlinked
     desktop: Group,
+    _xauth_sync: Option<RealHomeXauthGuard>,
     server: Group,
+    _socket_cleanup: X11SocketCleanup,
     conn: RustConnection,
     slot: Slot,
+    display_num: u32,
     capacity: Size,
     root: u32,
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
     wheel: WheelPacing,
+    xkb: XkbLockSync,
     cursor_selected: bool,
     pixels: bool,
     audit: bool,
@@ -2415,6 +3039,7 @@ pub struct Display {
 }
 impl Display {
     pub fn launch(config: &Launch, id: Id) -> Result<Self> {
+        sweep_orphan_profiles_once(&config.profiles);
         numa::check_shm_capacity(config.capacity)?;
         let numa_node = config.numa.assign();
         let home = config.profiles.join(id.to_string());
@@ -2434,7 +3059,11 @@ impl Display {
         ] {
             private_directory(&home.join(dir))?;
         }
+        let _ = write_lock_screen_guards(&home)?;
         let real_user = config.real_home.as_ref().filter(|u| u.home.is_dir());
+        if real_user.is_some() {
+            let _ = fs::write(home.join(".xbridge-ephemeral"), b"1\n");
+        }
         let exchange_base = if let Some(real) = real_user {
             let _ = ensure_private_directory(&real.home.join("Desktop"));
             ensure_private_directory(&real.home.join("X-Bridge/Inbox"))?;
@@ -2446,19 +3075,6 @@ impl Display {
         };
         let mut cookie = [0u8; 16];
         getrandom::fill(&mut cookie).map_err(|_| anyhow::anyhow!("random source unavailable"))?;
-        let mut display = 0;
-        for _ in 0..64 {
-            let n = 300
-                + (getrandom::u32().map_err(|_| anyhow::anyhow!("random source unavailable"))?
-                    % 2700) as u16;
-            if fs::symlink_metadata(format!("/tmp/.X11-unix/X{n}")).is_err()
-                && fs::symlink_metadata(format!("/tmp/.X{n}-lock")).is_err()
-            {
-                display = n;
-                break;
-            }
-        }
-        ensure!(display >= 300, "no available display number");
         let run_dir = home.join(".run");
         let files = RuntimeFiles(File::open(&run_dir)?);
         let folders = crate::files::Folders {
@@ -2466,22 +3082,32 @@ impl Display {
             outbox: Arc::new(File::open(exchange_base.join("X-Bridge/Outbox"))?),
         };
         let auth = run_dir.join("Xauthority");
-        authority(&auth, display, &cookie)?;
+        authority_wildcard(&auth, &cookie)?;
         let size = config.size;
-        let mut cmd = command(&config.server, &home, real_user, display, &auth, numa_node)?;
-        if config.split {
-            cmd.env("XB_SPLIT_COPIES", "1");
-        }
-        cmd.arg(format!(":{display}"))
-            .args(["-nolisten", "tcp", "-noreset", "-s", "0", "-dpms", "-auth"])
-            .arg(&auth)
-            .args(["-screen", "0"])
-            .arg(format!("{}x{}x24", config.capacity.w, config.capacity.h))
-            .arg("-nocursor");
-        let mut slot = Slot::new(size, &mut cmd, config)?;
-        let mut server = Group::start(&mut cmd)?;
-        drop(cmd);
+        let (server_init, mut slot, display) =
+            match launch_xvfb_displayfd(config, &home, real_user, &auth, numa_node) {
+                Ok(ok) => ok,
+                Err(err) => {
+                    let log_txt =
+                        fs::read_to_string(run_dir.join("session.log")).unwrap_or_default();
+                    if log_txt.contains("Unrecognized option") && log_txt.contains("-displayfd") {
+                        launch_xvfb_fallback(config, &home, real_user, &auth, &cookie, numa_node)?
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
+        // Bind socket_cleanup BEFORE server so reverse local drop order cleans up
+        // stale sockets AFTER Xvfb stops if a later step in launch() fails.
+        let socket_cleanup = X11SocketCleanup {
+            display_num: display,
+        };
+        let mut server = server_init;
+        authority(&auth, display, &cookie)?;
+        fs::write(run_dir.join("display"), format!(":{display}\n"))?;
         let conn = connect(&mut server, display, &cookie)?;
+        let xauth_sync =
+            real_user.and_then(|real| RealHomeXauthGuard::sync_add(&real.home, display, &cookie));
         // Some window managers and CAD tools hold XGrabServer from press
         // until release. Our input X connection must remain dispatchable
         // during that grab or even a disconnect cannot release the button.
@@ -2531,6 +3157,12 @@ impl Display {
                     }
                 }
             }
+            for blocked in REAL_HOME_BLOCKED_AUTOSTARTS {
+                fs::write(
+                    home.join(".config/autostart").join(blocked),
+                    "[Desktop Entry]\nType=Application\nName=Disabled\nHidden=true\n",
+                )?;
+            }
         }
         let settings = home.join(".config/xfce4/xfconf/xfce-perchannel-xml");
         fs::create_dir_all(&settings)?;
@@ -2563,7 +3195,7 @@ impl Display {
             Path::new("/usr/bin/dbus-run-session"),
             &home,
             real_user,
-            display,
+            Some(display),
             &auth,
             numa_node,
         )?;
@@ -2644,9 +3276,12 @@ impl Display {
         }
         Ok(Self {
             desktop,
+            _xauth_sync: xauth_sync,
             server,
+            _socket_cleanup: socket_cleanup,
             conn,
             slot,
+            display_num: display,
             capacity: config.capacity,
             root,
             keys: BTreeSet::new(),
@@ -2655,6 +3290,7 @@ impl Display {
                 gap_ms: config.wheel_gap_ms,
                 last: None,
             },
+            xkb: XkbLockSync::Unprobed,
             cursor_selected: false,
             pixels: config.pixels,
             audit: config.audit,
@@ -2662,6 +3298,11 @@ impl Display {
             folders,
             clipboard,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn display_string(&self) -> String {
+        format!(":{}", self.display_num)
     }
 
     pub fn finished(&self) -> bool {
@@ -2803,6 +3444,10 @@ impl Display {
                 }
                 Input::ReleaseAll => {
                     self.release()?;
+                    continue;
+                }
+                Input::SyncLocks { caps, num } => {
+                    apply_xkb_lock_state(&self.conn, &mut self.xkb, caps, num)?;
                     continue;
                 }
             };
@@ -3452,6 +4097,275 @@ Exec=FOO=1 /bin/sh -c true\n";
             launch
                 .with_profile_in(Some("does-not-exist"), &profiles_d, &xsessions_d, false)
                 .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_screen_guards_mask_desktop_entry_dbus_services_and_autostarts() {
+        let root = temp_test_dir("lock-guard");
+        let xdg_data = write_lock_screen_guards(&root).unwrap();
+        assert_eq!(xdg_data, root.join(".local/share"));
+
+        let lock_desktop =
+            fs::read_to_string(xdg_data.join("applications/xfce4-lock-screen.desktop")).unwrap();
+        assert!(lock_desktop.contains("Exec=/bin/true\n"));
+        assert!(lock_desktop.contains("Hidden=true\n"));
+        assert!(lock_desktop.contains("NoDisplay=true\n"));
+
+        for svc in [
+            "org.xfce.ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "org.mate.ScreenSaver",
+            "org.gnome.ScreenSaver",
+        ] {
+            let txt = fs::read_to_string(
+                xdg_data
+                    .join("dbus-1/services")
+                    .join(format!("{svc}.service")),
+            )
+            .unwrap();
+            assert!(txt.contains(&format!("Name={svc}\n")));
+            assert!(txt.contains("Exec=/bin/true\n"));
+        }
+
+        for autostart in [
+            "xiccd.desktop",
+            "update-notifier.desktop",
+            "spice-vdagent.desktop",
+        ] {
+            assert!(REAL_HOME_BLOCKED_AUTOSTARTS.contains(&autostart));
+        }
+
+        fs::create_dir_all(root.join(".run")).unwrap();
+        fs::create_dir_all(root.join(".config")).unwrap();
+        fs::create_dir_all(root.join(".cache")).unwrap();
+        let auth = root.join(".run/Xauthority");
+        fs::write(&auth, b"").unwrap();
+        let user = RealUser {
+            user: "edauser".into(),
+            home: root.clone(),
+            shell: PathBuf::from("/bin/sh"),
+            lang: "C.UTF-8".into(),
+        };
+        let target = LaunchTarget::Xsession(make_builtin_spec(
+            "Xfce Session",
+            "xfce",
+            "XFCE",
+            "/usr/bin/xfce4-session",
+        ));
+        build_real_user_session_scripts(&root, &user, 77, &auth, &target, false).unwrap();
+        let xs_text = fs::read_to_string(root.join(".run/xbridge-xsession.sh")).unwrap();
+        assert!(xs_text.contains(
+            "xfconf-query -c xfce4-session -p /general/LockCommand -n -t string -s /bin/true"
+        ));
+        assert!(xs_text.contains(".local/share"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sweep_orphan_profiles_removes_dead_ephemeral_and_preserves_live_and_persistent() {
+        let root = temp_test_dir("orphan-sweep");
+        let profiles = root.join("profiles");
+        DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+
+        // 1) Leftover xb-rh-* with dead PID -> removed
+        let dead_rh = profiles.join("xb-rh-dead1234");
+        fs::create_dir_all(dead_rh.join(".run")).unwrap();
+        fs::write(dead_rh.join(".run/status"), "999 2147483600 2147483601\n").unwrap();
+
+        // 2) Crashed <32-hex> with leftover .run/status & dead PID -> removed
+        let crashed_hex = profiles.join("0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(crashed_hex.join(".run")).unwrap();
+        fs::write(
+            crashed_hex.join(".run/status"),
+            "998 2147483602 2147483603\n",
+        )
+        .unwrap();
+
+        // 3) Leftover --real-home <32-hex> (.xbridge-ephemeral, no status) -> removed
+        let ephem_hex = profiles.join("fedcba9876543210fedcba9876543210");
+        fs::create_dir_all(ephem_hex.join(".run")).unwrap();
+        fs::write(ephem_hex.join(".xbridge-ephemeral"), "1\n").unwrap();
+
+        // 4) Live <32-hex> whose Xvfb PID is our own live PID -> preserved!
+        let live_hex = profiles.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::create_dir_all(live_hex.join(".run")).unwrap();
+        fs::write(
+            live_hex.join(".run/status"),
+            format!("997 {} {}\n", std::process::id(), std::process::id()),
+        )
+        .unwrap();
+
+        // 5) Cleanly-exited persistent sandbox <32-hex> (no .run/status, no .xbridge-ephemeral) -> preserved!
+        let persistent_hex = profiles.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        fs::create_dir_all(persistent_hex.join("Documents")).unwrap();
+        fs::write(persistent_hex.join("Documents/retained"), "keep").unwrap();
+
+        // 6) Non-session sibling file (`xstartup`) -> preserved!
+        fs::write(profiles.join("xstartup"), "#!/bin/sh\n").unwrap();
+
+        sweep_orphan_profiles(&profiles);
+
+        assert!(!dead_rh.exists());
+        assert!(!crashed_hex.exists());
+        assert!(!ephem_hex.exists());
+        assert!(live_hex.exists());
+        assert_eq!(
+            fs::read_to_string(persistent_hex.join("Documents/retained")).unwrap(),
+            "keep"
+        );
+        assert!(profiles.join("xstartup").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct RawXkbGetStateReply {
+        locked_mods: u8,
+    }
+
+    impl TryParse for RawXkbGetStateReply {
+        fn try_parse(value: &[u8]) -> std::result::Result<(Self, &[u8]), ParseError> {
+            if value.len() < 32 || value[0] != 1 {
+                return Err(ParseError::InvalidValue);
+            }
+            Ok((
+                Self {
+                    locked_mods: value[11],
+                },
+                &value[32..],
+            ))
+        }
+    }
+
+    fn query_xkb_locked_mods(conn: &RustConnection, major_opcode: u8) -> u8 {
+        let len = 2u16.to_ne_bytes();
+        let dev = XKB_USE_CORE_KBD.to_ne_bytes();
+        let req = [major_opcode, 4, len[0], len[1], dev[0], dev[1], 0, 0];
+        conn.send_request_with_reply::<RawXkbGetStateReply>(&[IoSlice::new(&req)], Vec::new())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .locked_mods
+    }
+
+    #[test]
+    fn xvfb_displayfd_xauth_sync_cleanup_and_xkb_synclocks_without_phantom_keys() {
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        use x11rb::protocol::xproto::EventMask;
+
+        let xvfb = Path::new("/usr/bin/Xvfb");
+        if !is_executable_file(xvfb) {
+            return;
+        }
+        let root = temp_test_dir("synclocks");
+        let fake_home = root.join("real-home");
+        DirBuilder::new().mode(0o700).create(&fake_home).unwrap();
+        let auth = root.join("Xauthority");
+        let mut cookie = [0u8; 16];
+        getrandom::fill(&mut cookie).unwrap();
+        authority_wildcard(&auth, &cookie).unwrap();
+
+        let (read_end, write_end) = std::io::pipe().unwrap();
+        let wfd = write_end.as_raw_fd();
+        let mut cmd = Command::new(xvfb);
+        cmd.args(["-displayfd", &wfd.to_string()])
+            .args(["-nolisten", "tcp", "-noreset", "-s", "0", "-dpms", "-auth"])
+            .arg(&auth)
+            .args(["-screen", "0", "320x240x24", "-nocursor"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        fcntl_setfd(&write_end, FdFlags::empty()).unwrap();
+        let mut server = Group::start(&mut cmd).unwrap();
+        drop(write_end);
+
+        let disp = read_displayfd(read_end, &server, WAIT).unwrap();
+        let socket_cleanup = X11SocketCleanup { display_num: disp };
+        authority(&auth, disp, &cookie).unwrap();
+
+        // Verify ~/.Xauthority merge and removal via RealHomeXauthGuard
+        if find_in_std_path("xauth").is_some() {
+            let guard = RealHomeXauthGuard::sync_add(&fake_home, disp, &cookie)
+                .expect("xauth sync_add should succeed");
+            assert!(fake_home.join(".Xauthority").is_file());
+            drop(guard);
+            let listed = Command::new("xauth")
+                .args(["-f"])
+                .arg(fake_home.join(".Xauthority"))
+                .arg("list")
+                .output()
+                .unwrap();
+            let list_txt = String::from_utf8_lossy(&listed.stdout);
+            assert!(
+                !list_txt.contains(&format!(":{disp} ")),
+                "expected :{disp} removed from ~/.Xauthority, got: {list_txt}"
+            );
+        }
+
+        // Connect two independent X11 clients: one controller, one observer listening for key events
+        let conn = connect(&mut server, disp, &cookie).unwrap();
+        let observer = connect(&mut server, disp, &cookie).unwrap();
+        let root_win = observer.setup().roots[0].root;
+        observer
+            .change_window_attributes(
+                root_win,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let mut xkb = XkbLockSync::Unprobed;
+        apply_xkb_lock_state(&conn, &mut xkb, true, true).unwrap();
+        let _ = init_xkb_lock_sync(&observer);
+        let XkbLockSync::Ready {
+            major_opcode,
+            num_mask,
+        } = xkb
+        else {
+            panic!("expected XKB Ready on Xvfb");
+        };
+
+        for (caps, num) in [(true, true), (false, true), (true, false), (false, false)] {
+            apply_xkb_lock_state(&conn, &mut xkb, caps, num).unwrap();
+            conn.flush().unwrap();
+            let expected =
+                (if caps { XKB_CAPS_LOCK_MASK } else { 0 }) | (if num { num_mask } else { 0 });
+            let locked = query_xkb_locked_mods(&observer, major_opcode);
+            assert_eq!(
+                locked & (XKB_CAPS_LOCK_MASK | num_mask),
+                expected,
+                "mismatch for caps={caps}, num={num}"
+            );
+            let ptr = observer.query_pointer(root_win).unwrap().reply().unwrap();
+            assert_eq!(
+                (u16::from(ptr.mask) as u8) & (XKB_CAPS_LOCK_MASK | num_mask),
+                expected
+            );
+            // Verify ZERO phantom KeyPress / KeyRelease events were injected!
+            while let Some(ev) = observer.poll_for_event().unwrap() {
+                assert!(
+                    !matches!(ev, Event::KeyPress(_) | Event::KeyRelease(_)),
+                    "SyncLocks injected phantom key event: {ev:?}"
+                );
+            }
+        }
+
+        drop(observer);
+        drop(conn);
+        // Simulate SIGKILL bypassing Xorg's own socket unlink, and verify X11SocketCleanup unlinks it!
+        let pid = Pid::from_child(&server.0);
+        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = server.0.wait();
+        drop(server);
+        drop(socket_cleanup);
+        assert!(
+            !Path::new(&format!("/tmp/.X11-unix/X{disp}")).exists(),
+            "stale /tmp/.X11-unix/X{disp} was not unlinked after SIGKILL"
         );
 
         let _ = fs::remove_dir_all(&root);
