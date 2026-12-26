@@ -1,9 +1,13 @@
 //! Text-only X11 CLIPBOARD + PRIMARY bridge with XFixes streaming watch.
 //! The owner belongs to the session, not to a connection.
 use anyhow::{Result, bail, ensure};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    net::{RecvFlags, recv},
+};
 use std::{
-    io::{Read, Write},
+    io::Write,
     os::unix::net::UnixStream,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -53,13 +57,15 @@ impl Service {
         let (jobs, rx) = mpsc::sync_channel(8);
         let (wake, read) = UnixStream::pair()?;
         let (updates_tx, updates) = watch::channel((0u64, String::new()));
-        let mut owner = Owner::new(conn, updates_tx)?;
+        let mut owner = Owner::new(conn, read, updates_tx)?;
         std::thread::Builder::new()
             .name("xb-clipboard".into())
             .spawn(move || {
                 // The socket pair is closed by the last Service. Detached desktops
                 // sleep in poll and continue to answer X11 applications on demand.
-                let _ = owner.run(read, rx);
+                if let Err(err) = owner.run(rx) {
+                    eprintln!("xb-clipboard error: {err:#}");
+                }
             })?;
         Ok(Self {
             jobs,
@@ -123,6 +129,10 @@ impl Service {
 
 struct Owner {
     conn: RustConnection,
+    wake: UnixStream,
+    pending_wake: bool,
+    in_watch: bool,
+    shutdown: bool,
     atoms: Atoms,
     window: Window,
     content: Option<String>,
@@ -158,7 +168,11 @@ fn hidden(conn: &RustConnection) -> Result<Window> {
 }
 
 impl Owner {
-    fn new(conn: RustConnection, updates_tx: watch::Sender<(u64, String)>) -> Result<Self> {
+    fn new(
+        conn: RustConnection,
+        wake: UnixStream,
+        updates_tx: watch::Sender<(u64, String)>,
+    ) -> Result<Self> {
         let atoms = Atoms::new(&conn)?.reply()?;
         let window = hidden(&conn)?;
         // This private Xvfb supports BIG-REQUESTS. A maximum-sized outgoing
@@ -182,6 +196,10 @@ impl Owner {
         .check()?;
         Ok(Self {
             conn,
+            wake,
+            pending_wake: false,
+            in_watch: false,
+            shutdown: false,
             window,
             atoms,
             content: None,
@@ -194,6 +212,26 @@ impl Owner {
             pending_clipboard_at: None,
             pending_primary_at: None,
         })
+    }
+
+    fn drain_wake(&mut self) -> Result<bool> {
+        let mut buf = [0u8; 16];
+        loop {
+            match recv(&self.wake, &mut buf[..], RecvFlags::DONTWAIT) {
+                Ok((0, _)) => {
+                    self.shutdown = true;
+                    return Ok(true);
+                }
+                Ok((n, _)) => {
+                    if n > 0 {
+                        self.pending_wake = true;
+                    }
+                }
+                Err(Errno::AGAIN) => return Ok(false),
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     fn primary_atom(&self) -> Atom {
@@ -232,7 +270,10 @@ impl Owner {
             return;
         }
         let end = Instant::now() + WATCH_READ_WAIT;
-        let Ok(text) = self.read_from_owner(selection, owner, end) else {
+        self.in_watch = true;
+        let read_res = self.read_from_owner(selection, owner, end);
+        self.in_watch = false;
+        let Ok(text) = read_res else {
             return;
         };
         if text.is_empty() || self.last_pushed_text.as_deref() == Some(text.as_str()) {
@@ -243,14 +284,55 @@ impl Owner {
         self.updates_tx.send_replace((self.seq, text));
     }
 
-    fn run(&mut self, mut wake: UnixStream, rx: mpsc::Receiver<Job>) -> Result<()> {
+    fn run(&mut self, rx: mpsc::Receiver<Job>) -> Result<()> {
         loop {
+            if self.shutdown {
+                return Ok(());
+            }
             while let Some(e) = self.conn.poll_for_event()? {
                 self.dispatch(e)?;
             }
-            self.process_due_watches();
-            while let Some(e) = self.conn.poll_for_event()? {
-                self.dispatch(e)?;
+            if !self.pending_wake {
+                self.process_due_watches();
+                if self.shutdown {
+                    return Ok(());
+                }
+                while let Some(e) = self.conn.poll_for_event()? {
+                    self.dispatch(e)?;
+                }
+            }
+            if self.pending_wake {
+                self.pending_wake = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(Job {
+                            request,
+                            active,
+                            reply,
+                        }) => {
+                            if reply.is_closed() || !*active.borrow() {
+                                continue;
+                            }
+                            let end = Instant::now() + SELECTION_WAIT;
+                            let result = match request {
+                                Clipboard::Read => self.read(end).map(Clipboard::Value),
+                                Clipboard::Write(s) => self
+                                    .claim(s, end, &active, &reply)
+                                    .map(|()| Clipboard::Done),
+                                _ => unreachable!(),
+                            };
+                            if self.shutdown {
+                                return Ok(());
+                            }
+                            if *active.borrow() {
+                                let _ = reply.send(result.unwrap_or(Clipboard::Unsupported));
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    }
+                }
+                continue;
             }
             self.conn.flush()?;
             let timeout: Option<Timespec> = match self.next_watch_deadline() {
@@ -265,32 +347,11 @@ impl Owner {
             };
             let mut fds = [
                 PollFd::new(self.conn.stream(), PollFlags::IN),
-                PollFd::new(&wake, PollFlags::IN),
+                PollFd::new(&self.wake, PollFlags::IN),
             ];
             rustix::io::retry_on_intr(|| poll(&mut fds, timeout.as_ref()))?;
-            if !fds[1].revents().is_empty() {
-                if wake.read(&mut [0])? == 0 {
-                    return Ok(());
-                }
-                let Job {
-                    request,
-                    active,
-                    reply,
-                } = rx.recv()?;
-                if reply.is_closed() || !*active.borrow() {
-                    continue;
-                }
-                let end = Instant::now() + SELECTION_WAIT;
-                let result = match request {
-                    Clipboard::Read => self.read(end).map(Clipboard::Value),
-                    Clipboard::Write(s) => self
-                        .claim(s, end, &active, &reply)
-                        .map(|()| Clipboard::Done),
-                    _ => unreachable!(),
-                };
-                if *active.borrow() {
-                    let _ = reply.send(result.unwrap_or(Clipboard::Unsupported));
-                }
+            if !fds[1].revents().is_empty() && self.drain_wake()? {
+                return Ok(());
             }
         }
     }
@@ -412,6 +473,9 @@ impl Owner {
     fn wait(&mut self, end: Instant, accept: impl Fn(&Event) -> bool) -> Result<Event> {
         self.conn.flush()?;
         loop {
+            if self.shutdown {
+                bail!("clipboard shutdown");
+            }
             let left = end.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "selection timeout");
             if let Some(event) = self.conn.poll_for_event()? {
@@ -421,9 +485,20 @@ impl Owner {
                 self.dispatch(event)?;
                 continue;
             }
-            let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
+            let mut fds = [
+                PollFd::new(self.conn.stream(), PollFlags::IN),
+                PollFd::new(&self.wake, PollFlags::IN),
+            ];
             let limit = left.try_into()?;
             rustix::io::retry_on_intr(|| poll(&mut fds, Some(&limit)))?;
+            if !fds[1].revents().is_empty() {
+                if self.drain_wake()? {
+                    bail!("clipboard shutdown");
+                }
+                if self.in_watch && self.pending_wake {
+                    bail!("clipboard job pending");
+                }
+            }
         }
     }
 
@@ -646,6 +721,7 @@ mod tests {
     use super::*;
     use rustix::io::{FdFlags, fcntl_setfd};
     use std::{
+        io::Read,
         os::fd::AsRawFd,
         path::Path,
         process::{Command, Stdio},
@@ -682,35 +758,54 @@ mod tests {
         }
     }
 
+    fn spawn_test_xvfb(screen: &str) -> (std::process::Child, u32, String) {
+        static TEST_DISPLAYFD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let (mut r_pipe, w_pipe) = std::io::pipe().unwrap();
+        let wfd = w_pipe.as_raw_fd();
+        let xvfb = {
+            let _guard = TEST_DISPLAYFD_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fcntl_setfd(&w_pipe, FdFlags::empty()).unwrap();
+            let child = Command::new("/usr/bin/Xvfb")
+                .args([
+                    "-displayfd",
+                    &wfd.to_string(),
+                    "-nolisten",
+                    "tcp",
+                    "-noreset",
+                    "-screen",
+                    "0",
+                    screen,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            drop(w_pipe);
+            child
+        };
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 16];
+        while !buf.contains(&b'\n') {
+            let n = r_pipe.read(&mut byte).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&byte[..n]);
+        }
+        let disp: u32 = std::str::from_utf8(&buf).unwrap().trim().parse().unwrap();
+        let sock_path = format!("/tmp/.X11-unix/X{disp}");
+        (xvfb, disp, sock_path)
+    }
+
     #[tokio::test]
     async fn dual_clipboard_primary_sync_and_debounced_watch_stream() {
         if !Path::new("/usr/bin/Xvfb").is_file() {
             return;
         }
-        let (mut r_pipe, w_pipe) = std::io::pipe().unwrap();
-        let wfd = w_pipe.as_raw_fd();
-        fcntl_setfd(&w_pipe, FdFlags::empty()).unwrap();
-        let mut xvfb = Command::new("/usr/bin/Xvfb")
-            .args([
-                "-displayfd",
-                &wfd.to_string(),
-                "-nolisten",
-                "tcp",
-                "-noreset",
-                "-screen",
-                "0",
-                "320x240x24",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        drop(w_pipe);
-        let mut disp_buf = String::new();
-        r_pipe.read_to_string(&mut disp_buf).unwrap();
-        let disp: u32 = disp_buf.trim().parse().unwrap();
-        let sock_path = format!("/tmp/.X11-unix/X{disp}");
+        let (mut xvfb, _disp, sock_path) = spawn_test_xvfb("320x240x24");
 
         let connect_x11 = || {
             let stream = UnixStream::connect(&sock_path).unwrap();
@@ -894,6 +989,61 @@ mod tests {
         owner_handle.join().unwrap();
         drop(_alive_tx);
         let _ = watch_task.await;
+        drop(svc);
+        drop(peer_x11);
+        let _ = xvfb.kill();
+        let _ = xvfb.wait();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn owner_wait_wakes_immediately_on_job_and_shutdown() {
+        if !Path::new("/usr/bin/Xvfb").is_file() {
+            return;
+        }
+        let (mut xvfb, _disp, sock_path) = spawn_test_xvfb("160x120x24");
+        let stream = UnixStream::connect(&sock_path).unwrap();
+        let (ds, _) = DefaultStream::from_unix_stream(stream).unwrap();
+        let conn = RustConnection::connect_to_stream(ds, 0).unwrap();
+
+        let (mut wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let (updates_tx, _updates_rx) = watch::channel((0u64, String::new()));
+        let mut owner = Owner::new(conn, wake_rx, updates_tx).unwrap();
+
+        // 1) During a background watch read, a job wake aborts wait() in well under 3s.
+        owner.in_watch = true;
+        let start = Instant::now();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            wake_tx.write_all(&[1]).unwrap();
+            wake_tx
+        });
+        let err = owner
+            .wait(Instant::now() + SELECTION_WAIT, |_| false)
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.to_string().contains("job pending"), "{err:#}");
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+        assert!(owner.pending_wake);
+        let wake_tx = writer.join().unwrap();
+
+        // 2) Shutdown wakes wait() immediately even during an active job.
+        owner.in_watch = false;
+        owner.pending_wake = false;
+        let start = Instant::now();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(wake_tx);
+        });
+        let err = owner
+            .wait(Instant::now() + SELECTION_WAIT, |_| false)
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.to_string().contains("shutdown"), "{err:#}");
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+        assert!(owner.shutdown);
+        closer.join().unwrap();
+
         let _ = xvfb.kill();
         let _ = xvfb.wait();
         let _ = std::fs::remove_file(&sock_path);

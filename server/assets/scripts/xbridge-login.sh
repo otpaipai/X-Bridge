@@ -1,0 +1,3 @@
+#!/bin/sh
+export XB_ISOLATED_DBUS="${DBUS_SESSION_BUS_ADDRESS:-}"
+@INVOKE_BLOCK@
