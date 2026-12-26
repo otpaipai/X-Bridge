@@ -15,7 +15,6 @@ EnvironmentFile=/etc/xbridge/ingress.env
 ExecStart=/opt/xbridge/xb-server serve --socket /run/xbridge-%i/service.sock --profiles /var/lib/xbridge-%i --xvfb /opt/xbridge/Xvfb --real-home --ingress-uid ${INGRESS_UID}
 KillMode=mixed
 TimeoutStopSec=30s
-PrivateTmp=yes
 Restart=on-failure
 RestartSec=5
 

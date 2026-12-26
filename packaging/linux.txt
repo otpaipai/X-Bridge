@@ -7,13 +7,16 @@ X-Bridge Ubuntu 26.04 x86_64 开发预览
 首次配置原生直连推荐用 --auto-tls（配合 xb-server passwd 或系统 PAM 口令认证，支持临时登录与多客户端热配对），
 也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 3），详见 docs/deployment.md 第 1 节与第 4 节。
 多用户/HPC 集群节点可使用 ./xb-server node 对接 NIS/LDAP 用户组与模式 1 管理员协同同屏（自动隔离其他管理员桌面）。
-服务端本机可用 ./xb-server create [--desktop-profile ID] / list / kill 直连本地 service.sock 预建或管理后台会话。
+服务端本机可用 ./xb-server create [--desktop-profile ID] / list / kill 直连本地 service.sock 预建或管理后台会话；
+用户会话服务共享宿主 /tmp/.X11-unix（不启用 PrivateTmp 隔离），SSH 或 LSF/Slurm 交互作业可直接设置 DISPLAY=:<N> 将图形/EDA 程序投屏至既有桌面。
 默认启动调优版 XFCE，也可在 profiles/xstartup 放置可执行脚本、用 --desktop / --xstartup 指定默认桌面，
 或在 /etc/xbridge/profiles.d/*.conf 发布多种桌面环境（配合 /etc/xbridge/pre-session.d/*.sh 全局环境钩子）供客户端按会话选择。
-系统级每用户服务通过 /etc/pam.d/xbridge-session 继承 PAM 会话栈（limits.conf、用户 umask 与 logind 会话）。
+系统级每用户服务通过 /etc/pam.d/xbridge-session 继承 PAM 会话栈（pam_nologin、limits.conf、用户 umask 与 logind 会话）。
+.deb 包升级时仅平滑重启无状态网关 xbridge-node，保留运行中的 xbridge-session@<UID> 用户桌面进程不断线。
+支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。请使用同一批 0.6.0 客户端和服务端。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。请使用同一批 0.7.0 客户端和服务端。
 客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 
