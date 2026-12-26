@@ -8,13 +8,16 @@
 //!   `admin -> regular user ALLOWED (Mode 1 Shadow only)`, `admin A -> admin B / root DENIED`;
 //! - Multi-node cluster session aggregation (`ListCluster`) and P2P fallback relay (`RouteNode`).
 use crate::{
-    auth::{
-        AccountDirectory, AuthLimiter, AuthorizedCertCache, NssAccount, PasswordAuthMode,
-        check_admin_shadow_policy, default_user_config_dir, ensure_auto_tls, fingerprint_matches,
-        log_auth_attempt, save_paired_cert, verify_secret,
+    activator::send_activate_request,
+    authn::{
+        AccountDirectory, AuthLimiter, AuthorizedCertCache, CertIndex, NssAccount,
+        PasswordAuthMode, check_admin_shadow_policy, default_user_config_dir, ensure_auto_tls,
+        fingerprint_matches, list_paired_device_entries, log_auth_attempt, revoke_paired_device,
+        save_paired_cert, save_paired_cert_shared, verify_secret,
     },
-    cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions},
+    cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions_async},
     ingress,
+    proxy::{splice_packets, splice_strip_admin},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -27,11 +30,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixStream},
     process::Command as AsyncCommand,
     sync::{Mutex as AsyncMutex, Semaphore},
@@ -45,8 +47,9 @@ use xb_protocol::{
     },
 };
 use xb_transport::{
-    ClientEndpoint, ClientServerTrust, DynamicTlsGate, HANDSHAKE, Wire,
+    ClientEndpoint, ClientServerTrust, DynamicTlsGate, HANDSHAKE, ProtocolFailure, Wire, as_denial,
     cert::{encode_pem_cert, fingerprint_sha256, parse_pem_cert},
+    is_incompatible,
 };
 
 #[derive(Args)]
@@ -229,6 +232,7 @@ impl NodePairingStore {
         })
     }
 
+    #[cfg(test)]
     fn lookup(&self, der: &[u8]) -> Option<String> {
         let mut st = self.state.lock().unwrap();
         let disk_stamp = file_stamp(&self.index_path);
@@ -247,6 +251,39 @@ impl NodePairingStore {
             }
         }
         st.by_der.get(der).cloned()
+    }
+
+    fn snapshot_by_der(&self) -> BTreeMap<Vec<u8>, String> {
+        let mut st = self.state.lock().unwrap();
+        let disk_stamp = file_stamp(&self.index_path);
+        if disk_stamp != st.stamp {
+            let _flock = lock_index(&self.index_path).ok();
+            match load_paired_index(&self.index_path) {
+                Ok(fresh) => *st = fresh,
+                Err(e) => {
+                    eprintln!("node pairing index reload failed (failing closed): {e:#}");
+                    st.stamp = None;
+                    st.index = PairedIndex::default();
+                    st.by_der.clear();
+                    return BTreeMap::new();
+                }
+            }
+        }
+        st.by_der.clone()
+    }
+
+    fn revoke(
+        &self,
+        target: &str,
+        also_fingerprints: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let removed = revoke_from_node_index(&self.index_path, target, also_fingerprints)?;
+        if !removed.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            let _flock = lock_index(&self.index_path)?;
+            *st = load_paired_index(&self.index_path)?;
+        }
+        Ok(removed)
     }
 
     fn record(&self, user: &str, pair: &DevicePair) -> Result<String> {
@@ -327,6 +364,7 @@ struct NodeGateway {
     passwd_file: Option<PathBuf>,
     limiter: AuthLimiter,
     cert_cache: AuthorizedCertCache,
+    cert_index: Arc<RwLock<CertIndex<TlsPeerIdentity>>>,
     pairing_store: Arc<NodePairingStore>,
     shared_authorized_root: Option<PathBuf>,
     activate_socket: Option<PathBuf>,
@@ -363,6 +401,54 @@ fn parse_peers(specs: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
+/// Rebuild the in-memory TLS client certificate index on a blocking worker.
+/// The user's authorized-cert directories (`authorized_clients` and
+/// `/var/lib/xbridge-auth/<uid>`) are the sole authorization truth;
+/// `paired_clients.json` acts purely as a `cert_der -> username` lookup hint
+/// whose candidate user MUST still possess that cert in an authorized dir.
+fn build_cert_index(
+    accounts: &AccountDirectory,
+    cert_cache: &AuthorizedCertCache,
+    pairing_store: &NodePairingStore,
+    shared_authorized_root: Option<&Path>,
+) -> BTreeMap<Vec<u8>, (String, TlsPeerIdentity)> {
+    let mut entries = BTreeMap::new();
+    let hints = pairing_store.snapshot_by_der();
+    for (der, hint_user) in hints {
+        let Ok(acct) = accounts.resolve_user(&hint_user) else {
+            continue;
+        };
+        let in_home =
+            cert_cache.contains_in_dir(&acct.authorized_clients_dir(), Some(acct.uid), &der);
+        let in_shared = shared_authorized_root.is_some_and(|root| {
+            cert_cache.contains_in_dir(&root.join(acct.uid.to_string()), Some(acct.uid), &der)
+        });
+        if in_home || in_shared {
+            let fp = fingerprint_sha256(&der);
+            entries.insert(der, (fp, TlsPeerIdentity::User(acct)));
+        }
+    }
+    if let Ok(known) = accounts.list_known_accounts() {
+        for acct in known {
+            for dir in [
+                Some(acct.authorized_clients_dir()),
+                shared_authorized_root.map(|r| r.join(acct.uid.to_string())),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for der in cert_cache.list_dir_certs(&dir, Some(acct.uid)) {
+                    let fp = fingerprint_sha256(&der);
+                    entries
+                        .entry(der)
+                        .or_insert_with(|| (fp, TlsPeerIdentity::User(acct.clone())));
+                }
+            }
+        }
+    }
+    entries
+}
+
 pub async fn run(args: Options) -> Result<()> {
     let tls_dir = match &args.tls_dir {
         Some(p) => p.clone(),
@@ -394,10 +480,22 @@ pub async fn run(args: Options) -> Result<()> {
     }
     let trusted_gw_ders = Arc::new(trusted_gw_ders);
 
-    let accounts_for_tls = accounts.clone();
-    let cache_for_tls = cert_cache.clone();
-    let store_for_tls = pairing_store.clone();
-    let shared_for_tls = args.shared_authorized_root.clone();
+    let cert_index: Arc<RwLock<CertIndex<TlsPeerIdentity>>> =
+        Arc::new(RwLock::new(CertIndex::new()));
+    {
+        let acct_init = accounts.clone();
+        let cache_init = cert_cache.clone();
+        let store_init = pairing_store.clone();
+        let shared_init = args.shared_authorized_root.clone();
+        let initial_entries = tokio::task::spawn_blocking(move || {
+            build_cert_index(&acct_init, &cache_init, &store_init, shared_init.as_deref())
+        })
+        .await?;
+        cert_index.write().unwrap().replace_all(initial_entries);
+    }
+
+    // Pure in-memory TLS verifier callback: zero flock, getent, id, or NFS std::fs!
+    let index_for_tls = cert_index.clone();
     let gw_for_tls = trusted_gw_ders.clone();
     let allow_unauth = args.password_auth != PasswordAuthMode::Off;
     let gate = DynamicTlsGate::new(
@@ -409,29 +507,7 @@ pub async fn run(args: Options) -> Result<()> {
             if gw_for_tls.contains(der) {
                 return Some(TlsPeerIdentity::TrustedGateway);
             }
-            if let Some(user) = store_for_tls.lookup(der)
-                && let Ok(acct) = accounts_for_tls.resolve_user(&user)
-            {
-                return Some(TlsPeerIdentity::User(acct));
-            }
-            if let Ok(known) = accounts_for_tls.list_known_accounts() {
-                for acct in known {
-                    if cache_for_tls.contains_in_dir(
-                        &acct.authorized_clients_dir(),
-                        Some(acct.uid),
-                        der,
-                    ) {
-                        return Some(TlsPeerIdentity::User(acct));
-                    }
-                    if let Some(root) = &shared_for_tls {
-                        let shared_dir = root.join(acct.uid.to_string());
-                        if cache_for_tls.contains_in_dir(&shared_dir, Some(acct.uid), der) {
-                            return Some(TlsPeerIdentity::User(acct));
-                        }
-                    }
-                }
-            }
-            None
+            index_for_tls.read().unwrap().lookup(der)
         },
     )?;
 
@@ -466,6 +542,7 @@ pub async fn run(args: Options) -> Result<()> {
         passwd_file: args.passwd_file,
         limiter: AuthLimiter::default(),
         cert_cache,
+        cert_index,
         pairing_store,
         shared_authorized_root: args.shared_authorized_root,
         activate_socket: args.activate_socket,
@@ -488,6 +565,18 @@ pub async fn run(args: Options) -> Result<()> {
         "node={} fingerprint={}",
         gateway.node_name, gateway.server_fingerprint
     );
+
+    // Periodically refresh the in-memory CertIndex on a blocking worker so external
+    // CLI additions/revocations propagate without touching disk inside TLS handshakes.
+    {
+        let bg = gateway.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                bg.refresh_cert_index().await;
+            }
+        });
+    }
 
     let handshakes = Arc::new(Semaphore::new(32));
     let connections = Arc::new(Semaphore::new(256));
@@ -547,6 +636,21 @@ impl NodeGateway {
             .clone()
     }
 
+    async fn refresh_cert_index(&self) {
+        let accounts = self.accounts.clone();
+        let cache = self.cert_cache.clone();
+        let store = self.pairing_store.clone();
+        let shared = self.shared_authorized_root.clone();
+        let index = self.cert_index.clone();
+        if let Ok(fresh) = tokio::task::spawn_blocking(move || {
+            build_cert_index(&accounts, &cache, &store, shared.as_deref())
+        })
+        .await
+        {
+            index.write().unwrap().replace_all(fresh);
+        }
+    }
+
     async fn trigger_user_activation(&self, acct: &NssAccount) -> Result<()> {
         ensure!(
             acct.uid != 0 && acct.uid != 65534 && acct.uid != u32::MAX,
@@ -554,27 +658,11 @@ impl NodeGateway {
             acct.uid
         );
         if let Some(sock_path) = &self.activate_socket {
-            let mut stream = timeout(Duration::from_secs(5), UnixStream::connect(sock_path))
-                .await
-                .context("activator socket connect timeout")?
-                .with_context(|| format!("connecting to activator {}", sock_path.display()))?;
-            let req = format!("{}\n", acct.uid);
-            timeout(Duration::from_secs(5), async {
-                stream.write_all(req.as_bytes()).await?;
-                stream.flush().await
-            })
-            .await
-            .context("activator write timeout")??;
-            let mut line = String::new();
-            let mut reader = BufReader::new(stream);
-            timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                .await
-                .context("activator response timeout")??;
+            let reply = send_activate_request(sock_path, acct.uid).await?;
             ensure!(
-                line.trim() == "OK",
-                "activator rejected UID {}: {}",
-                acct.uid,
-                line.trim()
+                reply == "OK",
+                "activator rejected UID {}: {reply}",
+                acct.uid
             );
             return Ok(());
         }
@@ -599,16 +687,34 @@ impl NodeGateway {
     }
 
     async fn connect_or_activate_own_backend(&self, caller: &NssAccount) -> Result<Wire> {
-        if let Ok(wire) = self.connect_user_backend(caller).await {
-            return Ok(wire);
-        }
-        if self.activate_socket.is_none() && self.activate_cmd.is_none() {
-            return self.connect_user_backend(caller).await;
+        match self.connect_user_backend(caller).await {
+            Ok(wire) => return Ok(wire),
+            Err(first_err) if is_incompatible(&first_err) => {
+                eprintln!(
+                    "AUDIT INCOMPATIBLE user={} uid={} node={} err={first_err:#}",
+                    caller.user, caller.uid, self.node_name
+                );
+                return Err(
+                    anyhow::Error::new(ProtocolFailure::Denied(Denial::Protocol))
+                        .context(first_err),
+                );
+            }
+            Err(first_err) => {
+                if self.activate_socket.is_none() && self.activate_cmd.is_none() {
+                    return Err(first_err);
+                }
+            }
         }
         let guard = self.activation_lock(caller.uid);
         let _locked = guard.lock().await;
-        if let Ok(wire) = self.connect_user_backend(caller).await {
-            return Ok(wire);
+        match self.connect_user_backend(caller).await {
+            Ok(wire) => return Ok(wire),
+            Err(err) if is_incompatible(&err) => {
+                return Err(
+                    anyhow::Error::new(ProtocolFailure::Denied(Denial::Protocol)).context(err),
+                );
+            }
+            Err(_) => {}
         }
         eprintln!(
             "AUDIT ACTIVATE user={} uid={} node={}",
@@ -619,6 +725,12 @@ impl NodeGateway {
         loop {
             match self.connect_user_backend(caller).await {
                 Ok(wire) => return Ok(wire),
+                Err(last_err) if is_incompatible(&last_err) => {
+                    return Err(
+                        anyhow::Error::new(ProtocolFailure::Denied(Denial::Protocol))
+                            .context(last_err),
+                    );
+                }
                 Err(last_err) => {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(last_err.context("activated user service did not become ready"));
@@ -630,19 +742,67 @@ impl NodeGateway {
     }
 
     async fn persist_device_pair(&self, acct: &NssAccount, pair: &DevicePair) -> Result<String> {
-        let fp = self.pairing_store.record(&acct.user, pair)?;
-        // Also best-effort write to user's $HOME/.config/xbridge/authorized_clients/
-        // directly (when accessible) or via the user's running backend daemon!
+        let store = self.pairing_store.clone();
+        let user_name = acct.user.clone();
+        let pair_for_store = pair.clone();
+        let fp = tokio::task::spawn_blocking(move || store.record(&user_name, &pair_for_store))
+            .await??;
         let auth_dir = acct.authorized_clients_dir();
-        if save_paired_cert(&auth_dir, pair).is_ok() {
-            self.cert_cache.invalidate(&auth_dir);
-        } else if let Ok(mut backend) = self.connect_or_activate_own_backend(acct).await {
-            let _ = backend.request(Control::PairDevice(pair.clone())).await;
-            let _ = backend.finish().await;
-            self.cert_cache.invalidate(&auth_dir);
-            if let Some(root) = &self.shared_authorized_root {
-                self.cert_cache.invalidate(&root.join(acct.uid.to_string()));
+        let shared_dir = self
+            .shared_authorized_root
+            .as_ref()
+            .map(|r| r.join(acct.uid.to_string()));
+        let pair_for_fs = pair.clone();
+        let auth_dir_fs = auth_dir.clone();
+        let shared_dir_fs = shared_dir.clone();
+        let wrote_directly = tokio::task::spawn_blocking(move || -> Result<()> {
+            save_paired_cert(&auth_dir_fs, &pair_for_fs)?;
+            if let Some(sd) = &shared_dir_fs {
+                save_paired_cert_shared(sd, &pair_for_fs)?;
             }
+            Ok(())
+        })
+        .await?;
+        let persisted_auth = match wrote_directly {
+            Ok(()) => {
+                self.cert_cache.invalidate(&auth_dir);
+                if let Some(sd) = &shared_dir {
+                    self.cert_cache.invalidate(sd);
+                }
+                true
+            }
+            Err(direct_err) => match self.connect_or_activate_own_backend(acct).await {
+                Ok(mut backend) => {
+                    let resp = backend.request(Control::PairDevice(pair.clone())).await;
+                    let _ = backend.finish().await;
+                    self.cert_cache.invalidate(&auth_dir);
+                    if let Some(sd) = &shared_dir {
+                        self.cert_cache.invalidate(sd);
+                    }
+                    match resp {
+                        Ok(Control::Paired(_)) => true,
+                        Ok(Control::Denied(d)) => {
+                            return Err(anyhow::Error::new(ProtocolFailure::Denied(d)));
+                        }
+                        Err(e) => {
+                            return Err(e.context("backend PairDevice failed"));
+                        }
+                        _ => false,
+                    }
+                }
+                Err(e) => {
+                    return Err(direct_err.context(format!(
+                        "could not save paired cert directly or via backend: {e}"
+                    )));
+                }
+            },
+        };
+        if persisted_auth {
+            self.cert_index.write().unwrap().insert(
+                pair.cert_der.clone(),
+                fp.clone(),
+                TlsPeerIdentity::User(acct.clone()),
+            );
         }
         Ok(fp)
     }
@@ -678,7 +838,7 @@ impl NodeGateway {
             .cluster_dir
             .clone()
             .unwrap_or_else(|| cluster_nodes_dir(&acct.home));
-        for mut remote in read_user_cluster_sessions(&cdir, Some(acct.uid), None) {
+        for mut remote in read_user_cluster_sessions_async(cdir, Some(acct.uid), None).await {
             if remote.owner != acct.user {
                 continue;
             }
@@ -853,6 +1013,92 @@ impl NodeGateway {
                     }))
                     .await?;
                 }
+                Control::ListDevices => {
+                    if own_backend.is_none()
+                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                    {
+                        own_backend = Some(b);
+                    }
+                    if let Some(backend) = own_backend.as_mut() {
+                        if backend.control(Control::ListDevices).await.is_ok()
+                            && let Ok(reply) = backend.read(MAX_BODY).await
+                        {
+                            wire.send(&reply).await?;
+                            continue;
+                        }
+                        own_backend = None;
+                    }
+                    let auth_dir = caller.authorized_clients_dir();
+                    let shared_dir = self
+                        .shared_authorized_root
+                        .as_ref()
+                        .map(|r| r.join(caller.uid.to_string()));
+                    let devices = tokio::task::spawn_blocking(move || {
+                        list_paired_device_entries(&auth_dir, shared_dir.as_deref())
+                    })
+                    .await??;
+                    wire.control(Control::Devices(devices)).await?;
+                }
+                Control::RevokeDevice(target) => {
+                    let mut revoked = BTreeSet::new();
+                    if own_backend.is_none()
+                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                    {
+                        own_backend = Some(b);
+                    }
+                    if let Some(backend) = own_backend.as_mut() {
+                        if backend
+                            .control(Control::RevokeDevice(target.clone()))
+                            .await
+                            .is_ok()
+                            && let Ok(reply) = backend.read(MAX_BODY).await
+                        {
+                            if let Ok(Control::DeviceRevoked(fp)) = Control::decode(&reply) {
+                                revoked.insert(fp);
+                            }
+                        } else {
+                            own_backend = None;
+                        }
+                    }
+                    let auth_dir = caller.authorized_clients_dir();
+                    let shared_dir = self
+                        .shared_authorized_root
+                        .as_ref()
+                        .map(|r| r.join(caller.uid.to_string()));
+                    let target_fs = target.clone();
+                    let fs_removed = tokio::task::spawn_blocking(move || {
+                        let mut out =
+                            revoke_paired_device(&auth_dir, &target_fs).unwrap_or_default();
+                        if let Some(sd) = &shared_dir {
+                            out.extend(revoke_paired_device(sd, &target_fs).unwrap_or_default());
+                        }
+                        out
+                    })
+                    .await?;
+                    revoked.extend(fs_removed);
+                    self.cert_cache.invalidate(&caller.authorized_clients_dir());
+                    if let Some(root) = &self.shared_authorized_root {
+                        self.cert_cache
+                            .invalidate(&root.join(caller.uid.to_string()));
+                    }
+                    let store = self.pairing_store.clone();
+                    let target_idx = target.clone();
+                    let also = revoked.clone();
+                    let idx_removed =
+                        tokio::task::spawn_blocking(move || store.revoke(&target_idx, &also))
+                            .await??;
+                    revoked.extend(idx_removed);
+                    {
+                        let mut idx = self.cert_index.write().unwrap();
+                        idx.remove_by_fingerprint(&target);
+                        idx.remove_fingerprints(&revoked);
+                    }
+                    if let Some(fp) = revoked.into_iter().next() {
+                        wire.control(Control::DeviceRevoked(fp)).await?;
+                    } else {
+                        wire.control(Control::Denied(Denial::Unavailable)).await?;
+                    }
+                }
                 Control::ListCluster { all_users } => {
                     if all_users && !is_admin {
                         wire.control(Control::Denied(Denial::Forbidden)).await?;
@@ -937,9 +1183,13 @@ impl NodeGateway {
                         } else {
                             self.connect_or_activate_own_backend(&target_acct).await
                         };
-                        let Ok(backend) = backend_res else {
-                            wire.control(Control::Denied(Denial::Unavailable)).await?;
-                            continue;
+                        let backend = match backend_res {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let reason = as_denial(&e).unwrap_or(Denial::Unavailable);
+                                wire.control(Control::Denied(reason)).await?;
+                                continue;
+                            }
                         };
                         wire.control(Control::Routed).await?;
                         if cross_user {
@@ -955,11 +1205,10 @@ impl NodeGateway {
                             )
                             .await;
                         } else {
-                            return splice_packets(wire, backend, false).await;
+                            return splice_strip_admin(wire, backend).await;
                         }
                     } else {
-                        let Some(peer_ep) = self.resolve_allowed_peer(&node, &target_acct).await
-                        else {
+                        let Some(peer_ep) = self.resolve_allowed_peer(&node) else {
                             wire.control(Control::Denied(Denial::Unavailable)).await?;
                             continue;
                         };
@@ -1008,8 +1257,9 @@ impl NodeGateway {
                     if own_backend.is_none() {
                         match self.connect_or_activate_own_backend(&caller).await {
                             Ok(b) => own_backend = Some(b),
-                            Err(_) => {
-                                wire.control(Control::Denied(Denial::Unavailable)).await?;
+                            Err(e) => {
+                                let reason = as_denial(&e).unwrap_or(Denial::Unavailable);
+                                wire.control(Control::Denied(reason)).await?;
                                 continue;
                             }
                         }
@@ -1034,8 +1284,7 @@ impl NodeGateway {
                                 matches!(Control::decode(&reply), Ok(Control::Attached(_)));
                             wire.send(&reply).await?;
                             if attached {
-                                return splice_packets(wire, own_backend.take().unwrap(), false)
-                                    .await;
+                                return splice_strip_admin(wire, own_backend.take().unwrap()).await;
                             }
                         }
                         Control::AttachShadow { id, access, .. } => {
@@ -1051,7 +1300,7 @@ impl NodeGateway {
                                 matches!(Control::decode(&reply), Ok(Control::Attached(_)));
                             wire.send(&reply).await?;
                             if attached {
-                                return splice_packets(wire, own_backend.take().unwrap(), false)
+                                return splice_packets(wire, own_backend.take().unwrap(), true)
                                     .await;
                             }
                         }
@@ -1061,8 +1310,7 @@ impl NodeGateway {
                             let bound = matches!(Control::decode(&reply), Ok(Control::Bound(..)));
                             wire.send(&reply).await?;
                             if bound {
-                                return splice_packets(wire, own_backend.take().unwrap(), false)
-                                    .await;
+                                return splice_strip_admin(wire, own_backend.take().unwrap()).await;
                             }
                         }
                         _ => {
@@ -1075,22 +1323,10 @@ impl NodeGateway {
         bail!("too many gateway requests")
     }
 
-    async fn resolve_allowed_peer(
-        &self,
-        requested: &str,
-        target_acct: &NssAccount,
-    ) -> Option<String> {
-        if let Some(ep) = self.peers.get(requested) {
-            return Some(ep.clone());
-        }
-        // Also permit endpoints explicitly advertised in the target user's trusted cluster directory
-        // (queried via the user's own UID backend when active so 0700 $HOME works).
-        for item in self.collect_account_sessions(target_acct).await {
-            if !item.endpoint.is_empty() && (item.node == requested || item.endpoint == requested) {
-                return Some(item.endpoint);
-            }
-        }
-        None
+    /// Restrict RouteNode relay strictly to administrator-configured `--peer-node`
+    /// endpoints. Never dial untrusted `item.endpoint` values from user `$HOME` cluster JSONs.
+    fn resolve_allowed_peer(&self, requested: &str) -> Option<String> {
+        self.peers.get(requested).cloned()
     }
 
     async fn serve_trusted_peer_hop(&self, mut wire: Wire) -> Result<()> {
@@ -1129,7 +1365,7 @@ impl NodeGateway {
             );
             serve_admin_shadow_proxy(wire, backend, &caller_acct.user, &target_acct.user).await
         } else {
-            splice_packets(wire, backend, false).await
+            splice_strip_admin(wire, backend).await
         }
     }
 }
@@ -1212,60 +1448,6 @@ async fn serve_admin_shadow_proxy(
         }
     }
     Ok(())
-}
-
-/// Bidirectional packet bridge between two framed `Wire` streams.
-/// When `restrict_shadow_controls` is true, blocks `Resize`, `Authorize`, `Terminate`, and `Create`
-/// even mid-stream.
-async fn splice_packets(
-    mut client: Wire,
-    mut backend: Wire,
-    restrict_shadow_controls: bool,
-) -> Result<()> {
-    let to_backend = backend.writer();
-    let to_client = client.writer();
-    let upstream = async {
-        loop {
-            let pkt = match client.read(MAX_BODY).await {
-                Ok(p) => p,
-                Err(_) => return Ok::<_, anyhow::Error>(()),
-            };
-            if restrict_shadow_controls && let Ok(ctrl) = Control::decode(&pkt) {
-                if let Control::SetShadowAccess(_, access) = ctrl {
-                    eprintln!("AUDIT SET_SHADOW_ACCESS access={access:?}");
-                } else if matches!(
-                    ctrl,
-                    Control::Resize(..)
-                        | Control::Authorize(_)
-                        | Control::Bind(..)
-                        | Control::Terminate(..)
-                        | Control::Create(_)
-                        | Control::CreateSized(..)
-                        | Control::CreateDesktop { .. }
-                        | Control::Attach(_)
-                ) {
-                    to_client
-                        .send(&Control::Denied(Denial::Forbidden).encode()?)
-                        .await?;
-                    continue;
-                }
-            }
-            to_backend.send(&pkt).await?;
-        }
-    };
-    let downstream = async {
-        loop {
-            let pkt = match backend.read(MAX_BODY).await {
-                Ok(p) => p,
-                Err(_) => return Ok::<_, anyhow::Error>(()),
-            };
-            to_client.send(&pkt).await?;
-        }
-    };
-    tokio::select! {
-        r = upstream => r,
-        r = downstream => r,
-    }
 }
 
 fn valid_catalog_node_name(s: &str) -> bool {
@@ -1533,6 +1715,7 @@ mod tests {
             passwd_file: None,
             limiter: AuthLimiter::default(),
             cert_cache: AuthorizedCertCache::default(),
+            cert_index: Arc::new(RwLock::new(CertIndex::new())),
             pairing_store: Arc::new(NodePairingStore::open(&root)?),
             shared_authorized_root: None,
             activate_socket: None,
@@ -1600,10 +1783,90 @@ mod tests {
         assert_eq!(created.name, "EDA-Desk");
         assert_eq!(created.size, Size { w: 2560, h: 1440 });
 
+        // 4. resolve_allowed_peer strictly refuses endpoints not in admin-configured --peer-node!
+        assert_eq!(
+            gw.resolve_allowed_peer("cad02").as_deref(),
+            Some("10.0.0.2:14500")
+        );
+        assert_eq!(gw.resolve_allowed_peer("cad08"), None);
+        assert_eq!(gw.resolve_allowed_peer("cad08.hpc.local:14500"), None);
+
         client.finish().await?;
         client_task.await??;
         backend_task.abort();
         let _ = fs::set_permissions(&locked_home, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn cert_index_treats_authorized_dirs_as_sole_authority_over_paired_clients_json() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("xb-single-auth-{}", getrandom::u64().unwrap_or(66)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let alice_home = root.join("home-alice");
+        let auth_dir = alice_home.join(".config/xbridge/authorized_clients");
+        let shared_root = root.join("shared-auth");
+        let my_uid = rustix::process::getuid().as_raw();
+        let acct = NssAccount {
+            uid: my_uid,
+            gid: rustix::process::getgid().as_raw(),
+            user: "alice".into(),
+            home: alice_home,
+            shell: PathBuf::from("/bin/bash"),
+            groups: BTreeSet::new(),
+            channel: "default".into(),
+        };
+        let acct_file = root.join("accounts.json");
+        fs::write(&acct_file, serde_json::to_vec(&vec![acct])?)?;
+        fs::set_permissions(&acct_file, fs::Permissions::from_mode(0o600))?;
+
+        let accounts =
+            AccountDirectory::with_shared_auth(Some(acct_file), Some(shared_root.clone()))?;
+        let store = NodePairingStore::open(&root)?;
+        let cache = AuthorizedCertCache::default();
+        let dev = generate_client_identity("laptop-revoked", 30)?;
+        let pair = DevicePair {
+            label: "laptop-revoked".into(),
+            cert_der: dev.cert_der.clone(),
+        };
+
+        // Recorded ONLY in paired_clients.json (deleted from authorized_clients/) -> MUST BE DENIED!
+        store.record("alice", &pair)?;
+        let idx_map = build_cert_index(&accounts, &cache, &store, Some(&shared_root));
+        assert!(!idx_map.contains_key(&dev.cert_der));
+
+        // Present in shared authorized dir (02750/0640) -> ALLOWED!
+        save_paired_cert_shared(&shared_root.join(my_uid.to_string()), &pair)?;
+        cache.invalidate(&shared_root.join(my_uid.to_string()));
+        let idx_map = build_cert_index(&accounts, &cache, &store, Some(&shared_root));
+        assert!(idx_map.contains_key(&dev.cert_der));
+
+        // Present in user's private authorized_clients/ even without paired_clients.json -> ALLOWED!
+        let dev2 = generate_client_identity("workstation-direct", 30)?;
+        save_paired_cert(
+            &auth_dir,
+            &DevicePair {
+                label: "workstation-direct".into(),
+                cert_der: dev2.cert_der.clone(),
+            },
+        )?;
+        cache.invalidate(&auth_dir);
+        let idx_map = build_cert_index(&accounts, &cache, &store, Some(&shared_root));
+        assert!(idx_map.contains_key(&dev2.cert_der));
+
+        // Revoking from shared dir immediately revokes in build_cert_index even if hint stays.
+        revoke_paired_device(
+            &shared_root.join(my_uid.to_string()),
+            &dev.fingerprint[..16],
+        )?;
+        cache.invalidate(&shared_root.join(my_uid.to_string()));
+        let idx_map = build_cert_index(&accounts, &cache, &store, Some(&shared_root));
+        assert!(!idx_map.contains_key(&dev.cert_der));
+
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

@@ -4,13 +4,17 @@
 //! (or an explicit `--cluster-dir`), allowing any peer node or login gateway to display
 //! the user's cluster-wide sessions and provide P2P direct endpoints without a central DB.
 use anyhow::{Context, Result};
+use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
-    io::Write,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use xb_protocol::{
@@ -165,6 +169,13 @@ impl NodePublisher {
         self.had_written.store(true, Ordering::Release);
         Ok(())
     }
+
+    pub async fn publish_async(self: &Arc<Self>, items: Vec<(Info, u8)>) -> Result<()> {
+        let publisher = self.clone();
+        tokio::task::spawn_blocking(move || publisher.publish(&items))
+            .await
+            .context("cluster publisher worker panicked")?
+    }
 }
 
 impl Drop for NodePublisher {
@@ -177,29 +188,43 @@ impl Drop for NodePublisher {
 
 /// Read fresh peer node sessions from a user's `cluster/nodes/` directory,
 /// skipping `exclude_instance` (the caller's own in-memory local node).
+/// Uses `openat(OFlags::NOFOLLOW)` + `fstat` and enforces `snap.uid == meta.uid()`
+/// to prevent symlink TOCTOU and cross-user UID spoofing.
 pub fn read_user_cluster_sessions(
     dir: &Path,
     expected_uid: Option<u32>,
     exclude_instance: Option<&str>,
 ) -> Vec<ClusterInfo> {
+    let Ok(dir_fd) = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return Vec::new();
+    };
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let current = now_ms();
     let mut out = Vec::new();
     for entry in entries.flatten().take(128) {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !name_str.ends_with(".json") {
             continue;
         }
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.'))
-        {
+        let Ok(fd) = openat(
+            &dir_fd,
+            name_str,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
             continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        };
+        let mut file = File::from(fd);
+        let Ok(meta) = file.metadata() else {
             continue;
         };
         if !meta.is_file() || meta.len() > 256 * 1024 || meta.mode() & 0o022 != 0 {
@@ -207,16 +232,19 @@ pub fn read_user_cluster_sessions(
         }
         if let Some(uid) = expected_uid
             && meta.uid() != uid
-            && meta.uid() != 0
         {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let mut bytes = Vec::with_capacity(meta.len().min(256 * 1024) as usize);
+        if file.read_to_end(&mut bytes).is_err() {
             continue;
-        };
+        }
         let Ok(snap) = serde_json::from_slice::<NodeSnapshot>(&bytes) else {
             continue;
         };
+        if snap.uid != meta.uid() {
+            continue;
+        }
         if exclude_instance.is_some_and(|ex| ex == snap.instance_id) {
             continue;
         }
@@ -257,6 +285,18 @@ pub fn read_user_cluster_sessions(
             .then_with(|| a.info.name.cmp(&b.info.name))
     });
     out
+}
+
+pub async fn read_user_cluster_sessions_async(
+    dir: PathBuf,
+    expected_uid: Option<u32>,
+    exclude_instance: Option<String>,
+) -> Vec<ClusterInfo> {
+    tokio::task::spawn_blocking(move || {
+        read_user_cluster_sessions(&dir, expected_uid, exclude_instance.as_deref())
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -307,6 +347,44 @@ mod tests {
         // Subsequent idle ticks remain no-ops.
         pub_node.publish(&[])?;
         assert!(!pub_node.file_path.exists());
+
+        // Spoofed snap.uid != file meta.uid() must be rejected.
+        let spoof = NodeSnapshot {
+            instance_id: "spoof-1".into(),
+            node: "cad99".into(),
+            endpoint: "10.0.0.99:14500".into(),
+            owner: "mallory".into(),
+            uid: uid.wrapping_add(1),
+            updated_ms: now_ms(),
+            sessions: vec![PublishedSession {
+                id: info.id.to_string(),
+                name: "Spoof".into(),
+                w: 1920,
+                h: 1080,
+                epoch: 1,
+                busy: false,
+                live: true,
+                viewers: 0,
+            }],
+        };
+        let spoof_path = dir.join("spoof-1.json");
+        fs::write(&spoof_path, serde_json::to_vec(&spoof)?)?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&spoof_path, fs::Permissions::from_mode(0o600))?;
+        assert!(read_user_cluster_sessions(&dir, Some(uid), None).is_empty());
+
+        // Symlinks must be ignored by openat(OFlags::NOFOLLOW).
+        let target = std::env::temp_dir().join(format!(
+            "xb-cluster-symtarget-{}",
+            getrandom::u64().unwrap_or(11)
+        ));
+        let real = NodeSnapshot { uid, ..spoof };
+        fs::write(&target, serde_json::to_vec(&real)?)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+        let link = dir.join("symlink.json");
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(read_user_cluster_sessions(&dir, Some(uid), None).is_empty());
+        let _ = fs::remove_file(&target);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -1,6 +1,6 @@
 use crate::display::{Display, Launch};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::PathBuf,
     sync::{
@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use xb_capture::{Capture, RESET, layers::Underlay, metrics::Coverage};
 use xb_protocol::{
-    Frame, Op, ROOT, Size, Stamp,
+    Frame, Op, ROOT, Rect, Size, Stamp,
     control::{Channel, Denial, Id, Info, MAX_SESSIONS, ShadowAccess, Ticket},
     live::{AssistEntry, AssistNotice, CursorShape, Input, MAX_ASSISTANTS},
 };
@@ -104,11 +104,15 @@ pub struct MirrorHub {
     assist_rx: watch::Receiver<Vec<(u64, AssistEntry)>>,
 }
 
+const MAX_DIRTY_LOG: usize = 64;
+
 struct MirrorState {
     active: bool,
     force_single_reset: bool,
     desktop: Option<Desktop>,
     layer: Option<Underlay>,
+    snapshot: Option<Arc<[u8]>>,
+    dirty_log: VecDeque<(u64, Rect)>,
     sequence: u64,
     generation: u64,
     size: Size,
@@ -123,12 +127,144 @@ impl Default for MirrorState {
             force_single_reset: false,
             desktop: None,
             layer: None,
+            snapshot: None,
+            dirty_log: VecDeque::new(),
             sequence: 0,
             generation: 0,
             size: Size { w: 0, h: 0 },
             cursor: None,
             last_sample: None,
         }
+    }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.size.w as i32).max(b.x + b.size.w as i32);
+    let y1 = (a.y + a.size.h as i32).max(b.y + b.size.h as i32);
+    Rect {
+        x: x0,
+        y: y0,
+        size: Size {
+            w: (x1 - x0) as u32,
+            h: (y1 - y0) as u32,
+        },
+    }
+}
+
+fn dirty_bounds_for_frame(frame: &Frame) -> Rect {
+    if frame.base == 0 {
+        return frame.size.full();
+    }
+    let mut bounds: Option<Rect> = None;
+    let mut merge = |r: Rect| {
+        bounds = Some(match bounds {
+            Some(prev) => union_rect(prev, r),
+            None => r,
+        });
+    };
+    for op in &frame.ops {
+        match op {
+            Op::Patch { dst, rect, .. }
+            | Op::Fill { dst, rect, .. }
+            | Op::Logic { dst, rect, .. }
+            | Op::Mask { dst, rect, .. }
+                if *dst == ROOT =>
+            {
+                merge(*rect);
+            }
+            Op::Copy { dst, rects, .. } if *dst == ROOT => {
+                for b in rects {
+                    merge(b.to);
+                }
+            }
+            Op::Line { dst, segment, .. } if *dst == ROOT => {
+                if let Ok(points) = segment.points(frame.size) {
+                    let mut min_x = i32::MAX;
+                    let mut min_y = i32::MAX;
+                    let mut max_x = i32::MIN;
+                    let mut max_y = i32::MIN;
+                    for (x, y) in points {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                    if min_x <= max_x && min_y <= max_y {
+                        merge(Rect {
+                            x: min_x,
+                            y: min_y,
+                            size: Size {
+                                w: (max_x - min_x + 1) as u32,
+                                h: (max_y - min_y + 1) as u32,
+                            },
+                        });
+                    }
+                } else {
+                    return frame.size.full();
+                }
+            }
+            Op::Scroll(_) => return frame.size.full(),
+            _ => {}
+        }
+    }
+    bounds.unwrap_or_else(|| frame.size.full())
+}
+
+fn extract_subrect(full_bgra: &[u8], full_size: Size, rect: Rect) -> Vec<u8> {
+    if rect == full_size.full() {
+        return full_bgra.to_vec();
+    }
+    let row_bytes = rect.size.w as usize * 4;
+    let stride = full_size.w as usize * 4;
+    let mut out = Vec::with_capacity(row_bytes * rect.size.h as usize);
+    let x_off = rect.x as usize * 4;
+    for row in 0..rect.size.h as usize {
+        let start = (rect.y as usize + row) * stride + x_off;
+        out.extend_from_slice(&full_bgra[start..start + row_bytes]);
+    }
+    out
+}
+
+impl MirrorState {
+    fn record_snapshot(&mut self, dirty: Rect, full_reset: bool) {
+        let Some((size, bgra)) = self.desktop.as_ref().and_then(Desktop::image) else {
+            self.snapshot = None;
+            return;
+        };
+        self.size = size;
+        self.snapshot = Some(Arc::from(bgra));
+        self.generation = self.generation.wrapping_add(1).max(1);
+        if full_reset {
+            self.dirty_log.clear();
+        }
+        self.dirty_log.push_back((self.generation, dirty));
+        while self.dirty_log.len() > MAX_DIRTY_LOG {
+            self.dirty_log.pop_front();
+        }
+    }
+
+    fn dirty_rect_since(&self, last_gen: u64) -> Rect {
+        if last_gen == 0 || last_gen > self.generation {
+            return self.size.full();
+        }
+        let Some(&(oldest_gen, _)) = self.dirty_log.front() else {
+            return self.size.full();
+        };
+        if last_gen.saturating_add(1) < oldest_gen {
+            return self.size.full();
+        }
+        let mut combined: Option<Rect> = None;
+        for &(g, rect) in &self.dirty_log {
+            if g > last_gen {
+                combined = Some(match combined {
+                    Some(prev) => union_rect(prev, rect),
+                    None => rect,
+                });
+            }
+        }
+        combined.unwrap_or_else(|| self.size.full())
     }
 }
 
@@ -193,6 +329,8 @@ impl MirrorHub {
                     m.active = false;
                     m.desktop = None;
                     m.layer = None;
+                    m.snapshot = None;
+                    m.dirty_log.clear();
                     m.force_single_reset = true;
                 }
                 std::mem::take(&mut m.force_single_reset)
@@ -234,7 +372,7 @@ impl MirrorHub {
             m.size = cap.frame.size;
             m.desktop = Some(desk);
             m.active = true;
-            m.generation = m.generation.wrapping_add(1).max(1);
+            m.record_snapshot(cap.frame.size.full(), true);
             m.last_sample = Some(Instant::now());
         } else if !effective_events.is_empty()
             || m.last_sample
@@ -242,7 +380,8 @@ impl MirrorHub {
         {
             let (mut cap, _) = device.update(1, false, &[], arm)?;
             if !cap.frame.ops.is_empty() {
-                if cap.frame.base == 0 {
+                let full_reset = cap.frame.base == 0;
+                if full_reset {
                     m.layer = cap.scene.is_some().then(Underlay::default);
                 } else {
                     cap.frame.base = m.sequence;
@@ -250,14 +389,18 @@ impl MirrorHub {
                 if let Some(u) = &mut m.layer {
                     u.plan(&mut cap.frame, cap.scene)?;
                 }
+                let dirty = if full_reset {
+                    cap.frame.size.full()
+                } else {
+                    dirty_bounds_for_frame(&cap.frame)
+                };
                 m.sequence = m.sequence.saturating_add(1);
                 cap.frame.stamp = Stamp {
                     epoch: 1,
                     frame: m.sequence,
                 };
                 m.desktop.as_mut().unwrap().apply(&cap.frame)?;
-                m.size = cap.frame.size;
-                m.generation = m.generation.wrapping_add(1).max(1);
+                m.record_snapshot(dirty, full_reset);
             }
             if let Some(cur) = device.cursor(false)? {
                 m.cursor = Some(cur);
@@ -300,11 +443,18 @@ impl MirrorHub {
             });
         }
 
-        let (size, bgra) = m
-            .desktop
-            .as_ref()
-            .and_then(Desktop::image)
+        let snapshot = m
+            .snapshot
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("mirror baseline missing"))?;
+        let size = m.size;
+        let patch_rect = if reset_viewer {
+            size.full()
+        } else {
+            m.dirty_rect_since(last_mirror_gen)
+        };
+        drop(m);
+        let patch_bytes = extract_subrect(&snapshot, size, patch_rect);
         let flags = if reset_viewer { RESET } else { 0 };
         let base = if reset_viewer { 0 } else { previous.frame };
         let next_frame = previous.frame.saturating_add(1);
@@ -312,8 +462,8 @@ impl MirrorHub {
             coverage: Coverage::default(),
             metrics: None,
             flags,
-            dirty: size.pixels()?,
-            read: bgra.len(),
+            dirty: patch_rect.size.pixels()?,
+            read: patch_bytes.len(),
             moved: 0,
             move_groups: 0,
             frame: Frame {
@@ -325,8 +475,8 @@ impl MirrorHub {
                 size,
                 ops: vec![Op::Patch {
                     dst: ROOT,
-                    rect: size.full(),
-                    bgra: bgra.to_vec(),
+                    rect: patch_rect,
+                    bgra: patch_bytes,
                 }],
             },
             scene: None,
@@ -793,9 +943,10 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.release_held_on_display();
+        let releases = self.drain_held_releases();
+        let display = self.display.take();
 
-        if let Some(vid) = self.shadow_id {
+        let should_disconnect = if let Some(vid) = self.shadow_id {
             let mut still_any = true;
             let removed = {
                 let mut entries = self.registry.entries.lock().unwrap();
@@ -811,38 +962,48 @@ impl Drop for Lease {
             if let Some(slot) = removed {
                 slot.alive.send_replace(false);
             }
-            if !still_any
-                && let Some(display) = &self.display
-                && let Ok(mut d) = display.lock()
-            {
-                let _ = d.disconnect();
-            }
-            return;
-        }
-
-        // Primary lease drop: guard against evicted older epoch clobbering a newer takeover.
-        let (grant, should_disconnect) = {
-            let mut entries = self.registry.entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(&self.info.id) {
-                let is_current = entry.info.epoch == self.info.epoch;
-                let grant = if is_current { entry.grant.take() } else { None };
-                if is_current {
-                    entry.primary_busy = false;
-                    sync_entry_assist(entry);
+            !still_any
+        } else {
+            // Primary lease drop: guard against evicted older epoch clobbering a newer takeover.
+            let (grant, should_disconnect) = {
+                let mut entries = self.registry.entries.lock().unwrap();
+                if let Some(entry) = entries.get_mut(&self.info.id) {
+                    let is_current = entry.info.epoch == self.info.epoch;
+                    let grant = if is_current { entry.grant.take() } else { None };
+                    if is_current {
+                        entry.primary_busy = false;
+                        sync_entry_assist(entry);
+                    }
+                    (grant, is_current && !entry.info.busy)
+                } else {
+                    (None, false)
                 }
-                (grant, is_current && !entry.info.busy)
-            } else {
-                (None, false)
+            };
+            if let Some(grant) = grant {
+                grant.alive.send_replace(false);
             }
+            should_disconnect
         };
-        if let Some(grant) = grant {
-            grant.alive.send_replace(false);
-        }
-        if should_disconnect
-            && let Some(display) = &self.display
-            && let Ok(mut d) = display.lock()
-        {
-            let _ = d.disconnect();
+
+        if let Some(disp) = display {
+            let cleanup = move || {
+                if !releases.is_empty()
+                    && let Ok(mut d) = disp.lock()
+                    && !d.finished()
+                {
+                    let _ = d.input(&releases);
+                }
+                if should_disconnect && let Ok(mut d) = disp.lock() {
+                    let _ = d.disconnect();
+                }
+                // Drop the final Arc<Mutex<Display>> on the blocking worker when inside Tokio.
+                drop(disp);
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(cleanup);
+            } else {
+                cleanup();
+            }
         }
     }
 }
@@ -1168,5 +1329,72 @@ mod tests {
             "keep=1\n"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mirror_hub_shares_arc_snapshot_and_extracts_dirty_subrect_only() {
+        let size = Size { w: 1920, h: 1080 };
+        let full_bytes = size.pixels().unwrap() * 4;
+        let mut desk = Desktop::new(1).unwrap();
+        let mut bg = vec![0u8; full_bytes];
+        for px in bg.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&0xff10_2030_u32.to_le_bytes());
+        }
+        let init_frame = Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: bg,
+            }],
+        };
+        desk.apply(&init_frame).unwrap();
+
+        let mut state = MirrorState {
+            active: true,
+            desktop: Some(desk),
+            sequence: 1,
+            size,
+            ..MirrorState::default()
+        };
+        state.record_snapshot(size.full(), true);
+        let snap1 = state.snapshot.clone().unwrap();
+        assert_eq!(snap1.len(), full_bytes);
+        // Second viewer reading the same generation gets the exact same Arc allocation.
+        let snap1_co = state.snapshot.clone().unwrap();
+        assert!(Arc::ptr_eq(&snap1, &snap1_co));
+
+        // Apply a small 16x16 dirty patch.
+        let small = Rect {
+            x: 100,
+            y: 200,
+            size: Size { w: 16, h: 16 },
+        };
+        let patch_frame = Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size,
+            ops: vec![Op::Fill {
+                dst: ROOT,
+                rect: small,
+                rgb: 0x00ff_00aa,
+            }],
+        };
+        let dirty = dirty_bounds_for_frame(&patch_frame);
+        assert_eq!(dirty, small);
+        state.desktop.as_mut().unwrap().apply(&patch_frame).unwrap();
+        state.sequence = 2;
+        state.record_snapshot(dirty, false);
+
+        let viewer_dirty = state.dirty_rect_since(1);
+        assert_eq!(viewer_dirty, small);
+        let sub = extract_subrect(state.snapshot.as_ref().unwrap(), size, viewer_dirty);
+        // Must extract ONLY 16*16*4 = 1024 bytes, NOT the 8 MiB full-screen buffer!
+        assert_eq!(sub.len(), 16 * 16 * 4);
+        assert!(sub.len() < full_bytes / 1000);
+        // Check pixel value matches 0xff_ff_00_aa (alpha forced to 0xff by Desktop::fill).
+        assert_eq!(&sub[..4], &0xffff_00aa_u32.to_le_bytes());
     }
 }
