@@ -1,12 +1,17 @@
 //! Embedded SSH for portable clients: supports both static JSON profiles
 //! (pinned host keys + Ed25519 keyfiles) and interactive NIS/LDAP password
 //! or keyfile login with host-key fingerprint verification / TOFU for 1-click TLS pairing.
+//!
+//! Multi-factor logins (password + OTP / Duo via `keyboard-interactive`, and
+//! passphrase-protected keys) are driven through an application supplied
+//! [`SshPrompter`] callback.
 use crate::{ByteStream, HANDSHAKE, Wire};
 use anyhow::{Context, Result, bail, ensure};
 use russh::{
-    ChannelMsg,
+    ChannelMsg, MethodKind,
+    client::Prompt,
     client::{self, KeyboardInteractiveAuthResponse},
-    keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate},
+    keys::{self, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate},
 };
 use serde::Deserialize;
 use std::{
@@ -55,10 +60,100 @@ pub enum SshHostPolicy {
     Prompt,
 }
 
+/// One `keyboard-interactive` `InfoRequest` (or a local key-passphrase
+/// request) to be shown to the user. `prompts` holds `(text, echo)` pairs;
+/// `echo == false` means the answer must be masked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshInteractiveChallenge {
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<(String, bool)>,
+}
+
+impl SshInteractiveChallenge {
+    fn from_prompts(name: &str, instructions: &str, prompts: &[Prompt]) -> Self {
+        Self {
+            name: name.to_owned(),
+            instructions: instructions.to_owned(),
+            prompts: prompts.iter().map(|p| (p.prompt.clone(), p.echo)).collect(),
+        }
+    }
+
+    fn passphrase(path: &Path) -> Self {
+        Self {
+            name: "SSH key passphrase".to_owned(),
+            instructions: format!("Enter the passphrase for {}", path.display()),
+            prompts: vec![(KEY_PASSPHRASE_PROMPT.to_owned(), false)],
+        }
+    }
+}
+
+/// Blocking UI callback answering an [`SshInteractiveChallenge`]; it must
+/// return exactly one answer per prompt (or an error to cancel the login).
+/// It is invoked on a blocking thread, so it may wait for a dialog / Duo push.
+pub type SshPrompter = Arc<dyn Fn(SshInteractiveChallenge) -> Result<Vec<String>> + Send + Sync>;
+
+pub const KEY_PASSPHRASE_PROMPT: &str = "SSH key passphrase";
+const MAX_KI_ROUNDS: usize = 8;
+const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(90);
+
 #[derive(Clone)]
 pub enum SshCredential {
     Password(String),
     KeyFile(PathBuf),
+    /// Password first (via `password` or the first masked `keyboard-interactive`
+    /// prompt), then any further factors through `prompter`.
+    PasswordMfa {
+        password: String,
+        prompter: SshPrompter,
+    },
+    /// Key file, optionally passphrase protected, optionally followed by
+    /// `keyboard-interactive` factors (`AuthenticationMethods publickey,keyboard-interactive`).
+    KeyFileMfa {
+        path: PathBuf,
+        passphrase: Option<String>,
+        prompter: Option<SshPrompter>,
+    },
+}
+
+impl SshCredential {
+    pub fn prompter(&self) -> Option<&SshPrompter> {
+        match self {
+            Self::PasswordMfa { prompter, .. } => Some(prompter),
+            Self::KeyFileMfa { prompter, .. } => prompter.as_ref(),
+            Self::Password(_) | Self::KeyFile(_) => None,
+        }
+    }
+
+    /// Overall connect + authentication budget: human typing / Duo push needs
+    /// far longer than the unattended handshake.
+    pub fn handshake_timeout(&self) -> Duration {
+        if self.prompter().is_some() {
+            INTERACTIVE_TIMEOUT
+        } else {
+            HANDSHAKE * 2
+        }
+    }
+}
+
+impl fmt::Debug for SshCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("Password(..)"),
+            Self::KeyFile(p) => f.debug_tuple("KeyFile").field(p).finish(),
+            Self::PasswordMfa { .. } => f.write_str("PasswordMfa { .. }"),
+            Self::KeyFileMfa {
+                path,
+                passphrase,
+                prompter,
+            } => f
+                .debug_struct("KeyFileMfa")
+                .field("path", path)
+                .field("has_passphrase", &passphrase.is_some())
+                .field("has_prompter", &prompter.is_some())
+                .finish(),
+        }
+    }
 }
 
 type ObservedHostKey = Arc<Mutex<Option<(String, String)>>>;
@@ -162,11 +257,124 @@ fn sites(path: &Path) -> Result<Vec<Site>> {
     Ok(sites)
 }
 
-fn keyboard_interactive_answers(password: &str, prompts_echo: &[bool]) -> Vec<String> {
-    if prompts_echo.len() == 1 && !prompts_echo[0] {
-        vec![password.to_owned()]
-    } else {
-        Vec::new()
+/// Answers that can be given without asking the user: an empty `InfoRequest`
+/// (sent by some servers between factors, e.g. after a Duo push) gets an empty
+/// reply, and the first lone masked prompt gets the account password once.
+/// `None` means the user must be prompted.
+fn keyboard_interactive_auto_answer(
+    password: Option<&str>,
+    password_used: &mut bool,
+    prompts: &[(String, bool)],
+) -> Option<Vec<String>> {
+    if prompts.is_empty() {
+        return Some(Vec::new());
+    }
+    match password {
+        Some(pw) if prompts.len() == 1 && !prompts[0].1 && !*password_used => {
+            *password_used = true;
+            Some(vec![pw.to_owned()])
+        }
+        _ => None,
+    }
+}
+
+async fn ask(prompter: &SshPrompter, challenge: SshInteractiveChallenge) -> Result<Vec<String>> {
+    let expected = challenge.prompts.len();
+    let prompter = prompter.clone();
+    let answers = tokio::task::spawn_blocking(move || prompter(challenge))
+        .await
+        .context("SSH prompt task failed")??;
+    ensure!(
+        answers.len() == expected,
+        "SSH prompt returned {} answers for {expected} prompts",
+        answers.len()
+    );
+    Ok(answers)
+}
+
+/// Whether the server wants (more) `keyboard-interactive` after a failed or
+/// partially successful method.
+fn wants_keyboard_interactive(remaining: &[MethodKind], partial_success: bool) -> bool {
+    partial_success || remaining.contains(&MethodKind::KeyboardInteractive)
+}
+
+async fn keyboard_interactive(
+    handle: &mut Connection,
+    user: &str,
+    password: Option<&str>,
+    mut password_used: bool,
+    prompter: Option<&SshPrompter>,
+) -> Result<()> {
+    let mut resp = handle
+        .authenticate_keyboard_interactive_start(user.to_owned(), None::<String>)
+        .await?;
+    for _ in 0..MAX_KI_ROUNDS {
+        match resp {
+            KeyboardInteractiveAuthResponse::Success => return Ok(()),
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                bail!("SSH keyboard-interactive authentication rejected")
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                let challenge =
+                    SshInteractiveChallenge::from_prompts(&name, &instructions, &prompts);
+                let answers = match keyboard_interactive_auto_answer(
+                    password,
+                    &mut password_used,
+                    &challenge.prompts,
+                ) {
+                    Some(a) => a,
+                    None => {
+                        let Some(prompter) = prompter else {
+                            bail!(
+                                "SSH server requested additional authentication ({}) but no interactive prompt is available",
+                                challenge
+                                    .prompts
+                                    .first()
+                                    .map(|p| p.0.trim())
+                                    .unwrap_or("keyboard-interactive")
+                            );
+                        };
+                        ask(prompter, challenge).await?
+                    }
+                };
+                resp = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await?;
+            }
+        }
+    }
+    bail!("SSH keyboard-interactive authentication exceeded {MAX_KI_ROUNDS} rounds")
+}
+
+fn is_encrypted_key_error(e: &keys::Error) -> bool {
+    matches!(e, keys::Error::KeyIsEncrypted)
+}
+
+/// Loads a private key, decrypting it with `passphrase` or (once) with a
+/// passphrase obtained from `prompter` when the key is encrypted.
+async fn load_identity(
+    path: &Path,
+    passphrase: Option<&str>,
+    prompter: Option<&SshPrompter>,
+) -> Result<PrivateKey> {
+    match keys::load_secret_key(path, None) {
+        Ok(k) => Ok(k),
+        Err(e) if is_encrypted_key_error(&e) => {
+            let pass = match (passphrase, prompter) {
+                (Some(p), _) => p.to_owned(),
+                (None, Some(prompter)) => ask(prompter, SshInteractiveChallenge::passphrase(path))
+                    .await?
+                    .remove(0),
+                (None, None) => bail!("SSH private key is passphrase protected"),
+            };
+            keys::load_secret_key(path, Some(&pass))
+                .context("decrypt SSH private key (wrong passphrase?)")
+        }
+        Err(e) => Err(e).context("read SSH private key"),
     }
 }
 
@@ -176,44 +384,74 @@ async fn authenticate_handle(
     cred: &SshCredential,
 ) -> Result<()> {
     match cred {
-        SshCredential::KeyFile(path) => {
-            let identity = keys::load_secret_key(path, None).context("read SSH private key")?;
-            let auth = handle
-                .authenticate_publickey(
-                    user.to_owned(),
-                    PrivateKeyWithHashAlg::new(Arc::new(identity), None),
-                )
-                .await?;
-            ensure!(auth.success(), "SSH public key authentication rejected");
-        }
-        SshCredential::Password(password) => {
-            let pw_res = handle
-                .authenticate_password(user.to_owned(), password.clone())
-                .await?;
-            if pw_res.success() {
-                return Ok(());
-            }
-            // Enterprise Linux sshd with PAM often routes NIS/LDAP passwords via keyboard-interactive.
-            let mut resp = handle
-                .authenticate_keyboard_interactive_start(user.to_owned(), None::<String>)
-                .await?;
-            for _ in 0..4 {
-                match resp {
-                    KeyboardInteractiveAuthResponse::Success => return Ok(()),
-                    KeyboardInteractiveAuthResponse::Failure { .. } => break,
-                    KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                        let echo_flags: Vec<bool> = prompts.iter().map(|p| p.echo).collect();
-                        let answers = keyboard_interactive_answers(password, &echo_flags);
-                        resp = handle
-                            .authenticate_keyboard_interactive_respond(answers)
-                            .await?;
-                    }
-                }
-            }
-            bail!("SSH password authentication rejected");
+        SshCredential::KeyFile(path) => publickey(handle, user, path, None, None).await,
+        SshCredential::KeyFileMfa {
+            path,
+            passphrase,
+            prompter,
+        } => publickey(handle, user, path, passphrase.as_deref(), prompter.as_ref()).await,
+        SshCredential::Password(password) => password_login(handle, user, password, None).await,
+        SshCredential::PasswordMfa { password, prompter } => {
+            password_login(handle, user, password, Some(prompter)).await
         }
     }
-    Ok(())
+}
+
+async fn publickey(
+    handle: &mut Connection,
+    user: &str,
+    path: &Path,
+    passphrase: Option<&str>,
+    prompter: Option<&SshPrompter>,
+) -> Result<()> {
+    let identity = load_identity(path, passphrase, prompter).await?;
+    let auth = handle
+        .authenticate_publickey(
+            user.to_owned(),
+            PrivateKeyWithHashAlg::new(Arc::new(identity), None),
+        )
+        .await?;
+    match auth {
+        russh::client::AuthResult::Success => Ok(()),
+        russh::client::AuthResult::Failure {
+            remaining_methods,
+            partial_success: true,
+        } if prompter.is_some() && remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
+            keyboard_interactive(handle, user, None, true, prompter).await
+        }
+        russh::client::AuthResult::Failure { .. } => {
+            bail!("SSH public key authentication rejected")
+        }
+    }
+}
+
+async fn password_login(
+    handle: &mut Connection,
+    user: &str,
+    password: &str,
+    prompter: Option<&SshPrompter>,
+) -> Result<()> {
+    let pw_res = handle
+        .authenticate_password(user.to_owned(), password.to_owned())
+        .await?;
+    match pw_res {
+        russh::client::AuthResult::Success => Ok(()),
+        russh::client::AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } => {
+            // Enterprise Linux sshd with PAM often routes NIS/LDAP passwords (and any
+            // OTP / Duo second factor) via keyboard-interactive. After a partial
+            // success the password was already accepted and must not be replayed.
+            ensure!(
+                wants_keyboard_interactive(&remaining_methods, partial_success),
+                "SSH password authentication rejected"
+            );
+            keyboard_interactive(handle, user, Some(password), partial_success, prompter)
+                .await
+                .context("SSH password authentication rejected")
+        }
+    }
 }
 
 async fn connect_site(site: &Site, stream: impl ByteStream + 'static) -> Result<Connection> {
@@ -292,11 +530,12 @@ pub async fn open_direct(
     );
     let observed = Arc::new(Mutex::new(None));
     let rejected = Arc::new(Mutex::new(None));
+    let limit = credential.handshake_timeout();
     let work = async {
         let socket = tcp(host, port).await.context("SSH TCP connect failed")?;
         let mut cfg = client::Config::default();
         cfg.max_channels = 4;
-        cfg.inactivity_timeout = Some(Duration::from_secs(60));
+        cfg.inactivity_timeout = Some(Duration::from_secs(60).max(limit));
         let verifier = Verifier {
             host: host.to_owned(),
             port,
@@ -319,7 +558,7 @@ pub async fn open_direct(
         let (fp, key) = observed.lock().unwrap().take().unwrap_or_default();
         Ok((wire, fp, key))
     };
-    timeout(HANDSHAKE * 2, work)
+    timeout(limit, work)
         .await
         .context("SSH connection timeout")?
 }
@@ -363,15 +602,173 @@ pub(super) async fn open(path: &Path, alias: &str, via: Option<&str>) -> Result<
 mod tests {
     use super::*;
 
+    fn p(text: &str, echo: bool) -> (String, bool) {
+        (text.to_owned(), echo)
+    }
+
     #[test]
-    fn keyboard_interactive_only_answers_single_no_echo_prompt() {
+    fn keyboard_interactive_supplies_password_once_then_defers_to_prompter() {
+        let mut used = false;
         assert_eq!(
-            keyboard_interactive_answers("s3cret", &[false]),
-            vec!["s3cret".to_owned()]
+            keyboard_interactive_auto_answer(Some("s3cret"), &mut used, &[p("Password: ", false)]),
+            Some(vec!["s3cret".to_owned()])
         );
-        assert!(keyboard_interactive_answers("s3cret", &[]).is_empty());
-        assert!(keyboard_interactive_answers("s3cret", &[true]).is_empty());
-        assert!(keyboard_interactive_answers("s3cret", &[false, false]).is_empty());
-        assert!(keyboard_interactive_answers("s3cret", &[false, true]).is_empty());
+        assert!(used);
+        // A second masked prompt (OTP, or PAM retry) must not replay the password.
+        assert_eq!(
+            keyboard_interactive_auto_answer(Some("s3cret"), &mut used, &[p("OTP: ", false)]),
+            None
+        );
+        // Empty InfoRequests (between factors / after Duo push) get empty replies.
+        assert_eq!(
+            keyboard_interactive_auto_answer(Some("s3cret"), &mut used, &[]),
+            Some(vec![])
+        );
+        let mut fresh = false;
+        for prompts in [
+            vec![p("Verification code: ", true)],
+            vec![p("Password: ", false), p("OTP: ", false)],
+            vec![p("Passcode or option (1-3): ", true)],
+        ] {
+            assert_eq!(
+                keyboard_interactive_auto_answer(Some("s3cret"), &mut fresh, &prompts),
+                None
+            );
+            assert!(!fresh);
+        }
+        // Key + keyboard-interactive: no password to supply.
+        assert_eq!(
+            keyboard_interactive_auto_answer(None, &mut fresh, &[p("Password: ", false)]),
+            None
+        );
+    }
+
+    #[test]
+    fn keyboard_interactive_continuation_rules() {
+        assert!(wants_keyboard_interactive(
+            &[MethodKind::PublicKey, MethodKind::KeyboardInteractive],
+            false
+        ));
+        assert!(wants_keyboard_interactive(&[MethodKind::PublicKey], true));
+        assert!(!wants_keyboard_interactive(&[MethodKind::PublicKey], false));
+        assert!(!wants_keyboard_interactive(&[], false));
+    }
+
+    #[test]
+    fn challenge_conversion_and_credential_helpers() {
+        let prompts = vec![
+            Prompt {
+                prompt: "Password: ".into(),
+                echo: false,
+            },
+            Prompt {
+                prompt: "Duo passcode: ".into(),
+                echo: true,
+            },
+        ];
+        let c = SshInteractiveChallenge::from_prompts("Duo", "Approve the push", &prompts);
+        assert_eq!(c.name, "Duo");
+        assert_eq!(c.instructions, "Approve the push");
+        assert_eq!(
+            c.prompts,
+            vec![p("Password: ", false), p("Duo passcode: ", true)]
+        );
+        let pass = SshInteractiveChallenge::passphrase(Path::new("/home/a/.ssh/id_ed25519"));
+        assert_eq!(pass.prompts, vec![p(KEY_PASSPHRASE_PROMPT, false)]);
+        assert!(pass.instructions.contains("id_ed25519"));
+
+        let prompter: SshPrompter = Arc::new(|c| Ok(vec![String::new(); c.prompts.len()]));
+        let creds = [
+            (SshCredential::Password("pw".into()), false),
+            (SshCredential::KeyFile("/k".into()), false),
+            (
+                SshCredential::PasswordMfa {
+                    password: "pw".into(),
+                    prompter: prompter.clone(),
+                },
+                true,
+            ),
+            (
+                SshCredential::KeyFileMfa {
+                    path: "/k".into(),
+                    passphrase: Some("pp".into()),
+                    prompter: None,
+                },
+                false,
+            ),
+            (
+                SshCredential::KeyFileMfa {
+                    path: "/k".into(),
+                    passphrase: None,
+                    prompter: Some(prompter),
+                },
+                true,
+            ),
+        ];
+        for (cred, interactive) in creds {
+            assert_eq!(cred.prompter().is_some(), interactive);
+            let expected = if interactive {
+                Duration::from_secs(90)
+            } else {
+                HANDSHAKE * 2
+            };
+            assert_eq!(cred.handshake_timeout(), expected);
+            let dbg = format!("{cred:?}");
+            assert!(!dbg.contains("pw") && !dbg.contains("pp"), "{dbg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prompter_answer_count_is_enforced() {
+        let challenge = SshInteractiveChallenge {
+            name: String::new(),
+            instructions: String::new(),
+            prompts: vec![p("A: ", true), p("B: ", false)],
+        };
+        let good: SshPrompter = Arc::new(|c| Ok(c.prompts.iter().map(|x| x.0.clone()).collect()));
+        assert_eq!(
+            ask(&good, challenge.clone()).await.unwrap(),
+            vec!["A: ".to_owned(), "B: ".to_owned()]
+        );
+        let short: SshPrompter = Arc::new(|_| Ok(vec!["only".into()]));
+        assert!(ask(&short, challenge.clone()).await.is_err());
+        let cancel: SshPrompter = Arc::new(|_| bail!("user cancelled"));
+        assert!(ask(&cancel, challenge).await.is_err());
+    }
+
+    // Ed25519 key encrypted with passphrase "correct horse" (ssh-keygen -N, test only).
+    const ENCRYPTED_KEY: &str = include_str!("../tests/data/encrypted_ed25519");
+
+    #[tokio::test]
+    async fn encrypted_key_uses_passphrase_or_prompts_once() {
+        let dir = std::env::temp_dir().join(format!("xb-ssh-key-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("id_ed25519");
+        fs::write(&path, ENCRYPTED_KEY).unwrap();
+
+        let err = load_identity(&path, None, None).await.unwrap_err();
+        assert!(err.to_string().contains("passphrase"), "{err:#}");
+        assert!(is_encrypted_key_error(
+            &keys::load_secret_key(&path, None).unwrap_err()
+        ));
+
+        let key = load_identity(&path, Some("correct horse"), None)
+            .await
+            .unwrap();
+        assert_eq!(key.algorithm(), keys::Algorithm::Ed25519);
+        assert!(load_identity(&path, Some("wrong"), None).await.is_err());
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let prompter: SshPrompter = Arc::new(move |c| {
+            seen.lock().unwrap().push(c);
+            Ok(vec!["correct horse".into()])
+        });
+        let prompted = load_identity(&path, None, Some(&prompter)).await.unwrap();
+        assert_eq!(prompted.algorithm(), keys::Algorithm::Ed25519);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].prompts, vec![p(KEY_PASSPHRASE_PROMPT, false)]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

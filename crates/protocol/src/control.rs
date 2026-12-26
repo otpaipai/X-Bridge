@@ -10,6 +10,14 @@ pub const MAX_NODES: usize = 64;
 pub const MAX_DEVICES: usize = 128;
 pub const MAX_CERT_DER: usize = 4096;
 pub const MAX_PASSWORD: usize = 256;
+/// Opaque per-conversation token for `AuthChallenge` / `AuthRespond`.
+pub const MAX_CHALLENGE_TOKEN: usize = 64;
+/// Visible prompt line of one PAM / 2FA round (e.g. `"Verification code: "`).
+pub const MAX_CHALLENGE_PROMPT: usize = 256;
+/// Accumulated `PAM_TEXT_INFO` / `PAM_ERROR_MSG` banner text (may contain `\n`).
+pub const MAX_CHALLENGE_INFO: usize = 512;
+/// User answer to one challenge round (may legitimately be empty, e.g. Duo push).
+pub const MAX_CHALLENGE_RESPONSE: usize = 256;
 // Base, raster, masks, opaque XEDA, local cursor, auxiliary streams, resize,
 // asynchronous input, bounded update windows, lossless scroll patches,
 // per-download sender rate, Zstd / row-delta coding, and mask history.
@@ -19,11 +27,15 @@ pub const FEAT_CLUSTER_SHADOW: u32 = 8192;
 pub const FEAT_LAUNCH_CATALOG: u32 = 16384;
 pub const FEAT_V07_INPUT_CLIP: u32 = 32768;
 pub const FEAT_DEVICE_MGMT: u32 = 65536;
+/// v0.9: multi-round PAM / 2FA challenge-response (`AuthChallenge` /
+/// `AuthRespond`) and data-loss-prevention policy (`QueryPolicy` / `Policy`).
+pub const FEAT_MFA_DLP: u32 = 131072;
 pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
     | FEAT_CLUSTER_SHADOW
     | FEAT_LAUNCH_CATALOG
     | FEAT_V07_INPUT_CLIP
-    | FEAT_DEVICE_MGMT;
+    | FEAT_DEVICE_MGMT
+    | FEAT_MFA_DLP;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +285,273 @@ impl fmt::Debug for Ticket {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+/// Clipboard data-loss-prevention policy. Directions are named from the
+/// remote session's point of view: "client-to-server" means the local
+/// (viewer) clipboard may flow into the remote X session; "server-to-client"
+/// means remote selections may flow out to the viewer's machine.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[repr(u8)]
+pub enum ClipboardPolicy {
+    #[default]
+    Bidirectional = 0,
+    ClientToServerOnly = 1,
+    ServerToClientOnly = 2,
+    Disabled = 3,
+}
+
+impl ClipboardPolicy {
+    /// Bit 0: client -> server allowed, bit 1: server -> client allowed.
+    const fn mask(self) -> u8 {
+        match self {
+            Self::Bidirectional => 3,
+            Self::ClientToServerOnly => 1,
+            Self::ServerToClientOnly => 2,
+            Self::Disabled => 0,
+        }
+    }
+    const fn from_mask(m: u8) -> Self {
+        match m & 3 {
+            3 => Self::Bidirectional,
+            1 => Self::ClientToServerOnly,
+            2 => Self::ServerToClientOnly,
+            _ => Self::Disabled,
+        }
+    }
+    /// Intersection of the allowed directions of both policies.
+    pub fn stricter(self, other: Self) -> Self {
+        Self::from_mask(self.mask() & other.mask())
+    }
+    /// Local clipboard may be pasted into the remote session.
+    pub fn allows_client_to_server(self) -> bool {
+        self.mask() & 1 != 0
+    }
+    /// Remote selections may be copied out to the viewer.
+    pub fn allows_server_to_client(self) -> bool {
+        self.mask() & 2 != 0
+    }
+    fn from_wire(b: u8) -> Result<Self> {
+        match b {
+            0 => Ok(Self::Bidirectional),
+            1 => Ok(Self::ClientToServerOnly),
+            2 => Ok(Self::ServerToClientOnly),
+            3 => Ok(Self::Disabled),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+impl fmt::Display for ClipboardPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bidirectional => "bidirectional",
+            Self::ClientToServerOnly => "c2s-only",
+            Self::ServerToClientOnly => "s2c-only",
+            Self::Disabled => "off",
+        })
+    }
+}
+
+impl std::str::FromStr for ClipboardPolicy {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bidirectional" | "both" | "on" => Ok(Self::Bidirectional),
+            "c2s-only" | "c2s" => Ok(Self::ClientToServerOnly),
+            "s2c-only" | "s2c" => Ok(Self::ServerToClientOnly),
+            "off" | "disabled" | "none" => Ok(Self::Disabled),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+/// File-transfer data-loss-prevention policy. "Upload" is viewer -> remote
+/// session, "download" is remote session -> viewer.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[repr(u8)]
+pub enum FilePolicy {
+    #[default]
+    Bidirectional = 0,
+    UploadOnly = 1,
+    DownloadOnly = 2,
+    Disabled = 3,
+}
+
+impl FilePolicy {
+    /// Bit 0: upload allowed, bit 1: download allowed.
+    const fn mask(self) -> u8 {
+        match self {
+            Self::Bidirectional => 3,
+            Self::UploadOnly => 1,
+            Self::DownloadOnly => 2,
+            Self::Disabled => 0,
+        }
+    }
+    const fn from_mask(m: u8) -> Self {
+        match m & 3 {
+            3 => Self::Bidirectional,
+            1 => Self::UploadOnly,
+            2 => Self::DownloadOnly,
+            _ => Self::Disabled,
+        }
+    }
+    /// Intersection of the allowed directions of both policies.
+    pub fn stricter(self, other: Self) -> Self {
+        Self::from_mask(self.mask() & other.mask())
+    }
+    pub fn allows_upload(self) -> bool {
+        self.mask() & 1 != 0
+    }
+    pub fn allows_download(self) -> bool {
+        self.mask() & 2 != 0
+    }
+    fn from_wire(b: u8) -> Result<Self> {
+        match b {
+            0 => Ok(Self::Bidirectional),
+            1 => Ok(Self::UploadOnly),
+            2 => Ok(Self::DownloadOnly),
+            3 => Ok(Self::Disabled),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+impl fmt::Display for FilePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bidirectional => "bidirectional",
+            Self::UploadOnly => "upload-only",
+            Self::DownloadOnly => "download-only",
+            Self::Disabled => "off",
+        })
+    }
+}
+
+impl std::str::FromStr for FilePolicy {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bidirectional" | "both" | "on" => Ok(Self::Bidirectional),
+            "upload-only" | "upload" => Ok(Self::UploadOnly),
+            "download-only" | "download" => Ok(Self::DownloadOnly),
+            "off" | "disabled" | "none" => Ok(Self::Disabled),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+/// Effective per-connection DLP policy (`Control::Policy`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub struct DlpPolicy {
+    pub clipboard: ClipboardPolicy,
+    pub files: FilePolicy,
+}
+
+impl DlpPolicy {
+    /// Most restrictive combination (e.g. global config + per-user/role rule).
+    pub fn stricter(self, other: Self) -> Self {
+        Self {
+            clipboard: self.clipboard.stricter(other.clipboard),
+            files: self.files.stricter(other.files),
+        }
+    }
+    /// The remote session may READ the viewer's clipboard (client -> server).
+    pub fn allows_clipboard_read(self) -> bool {
+        self.clipboard.allows_client_to_server()
+    }
+    /// The remote session may WRITE the viewer's clipboard (server -> client).
+    pub fn allows_clipboard_write(self) -> bool {
+        self.clipboard.allows_server_to_client()
+    }
+    /// Viewer -> remote file uploads.
+    pub fn allows_file_upload(self) -> bool {
+        self.files.allows_upload()
+    }
+    /// Remote -> viewer file downloads.
+    pub fn allows_file_download(self) -> bool {
+        self.files.allows_download()
+    }
+}
+
+impl fmt::Display for DlpPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "clipboard={} files={}", self.clipboard, self.files)
+    }
+}
+
+fn challenge_token_ok(s: &str) -> bool {
+    (1..=MAX_CHALLENGE_TOKEN).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn prompt_text_ok(s: &str) -> bool {
+    (1..=MAX_CHALLENGE_PROMPT).contains(&s.len()) && !s.chars().any(|c| c.is_control() && c != '\t')
+}
+
+fn info_text_ok(s: &str) -> bool {
+    s.len() <= MAX_CHALLENGE_INFO
+        && !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
+fn response_text_ok(s: &str) -> bool {
+    s.len() <= MAX_CHALLENGE_RESPONSE && !s.as_bytes().contains(&0)
+}
+
+fn truncate_utf8(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut cut = max;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+}
+
+/// Turn raw PAM conversation text into a valid `AuthChallenge` prompt / info
+/// pair. Multi-line prompts (e.g. `pam_duo` menus) keep only their last
+/// non-empty line as the prompt and move preceding lines to the info banner;
+/// control characters (other than `\n` in info and `\t`) are dropped and
+/// both parts are truncated at UTF-8 boundaries to the wire limits. An empty
+/// prompt becomes `"Response: "`.
+pub fn sanitize_challenge_text(prompt: &str, info: &str) -> (String, String) {
+    let clean = |s: &str, keep_nl: bool| -> String {
+        s.chars()
+            .filter(|&c| !c.is_control() || c == '\t' || (keep_nl && c == '\n'))
+            .collect()
+    };
+    let raw_prompt = prompt.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = raw_prompt.trim_end_matches('\n');
+    let (head, last) = match trimmed.rfind('\n') {
+        Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+        None => ("", trimmed),
+    };
+    let mut out_info = clean(&info.replace("\r\n", "\n").replace('\r', "\n"), true);
+    let head = clean(head, true);
+    if !head.trim().is_empty() {
+        if !out_info.is_empty() && !out_info.ends_with('\n') {
+            out_info.push('\n');
+        }
+        out_info.push_str(&head);
+    }
+    let mut out_prompt = clean(last, false);
+    if out_prompt.trim().is_empty() {
+        out_prompt = "Response: ".to_owned();
+    }
+    truncate_utf8(&mut out_prompt, MAX_CHALLENGE_PROMPT);
+    if out_info.len() > MAX_CHALLENGE_INFO {
+        // Keep the tail: the most recent banner lines are the relevant ones.
+        let mut start = out_info.len() - MAX_CHALLENGE_INFO;
+        while !out_info.is_char_boundary(start) {
+            start += 1;
+        }
+        out_info = out_info[start..].to_owned();
+    }
+    (out_prompt, out_info)
+}
+
+#[derive(PartialEq, Eq, Clone)]
 pub enum Control {
     Hello(Requirements),
     Welcome(Requirements),
@@ -330,6 +608,120 @@ pub enum Control {
     Devices(Vec<DeviceEntry>),
     RevokeDevice(String),
     DeviceRevoked(String),
+    /// Server -> client: one interactive PAM / 2FA round. `token` binds the
+    /// answer to this login attempt; `info` carries accumulated
+    /// `PAM_TEXT_INFO` / `PAM_ERROR_MSG` banners (may contain `\n`).
+    AuthChallenge {
+        token: String,
+        prompt: String,
+        echo: bool,
+        info: String,
+    },
+    /// Client -> server: answer to `AuthChallenge` (redacted in `Debug`).
+    AuthRespond {
+        token: String,
+        response: String,
+    },
+    QueryPolicy,
+    Policy(DlpPolicy),
+}
+
+impl fmt::Debug for Control {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Control::*;
+        macro_rules! t {
+            ($name:literal $(, $v:expr)*) => {
+                f.debug_tuple($name)$(.field($v))*.finish()
+            };
+        }
+        match self {
+            Hello(r) => t!("Hello", r),
+            Welcome(r) => t!("Welcome", r),
+            Incompatible(r) => t!("Incompatible", r),
+            List => f.write_str("List"),
+            Sessions(v) => t!("Sessions", v),
+            Create(n) => t!("Create", n),
+            CreateSized(n, s) => t!("CreateSized", n, s),
+            Get(i) => t!("Get", i),
+            Details(i) => t!("Details", i),
+            Attach(i) => t!("Attach", i),
+            Attached(i) => t!("Attached", i),
+            Detach(s) => t!("Detach", s),
+            Detached(s) => t!("Detached", s),
+            Terminate(i, e) => t!("Terminate", i, e),
+            Terminated(i) => t!("Terminated", i),
+            Complete(s) => t!("Complete", s),
+            Denied(d) => t!("Denied", d),
+            Authorize(s) => t!("Authorize", s),
+            Granted(tk) => t!("Granted", tk),
+            Bind(tk, c) => t!("Bind", tk, c),
+            Bound(e, c) => t!("Bound", e, c),
+            Resize(s, z) => t!("Resize", s, z),
+            Resized(s, z) => t!("Resized", s, z),
+            WhoAmI => f.write_str("WhoAmI"),
+            Identity(a) => t!("Identity", a),
+            Authenticate(r) => t!("Authenticate", r),
+            PairDevice(p) => t!("PairDevice", p),
+            Paired(b) => t!("Paired", b),
+            ListCluster { all_users } => f
+                .debug_struct("ListCluster")
+                .field("all_users", all_users)
+                .finish(),
+            ClusterSessions(v) => t!("ClusterSessions", v),
+            RouteNode { node, target_user } => f
+                .debug_struct("RouteNode")
+                .field("node", node)
+                .field("target_user", target_user)
+                .finish(),
+            Routed => f.write_str("Routed"),
+            AttachShadow {
+                id,
+                access,
+                assistant,
+            } => f
+                .debug_struct("AttachShadow")
+                .field("id", id)
+                .field("access", access)
+                .field("assistant", assistant)
+                .finish(),
+            SetShadowAccess(s, a) => t!("SetShadowAccess", s, a),
+            ShadowAccessChanged(s, a) => t!("ShadowAccessChanged", s, a),
+            ListCatalog => f.write_str("ListCatalog"),
+            Catalog(c) => t!("Catalog", c),
+            CreateDesktop {
+                name,
+                size,
+                profile,
+            } => f
+                .debug_struct("CreateDesktop")
+                .field("name", name)
+                .field("size", size)
+                .field("profile", profile)
+                .finish(),
+            ListDevices => f.write_str("ListDevices"),
+            Devices(v) => t!("Devices", v),
+            RevokeDevice(fp) => t!("RevokeDevice", fp),
+            DeviceRevoked(fp) => t!("DeviceRevoked", fp),
+            AuthChallenge {
+                token,
+                prompt,
+                echo,
+                info,
+            } => f
+                .debug_struct("AuthChallenge")
+                .field("token", token)
+                .field("prompt", prompt)
+                .field("echo", echo)
+                .field("info", info)
+                .finish(),
+            AuthRespond { token, .. } => f
+                .debug_struct("AuthRespond")
+                .field("token", token)
+                .finish_non_exhaustive(),
+            QueryPolicy => f.write_str("QueryPolicy"),
+            Policy(p) => t!("Policy", p),
+        }
+    }
 }
 
 pub fn desktop_size(size: Size) -> Result<Size> {
@@ -467,6 +859,26 @@ fn read_device_pair(r: &mut Reader<'_>) -> Result<DevicePair> {
     }
     let cert_der = r.take(len)?.to_vec();
     Ok(DevicePair { label, cert_der })
+}
+fn read_challenge_token(r: &mut Reader<'_>) -> Result<String> {
+    let len = r.take(1)?[0] as usize;
+    if !(1..=MAX_CHALLENGE_TOKEN).contains(&len) {
+        return Err(Error::Length);
+    }
+    let s = std::str::from_utf8(r.take(len)?).map_err(|_| Error::Unsupported)?;
+    if !challenge_token_ok(s) {
+        return Err(Error::Unsupported);
+    }
+    Ok(s.to_owned())
+}
+fn read_text16(r: &mut Reader<'_>, max: usize) -> Result<String> {
+    let len = r.u16()? as usize;
+    if len > max {
+        return Err(Error::Length);
+    }
+    Ok(std::str::from_utf8(r.take(len)?)
+        .map_err(|_| Error::Unsupported)?
+        .to_owned())
 }
 fn info(v: &mut Vec<u8>, s: &Info) -> Result<()> {
     v.extend(s.id.0);
@@ -783,6 +1195,43 @@ impl Control {
                 fingerprint_str(&mut v, fp)?;
                 99
             }
+            AuthChallenge {
+                token,
+                prompt,
+                echo,
+                info,
+            } => {
+                if !challenge_token_ok(token) {
+                    return Err(Error::Length);
+                }
+                if !prompt_text_ok(prompt) || !info_text_ok(info) {
+                    return Err(Error::Length);
+                }
+                v.push(token.len() as u8);
+                v.extend(token.as_bytes());
+                v.extend((prompt.len() as u16).to_le_bytes());
+                v.extend(prompt.as_bytes());
+                v.push(u8::from(*echo));
+                v.extend((info.len() as u16).to_le_bytes());
+                v.extend(info.as_bytes());
+                100
+            }
+            AuthRespond { token, response } => {
+                if !challenge_token_ok(token) || !response_text_ok(response) {
+                    return Err(Error::Length);
+                }
+                v.push(token.len() as u8);
+                v.extend(token.as_bytes());
+                v.extend((response.len() as u16).to_le_bytes());
+                v.extend(response.as_bytes());
+                101
+            }
+            QueryPolicy => 102,
+            Policy(p) => {
+                v.push(p.clipboard as u8);
+                v.push(p.files as u8);
+                103
+            }
         };
         Ok(Packet {
             tag,
@@ -1035,6 +1484,44 @@ impl Control {
             }
             98 => RevokeDevice(read_fingerprint_str(&mut r)?),
             99 => DeviceRevoked(read_fingerprint_str(&mut r)?),
+            100 => {
+                let token = read_challenge_token(&mut r)?;
+                let prompt = read_text16(&mut r, MAX_CHALLENGE_PROMPT)?;
+                if !prompt_text_ok(&prompt) {
+                    return Err(Error::Unsupported);
+                }
+                let echo = match r.take(1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::Unsupported),
+                };
+                let info = read_text16(&mut r, MAX_CHALLENGE_INFO)?;
+                if !info_text_ok(&info) {
+                    return Err(Error::Unsupported);
+                }
+                AuthChallenge {
+                    token,
+                    prompt,
+                    echo,
+                    info,
+                }
+            }
+            101 => {
+                let token = read_challenge_token(&mut r)?;
+                let response = read_text16(&mut r, MAX_CHALLENGE_RESPONSE)?;
+                if !response_text_ok(&response) {
+                    return Err(Error::Unsupported);
+                }
+                AuthRespond { token, response }
+            }
+            102 => QueryPolicy,
+            103 => {
+                let raw = r.take(2)?;
+                Policy(DlpPolicy {
+                    clipboard: ClipboardPolicy::from_wire(raw[0])?,
+                    files: FilePolicy::from_wire(raw[1])?,
+                })
+            }
             _ => return Err(Error::Unsupported),
         };
         r.end()?;
@@ -1309,6 +1796,358 @@ mod tests {
         assert_eq!(Control::decode(&bad_count), Err(Error::Limit));
     }
 
+    fn challenge(token: &str, prompt: &str, echo: bool, info: &str) -> Control {
+        Control::AuthChallenge {
+            token: token.into(),
+            prompt: prompt.into(),
+            echo,
+            info: info.into(),
+        }
+    }
+
+    #[test]
+    fn mfa_challenge_and_policy_roundtrip_with_exact_tags() {
+        let duo_banner = "Duo two-factor login for alice\n\nEnter a passcode or select one of the following options:\n\n 1. Duo Push to XXX-XXX-1234\n 2. Phone call to XXX-XXX-1234";
+        let cases = [
+            (challenge("a1b2c3", "Password: ", false, ""), 100),
+            (challenge("deadbeef", "Verification code: ", true, ""), 100),
+            (
+                challenge(
+                    &"f".repeat(64),
+                    "Passcode or option (1-2): ",
+                    true,
+                    duo_banner,
+                ),
+                100,
+            ),
+            (
+                challenge("t", &"p".repeat(256), false, &"\n".repeat(512)),
+                100,
+            ),
+            (
+                challenge("tok-1_x.y", "Код подтверждения:\t", true, "提示\n信息"),
+                100,
+            ),
+            (
+                Control::AuthRespond {
+                    token: "a1b2c3".into(),
+                    response: "123456".into(),
+                },
+                101,
+            ),
+            (
+                Control::AuthRespond {
+                    token: "a1b2c3".into(),
+                    response: String::new(),
+                },
+                101,
+            ),
+            (
+                Control::AuthRespond {
+                    token: "a1b2c3".into(),
+                    response: "é".repeat(128),
+                },
+                101,
+            ),
+            (Control::QueryPolicy, 102),
+            (Control::Policy(DlpPolicy::default()), 103),
+            (
+                Control::Policy(DlpPolicy {
+                    clipboard: ClipboardPolicy::ServerToClientOnly,
+                    files: FilePolicy::Disabled,
+                }),
+                103,
+            ),
+        ];
+        for (msg, tag) in cases {
+            let mut pkt = msg.encode().unwrap();
+            assert_eq!(pkt.tag, tag);
+            assert_eq!(pkt.stamp, PREAUTH);
+            assert_eq!(Control::decode(&pkt), Ok(msg.clone()));
+            pkt.body.push(0);
+            assert!(Control::decode(&pkt).is_err());
+            let mut bad_stamp = msg.encode().unwrap();
+            bad_stamp.stamp = Stamp { epoch: 3, frame: 0 };
+            assert_eq!(Control::decode(&bad_stamp), Err(Error::Sequence));
+            let mut bad_flags = msg.encode().unwrap();
+            bad_flags.flags = 1;
+            assert!(Control::decode(&bad_flags).is_err());
+            // Every strict prefix must be rejected without panicking.
+            let full = msg.encode().unwrap();
+            for cut in 0..full.body.len() {
+                let mut short = full.clone();
+                short.body.truncate(cut);
+                assert!(Control::decode(&short).is_err(), "{msg:?} cut at {cut}");
+            }
+        }
+        assert_eq!(
+            Control::Policy(DlpPolicy {
+                clipboard: ClipboardPolicy::Disabled,
+                files: FilePolicy::UploadOnly,
+            })
+            .encode()
+            .unwrap()
+            .body,
+            vec![3, 1]
+        );
+        assert!(Control::QueryPolicy.encode().unwrap().body.is_empty());
+    }
+
+    #[test]
+    fn mfa_challenge_validation_rejects_adversarial_fields() {
+        // Encode-side validation.
+        for bad in [
+            challenge("", "Password: ", false, ""),
+            challenge(&"a".repeat(65), "Password: ", false, ""),
+            challenge("bad token", "Password: ", false, ""),
+            challenge("tok/1", "Password: ", false, ""),
+            challenge("tök", "Password: ", false, ""),
+            challenge("tok", "", false, ""),
+            challenge("tok", &"p".repeat(257), false, ""),
+            challenge("tok", "Pass\0word", false, ""),
+            challenge("tok", "Pass\nword", false, ""),
+            challenge("tok", "\u{1b}[2JPassword", false, ""),
+            challenge("tok", "Password: ", false, &"i".repeat(513)),
+            challenge("tok", "Password: ", false, "a\0b"),
+            challenge("tok", "Password: ", false, "\u{1b}]0;pwned\u{7}"),
+            challenge("tok", "Password: ", false, "a\rb"),
+            Control::AuthRespond {
+                token: String::new(),
+                response: "1".into(),
+            },
+            Control::AuthRespond {
+                token: "tok".into(),
+                response: "a".repeat(257),
+            },
+            Control::AuthRespond {
+                token: "tok".into(),
+                response: "12\u{0}3456".into(),
+            },
+        ] {
+            assert!(bad.encode().is_err(), "expected encode failure: {bad:?}");
+        }
+
+        let base = challenge("abc", "OTP: ", true, "hi").encode().unwrap();
+        // body: [3,'a','b','c', 5,0,'O','T','P',':',' ', 1, 2,0,'h','i']
+        let mut bad_echo = base.clone();
+        bad_echo.body[11] = 2;
+        assert_eq!(Control::decode(&bad_echo), Err(Error::Unsupported));
+        let mut zero_token = base.clone();
+        zero_token.body[0] = 0;
+        assert_eq!(Control::decode(&zero_token), Err(Error::Length));
+        let mut long_token = base.clone();
+        long_token.body[0] = 65;
+        assert_eq!(Control::decode(&long_token), Err(Error::Length));
+        let mut bad_token_byte = base.clone();
+        bad_token_byte.body[1] = b' ';
+        assert_eq!(Control::decode(&bad_token_byte), Err(Error::Unsupported));
+        let mut nul_prompt = base.clone();
+        nul_prompt.body[6] = 0;
+        assert_eq!(Control::decode(&nul_prompt), Err(Error::Unsupported));
+        let mut empty_prompt = base.clone();
+        empty_prompt.body.splice(4..11, [0, 0]);
+        assert!(Control::decode(&empty_prompt).is_err());
+        let mut huge_prompt = base.clone();
+        huge_prompt.body[4] = 0x01;
+        huge_prompt.body[5] = 0x01; // 257
+        assert_eq!(Control::decode(&huge_prompt), Err(Error::Length));
+        let mut huge_info = base.clone();
+        huge_info.body[12] = 0x01;
+        huge_info.body[13] = 0x02; // 513
+        assert_eq!(Control::decode(&huge_info), Err(Error::Length));
+        let mut esc_info = base.clone();
+        esc_info.body[14] = 0x1b;
+        assert_eq!(Control::decode(&esc_info), Err(Error::Unsupported));
+        let mut bad_utf8 = base.clone();
+        bad_utf8.body[15] = 0xff;
+        assert_eq!(Control::decode(&bad_utf8), Err(Error::Unsupported));
+
+        let resp = Control::AuthRespond {
+            token: "abc".into(),
+            response: "12".into(),
+        }
+        .encode()
+        .unwrap();
+        // body: [3,'a','b','c', 2,0,'1','2']
+        let mut nul_resp = resp.clone();
+        nul_resp.body[6] = 0;
+        assert_eq!(Control::decode(&nul_resp), Err(Error::Unsupported));
+        let mut huge_resp = resp.clone();
+        huge_resp.body[4] = 0x01;
+        huge_resp.body[5] = 0x01;
+        assert_eq!(Control::decode(&huge_resp), Err(Error::Length));
+
+        for body in [vec![4, 0], vec![0, 4], vec![0xff, 0xff], vec![0], vec![]] {
+            let pkt = Packet {
+                tag: 103,
+                flags: 0,
+                stamp: PREAUTH,
+                body,
+            };
+            assert!(Control::decode(&pkt).is_err());
+        }
+        let pkt = Packet {
+            tag: 102,
+            flags: 0,
+            stamp: PREAUTH,
+            body: vec![0],
+        };
+        assert!(Control::decode(&pkt).is_err());
+
+        // Deterministic random fuzz of the new tags: never panic.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for i in 0..20_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = (x % 600) as usize;
+            let body: Vec<u8> = (0..len)
+                .map(|j| (x.rotate_left((j % 64) as u32) as u8) ^ (j as u8))
+                .collect();
+            let pkt = Packet {
+                tag: 100 + (i % 4) as u16,
+                flags: 0,
+                stamp: PREAUTH,
+                body,
+            };
+            if let Ok(m) = Control::decode(&pkt) {
+                assert_eq!(m.encode().unwrap().body, pkt.body);
+            }
+        }
+    }
+
+    #[test]
+    fn auth_respond_debug_redacts_response() {
+        let msg = Control::AuthRespond {
+            token: "abc123".into(),
+            response: "999111-super-secret".into(),
+        };
+        let dbg = format!("{msg:?}");
+        assert!(dbg.contains("abc123"));
+        assert!(!dbg.contains("999111"), "{dbg}");
+        let login = Control::Authenticate(LoginRequest {
+            user: "alice".into(),
+            password: "hunter2".into(),
+            pair: None,
+        });
+        assert!(!format!("{login:?}").contains("hunter2"));
+        assert_eq!(format!("{:?}", Control::QueryPolicy), "QueryPolicy");
+        assert_eq!(
+            format!("{:?}", Control::Create("x".into())),
+            "Create(\"x\")"
+        );
+    }
+
+    #[test]
+    fn dlp_policy_parse_display_and_stricter() {
+        use std::str::FromStr;
+        for (s, p) in [
+            ("bidirectional", ClipboardPolicy::Bidirectional),
+            ("c2s-only", ClipboardPolicy::ClientToServerOnly),
+            ("s2c-only", ClipboardPolicy::ServerToClientOnly),
+            ("off", ClipboardPolicy::Disabled),
+            ("disabled", ClipboardPolicy::Disabled),
+            (" C2S-ONLY ", ClipboardPolicy::ClientToServerOnly),
+        ] {
+            assert_eq!(ClipboardPolicy::from_str(s), Ok(p));
+            assert_eq!(ClipboardPolicy::from_str(&p.to_string()), Ok(p));
+        }
+        for (s, p) in [
+            ("bidirectional", FilePolicy::Bidirectional),
+            ("upload-only", FilePolicy::UploadOnly),
+            ("download-only", FilePolicy::DownloadOnly),
+            ("off", FilePolicy::Disabled),
+            ("disabled", FilePolicy::Disabled),
+        ] {
+            assert_eq!(FilePolicy::from_str(s), Ok(p));
+            assert_eq!(FilePolicy::from_str(&p.to_string()), Ok(p));
+        }
+        assert!(ClipboardPolicy::from_str("upload-only").is_err());
+        assert!(FilePolicy::from_str("c2s-only").is_err());
+        assert!(FilePolicy::from_str("").is_err());
+
+        use ClipboardPolicy as C;
+        let all = [
+            C::Bidirectional,
+            C::ClientToServerOnly,
+            C::ServerToClientOnly,
+            C::Disabled,
+        ];
+        for a in all {
+            assert_eq!(a.stricter(C::Bidirectional), a);
+            assert_eq!(a.stricter(C::Disabled), C::Disabled);
+            assert_eq!(a.stricter(a), a);
+            for b in all {
+                assert_eq!(a.stricter(b), b.stricter(a));
+            }
+        }
+        assert_eq!(
+            C::ClientToServerOnly.stricter(C::ServerToClientOnly),
+            C::Disabled
+        );
+        assert_eq!(
+            FilePolicy::UploadOnly.stricter(FilePolicy::DownloadOnly),
+            FilePolicy::Disabled
+        );
+        assert_eq!(
+            FilePolicy::Bidirectional.stricter(FilePolicy::DownloadOnly),
+            FilePolicy::DownloadOnly
+        );
+
+        let open = DlpPolicy::default();
+        assert!(open.allows_clipboard_read() && open.allows_clipboard_write());
+        assert!(open.allows_file_upload() && open.allows_file_download());
+        let p = DlpPolicy {
+            clipboard: C::ServerToClientOnly,
+            files: FilePolicy::UploadOnly,
+        }
+        .stricter(DlpPolicy {
+            clipboard: C::Bidirectional,
+            files: FilePolicy::Bidirectional,
+        });
+        assert!(!p.allows_clipboard_read() && p.allows_clipboard_write());
+        assert!(p.allows_file_upload() && !p.allows_file_download());
+        assert_eq!(p.to_string(), "clipboard=s2c-only files=upload-only");
+        let locked = p.stricter(DlpPolicy {
+            clipboard: C::ClientToServerOnly,
+            files: FilePolicy::DownloadOnly,
+        });
+        assert_eq!(
+            locked,
+            DlpPolicy {
+                clipboard: C::Disabled,
+                files: FilePolicy::Disabled
+            }
+        );
+    }
+
+    #[test]
+    fn sanitize_challenge_text_produces_encodable_challenges() {
+        let (p, i) = sanitize_challenge_text(
+            "Duo two-factor login for alice\n\n 1. Duo Push\n 2. Phone call\nPasscode or option (1-2): ",
+            "",
+        );
+        assert_eq!(p, "Passcode or option (1-2): ");
+        assert_eq!(
+            i,
+            "Duo two-factor login for alice\n\n 1. Duo Push\n 2. Phone call"
+        );
+        let (p, i) = sanitize_challenge_text("Password: ", "Last login failed\r\n");
+        assert_eq!(p, "Password: ");
+        assert_eq!(i, "Last login failed\n");
+        let (p, i) = sanitize_challenge_text("\u{1b}[31mOTP\u{7}: \n", &"x".repeat(900));
+        assert_eq!(p, "[31mOTP: ");
+        assert_eq!(i.len(), MAX_CHALLENGE_INFO);
+        let (p, _) = sanitize_challenge_text("", "");
+        assert_eq!(p, "Response: ");
+        let (p, i) = sanitize_challenge_text(&"é".repeat(300), &"ü".repeat(300));
+        assert!(p.len() <= MAX_CHALLENGE_PROMPT && i.len() <= MAX_CHALLENGE_INFO);
+        for (prompt, info) in [("a\0b\nc\rd", "\0\u{1b}"), ("\n\n\n", "\n"), ("x", "y")] {
+            let (p, i) = sanitize_challenge_text(prompt, info);
+            challenge("tok", &p, false, &i).encode().unwrap();
+        }
+    }
+
     #[test]
     fn requirements_negotiate_ignores_version_and_checks_baseline() {
         let v06 = Requirements {
@@ -1322,7 +2161,7 @@ mod tests {
             version: "0.7.0".into(),
         };
         let v08 = Requirements::local();
-        assert_eq!(v08.features, 0x1ffff);
+        assert_eq!(v08.features, 0x3ffff);
         assert_eq!(
             v08.negotiate(&v06),
             Some(Negotiated {
