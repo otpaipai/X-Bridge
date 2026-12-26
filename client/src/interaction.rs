@@ -123,18 +123,44 @@ impl Viewport {
     }
 }
 
+/// X11 evdev keycodes (`Linux input-event-codes.h KEY_* + 8`).
+pub mod x11_key {
+    pub const ESC: u8 = 9;
+    pub const TAB: u8 = 23;
+    pub const LCTRL: u8 = 37;
+    pub const LALT: u8 = 64;
+    pub const SPACE: u8 = 65;
+    pub const F4: u8 = 70;
+    pub const F8: u8 = 74;
+    pub const NUMLOCK: u8 = 77;
+    pub const SCROLLLOCK: u8 = 78;
+    pub const RCTRL: u8 = 105;
+    pub const SYSRQ: u8 = 107;
+    pub const RALT: u8 = 108;
+    pub const DELETE: u8 = 119;
+    pub const PAUSE: u8 = 127;
+    pub const LWIN: u8 = 133;
+    pub const RWIN: u8 = 134;
+}
+
 /// PC set-1 physical scan codes to the Xvfb evdev keyboard map. Unsupported
 /// extended keys are omitted rather than guessed from the translated character.
 pub fn keycode(scan: u8, extended: bool) -> Option<u8> {
     if !extended {
-        return matches!(scan,1..=83|86..=88).then(|| scan + 8);
+        if scan == 0x45 {
+            // Physical Pause/Break arrives as non-extended scan code 0x45 on Windows.
+            return Some(x11_key::PAUSE);
+        }
+        return matches!(scan, 1..=83 | 86..=88).then(|| scan + 8);
     }
     Some(match scan {
         0x1c => 104,
-        0x1d => 105,
+        0x1d => x11_key::RCTRL,
         0x35 => 106,
-        0x37 => 107,
-        0x38 => 108,
+        0x37 => x11_key::SYSRQ,
+        0x38 => x11_key::RALT,
+        0x45 => x11_key::NUMLOCK,
+        0x46 => x11_key::PAUSE,
         0x47 => 110,
         0x48 => 111,
         0x49 => 112,
@@ -144,9 +170,9 @@ pub fn keycode(scan: u8, extended: bool) -> Option<u8> {
         0x50 => 116,
         0x51 => 117,
         0x52 => 118,
-        0x53 => 119,
-        0x5b => 133,
-        0x5c => 134,
+        0x53 => x11_key::DELETE,
+        0x5b => x11_key::LWIN,
+        0x5c => x11_key::RWIN,
         0x5d => 135,
         _ => return None,
     })
@@ -328,9 +354,31 @@ mod tests {
     #[test]
     fn scan_codes_are_physical() {
         assert_eq!(keycode(0x1e, false), Some(38));
-        assert_eq!(keycode(0x1d, false), Some(37));
-        assert_eq!(keycode(0x1d, true), Some(105));
+        assert_eq!(keycode(0x1d, false), Some(x11_key::LCTRL));
+        assert_eq!(keycode(0x1d, true), Some(x11_key::RCTRL));
         assert_eq!(keycode(0x48, true), Some(111));
         assert_eq!(keycode(0xff, true), None);
+    }
+
+    #[test]
+    fn numlock_pause_ctrl_break_scrolllock_and_win_keys_map_to_x11_evdev() {
+        // Extended 0x45 (0xE045) is physical NumLock -> X11 77 (evdev 69 + 8).
+        assert_eq!(keycode(0x45, true), Some(77));
+        assert_eq!(keycode(0x45, true), Some(x11_key::NUMLOCK));
+        // Non-extended 0x45 is Pause, extended 0x46 (0xE046) is Ctrl+Break -> X11 127 (evdev 119 + 8).
+        assert_eq!(keycode(0x45, false), Some(127));
+        assert_eq!(keycode(0x46, true), Some(127));
+        assert_eq!(keycode(0x45, false), Some(x11_key::PAUSE));
+        // Non-extended 0x46 is ScrollLock -> X11 78 (evdev 70 + 8).
+        assert_eq!(keycode(0x46, false), Some(78));
+        assert_eq!(keycode(0x46, false), Some(x11_key::SCROLLLOCK));
+        // Extended 0x5b / 0x5c are LWin / RWin -> X11 133 / 134 (evdev 125 / 126 + 8).
+        assert_eq!(keycode(0x5b, true), Some(133));
+        assert_eq!(keycode(0x5c, true), Some(134));
+        // F8 (scan 0x42), F4 (scan 0x3e), PrintScreen (0xE037), Delete (0xE053).
+        assert_eq!(keycode(0x42, false), Some(x11_key::F8));
+        assert_eq!(keycode(0x3e, false), Some(x11_key::F4));
+        assert_eq!(keycode(0x37, true), Some(x11_key::SYSRQ));
+        assert_eq!(keycode(0x53, true), Some(x11_key::DELETE));
     }
 }

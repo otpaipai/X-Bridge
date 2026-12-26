@@ -264,3 +264,128 @@ async fn interleaved_assist_shadow_access_and_remote_resize() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn clean_desktop_logout_complete_detaches_without_error() -> Result<()> {
+    let (a, b) = tokio::io::duplex(8192);
+    let mut wire = Wire::new(a);
+    let mut peer = Wire::new(b);
+    let server = async {
+        assert_eq!(peer.recv().await?, Control::Attach(ID));
+        peer.control(Control::Attached(Info {
+            id: ID,
+            name: "logout-test".into(),
+            size: SIZE,
+            epoch: 2,
+            busy: true,
+            live: true,
+        }))
+        .await?;
+        assert_eq!(peer.read(8192).await?, poll(stamp(0), &[])?);
+        peer.send(&encode_live(&full(1, 55))?).await?;
+        assert_eq!(peer.read(8192).await?, applied(stamp(1), true));
+        assert_eq!(peer.read(8192).await?, CONFIG.open(stamp(1))?);
+        peer.control(Control::Complete(stamp(1))).await?;
+        assert_eq!(peer.recv().await?, Control::Detach(stamp(1)));
+        Ok::<(), anyhow::Error>(())
+    };
+    let client = async {
+        let mut view = View::attach(&mut wire, ID).await?;
+        assert!(!view.completed());
+        assert!(view.advance(&mut wire, Some(CONFIG), u64::MAX).await?);
+        assert!(!view.completed());
+        assert!(!view.advance(&mut wire, Some(CONFIG), u64::MAX).await?);
+        assert!(view.completed());
+        assert_eq!(view.pending(), 0);
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_watch_streams_remote_updates_until_stopped() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use xb_client::connection::Connection;
+    use xb_protocol::{
+        control::{Channel, Ticket},
+        exchange::{Clipboard, TEXT_LIMIT},
+    };
+    use xb_transport::{ClientEndpoint, DynamicTlsGate, cert::generate_server_identity};
+
+    let tls = generate_server_identity(&["localhost".into()], 1)?;
+    let dir = std::env::temp_dir().join(format!("xb-clipwatch-{}", &tls.fingerprint[7..]));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    std::fs::write(&cert, &tls.cert_pem)?;
+    std::fs::write(&key, &tls.key_pem)?;
+    let gate = DynamicTlsGate::new(None, &cert, &key, true, |_| None::<()>)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let ticket = Ticket {
+        id: ID,
+        epoch: 4,
+        key: [0x5a; 32],
+    };
+    let expected_ticket = ticket.clone();
+
+    let server = async move {
+        let (tcp, _) = listener.accept().await?;
+        let (stream, _) = gate.accept(tcp).await?;
+        let mut wire = Wire::new(stream);
+        wire.accept_hello().await?;
+        assert_eq!(
+            wire.recv().await?,
+            Control::Bind(expected_ticket, Channel::Clipboard)
+        );
+        wire.control(Control::Bound(4, Channel::Clipboard)).await?;
+        let req = Clipboard::decode(wire.read(TEXT_LIMIT).await?, 4)?;
+        assert_eq!(req, Clipboard::Watch);
+        wire.send(&Clipboard::Value("first-selection".into()).encode(4)?)
+            .await?;
+        wire.send(&Clipboard::Value("second-line\ntext".into()).encode(4)?)
+            .await?;
+        // Keep connection open until client cancels watch.
+        let _ = wire.read(TEXT_LIMIT).await;
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let received_clone = received.clone();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let ep = Connection::from(ClientEndpoint {
+        tls: Some(addr),
+        server_fingerprint: Some(tls.fingerprint),
+        ..Default::default()
+    });
+    let client = async move {
+        xb_client::clipboard::watch(&ep, &ticket, stop_rx, move |val| {
+            let mut list = received_clone.lock().unwrap();
+            list.push(val);
+            if list.len() == 2 {
+                let _ = stop_tx.send(true);
+            }
+        })
+        .await;
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(server, client)
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    res??;
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec!["first-selection".to_owned(), "second-line\ntext".to_owned()]
+    );
+    Ok(())
+}

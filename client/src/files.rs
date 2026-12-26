@@ -45,10 +45,41 @@ impl Pending {
         Ok((Self(path), tokio::fs::File::from_std(f)))
     }
     pub fn publish(self, destination: &Path) -> Result<()> {
-        std::fs::hard_link(&self.0, destination)
-            .context("destination exists or does not support hard links")?;
-        Ok(())
+        match std::fs::hard_link(&self.0, destination) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err).context("destination already exists")
+            }
+            Err(_) => publish_exclusive_copy(&self.0, destination),
+        }
     }
+}
+
+/// Safe fallback for FAT32, exFAT, and SMB shares that do not support hard links.
+/// Kernel `create_new(true)` (`O_CREAT | O_EXCL` / `CREATE_NEW`) guarantees an
+/// existing destination file is never truncated or overwritten.
+fn publish_exclusive_copy(staged: &Path, destination: &Path) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut dst = options
+        .open(destination)
+        .context("destination already exists or cannot be created")?;
+    let copied = (|| -> std::io::Result<()> {
+        let mut src = std::fs::File::open(staged)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()
+    })();
+    drop(dst);
+    if let Err(err) = copied {
+        let _ = std::fs::remove_file(destination);
+        return Err(err).context("failed to finalize destination file");
+    }
+    Ok(())
 }
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -168,4 +199,54 @@ pub async fn command(
         Outcome::Names(names) => serde_json::json!({"epoch":epoch,"names":names}),
     };
     crate::output(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn pending_publish_and_fat32_fallback_never_overwrite_existing_file() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("xb-files-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        // Normal publish via Pending
+        let dst1 = dir.join("out1.bin");
+        let (stage1, mut f1) = Pending::new(&dst1)?;
+        let stage1_path = stage1.0.clone();
+        tokio::io::AsyncWriteExt::write_all(&mut f1, b"hello-world").await?;
+        f1.sync_all().await?;
+        drop(f1);
+        stage1.publish(&dst1)?;
+        assert_eq!(std::fs::read(&dst1)?, b"hello-world");
+        assert!(!stage1_path.exists());
+
+        // Exclusive-copy fallback (FAT32 / exFAT / SMB path) succeeds on new destination
+        let staged = dir.join("manual.part");
+        {
+            let mut s = std::fs::File::create(&staged)?;
+            s.write_all(b"fat32-payload")?;
+            s.sync_all()?;
+        }
+        let dst2 = dir.join("out2.bin");
+        publish_exclusive_copy(&staged, &dst2)?;
+        assert_eq!(std::fs::read(&dst2)?, b"fat32-payload");
+
+        // Refuses to overwrite existing destination in both hard_link and fallback paths
+        assert!(publish_exclusive_copy(&staged, &dst2).is_err());
+        assert_eq!(std::fs::read(&dst2)?, b"fat32-payload");
+
+        let dst3 = dir.join("race.bin");
+        let (stage3, mut f3) = Pending::new(&dst3)?;
+        tokio::io::AsyncWriteExt::write_all(&mut f3, b"new-data").await?;
+        drop(f3);
+        std::fs::write(&dst3, b"existing-protected")?;
+        assert!(stage3.publish(&dst3).is_err());
+        assert_eq!(std::fs::read(&dst3)?, b"existing-protected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

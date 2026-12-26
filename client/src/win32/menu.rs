@@ -2,7 +2,10 @@
 //! itself has an appropriate font. Keep native command routing and selection.
 //! Store numeric indexes only in itemData. One table belongs to each UI owner.
 use super::*;
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT,
     ODS_SELECTED, ODT_MENU,
@@ -298,6 +301,8 @@ impl Drop for Labels {
 const SLIDE: usize = 1;
 const LEAVE: usize = 2;
 const WIDTH: i32 = 416;
+const STRIP_HEIGHT: i32 = 7;
+const COLLAPSE_AFTER: Duration = Duration::from_secs(4);
 const EXIT: usize = 3;
 const CANCEL: usize = 4;
 
@@ -309,6 +314,11 @@ pub(super) struct Capsule {
     hover: Cell<Option<usize>>,
     pressed: Cell<Option<usize>>,
     tracking: Cell<bool>,
+    dragging: Cell<bool>,
+    drag_anchor_dx: Cell<i32>,
+    custom_x: Cell<Option<i32>>,
+    collapsed: Cell<bool>,
+    away_since: Cell<Option<Instant>>,
     percent: Cell<Option<u8>>,
     notice: RefCell<String>,
     offset: Cell<i32>,
@@ -343,13 +353,49 @@ impl Capsule {
         Ok(())
     }
 
+    pub(super) fn is_tracking(&self) -> bool {
+        self.tracking.get()
+    }
+
+    pub(super) fn anchor_rect(&self) -> Option<RECT> {
+        let h = self.window.get();
+        if h.is_null() || self.dpi.get() == 0 {
+            return None;
+        }
+        // SAFETY: queries screen bounds of our live popup window.
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            (GetWindowRect(h, &mut r) != 0).then_some(r)
+        }
+    }
+
     fn px(&self, n: i32) -> i32 {
         (n * self.dpi.get() + 48) / 96
     }
-    fn height(&self) -> i32 {
+    fn full_height(&self) -> i32 {
         self.px(44
             + 32 * i32::from(self.percent.get().is_some())
             + 32 * i32::from(!self.notice.borrow().is_empty()))
+    }
+    fn height(&self) -> i32 {
+        if self.collapsed.get() {
+            self.px(STRIP_HEIGHT).max(6)
+        } else {
+            self.full_height()
+        }
+    }
+    fn top_y(&self, mon_top: i32) -> i32 {
+        if self.collapsed.get() {
+            mon_top
+        } else {
+            mon_top + self.px(6)
+        }
+    }
+    fn clamp_x(&self, mon: RECT, w: i32, desired: i32) -> i32 {
+        let margin = self.px(8);
+        let min_x = mon.left + margin;
+        let max_x = (mon.right - w - margin).max(min_x);
+        desired.clamp(min_x, max_x)
     }
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
@@ -367,6 +413,9 @@ impl Capsule {
         }
     }
     fn hit(&self, lp: LPARAM) -> Option<usize> {
+        if self.collapsed.get() {
+            return None;
+        }
         let x = lp as i16 as i32;
         let y = (lp >> 16) as i16 as i32 - self.offset.get();
         (0..=if self.percent.get().is_some() {
@@ -387,6 +436,9 @@ impl Capsule {
         }
         self.hover.set(None);
         self.pressed.set(None);
+        self.dragging.set(false);
+        self.collapsed.set(false);
+        self.away_since.set(None);
         // SAFETY: no timers or visible pixels are needed while hidden.
         unsafe {
             if GetCapture() == h {
@@ -398,11 +450,44 @@ impl Capsule {
         }
     }
 
-    /// Reveal an idle bar only in the middle of the top four rows. Do not
-    /// follow the pointer mid-transfer.
+    fn set_collapsed(&self, h: HWND, collapse: bool) {
+        if self.dpi.get() == 0 || self.collapsed.replace(collapse) == collapse {
+            return;
+        }
+        self.hover.set(None);
+        self.offset.set(0);
+        if !collapse {
+            self.away_since.set(None);
+        }
+        // SAFETY: resizes and repositions our owned layered popup on its UI thread.
+        unsafe {
+            KillTimer(h, SLIDE);
+            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of_val(&info) as u32;
+            let mut wr: RECT = std::mem::zeroed();
+            if GetMonitorInfoW(monitor, &mut info) != 0 && GetWindowRect(h, &mut wr) != 0 {
+                let w = self.px(WIDTH);
+                let height = self.height();
+                let x = self.clamp_x(info.rcMonitor, w, wr.left);
+                let y = self.top_y(info.rcMonitor.top);
+                SetWindowPos(h, HWND_TOP, x, y, w, height, SWP_NOACTIVATE | SWP_NOZORDER);
+                self.shape(h, w, height);
+            }
+        }
+    }
+
+    /// Reveal an idle bar only at the top four rows (centered or at the user's
+    /// dragged horizontal position). Do not jump to the pointer mid-transfer.
     pub(super) fn reveal(&self, owner: HWND, pointer: Option<POINT>) {
         let h = self.window.get();
-        if h.is_null() || self.dpi.get() != 0 {
+        if h.is_null() {
+            return;
+        }
+        if self.dpi.get() != 0 {
+            if self.collapsed.get() && pointer.is_some() {
+                self.set_collapsed(h, false);
+            }
             return;
         }
         // SAFETY: monitor rectangles and the pointer are in desktop
@@ -426,16 +511,25 @@ impl Capsule {
             if dpi <= 0 {
                 return;
             }
-            if let Some(p) = pointer
-                && (p.y - r.top > 3
-                    || (p.x - center).abs() > (width / 6).min(128 * dpi / 96)
-                    || WindowFromPoint(p) != owner)
-            {
-                return;
+            let w_est = (WIDTH * dpi + 48) / 96;
+            let target_x = self
+                .custom_x
+                .get()
+                .map(|cx| cx.clamp(r.left + 8, (r.right - w_est - 8).max(r.left + 8)))
+                .unwrap_or(center - w_est / 2);
+            if let Some(p) = pointer {
+                let over_center = (p.x - center).abs() <= (width / 6).min(128 * dpi / 96);
+                let over_bar = p.x >= target_x && p.x <= target_x + w_est;
+                if p.y - r.top > 3 || (!over_center && !over_bar) || WindowFromPoint(p) != owner {
+                    return;
+                }
             }
             self.dpi.set(dpi);
+            self.collapsed.set(false);
+            self.away_since.set(None);
             let w = self.px(WIDTH);
             let height = self.height();
+            let x = self.clamp_x(r, w, target_x);
             if SetTimer(h, LEAVE, 125, None) == 0 {
                 self.dpi.set(0);
                 return;
@@ -446,16 +540,7 @@ impl Capsule {
             } else {
                 -height
             });
-            if SetWindowPos(
-                h,
-                HWND_TOP,
-                center - w / 2,
-                r.top + self.px(6),
-                w,
-                height,
-                SWP_NOACTIVATE,
-            ) == 0
-            {
+            if SetWindowPos(h, HWND_TOP, x, self.top_y(r.top), w, height, SWP_NOACTIVATE) == 0 {
                 self.hide();
                 return;
             }
@@ -489,6 +574,22 @@ impl Capsule {
             return;
         }
         if previous == percent && !updated {
+            return;
+        }
+        if updated && !notice.is_empty() {
+            // Re-expand and reset the 4s timer whenever a fresh notice arrives.
+            self.away_since.set(None);
+            if self.collapsed.get() {
+                self.set_collapsed(h, false);
+                return;
+            }
+        }
+        if percent.is_some() && self.collapsed.get() {
+            self.set_collapsed(h, false);
+            return;
+        }
+        if percent.is_none() && notice.is_empty() && self.collapsed.get() {
+            self.hide();
             return;
         }
         // SAFETY: keep an open menu anchored when progress starts or ends.
@@ -533,14 +634,33 @@ impl Capsule {
                     KillTimer(h, SLIDE);
                 }
                 self.shape(h, r.right - r.left, height);
-            } else if !self.tracking.get() && self.pressed.get().is_none() {
+            } else if !self.tracking.get() && self.pressed.get().is_none() && !self.dragging.get() {
                 let mut p = POINT { x: 0, y: 0 };
-                r.top -= self.px(6); // include the gap back to the trigger
-                if GetCursorPos(&mut p) == 0 || PtInRect(&r, p) == 0 {
-                    if self.percent.get().is_none() && self.notice.borrow().is_empty() {
-                        self.hide();
-                    } else if self.hover.take().is_some() {
+                let mut hit_rect = r;
+                hit_rect.top -= self.px(6); // include the gap back to the trigger
+                let inside = GetCursorPos(&mut p) != 0 && PtInRect(&hit_rect, p) != 0;
+                if inside {
+                    self.away_since.set(None);
+                    if self.collapsed.get() {
+                        self.set_collapsed(h, false);
+                    }
+                } else if self.percent.get().is_none() && self.notice.borrow().is_empty() {
+                    self.hide();
+                } else {
+                    if self.hover.take().is_some() {
                         self.repaint(h);
+                    }
+                    if self.percent.get().is_none() && !self.notice.borrow().is_empty() {
+                        let since = self.away_since.get().unwrap_or_else(|| {
+                            let now = Instant::now();
+                            self.away_since.set(Some(now));
+                            now
+                        });
+                        if !self.collapsed.get() && since.elapsed() >= COLLAPSE_AFTER {
+                            self.set_collapsed(h, true);
+                        }
+                    } else {
+                        self.away_since.set(None);
                     }
                 }
             }
@@ -646,6 +766,97 @@ impl Capsule {
         // Un-premultiplied float [B, G, R, A] canvas for sub-pixel SDF anti-aliasing.
         let mut canvas = vec![[0.0_f32; 4]; uw * uh];
         let y_off = self.offset.get() as f32;
+        if self.collapsed.get() {
+            // Slim amber/mint top indicator strip for active assist/reconnect notices.
+            let amber = bgr(WARN);
+            let mint = bgr(MINT);
+            let strip_rad = (height as f32 * 0.5 - 0.5).max(1.5);
+            let stroke_w = (self.px(1) as f32).max(1.0);
+            for y in 0..uh {
+                let py = y as f32 + 0.5;
+                for x in 0..uw {
+                    let px = x as f32 + 0.5;
+                    let d = sdf_rr(
+                        px,
+                        py,
+                        0.5,
+                        0.5,
+                        w as f32 - 0.5,
+                        height as f32 - 0.5,
+                        strip_rad,
+                    );
+                    let alpha = (0.5 - d).clamp(0.0, 1.0);
+                    if alpha > 0.0 {
+                        let inner_d = d + stroke_w;
+                        let edge_mix = (0.5 + inner_d).clamp(0.0, 1.0) * 0.75;
+                        let cell = &mut canvas[y * uw + x];
+                        cell[0] = amber[0] * (1.0 - edge_mix) + mint[0] * edge_mix;
+                        cell[1] = amber[1] * (1.0 - edge_mix) + mint[1] * edge_mix;
+                        cell[2] = amber[2] * (1.0 - edge_mix) + mint[2] * edge_mix;
+                        cell[3] = alpha * 0.94;
+                    }
+                }
+            }
+            unsafe {
+                let screen_dc = GetDC(null_mut());
+                if screen_dc.is_null() {
+                    return;
+                }
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_null() {
+                    ReleaseDC(null_mut(), screen_dc);
+                    return;
+                }
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -height;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                let mut bits: *mut core::ffi::c_void = null_mut();
+                let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                if !dib.is_null() && !bits.is_null() {
+                    let old_bmp = SelectObject(mem_dc, dib);
+                    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), uw * uh * 4);
+                    for (i, cell) in canvas.iter().enumerate() {
+                        let a = (cell[3] * 255.0).round().clamp(0.0, 255.0);
+                        let af = a / 255.0;
+                        let out = &mut pixels[i * 4..i * 4 + 4];
+                        out[0] = (cell[0] * af).round().clamp(0.0, 255.0) as u8;
+                        out[1] = (cell[1] * af).round().clamp(0.0, 255.0) as u8;
+                        out[2] = (cell[2] * af).round().clamp(0.0, 255.0) as u8;
+                        out[3] = a as u8;
+                    }
+                    let dst_size = SIZE { cx: w, cy: height };
+                    let src_pt = POINT { x: 0, y: 0 };
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    UpdateLayeredWindow(
+                        h,
+                        screen_dc,
+                        null(),
+                        &dst_size,
+                        mem_dc,
+                        &src_pt,
+                        0,
+                        &blend,
+                        ULW_ALPHA,
+                    );
+                    SelectObject(mem_dc, old_bmp);
+                }
+                if !dib.is_null() {
+                    DeleteObject(dib);
+                }
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+            }
+            return;
+        }
         let outer_rad = (self.px(20) as f32).min(height as f32 * 0.5 - 0.5);
         let navy = bgr(NAVY);
         let border = bgr(BORDER);
@@ -940,26 +1151,74 @@ unsafe extern "system" fn capsule_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_PAINT => bar.paint(h),
             WM_TIMER => bar.tick(h, wp),
             WM_MOUSEMOVE => {
+                bar.away_since.set(None);
+                if bar.collapsed.get() {
+                    bar.set_collapsed(h, false);
+                    return 0;
+                }
+                if bar.dragging.get() {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    let mut wr: RECT = std::mem::zeroed();
+                    let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MONITORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of_val(&info) as u32;
+                    if GetCursorPos(&mut pt) != 0
+                        && GetWindowRect(h, &mut wr) != 0
+                        && GetMonitorInfoW(monitor, &mut info) != 0
+                    {
+                        let w = wr.right - wr.left;
+                        let new_x = bar.clamp_x(info.rcMonitor, w, pt.x - bar.drag_anchor_dx.get());
+                        bar.custom_x.set(Some(new_x));
+                        SetWindowPos(
+                            h,
+                            HWND_TOP,
+                            new_x,
+                            bar.top_y(info.rcMonitor.top),
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                    return 0;
+                }
                 let next = bar.hit(lp);
                 if bar.hover.replace(next) != next {
                     bar.repaint(h);
                 }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                bar.away_since.set(None);
+                if bar.collapsed.get() {
+                    bar.set_collapsed(h, false);
+                    return 0;
+                }
                 if let Some(i) = bar.hit(lp) {
                     bar.pressed.set(Some(i));
                     SetCapture(h);
+                } else {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    let mut wr: RECT = std::mem::zeroed();
+                    if GetCursorPos(&mut pt) != 0 && GetWindowRect(h, &mut wr) != 0 {
+                        bar.dragging.set(true);
+                        bar.drag_anchor_dx.set(pt.x - wr.left);
+                        SetCapture(h);
+                    }
                 }
             }
             WM_LBUTTONUP => {
-                if let Some(i) = bar.pressed.take() {
+                if bar.dragging.replace(false) {
+                    ReleaseCapture();
+                } else if let Some(i) = bar.pressed.take() {
                     ReleaseCapture();
                     if bar.hit(lp) == Some(i) {
                         bar.click(h, i);
                     }
                 }
             }
-            WM_CAPTURECHANGED => bar.pressed.set(None),
+            WM_CAPTURECHANGED => {
+                bar.pressed.set(None);
+                bar.dragging.set(false);
+            }
             WM_NCDESTROY => {
                 bar.window.set(null_mut());
                 SetWindowLongPtrW(h, GWLP_USERDATA, 0);

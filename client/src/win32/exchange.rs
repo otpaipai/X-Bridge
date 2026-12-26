@@ -9,13 +9,17 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    time::Duration,
 };
-use tokio::{runtime::Handle, sync::oneshot};
-use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*};
+use tokio::{
+    runtime::Handle,
+    sync::{oneshot, watch},
+};
+use windows_sys::Win32::UI::Controls::Dialogs::*;
 use xb_client::{connection::Connection, files};
 use xb_protocol::{
     control::{ShadowAccess, Ticket},
@@ -42,6 +46,8 @@ pub const CANCEL: usize = 314;
 pub const FIT: usize = 315;
 pub const READ_ONLY: usize = 316;
 pub const SHARE_INPUT: usize = 317;
+pub const AUTO_CLIPBOARD: usize = 318;
+pub const CONN_INFO: usize = 319;
 pub const HD: usize = 320;
 pub const FHD: usize = 321;
 pub const QHD: usize = 322;
@@ -51,8 +57,13 @@ pub const ZOOM_FIRST: usize = UHD + 1;
 pub const ZOOM_LAST: usize = ZOOM_FIRST + ZOOMS.len() - 1;
 const RATE: usize = 330;
 const RATES: [u16; 8] = [1, 2, 4, 6, 10, 20, 50, 100];
+pub const SEND_F8: usize = 360;
+pub const SEND_ALT_TAB: usize = 361;
+pub const SEND_SUPER: usize = 362;
+pub const SEND_CAD: usize = 363;
+pub const SEND_PRINT: usize = 364;
 // File limits may include a custom command-line value after the presets.
-const _: () = assert!(ZOOM_LAST < RATE);
+const _: () = assert!(ZOOM_LAST < RATE && RATE + 16 < SEND_F8);
 
 pub(super) struct Menu<'a>(HMENU, &'a menu::Labels, usize);
 impl<'a> Menu<'a> {
@@ -106,6 +117,9 @@ impl<'a> Menu<'a> {
             ) as usize)
         }
     }
+    pub(super) fn raw(&self) -> HMENU {
+        self.0
+    }
     pub(super) fn submenu(&self, name: &str, child: Self) -> Result<()> {
         self.append(name, child, false)
     }
@@ -153,75 +167,36 @@ fn rate_label(rate: Option<u16>) -> String {
     format!("{} · {value}", tr("Default", "默认"))
 }
 
-pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
-    let labels = &actions.labels;
-    let [session, transfer, display] = tabs();
-    // SAFETY: the owner installs one standard non-client menu.
-    let root = Menu(unsafe { CreateMenu() }, labels, labels.len());
-    ensure!(!root.0.is_null(), "cannot create menu bar");
+fn build_send_keys<'a>(labels: &'a menu::Labels) -> Result<Menu<'a>> {
+    let keys = Menu::popup(labels)?;
+    keys.item(SEND_F8, tr("Send F8", "发送 F8"))?;
+    keys.item(SEND_ALT_TAB, "Alt + Tab")?;
+    keys.item(REMOTE_F4, "Alt + F4")?;
+    keys.item(SEND_SUPER, tr("Super / Windows key", "Super / Windows 键"))?;
+    keys.item(SEND_CAD, "Ctrl + Alt + Del")?;
+    keys.item(SEND_PRINT, "PrintScreen")?;
+    keys.separator()?;
+    keys.item(PINYIN, tr("Switch remote input method", "切换远端输入法"))?;
+    Ok(keys)
+}
 
-    let menu = Menu::popup(labels)?;
-    if actions.ticket.is_none() {
-        menu.item(READ_ONLY, tr("View only (read-only)", "仅查看（只读）"))?;
-        menu.item(SHARE_INPUT, tr("Share keyboard and mouse", "协同键鼠控制"))?;
-        menu.separator()?;
-    }
-    menu.item(
-        PINYIN,
-        tr(
-            "Switch remote input method\tCtrl+Alt+I",
-            "切换远端输入法\tCtrl+Alt+I",
-        ),
-    )?;
-    menu.item(
-        DISCONNECT,
-        tr(
-            "Disconnect and keep desktop\tAlt+F4",
-            "断开并保留桌面\tAlt+F4",
-        ),
-    )?;
+fn populate_transfer_items(menu: &Menu<'_>, actions: &Actions) -> Result<()> {
+    menu.item(AUTO_CLIPBOARD, tr("Auto-sync clipboard", "自动同步剪贴板"))?;
     menu.separator()?;
-    let advanced = Menu::popup(labels)?;
-    advanced.item(REMOTE_F4, tr("Send Alt+F4", "发送 Alt+F4"))?;
-    menu.submenu(tr("Advanced actions", "高级操作"), advanced)?;
-    root.append(session, menu, true)?;
-
-    let menu = Menu::popup(labels)?;
     menu.item(
         COPY,
-        tr(
-            "Copy remote text to this PC\tCtrl+Alt+C",
-            "取回远端剪贴板文本\tCtrl+Alt+C",
-        ),
+        tr("Copy remote text to this PC", "取回远端剪贴板文本"),
     )?;
     menu.item(
         SEND,
-        tr(
-            "Send local text to remote clipboard\tCtrl+Alt+V",
-            "发送本机剪贴板文本\tCtrl+Alt+V",
-        ),
+        tr("Send local text to remote clipboard", "发送本机剪贴板文本"),
     )?;
     menu.separator()?;
-    menu.item(
-        UPLOAD,
-        tr(
-            "Send to Inbox…\tCtrl+Alt+U",
-            "发送到远端 Inbox…\tCtrl+Alt+U",
-        ),
-    )?;
-    menu.item(
-        DOWNLOAD,
-        tr(
-            "Save from Outbox…\tCtrl+Alt+D",
-            "从远端 Outbox 保存…\tCtrl+Alt+D",
-        ),
-    )?;
-    menu.item(
-        CANCEL,
-        tr("Cancel transfer\tCtrl+Alt+X", "取消传输\tCtrl+Alt+X"),
-    )?;
+    menu.item(UPLOAD, tr("Send to Inbox…", "发送到远端 Inbox…"))?;
+    menu.item(DOWNLOAD, tr("Save from Outbox…", "从远端 Outbox 保存…"))?;
+    menu.item(CANCEL, tr("Cancel transfer", "取消传输"))?;
     menu.separator()?;
-    let limits = Menu::popup(labels)?;
+    let limits = Menu::popup(menu.1)?;
     for (i, &rate) in actions.rates.iter().enumerate() {
         limits.item(RATE + i, &rate_label(rate))?;
         if i == 0 {
@@ -229,28 +204,13 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
         }
     }
     menu.submenu(tr("File transfer limit", "文件传输限速"), limits)?;
-    root.append(transfer, menu, true)?;
+    Ok(())
+}
 
-    let menu = Menu::popup(labels)?;
-    menu.item(WINDOWED, tr("Windowed", "窗口模式"))?;
-    menu.item(
-        FULLSCREEN,
-        tr("Full screen\tCtrl+Alt+F", "全屏显示\tCtrl+Alt+F"),
-    )?;
-    menu.item(
-        SPAN,
-        tr("All monitors\tCtrl+Alt+M", "跨所有显示器\tCtrl+Alt+M"),
-    )?;
-    menu.separator()?;
+fn populate_display_scale_items(menu: &Menu<'_>) -> Result<()> {
     menu.item(FIT, tr("Fit to window", "自动缩放（适应窗口）"))?;
-    menu.item(
-        NATIVE,
-        tr(
-            "Actual size (100%)\tCtrl+Alt+1",
-            "不缩放（100% 原始像素）\tCtrl+Alt+1",
-        ),
-    )?;
-    let zoom = Menu::popup(labels)?;
+    menu.item(NATIVE, tr("Actual size (100%)", "不缩放（100% 原始像素）"))?;
+    let zoom = Menu::popup(menu.1)?;
     for (index, percent) in ZOOMS.into_iter().enumerate() {
         let label = if percent == 200 {
             tr("200% (pixel doubling)", "200%（像素倍增）").to_owned()
@@ -262,20 +222,11 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
     menu.submenu(tr("Zoom level", "指定缩放比例"), zoom)?;
     menu.item(
         FOLLOW,
-        tr(
-            "Resize remote desktop with window\tCtrl+Alt+A",
-            "远端尺寸自动跟随窗口\tCtrl+Alt+A",
-        ),
+        tr("Resize remote desktop with window", "远端尺寸自动跟随窗口"),
     )?;
     menu.separator()?;
-    let sizes = Menu::popup(labels)?;
-    sizes.item(
-        RESIZE,
-        tr(
-            "Match current window\tCtrl+Alt+R",
-            "匹配当前窗口\tCtrl+Alt+R",
-        ),
-    )?;
+    let sizes = Menu::popup(menu.1)?;
+    sizes.item(RESIZE, tr("Match current window", "匹配当前窗口"))?;
     sizes.separator()?;
     for (id, label) in [
         (HD, "1280 × 800"),
@@ -286,9 +237,44 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
         sizes.item(id, label)?;
     }
     menu.submenu(tr("Remote resolution", "更改远端分辨率"), sizes)?;
-    let advanced = Menu::popup(labels)?;
+    let advanced = Menu::popup(menu.1)?;
     advanced.item(DIRTY, tr("Repaint changed regions", "局部脏区重绘"))?;
     menu.submenu(tr("Advanced display options", "高级显示选项"), advanced)?;
+    Ok(())
+}
+
+pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
+    let labels = &actions.labels;
+    let [session, transfer, display] = tabs();
+    // SAFETY: the owner installs one standard non-client menu.
+    let root = Menu(unsafe { CreateMenu() }, labels, labels.len());
+    ensure!(!root.0.is_null(), "cannot create menu bar");
+
+    let menu = Menu::popup(labels)?;
+    if actions.ticket.borrow().is_none() {
+        menu.item(READ_ONLY, tr("View only (read-only)", "仅查看（只读）"))?;
+        menu.item(SHARE_INPUT, tr("Share keyboard and mouse", "协同键鼠控制"))?;
+        menu.separator()?;
+    }
+    menu.submenu(tr("Send Keys", "发送按键"), build_send_keys(labels)?)?;
+    menu.item(CONN_INFO, tr("Connection info…", "连接状态…"))?;
+    menu.separator()?;
+    menu.item(
+        DISCONNECT,
+        tr("Disconnect and keep desktop", "断开并保留桌面"),
+    )?;
+    root.append(session, menu, true)?;
+
+    let menu = Menu::popup(labels)?;
+    populate_transfer_items(&menu, actions)?;
+    root.append(transfer, menu, true)?;
+
+    let menu = Menu::popup(labels)?;
+    menu.item(WINDOWED, tr("Windowed", "窗口模式"))?;
+    menu.item(FULLSCREEN, tr("Full screen", "全屏显示"))?;
+    menu.item(SPAN, tr("All monitors", "跨所有显示器"))?;
+    menu.separator()?;
+    populate_display_scale_items(&menu)?;
     root.append(display, menu, true)?;
 
     // SAFETY: SetMenu transfers ownership only on success.
@@ -300,26 +286,38 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
     Ok(())
 }
 
-pub fn shortcut(key: WPARAM) -> Option<usize> {
-    // Only left Ctrl+left Alt. Leave AltGr for international keyboards.
-    // SAFETY: reads the message queue's current keyboard state.
-    if unsafe { GetKeyState(VK_LCONTROL.into()) >= 0 || GetKeyState(VK_LMENU.into()) >= 0 } {
-        return None;
+pub(super) fn build_f8_menu<'a>(actions: &'a Actions, is_fullscreen: bool) -> Result<Menu<'a>> {
+    let labels = &actions.labels;
+    let popup = Menu::popup(labels)?;
+    if actions.ticket.borrow().is_none() {
+        popup.item(READ_ONLY, tr("View only (read-only)", "仅查看（只读）"))?;
+        popup.item(SHARE_INPUT, tr("Share keyboard and mouse", "协同键鼠控制"))?;
+        popup.separator()?;
     }
-    Some(match u8::try_from(key).ok()? {
-        b'C' => COPY,
-        b'V' => SEND,
-        b'U' => UPLOAD,
-        b'D' => DOWNLOAD,
-        b'X' => CANCEL,
-        b'I' => PINYIN,
-        b'F' => FULLSCREEN,
-        b'M' => SPAN,
-        b'R' => RESIZE,
-        b'A' => FOLLOW,
-        b'1' => NATIVE,
-        _ => return None,
-    })
+    if is_fullscreen {
+        popup.item(WINDOWED, tr("Exit full screen", "退出全屏"))?;
+    }
+    popup.item(FULLSCREEN, tr("Full screen", "全屏显示"))?;
+    popup.item(SPAN, tr("All monitors", "跨所有显示器"))?;
+    popup.separator()?;
+
+    popup.submenu(tr("Send Keys", "发送按键"), build_send_keys(labels)?)?;
+
+    let display = Menu::popup(labels)?;
+    populate_display_scale_items(&display)?;
+    popup.submenu(tr("Display", "显示"), display)?;
+
+    let transfer = Menu::popup(labels)?;
+    populate_transfer_items(&transfer, actions)?;
+    popup.submenu(tr("Transfer & Clipboard", "传输与剪贴板"), transfer)?;
+
+    popup.separator()?;
+    popup.item(CONN_INFO, tr("Connection info…", "连接状态…"))?;
+    popup.item(
+        DISCONNECT,
+        tr("Disconnect and keep desktop", "断开并保留桌面"),
+    )?;
+    Ok(popup)
 }
 
 fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<PathBuf>> {
@@ -414,6 +412,7 @@ fn choose(hwnd: HWND, names: &[String], labels: &menu::Labels) -> Result<Option<
 
 enum Reply {
     Text(u32, Result<Clipboard>),
+    RemoteWatchText(String),
     File(Option<Result<files::Outcome>>),
 }
 
@@ -436,12 +435,22 @@ pub struct Actions {
     endpoint: Connection,
     rates: Vec<Option<u16>>,
     rate: Cell<Option<u16>>,
-    ticket: Option<Ticket>,
+    ticket: RefCell<Option<Ticket>>,
     title: String,
-    pub banner: RefCell<String>,
+    assist_banner: RefCell<String>,
+    reconnect_banner: RefCell<String>,
+    pub combined_banner: RefCell<String>,
     shadow: Cell<Option<ShadowAccess>>,
     last_status: RefCell<String>,
     sending: Cell<bool>,
+    auto_clipboard: Cell<bool>,
+    last_clipboard_seq: Cell<u32>,
+    last_remote_written: RefCell<Option<String>>,
+    last_local_sent: RefCell<Option<String>>,
+    pending_auto_send: Arc<Mutex<Option<String>>>,
+    auto_send_active: Arc<AtomicBool>,
+    watch_stop: RefCell<Option<watch::Sender<bool>>>,
+    modal_depth: Cell<u32>,
     activity: Cell<FileActivity>,
     cancel: RefCell<Option<oneshot::Sender<()>>>,
     progress: Arc<Progress>,
@@ -480,12 +489,22 @@ impl Actions {
             endpoint,
             rates,
             rate: Cell::new(rate),
-            ticket,
+            ticket: RefCell::new(ticket),
             title,
-            banner: RefCell::default(),
+            assist_banner: RefCell::default(),
+            reconnect_banner: RefCell::default(),
+            combined_banner: RefCell::default(),
             shadow: Cell::new(None),
             last_status: RefCell::default(),
             sending: Cell::new(false),
+            auto_clipboard: Cell::new(true),
+            last_clipboard_seq: Cell::new(clipboard::revision()),
+            last_remote_written: RefCell::new(None),
+            last_local_sent: RefCell::new(None),
+            pending_auto_send: Arc::new(Mutex::new(None)),
+            auto_send_active: Arc::new(AtomicBool::new(false)),
+            watch_stop: RefCell::new(None),
+            modal_depth: Cell::new(0),
             activity: Cell::new(FileActivity::Idle),
             cancel: RefCell::new(None),
             progress: Arc::default(),
@@ -493,24 +512,163 @@ impl Actions {
             rx,
         }
     }
-    pub fn update_menu(&self, root: HMENU, switching: bool) {
+    pub fn endpoint(&self) -> &Connection {
+        &self.endpoint
+    }
+    pub fn file_rate_summary(&self) -> String {
+        rate_label(self.rate.get())
+    }
+    pub fn auto_clipboard_enabled(&self) -> bool {
+        self.auto_clipboard.get() && self.ticket.borrow().is_some()
+    }
+    pub fn is_modal_open(&self) -> bool {
+        self.modal_depth.get() > 0
+    }
+    fn with_modal<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.modal_depth.set(self.modal_depth.get() + 1);
+        let out = f();
+        self.modal_depth
+            .set(self.modal_depth.get().saturating_sub(1));
+        out
+    }
+    pub fn start_clipboard_watch(&self, hwnd: HWND) {
+        self.stop_clipboard_watch();
+        if !self.auto_clipboard.get() {
+            return;
+        }
+        let Some(ticket) = self.ticket.borrow().clone() else {
+            return;
+        };
+        self.last_clipboard_seq.set(clipboard::revision());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        self.watch_stop.replace(Some(stop_tx));
+        let ep = self.endpoint.clone();
+        let tx = self.tx.clone();
+        let window = hwnd as usize;
+        self.handle.spawn(async move {
+            xb_client::clipboard::watch(&ep, &ticket, stop_rx, move |value| {
+                notify(window, tx.clone(), Reply::RemoteWatchText(value));
+            })
+            .await;
+        });
+    }
+    pub fn stop_clipboard_watch(&self) {
+        if let Some(stop) = self.watch_stop.take() {
+            let _ = stop.send(true);
+        }
+    }
+    pub fn set_ticket(&self, hwnd: HWND, ticket: Option<Ticket>) {
+        self.ticket.replace(ticket);
+        self.start_clipboard_watch(hwnd);
+    }
+    pub fn toggle_auto_clipboard(&self, hwnd: HWND) {
+        if self.ticket.borrow().is_none() {
+            return;
+        }
+        let next = !self.auto_clipboard.get();
+        self.auto_clipboard.set(next);
+        if next {
+            self.start_clipboard_watch(hwnd);
+            self.status(
+                hwnd,
+                tr("Auto-sync clipboard enabled", "已开启剪贴板自动同步"),
+            );
+        } else {
+            self.stop_clipboard_watch();
+            self.status(
+                hwnd,
+                tr("Auto-sync clipboard paused", "已暂停剪贴板自动同步"),
+            );
+        }
+    }
+    pub fn on_clipboard_update(&self, hwnd: HWND) {
+        if !self.auto_clipboard.get() {
+            return;
+        }
+        let Some(ticket) = self.ticket.borrow().clone() else {
+            return;
+        };
+        let seq = clipboard::revision();
+        if seq == self.last_clipboard_seq.get() {
+            return;
+        }
+        self.last_clipboard_seq.set(seq);
+        // Silently ignore non-text formats (images/files), empty selections, or >1 MiB text.
+        let Ok(local_text) = clipboard::read(hwnd) else {
+            return;
+        };
+        if local_text.is_empty() {
+            return;
+        }
+        if self.last_remote_written.borrow().as_deref() == Some(local_text.as_str())
+            || self.last_local_sent.borrow().as_deref() == Some(local_text.as_str())
+        {
+            return;
+        }
+        *self.last_local_sent.borrow_mut() = Some(local_text.clone());
+        *self.last_remote_written.borrow_mut() = None;
+        *self.pending_auto_send.lock().unwrap() = Some(local_text);
+        if !self.auto_send_active.swap(true, Ordering::AcqRel) {
+            let slot = self.pending_auto_send.clone();
+            let active = self.auto_send_active.clone();
+            let ep = self.endpoint.clone();
+            self.handle.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let next = slot.lock().unwrap().take();
+                    let Some(text) = next else {
+                        active.store(false, Ordering::Release);
+                        if slot.lock().unwrap().is_some() && !active.swap(true, Ordering::AcqRel) {
+                            continue;
+                        }
+                        break;
+                    };
+                    let _ =
+                        xb_client::clipboard::exchange(&ep, &ticket, Clipboard::Write(text)).await;
+                }
+            });
+        }
+    }
+    pub fn update_menu(&self, root: HMENU, switching: bool, is_menubar: bool) {
         if let Some(access) = self.shadow.get() {
             let readonly = access == ShadowAccess::ViewOnly;
             menu::check(root, READ_ONLY, readonly);
             menu::check(root, SHARE_INPUT, !readonly);
+            menu::check(root, AUTO_CLIPBOARD, false);
             // SAFETY: this viewer owns the menu, including its detached state.
             unsafe {
-                EnableMenuItem(root, 1, MF_BYPOSITION | MF_GRAYED);
+                if is_menubar {
+                    EnableMenuItem(root, 1, MF_BYPOSITION | MF_GRAYED);
+                }
                 for id in [
-                    FOLLOW, RESIZE, HD, FHD, QHD, UHD, COPY, SEND, UPLOAD, DOWNLOAD, CANCEL,
+                    FOLLOW,
+                    RESIZE,
+                    HD,
+                    FHD,
+                    QHD,
+                    UHD,
+                    AUTO_CLIPBOARD,
+                    COPY,
+                    SEND,
+                    UPLOAD,
+                    DOWNLOAD,
+                    CANCEL,
                 ] {
                     EnableMenuItem(root, id as u32, MF_BYCOMMAND | MF_GRAYED);
+                }
+                for i in 0..self.rates.len() {
+                    EnableMenuItem(root, (RATE + i) as u32, MF_BYCOMMAND | MF_GRAYED);
                 }
                 for (id, disabled) in [
                     (READ_ONLY, switching),
                     (SHARE_INPUT, switching),
                     (PINYIN, switching || readonly),
                     (REMOTE_F4, switching || readonly),
+                    (SEND_F8, switching || readonly),
+                    (SEND_ALT_TAB, switching || readonly),
+                    (SEND_SUPER, switching || readonly),
+                    (SEND_CAD, switching || readonly),
+                    (SEND_PRINT, switching || readonly),
                 ] {
                     EnableMenuItem(
                         root,
@@ -521,6 +679,7 @@ impl Actions {
             }
             return;
         }
+        menu::check(root, AUTO_CLIPBOARD, self.auto_clipboard.get());
         for (i, &rate) in self.rates.iter().enumerate() {
             menu::check(root, RATE + i, self.rate.get() == rate);
         }
@@ -541,9 +700,29 @@ impl Actions {
         self.last_status.replace(value.into());
         self.refresh_title(hwnd);
     }
+    fn rebuild_combined_banner(&self) {
+        let rec = self.reconnect_banner.borrow();
+        let ast = self.assist_banner.borrow();
+        let combined = match (rec.is_empty(), ast.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => rec.clone(),
+            (true, false) => ast.clone(),
+            (false, false) => format!("{rec}  ·  {ast}"),
+        };
+        self.combined_banner.replace(combined);
+    }
+    pub fn set_reconnect_banner(&self, hwnd: HWND, notice: String) {
+        self.reconnect_banner.replace(notice);
+        self.rebuild_combined_banner();
+        self.refresh_title(hwnd);
+    }
+    pub fn reconnect_banner(&self) -> String {
+        self.reconnect_banner.borrow().clone()
+    }
     pub fn assistance(&self, hwnd: HWND, access: Option<ShadowAccess>, banner: String) {
         self.shadow.set(access);
-        self.banner.replace(banner);
+        self.assist_banner.replace(banner);
+        self.rebuild_combined_banner();
         self.refresh_title(hwnd);
     }
     fn refresh_title(&self, hwnd: HWND) {
@@ -553,7 +732,7 @@ impl Actions {
             None => "",
         };
         let title = [
-            self.banner.borrow().as_str(),
+            self.combined_banner.borrow().as_str(),
             role,
             self.last_status.borrow().as_str(),
             &self.title,
@@ -593,7 +772,7 @@ impl Actions {
         }
     }
     pub fn start(&self, hwnd: HWND, action: usize) {
-        if self.ticket.is_none() {
+        if self.ticket.borrow().is_none() {
             return;
         }
         if self.perform(hwnd, action).is_err() {
@@ -614,6 +793,7 @@ impl Actions {
     }
     fn perform(&self, hwnd: HWND, action: usize) -> Result<()> {
         match action {
+            AUTO_CLIPBOARD => self.toggle_auto_clipboard(hwnd),
             COPY | SEND => {
                 if self.sending.get() {
                     return Ok(());
@@ -622,11 +802,18 @@ impl Actions {
                 let request = if action == COPY {
                     Clipboard::Read
                 } else {
-                    Clipboard::Write(clipboard::read(hwnd)?)
+                    let s = clipboard::read(hwnd)?;
+                    *self.last_local_sent.borrow_mut() = Some(s.clone());
+                    *self.last_remote_written.borrow_mut() = None;
+                    Clipboard::Write(s)
                 };
                 self.sending.set(true);
                 let ep = self.endpoint.clone();
-                let ticket = self.ticket.clone().context("transfer unavailable")?;
+                let ticket = self
+                    .ticket
+                    .borrow()
+                    .clone()
+                    .context("transfer unavailable")?;
                 let tx = self.tx.clone();
                 let window = hwnd as usize;
                 self.status(
@@ -646,7 +833,7 @@ impl Actions {
                     );
                 } else if action == DOWNLOAD {
                     self.file(hwnd, files::Request::List);
-                } else if let Some(source) = dialog(hwnd, None)? {
+                } else if let Some(source) = self.with_modal(|| dialog(hwnd, None))? {
                     self.file(hwnd, files::Request::Send(source));
                 }
             }
@@ -669,7 +856,7 @@ impl Actions {
         Ok(())
     }
     fn file(&self, hwnd: HWND, req: files::Request) {
-        let Some(ticket) = self.ticket.clone() else {
+        let Some(ticket) = self.ticket.borrow().clone() else {
             return;
         };
         if self.activity.get() != FileActivity::Idle {
@@ -711,20 +898,37 @@ impl Actions {
     pub fn finish(&self, hwnd: HWND) {
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
+                Reply::RemoteWatchText(s) => {
+                    if !self.auto_clipboard.get() {
+                        continue;
+                    }
+                    let normalized = s.replace("\r\n", "\n");
+                    if let Ok(new_seq) = clipboard::write_auto(hwnd, &normalized) {
+                        self.last_clipboard_seq.set(new_seq);
+                        *self.last_remote_written.borrow_mut() = Some(normalized);
+                        *self.last_local_sent.borrow_mut() = None;
+                    }
+                }
                 Reply::Text(rev, result) => {
                     self.sending.set(false);
                     self.status(
                         hwnd,
                         match result {
-                            Ok(Clipboard::Value(s)) => match clipboard::write(hwnd, rev, &s) {
-                                Ok(()) => {
-                                    tr("Remote text copied to this PC", "远端文本已复制到本机")
+                            Ok(Clipboard::Value(s)) => {
+                                let normalized = s.replace("\r\n", "\n");
+                                match clipboard::write(hwnd, rev, &normalized) {
+                                    Ok(()) => {
+                                        self.last_clipboard_seq.set(clipboard::revision());
+                                        *self.last_remote_written.borrow_mut() = Some(normalized);
+                                        *self.last_local_sent.borrow_mut() = None;
+                                        tr("Remote text copied to this PC", "远端文本已复制到本机")
+                                    }
+                                    Err(_) => tr(
+                                        "Local clipboard busy or changed",
+                                        "本机剪贴板正忙或内容已变化",
+                                    ),
                                 }
-                                Err(_) => tr(
-                                    "Local clipboard busy or changed",
-                                    "本机剪贴板正忙或内容已变化",
-                                ),
-                            },
+                            }
                             Ok(Clipboard::Done) => tr(
                                 "Text sent. Paste in the remote app",
                                 "文本已发送，可在远端应用中粘贴",
@@ -780,8 +984,8 @@ impl Actions {
         }
     }
     fn save(&self, hwnd: HWND, names: &[String]) -> Result<()> {
-        if let Some(name) = choose(hwnd, names, &self.labels)?
-            && let Some(destination) = dialog(hwnd, Some(&name))?
+        if let Some(name) = self.with_modal(|| choose(hwnd, names, &self.labels))?
+            && let Some(destination) = self.with_modal(|| dialog(hwnd, Some(&name)))?
         {
             self.file(hwnd, files::Request::Receive { name, destination });
         }

@@ -175,6 +175,7 @@ struct Reply {
     catalog: LaunchCatalog,
     selected: Option<Id>,
     paired: Option<Profile>,
+    viewer_error: Option<anyhow::Error>,
 }
 
 type ResultSlot = Arc<Mutex<Option<(Job, Result<Reply>)>>>;
@@ -185,16 +186,18 @@ impl Job {
             .enable_all()
             .build()?;
         let mut selected = None;
+        let mut viewer_error = None;
         match &self.action {
             Action::Open(row) => {
-                viewer::open(
+                selected = Some(row.info.id);
+                viewer_error = viewer::open(
                     self.connection.clone(),
                     viewer::Target::Session(row, &self.site.user, self.peer.as_ref()),
                     None,
                     Some(self.depth),
                     self.site.paint_full,
-                )?;
-                selected = Some(row.info.id);
+                )
+                .err();
             }
             Action::Create {
                 name,
@@ -259,30 +262,50 @@ impl Job {
                         Ok::<_, anyhow::Error>((create_conn, s.id))
                     }
                 })?;
-                viewer::open(
+                selected = Some(id);
+                viewer_error = viewer::open(
                     create_conn,
                     viewer::Target::Direct(id, None),
                     None,
                     Some(self.depth),
                     self.site.paint_full,
-                )?;
-                selected = Some(id);
+                )
+                .err();
             }
             Action::Terminate(row) => {
                 ensure!(
-                    !row.info.busy && (row.owner.is_empty() || row.owner == self.site.user),
-                    "cannot end a shared desktop"
+                    row.owner.is_empty() || row.owner == self.site.user,
+                    "cannot end another user's desktop"
                 );
                 rt.block_on(async {
                     let (_, mut wire) = self
                         .connection
                         .for_session(row, &self.site.user, self.peer.as_ref())
                         .await?;
-                    ensure!(
-                        wire.request(Control::Terminate(row.info.id, row.info.epoch))
-                            .await?
-                            == Control::Terminated(row.info.id)
-                    );
+                    let first = wire
+                        .request(Control::Terminate(row.info.id, row.info.epoch))
+                        .await;
+                    match first {
+                        Ok(Control::Terminated(id)) if id == row.info.id => {}
+                        Err(e)
+                            if row.info.busy
+                                && format!("{e:#}").contains("session epoch changed") =>
+                        {
+                            if let Control::Details(fresh) =
+                                wire.request(Control::Get(row.info.id)).await?
+                            {
+                                ensure!(
+                                    wire.request(Control::Terminate(row.info.id, fresh.epoch))
+                                        .await?
+                                        == Control::Terminated(row.info.id)
+                                );
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                        Ok(_) => anyhow::bail!("unexpected terminate response"),
+                        Err(e) => return Err(e),
+                    }
                     wire.finish().await
                 })?;
             }
@@ -361,6 +384,7 @@ impl Job {
                 catalog,
                 selected,
                 paired,
+                viewer_error,
             })
         })
     }
@@ -697,6 +721,7 @@ struct Launcher {
     active: RefCell<Option<Connection>>,
     remember: Cell<bool>,
     force_password: Cell<bool>,
+    list_proc: Cell<WNDPROC>,
     result: ResultSlot,
     status: RefCell<String>,
 }
@@ -798,9 +823,21 @@ impl Launcher {
             522,
             256,
         )?;
-        // SAFETY: constant item height expressed in device pixels.
+        // SAFETY: constant item height expressed in device pixels, plus subclass
+        // hook for per-card Terminate pill clicks while delegating all other listbox messages.
         unsafe {
             SendMessageW(list, LB_SETITEMHEIGHT, 0, s.px(64) as isize);
+            let prev = SetWindowLongPtrW(
+                list,
+                GWLP_WNDPROC,
+                list_subclass_proc as *const () as usize as isize,
+            );
+            if prev != 0 {
+                self.list_proc.set(Some(std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(prev)));
+            }
         }
         button(TERMINATE, 390, 422, 142, 42)?;
         button(ATTACH, 744, 422, 170, 42)?;
@@ -961,10 +998,10 @@ impl Launcher {
     fn update(&self, h: HWND) {
         let ready = !self.pending.get();
         let selected = self.selected(h);
-        let idle = ready
-            && selected.as_ref().is_some_and(|s| {
-                !s.info.busy && (s.owner.is_empty() || s.owner == text_of(h, USER))
-            });
+        let can_terminate = ready
+            && selected
+                .as_ref()
+                .is_some_and(|s| s.owner.is_empty() || s.owner == text_of(h, USER));
         self.layout_advanced(h);
         let linked = ready && self.linked.get();
         // SAFETY: all HWNDs below are direct children.
@@ -980,7 +1017,7 @@ impl Launcher {
                 (PRESET, ready),
                 (LIST, linked),
                 (ATTACH, linked && selected.is_some_and(|s| s.info.live)),
-                (TERMINATE, idle),
+                (TERMINATE, linked && can_terminate),
                 (NAME, linked),
                 (NEW_PROFILE, linked),
                 (NEW_SIZE, linked),
@@ -1713,10 +1750,22 @@ impl Launcher {
                     }
                     Action::Open(s)
                 } else {
-                    if s.info.busy || (!s.owner.is_empty() && s.owner != text_of(h, USER)) {
+                    if !s.owner.is_empty() && s.owner != text_of(h, USER) {
                         return Ok(());
                     }
-                    let warning = if zh() {
+                    let warning = if s.info.busy {
+                        if zh() {
+                            format!(
+                                "会话 “{}” 当前处于使用中状态。\r\n强制结束会断开所有已接入画面并关闭桌面及所有应用，未保存的内容可能丢失。",
+                                s.info.name
+                            )
+                        } else {
+                            format!(
+                                "“{}” is currently in use.\r\nEnd this session, disconnect active viewers, and close all of its applications? Unsaved work may be lost.",
+                                s.info.name
+                            )
+                        }
+                    } else if zh() {
                         format!(
                             "会话 “{}”\r\n注销会关闭桌面和所有应用，未保存的内容可能丢失。",
                             s.info.name
@@ -1826,18 +1875,34 @@ impl Launcher {
                 if let Some(accepted) = job.confirm_trust(h, &e) {
                     if accepted {
                         self.dispatch(h, job);
-                    } else {
+                    } else if self.active.borrow().is_none() {
                         self.clear(h);
+                    } else {
+                        self.update(h);
                     }
                     return;
                 }
-                if job.mode == Login::Device && matches!(job.action, Action::List) {
-                    self.force_password.set(true);
-                    self.remember.set(false);
+                let has_active = self.active.borrow().is_some();
+                if !has_active {
+                    if job.mode == Login::Device && matches!(job.action, Action::List) {
+                        self.force_password.set(true);
+                        self.remember.set(false);
+                    }
+                    self.advanced_open.set(false);
+                    self.clear(h);
+                    self.status.replace(tr("Request failed", "请求失败").into());
+                } else {
+                    // Never wipe `self.active` or the existing session list when an
+                    // already-signed-in viewer disconnects or a refresh fails offline.
+                    self.status.replace(
+                        tr(
+                            "Connection interrupted · click Refresh when ready",
+                            "连接中断 · 网络恢复后可点击刷新会话",
+                        )
+                        .into(),
+                    );
+                    self.update(h);
                 }
-                self.advanced_open.set(false);
-                self.clear(h);
-                self.status.replace(tr("Request failed", "请求失败").into());
                 repaint(h);
                 let raw = format!("{e:#}");
                 let message = if raw.contains("deadline has elapsed") {
@@ -1856,6 +1921,7 @@ impl Launcher {
                 show_error(&message);
             }
             Ok(reply) => {
+                let viewer_error = reply.viewer_error;
                 set(h, PASSWORD, "");
                 let list = item(h, LIST);
                 let mut site = job.site;
@@ -1935,7 +2001,12 @@ impl Launcher {
                 self.drafts.borrow_mut()[usize::from(site.ssh)] = site.clone();
                 self.history.borrow_mut().remember(site);
                 self.status.replace(
-                    if save(&self.history.borrow()).is_err() {
+                    if viewer_error.is_some() {
+                        tr(
+                            "Session disconnected · list refreshed",
+                            "会话已断开 · 会话列表已刷新",
+                        )
+                    } else if save(&self.history.borrow()).is_err() {
                         tr("Loaded · preferences not saved", "已加载 · 未保存偏好")
                     } else {
                         tr("Sessions loaded", "已获取会话")
@@ -1947,6 +2018,9 @@ impl Launcher {
                 unsafe {
                     SetForegroundWindow(h);
                     SetFocus(item(h, if labels.is_empty() { NAME } else { LIST }));
+                }
+                if let Some(err) = viewer_error {
+                    show_error(&format!("{err:#}"));
                 }
             }
         }
@@ -2256,6 +2330,7 @@ impl Launcher {
                 (true, false) => format!("{}    ·    ", row.node),
                 _ => String::new(),
             };
+            let own_row = row.owner.is_empty() || row.owner == text_of(h, USER);
             let row = &row.info;
             let title = &row.name;
             let bg = if selected { ACTIVE } else { WHITE };
@@ -2271,7 +2346,7 @@ impl Launcher {
             }
             let line = |y, height| RECT {
                 left: r.left + s.px(18),
-                right: r.right - s.px(122),
+                right: r.right - s.px(126),
                 top: r.top + s.px(y),
                 bottom: r.top + s.px(y + height),
             };
@@ -2295,17 +2370,46 @@ impl Launcher {
             } else {
                 tr("Available", "可接入")
             };
-            g.text(
-                RECT {
-                    left: r.right - s.px(119),
-                    right: r.right - s.px(18),
-                    ..r
-                },
-                f.small_strong,
-                if row.busy { MUTED } else { TEAL },
-                state,
-                DT_RIGHT,
-            );
+            if own_row {
+                g.text(
+                    RECT {
+                        left: r.right - s.px(122),
+                        right: r.right - s.px(18),
+                        top: r.top + s.px(6),
+                        bottom: r.top + s.px(29),
+                    },
+                    f.small_strong,
+                    if row.busy { MUTED } else { TEAL },
+                    state,
+                    DT_RIGHT,
+                );
+                let pill = RECT {
+                    left: r.right - s.px(74),
+                    right: r.right - s.px(16),
+                    top: r.top + s.px(32),
+                    bottom: r.top + s.px(56),
+                };
+                g.block(pill, RED_HOVER_BG, RED_HOVER_EDGE);
+                g.text(
+                    pill,
+                    f.small_strong,
+                    RED,
+                    tr("Terminate", "结束"),
+                    DT_CENTER,
+                );
+            } else {
+                g.text(
+                    RECT {
+                        left: r.right - s.px(119),
+                        right: r.right - s.px(18),
+                        ..r
+                    },
+                    f.small_strong,
+                    if row.busy { MUTED } else { TEAL },
+                    state,
+                    DT_RIGHT,
+                );
+            }
             g.fill(
                 RECT {
                     top: r.bottom - 1,
@@ -2527,6 +2631,65 @@ impl Launcher {
     }
 }
 
+unsafe extern "system" fn list_subclass_proc(
+    list: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    // SAFETY: list is a direct child of the Launcher window on the same UI thread.
+    unsafe {
+        let parent = GetParent(list);
+        if !parent.is_null() {
+            let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Launcher;
+            if !ptr.is_null() {
+                let ui = &*ptr;
+                if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && !ui.pending.get() {
+                    let x = lp as i16 as i32;
+                    let y = (lp >> 16) as i16 as i32;
+                    let mut cr: RECT = std::mem::zeroed();
+                    if GetClientRect(list, &mut cr) != 0
+                        && x >= cr.right - ui.s.px(74)
+                        && x <= cr.right - ui.s.px(16)
+                    {
+                        let hit = SendMessageW(
+                            list,
+                            LB_ITEMFROMPOINT,
+                            0,
+                            ((y as u16 as usize) << 16 | (x as u16 as usize)) as isize,
+                        );
+                        let outside = (hit >> 16) & 0xffff != 0;
+                        let idx = (hit & 0xffff) as usize;
+                        let item_h = ui.s.px(64).max(1);
+                        let top_index = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+                        let rel_y = y - ((idx.saturating_sub(top_index)) as i32 * item_h);
+                        let own = ui.sessions.borrow().get(idx).is_some_and(|s| {
+                            s.owner.is_empty() || s.owner == text_of(parent, USER)
+                        });
+                        if !outside && own && rel_y >= ui.s.px(32) && rel_y <= ui.s.px(56) {
+                            if msg == WM_LBUTTONDOWN {
+                                SendMessageW(list, LB_SETCURSEL, idx, 0);
+                                ui.update(parent);
+                                PostMessageW(
+                                    parent,
+                                    WM_COMMAND,
+                                    (TERMINATE as usize) | ((BN_CLICKED as usize) << 16),
+                                    item(parent, TERMINATE) as isize,
+                                );
+                            }
+                            return 0;
+                        }
+                    }
+                }
+                if let Some(orig) = ui.list_proc.get() {
+                    return CallWindowProcW(Some(orig), list, msg, wp, lp);
+                }
+            }
+        }
+        DefWindowProcW(list, msg, wp, lp)
+    }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: the owner retains the Launcher through WM_NCDESTROY. Window
     // state is only accessed on the owner thread. The worker owns a mailbox.
@@ -2743,6 +2906,7 @@ pub fn run() -> Result<()> {
         active: RefCell::new(None),
         remember: Cell::new(true),
         force_password: Cell::new(false),
+        list_proc: Cell::new(None),
         result: Arc::new(Mutex::new(None)),
         status: RefCell::new(String::new()),
     });

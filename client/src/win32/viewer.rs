@@ -3,23 +3,24 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_F4,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CAPITAL, VK_CONTROL,
+    VK_ESCAPE, VK_F4, VK_F8, VK_LWIN, VK_NUMLOCK, VK_PAUSE, VK_RWIN, VK_TAB,
 };
 use xb_client::{
     connection::Connection,
     damage::{Damage, source_clip, unscaled},
-    interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button},
+    interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button, x11_key},
     live::View,
     scaler::ScaledSurface,
 };
 use xb_protocol::{
     Rect, Size,
-    control::{ClusterInfo, ShadowAccess},
+    control::{ClusterInfo, Control, Id, ShadowAccess, Ticket},
     live::{AssistNotice, CursorShape, Input, InputStream},
     window::Window as UpdateWindowConfig,
 };
@@ -31,28 +32,156 @@ const LINK_ENDED: u32 = WM_APP + 2;
 const CURSOR_READY: u32 = WM_APP + 3;
 const SIZE_READY: u32 = WM_APP + 5;
 const ASSIST_READY: u32 = WM_APP + 6;
+const OPEN_F8_MENU: u32 = WM_APP + 7;
+const BASELINE_READY: u32 = WM_APP + 8;
+const RECONNECT_STATUS: u32 = WM_APP + 9;
+const HOOK_KEY: u32 = WM_APP + 10;
 const SIZE_SETTLED: usize = 62;
 
+const RECONNECT_BACKOFF_MS: [u64; 8] = [500, 1000, 2000, 4000, 6000, 8000, 10000, 12000];
+
+const GRAB_TAB: u8 = 1 << 0;
+const GRAB_ESC: u8 = 1 << 1;
+const GRAB_F4: u8 = 1 << 2;
+const GRAB_LWIN: u8 = 1 << 3;
+const GRAB_RWIN: u8 = 1 << 4;
+
+#[derive(Clone, Copy)]
+struct HookState {
+    hook: HHOOK,
+    hwnd: HWND,
+    grabbed: u8,
+    f8_down: bool,
+}
+
+thread_local! {
+    static KEY_HOOK: Cell<HookState> = const {
+        Cell::new(HookState {
+            hook: null_mut(),
+            hwnd: null_mut(),
+            grabbed: 0,
+            f8_down: false,
+        })
+    };
+}
+
+fn grabbed_mapping(vk: u16) -> Option<(u8, u8)> {
+    Some(match vk {
+        x if x == VK_TAB => (GRAB_TAB, x11_key::TAB),
+        x if x == VK_ESCAPE => (GRAB_ESC, x11_key::ESC),
+        x if x == VK_F4 => (GRAB_F4, x11_key::F4),
+        x if x == VK_LWIN => (GRAB_LWIN, x11_key::LWIN),
+        x if x == VK_RWIN => (GRAB_RWIN, x11_key::RWIN),
+        _ => return None,
+    })
+}
+
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: WH_KEYBOARD_LL runs on the installing UI thread with a valid KBDLLHOOKSTRUCT
+    // whenever code == HC_ACTION. All non-matching events chain via CallNextHookEx.
+    unsafe {
+        if code == HC_ACTION as i32 && lp != 0 {
+            let mut state = KEY_HOOK.with(Cell::get);
+            if !state.hwnd.is_null() && GetForegroundWindow() == state.hwnd {
+                let ptr = GetWindowLongPtrW(state.hwnd, GWLP_USERDATA) as *const Window;
+                if !ptr.is_null() {
+                    let w = &*ptr;
+                    if w.layout.fullscreen() && !w.is_modal_open() {
+                        let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+                        let msg = wp as u32;
+                        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                        let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+                        if down || up {
+                            let vk = kb.vkCode as u16;
+                            if vk == VK_F8 {
+                                if down && !state.f8_down {
+                                    state.f8_down = true;
+                                    KEY_HOOK.with(|slot| slot.set(state));
+                                    PostMessageW(state.hwnd, OPEN_F8_MENU, 0, 0);
+                                } else if up && state.f8_down {
+                                    state.f8_down = false;
+                                    KEY_HOOK.with(|slot| slot.set(state));
+                                }
+                                return 1;
+                            }
+                            if let Some((bit, x11_code)) = grabbed_mapping(vk) {
+                                let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0;
+                                let ctrl_down = GetAsyncKeyState(i32::from(VK_CONTROL)) < 0;
+                                let should_intercept = match vk {
+                                    x if x == VK_LWIN || x == VK_RWIN => true,
+                                    x if x == VK_TAB || x == VK_F4 => alt_down,
+                                    x if x == VK_ESCAPE => alt_down || ctrl_down,
+                                    _ => false,
+                                };
+                                if down && should_intercept {
+                                    if state.grabbed & bit == 0 {
+                                        state.grabbed |= bit;
+                                        KEY_HOOK.with(|slot| slot.set(state));
+                                        PostMessageW(
+                                            state.hwnd,
+                                            HOOK_KEY,
+                                            usize::from(x11_code),
+                                            1,
+                                        );
+                                    }
+                                    return 1;
+                                } else if up && (state.grabbed & bit != 0) {
+                                    state.grabbed &= !bit;
+                                    KEY_HOOK.with(|slot| slot.set(state));
+                                    PostMessageW(state.hwnd, HOOK_KEY, usize::from(x11_code), 0);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wp, lp)
+    }
+}
+
 #[derive(Default)]
+struct Stats {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+    lz4_frames: AtomicU64,
+    zstd_frames: AtomicU64,
+    delta_frames: AtomicU64,
+    last_flags: AtomicU32,
+    estimated_bps: AtomicU64,
+    epoch: AtomicU64,
+}
+
 struct Shared {
+    session_id: Id,
+    session_name: String,
+    depth: u8,
+    connected_at: Instant,
+    active_desktop: Mutex<Arc<RwLock<Desktop>>>,
     log: Option<timing::Log>,
     damage: Arc<Mutex<Damage>>,
     updates: Option<UpdateWindowConfig>,
     inputs: Mutex<InputQueue>,
     input_ready: tokio::sync::Notify,
     input_sent: tokio::sync::Notify,
+    stop_notify: tokio::sync::Notify,
     resize: Mutex<Option<Size>>,
     result: Mutex<Option<(Size, bool)>>,
     cursor: Mutex<Option<CursorShape>>,
     notice: Mutex<AssistNotice>,
     change_access: Mutex<Option<ShadowAccess>>,
     confirmed: Mutex<Option<(ShadowAccess, bool)>>,
+    live_access: Mutex<Option<ShadowAccess>>,
+    reconnect_banner: Mutex<String>,
+    reconnected_ticket: Mutex<Option<Option<Ticket>>>,
+    stats: Stats,
     stopped: AtomicBool,
     wake_pending: AtomicBool,
     minimized: AtomicBool,
 }
+
 struct Window {
-    desktop: Arc<RwLock<Desktop>>,
     size: Cell<Size>,
     resizing: Cell<bool>,
     pending: Cell<Option<Size>>,
@@ -67,9 +196,11 @@ struct Window {
     dirty: Cell<bool>,
     scaled: RefCell<ScaledSurface>,
     scaled_dirty: RefCell<Option<Vec<Rect>>>,
-    shortcuts: Cell<u128>,
     access: Cell<Option<ShadowAccess>>,
     switching: Cell<bool>,
+    modal_depth: Cell<u32>,
+    clipboard_listening: Cell<bool>,
+    destroying: Cell<bool>,
 }
 
 impl Window {
@@ -77,11 +208,296 @@ impl Window {
         self.switching.get() || self.access.get() == Some(ShadowAccess::ViewOnly)
     }
 
+    fn is_modal_open(&self) -> bool {
+        self.modal_depth.get() > 0 || self.actions.is_modal_open() || self.bar.is_tracking()
+    }
+
+    fn with_modal<T>(&self, hwnd: HWND, f: impl FnOnce() -> T) -> T {
+        self.modal_depth.set(self.modal_depth.get() + 1);
+        self.sync_keyboard_hook(hwnd);
+        let out = f();
+        self.modal_depth
+            .set(self.modal_depth.get().saturating_sub(1));
+        self.sync_keyboard_hook(hwnd);
+        out
+    }
+
+    fn sync_keyboard_hook(&self, hwnd: HWND) {
+        let should_grab = !self.destroying.get()
+            && !self.is_modal_open()
+            && self.layout.fullscreen()
+            && !self.shared.minimized.load(Ordering::Acquire)
+            && unsafe { GetForegroundWindow() == hwnd };
+        let mut state = KEY_HOOK.with(Cell::get);
+        if should_grab {
+            if state.hook.is_null() {
+                // SAFETY: installs a low-level keyboard hook serviced by this UI thread's message loop.
+                let h = unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), instance(), 0)
+                };
+                if !h.is_null() {
+                    state.hook = h;
+                    state.hwnd = hwnd;
+                    state.grabbed = 0;
+                    state.f8_down = false;
+                    KEY_HOOK.with(|slot| slot.set(state));
+                }
+            } else {
+                state.hwnd = hwnd;
+                KEY_HOOK.with(|slot| slot.set(state));
+            }
+        } else if !state.hook.is_null() {
+            let grabbed = state.grabbed;
+            let hook = state.hook;
+            KEY_HOOK.with(|slot| {
+                slot.set(HookState {
+                    hook: null_mut(),
+                    hwnd: null_mut(),
+                    grabbed: 0,
+                    f8_down: false,
+                });
+            });
+            // SAFETY: unhooks our previously installed WH_KEYBOARD_LL handle.
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            for (bit, code) in [
+                (GRAB_TAB, x11_key::TAB),
+                (GRAB_ESC, x11_key::ESC),
+                (GRAB_F4, x11_key::F4),
+                (GRAB_LWIN, x11_key::LWIN),
+                (GRAB_RWIN, x11_key::RWIN),
+            ] {
+                if grabbed & bit != 0 {
+                    self.event(Input::Key { code, down: false });
+                }
+            }
+        }
+    }
+
+    fn sync_locks(&self) {
+        if self.read_only() {
+            return;
+        }
+        // SAFETY: queries thread toggle state (bit 0) for CapsLock and NumLock.
+        let (caps, num) = unsafe {
+            (
+                (GetKeyState(i32::from(VK_CAPITAL)) & 1) != 0,
+                (GetKeyState(i32::from(VK_NUMLOCK)) & 1) != 0,
+            )
+        };
+        self.event(Input::SyncLocks { caps, num });
+    }
+
+    fn send_chord(&self, modifiers: &[u8], key: u8) {
+        for &m in modifiers {
+            self.event(Input::Key {
+                code: m,
+                down: true,
+            });
+        }
+        self.event(Input::Key {
+            code: key,
+            down: true,
+        });
+        self.event(Input::Key {
+            code: key,
+            down: false,
+        });
+        for &m in modifiers.iter().rev() {
+            self.event(Input::Key {
+                code: m,
+                down: false,
+            });
+        }
+    }
+
+    fn open_f8_menu(&self, hwnd: HWND) {
+        self.release();
+        // SAFETY: releases mouse capture on the active UI thread before opening a popup menu.
+        unsafe {
+            ReleaseCapture();
+        }
+        let cmd = self.with_modal(hwnd, || -> usize {
+            let Ok(popup) = exchange::build_f8_menu(&self.actions, self.layout.fullscreen()) else {
+                return 0;
+            };
+            self.layout.update_menu(popup.raw());
+            menu::check(popup.raw(), exchange::DIRTY, self.dirty.get());
+            self.actions
+                .update_menu(popup.raw(), self.switching.get(), false);
+
+            // SAFETY: queries cursor, window, and monitor bounds on the UI thread.
+            unsafe {
+                let mut pt = POINT { x: 0, y: 0 };
+                let has_cursor = GetCursorPos(&mut pt) != 0;
+                let mut wr: RECT = std::mem::zeroed();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                let bounds = if GetMonitorInfoW(monitor, &mut mi) != 0 {
+                    if self.layout.fullscreen() {
+                        mi.rcMonitor
+                    } else {
+                        mi.rcWork
+                    }
+                } else {
+                    wr
+                };
+                let inside = has_cursor && PtInRect(&wr, pt) != 0;
+                let (x, y, align) = if inside {
+                    (
+                        pt.x.clamp(bounds.left + 4, (bounds.right - 4).max(bounds.left + 4)),
+                        pt.y.clamp(bounds.top + 4, (bounds.bottom - 4).max(bounds.top + 4)),
+                        TPM_LEFTALIGN,
+                    )
+                } else if self.layout.fullscreen()
+                    && let Some(cr) = self.bar.anchor_rect()
+                {
+                    (
+                        (cr.left + cr.right) / 2,
+                        (cr.bottom + 4)
+                            .clamp(bounds.top + 4, (bounds.bottom - 4).max(bounds.top + 4)),
+                        TPM_CENTERALIGN,
+                    )
+                } else {
+                    (
+                        ((wr.left + wr.right) / 2)
+                            .clamp(bounds.left + 4, (bounds.right - 4).max(bounds.left + 4)),
+                        (wr.top + 36)
+                            .clamp(bounds.top + 4, (bounds.bottom - 4).max(bounds.top + 4)),
+                        TPM_CENTERALIGN,
+                    )
+                };
+                TrackPopupMenu(
+                    popup.raw(),
+                    TPM_RETURNCMD | TPM_NONOTIFY | align,
+                    x,
+                    y,
+                    0,
+                    hwnd,
+                    null(),
+                ) as usize
+            }
+        });
+        if cmd != 0 {
+            self.command(hwnd, cmd);
+        }
+    }
+
+    fn show_connection_info(&self, hwnd: HWND) {
+        let size = self.size.get();
+        let epoch = self.shared.stats.epoch.load(Ordering::Relaxed);
+        let frames = self.shared.stats.frames.load(Ordering::Relaxed);
+        let bytes = self.shared.stats.bytes.load(Ordering::Relaxed);
+        let lz4 = self.shared.stats.lz4_frames.load(Ordering::Relaxed);
+        let zstd = self.shared.stats.zstd_frames.load(Ordering::Relaxed);
+        let delta = self.shared.stats.delta_frames.load(Ordering::Relaxed);
+        let last_flags = self.shared.stats.last_flags.load(Ordering::Relaxed);
+        let est_bps = self.shared.stats.estimated_bps.load(Ordering::Relaxed);
+        let elapsed = self.shared.connected_at.elapsed().as_secs_f64().max(0.001);
+        let mbps = if est_bps > 0 {
+            (est_bps as f64) * 8.0 / 1_000_000.0
+        } else {
+            (bytes as f64) * 8.0 / (elapsed * 1_000_000.0)
+        };
+        let mib = (bytes as f64) / 1_048_576.0;
+
+        let scale_desc = match self.layout.scale() {
+            Scale::Fit => launcher::tr("Fit to window", "自动缩放（适应窗口）").to_owned(),
+            Scale::Percent(100) => launcher::tr("Actual size (100%)", "原始尺寸 (100%)").to_owned(),
+            Scale::Percent(p) => format!("{p}%"),
+            Scale::Follow => launcher::tr("Follow window size", "远端尺寸跟随窗口").to_owned(),
+        };
+        let mode_desc = match self.layout.window_mode() {
+            exchange::FULLSCREEN => launcher::tr("Full screen", "单屏全屏"),
+            exchange::SPAN => launcher::tr("All monitors", "跨所有显示器"),
+            _ => launcher::tr("Windowed", "窗口模式"),
+        };
+        let role_desc = match self.access.get() {
+            None => launcher::tr("Primary controller", "主控会话"),
+            Some(ShadowAccess::ViewOnly) => launcher::tr("Shadow (view-only)", "协助（只读）"),
+            Some(ShadowAccess::SharedInput) => {
+                launcher::tr("Shadow (shared input)", "协助（协同键鼠）")
+            }
+        };
+
+        let ep = self.actions.endpoint();
+        let (transport_desc, pin_desc) = if let Some(ssh) = &ep.endpoint.ssh {
+            let route = match &ep.endpoint.jump {
+                Some(j) if !j.is_empty() => format!("SSH · {ssh} (jump {j})"),
+                _ => format!("SSH · {ssh}"),
+            };
+            let fp = ep.ssh_host_fp.clone().unwrap_or_else(|| {
+                launcher::tr("Verified by OpenSSH / SSH profile", "由 OpenSSH / 配置校验")
+                    .to_owned()
+            });
+            (route, fp)
+        } else {
+            let host = ep.endpoint.tls.as_deref().unwrap_or("TLS");
+            let fp = ep.endpoint.server_fingerprint.clone().unwrap_or_else(|| {
+                launcher::tr("Verified by CA certificate", "由 CA 证书校验").to_owned()
+            });
+            (format!("TLS 1.3 · {host}"), fp)
+        };
+
+        let active_codec = match (last_flags & 0b11, last_flags & 4 != 0) {
+            (2, true) => "Zstd + Row-Delta + XEDA",
+            (2, false) => "Zstd + XEDA",
+            (1, _) => "LZ4 + XEDA",
+            _ if zstd > 0 => "Zstd + XEDA",
+            _ => "LZ4 / XEDA (lossless)",
+        };
+        let codec_detail = format!("{active_codec}  (LZ4: {lz4}, Zstd: {zstd}, Δ: {delta})");
+
+        let clip_desc = if self.access.get().is_some() {
+            launcher::tr("Unavailable in shadow mode", "协助模式下禁用")
+        } else if self.actions.auto_clipboard_enabled() {
+            launcher::tr("Auto-sync enabled", "自动同步已开启")
+        } else {
+            launcher::tr("Manual only (paused)", "仅手动（已暂停）")
+        };
+        let file_cap = self.actions.file_rate_summary();
+
+        let id_str = self.shared.session_id.to_string();
+        let body = if launcher::zh() {
+            format!(
+                "会话名称：{}  (epoch {epoch})\n会话 ID：{id_str}\n接入角色：{role_desc}\n\n远端分辨率：{} × {}\n显示与缩放：{mode_desc}  ·  {scale_desc}\n画面流水：{} 帧窗口  ·  {}\n传输通道：{transport_desc}\n图像编码：{codec_detail}\n累计接收：{frames} 帧  ·  {mib:.2} MiB ({bytes} B)\n估计带宽：{mbps:.1} Mbps\n剪贴板：{clip_desc}  ·  文件限速：{file_cap}\n\n服务器指纹：\n{pin_desc}",
+                self.shared.session_name,
+                size.w,
+                size.h,
+                self.shared.depth,
+                if self.dirty.get() {
+                    "局部脏区重绘"
+                } else {
+                    "整屏重绘"
+                },
+            )
+        } else {
+            format!(
+                "Session: {}  (epoch {epoch})\nSession ID: {id_str}\nRole: {role_desc}\n\nResolution: {} × {}\nDisplay & scale: {mode_desc}  ·  {scale_desc}\nPipeline: {} frame window  ·  {}\nTransport: {transport_desc}\nCompression: {codec_detail}\nReceived: {frames} frames  ·  {mib:.2} MiB ({bytes} B)\nEstimated link rate: {mbps:.1} Mbps\nClipboard: {clip_desc}  ·  File cap: {file_cap}\n\nPinned fingerprint:\n{pin_desc}",
+                self.shared.session_name,
+                size.w,
+                size.h,
+                self.shared.depth,
+                if self.dirty.get() {
+                    "dirty-region repaint"
+                } else {
+                    "full repaint"
+                },
+            )
+        };
+        let title = launcher::tr("Connection info", "连接状态");
+        self.with_modal(hwnd, || dialog::info(hwnd, title, &body));
+    }
+
     fn assistance(&self, hwnd: HWND) {
         let changed = self.shared.confirmed.lock().unwrap().take();
         if let Some((access, allowed)) = changed {
             if allowed {
                 self.access.set(Some(access));
+                *self.shared.live_access.lock().unwrap() = Some(access);
                 self.actions.status(hwnd, "");
             } else {
                 self.actions.status(
@@ -270,8 +686,11 @@ impl Window {
     }
     fn update_bar(&self, hwnd: HWND) {
         if self.layout.fullscreen() && !self.shared.minimized.load(Ordering::Acquire) {
-            self.bar
-                .progress(hwnd, self.actions.percent(), &self.actions.banner.borrow());
+            self.bar.progress(
+                hwnd,
+                self.actions.percent(),
+                &self.actions.combined_banner.borrow(),
+            );
         } else {
             self.bar.hide();
         }
@@ -281,21 +700,9 @@ impl Window {
         if !menu.is_null() {
             self.layout.update_menu(menu);
             menu::check(menu, exchange::DIRTY, self.dirty.get());
-            self.actions.update_menu(menu, self.switching.get());
+            self.actions.update_menu(menu, self.switching.get(), true);
         }
         self.update_bar(hwnd);
-    }
-    fn shortcut(&self, hwnd: HWND, id: usize) {
-        // Keyboard shortcuts toggle. Selecting a window mode or a fixed
-        // percentage in either menu always selects that exact value.
-        let command = match id {
-            exchange::FULLSCREEN | exchange::SPAN if id == self.layout.window_mode() => {
-                exchange::WINDOWED
-            }
-            exchange::NATIVE if self.layout.scale() == Scale::Percent(100) => exchange::FIT,
-            _ => id,
-        };
-        self.command(hwnd, command);
     }
     fn command(&self, hwnd: HWND, id: usize) {
         self.release();
@@ -323,25 +730,23 @@ impl Window {
             exchange::DISCONNECT => unsafe {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             },
-            exchange::PINYIN | exchange::REMOTE_F4 => {
-                let (modifier, key) = if id == exchange::PINYIN {
-                    (37, 65)
-                } else {
-                    (64, 70)
-                };
-                for (code, down) in [
-                    (modifier, true),
-                    (key, true),
-                    (key, false),
-                    (modifier, false),
-                ] {
-                    self.event(Input::Key { code, down });
-                }
+            exchange::CONN_INFO => {
+                self.show_connection_info(hwnd);
             }
+            exchange::SEND_F8 => self.send_chord(&[], x11_key::F8),
+            exchange::SEND_ALT_TAB => self.send_chord(&[x11_key::LALT], x11_key::TAB),
+            exchange::REMOTE_F4 => self.send_chord(&[x11_key::LALT], x11_key::F4),
+            exchange::SEND_SUPER => self.send_chord(&[], x11_key::LWIN),
+            exchange::SEND_CAD => {
+                self.send_chord(&[x11_key::LCTRL, x11_key::LALT], x11_key::DELETE)
+            }
+            exchange::SEND_PRINT => self.send_chord(&[], x11_key::SYSRQ),
+            exchange::PINYIN => self.send_chord(&[x11_key::LCTRL], x11_key::SPACE),
             exchange::WINDOWED | exchange::FULLSCREEN | exchange::SPAN => {
                 if id != self.layout.window_mode() {
                     self.bar.hide();
                     self.layout.set_window_mode(hwnd, id);
+                    self.sync_keyboard_hook(hwnd);
                 }
             }
             exchange::FIT => self.set_scale(hwnd, Scale::Fit),
@@ -388,7 +793,11 @@ impl Window {
                     },
                 );
             }
-            other => self.actions.start(hwnd, other),
+            other => {
+                self.sync_keyboard_hook(hwnd);
+                self.actions.start(hwnd, other);
+                self.sync_keyboard_hook(hwnd);
+            }
         }
         self.update_controls(hwnd);
     }
@@ -418,7 +827,7 @@ impl Window {
         // Release the accumulator before calling user32. The next committed
         // frame can immediately start a new batch, even during a repaint.
         let v = self.viewport(hwnd);
-        let mapped = if self.dirty.get() {
+        let mapped = if self.dirty.get() && self.actions.reconnect_banner().is_empty() {
             v.and_then(|vp| {
                 let batch = std::mem::take(&mut *self.shared.damage.lock().ok()?);
                 batch.take_scaled(vp)
@@ -468,8 +877,9 @@ impl Window {
     }
 
     fn paint(&self, hwnd: HWND) {
-        let begin = self.shared.log.as_ref().map(|_| std::time::Instant::now());
+        let begin = self.shared.log.as_ref().map(|_| Instant::now());
         let mut drawn = None;
+        let active_desktop = self.shared.active_desktop.lock().unwrap().clone();
         // SAFETY: BeginPaint and EndPaint are paired on WM_PAINT. The read
         // guard pins the complete top-down BGRA surface during StretchDIBits.
         unsafe {
@@ -478,7 +888,7 @@ impl Window {
             if !dc.is_null() {
                 let bg = GetStockObject(BLACK_BRUSH);
                 if let Some(v) = self.viewport(hwnd)
-                    && let Ok(guard) = self.desktop.read()
+                    && let Ok(guard) = active_desktop.read()
                     && let Some((size, pixels)) = guard.image()
                     && size == v.source
                 {
@@ -515,12 +925,13 @@ impl Window {
                     SetStretchBltMode(dc, COLORONCOLOR);
                     let mut sampled = 0;
                     let mut lines = 0;
+                    let banner_active = !self.actions.reconnect_banner().is_empty();
                     if unscaled(v) {
                         self.scaled.borrow_mut().clear();
                         *self.scaled_dirty.borrow_mut() = None;
                         info.bmiHeader.biWidth = size.w as i32;
                         info.bmiHeader.biHeight = -(size.h as i32);
-                        let partial = self.dirty.get();
+                        let partial = self.dirty.get() && !banner_active;
                         let clip = source_clip(v, p.left, p.top, p.right, p.bottom);
                         if partial && let Some(rect) = clip {
                             // Keep the original stride. Rebase the top-down DIB
@@ -585,7 +996,7 @@ impl Window {
                             let cy0 = p.top.saturating_sub(v.top).max(0);
                             let cx1 = p.right.saturating_sub(v.left).min(v.width);
                             let cy1 = p.bottom.saturating_sub(v.top).min(v.height);
-                            if self.dirty.get() && cx1 > cx0 && cy1 > cy0 {
+                            if self.dirty.get() && !banner_active && cx1 > cx0 && cy1 > cy0 {
                                 let sub_w = cx1 - cx0;
                                 let sub_h = cy1 - cy0;
                                 let stride = v.width as usize * 4;
@@ -609,7 +1020,9 @@ impl Window {
                                 );
                                 sampled = (sub_w * sub_h) as u32;
                             }
-                            if lines <= 0 && (cx1 > cx0 && cy1 > cy0 || !self.dirty.get()) {
+                            if lines <= 0
+                                && (cx1 > cx0 && cy1 > cy0 || !self.dirty.get() || banner_active)
+                            {
                                 info.bmiHeader.biHeight = -v.height;
                                 lines = StretchDIBits(
                                     dc,
@@ -633,6 +1046,75 @@ impl Window {
                     drawn = Some((guard.stamp().frame, lines > 0, sampled));
                 } else {
                     FillRect(dc, &ps.rcPaint, bg);
+                }
+
+                // In windowed mode, render an unobtrusive top reconnect banner over
+                // the preserved desktop frame (fullscreen uses the layered Capsule).
+                let rec = self.actions.reconnect_banner();
+                if !rec.is_empty() && !self.layout.fullscreen() {
+                    let mut cr: RECT = std::mem::zeroed();
+                    if GetClientRect(hwnd, &mut cr) != 0 && cr.right > 80 {
+                        let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+                        let px = |n: i32| (n * dpi + 48) / 96;
+                        let pill_w = px(420).min(cr.right - px(24)).max(px(160));
+                        let pill_h = px(34);
+                        let left = (cr.right - pill_w) / 2;
+                        let top = px(10);
+                        let brush = CreateSolidBrush(0x0018478b);
+                        let pen = CreatePen(PS_SOLID, 1, 0x00c7dd57);
+                        let face = if launcher::zh() {
+                            launcher::chinese_face().unwrap_or("Segoe UI")
+                        } else {
+                            "Segoe UI"
+                        };
+                        let font = CreateFontW(
+                            -px(14),
+                            0,
+                            0,
+                            0,
+                            600,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET.into(),
+                            0,
+                            0,
+                            CLEARTYPE_QUALITY.into(),
+                            0,
+                            wide(face).as_ptr(),
+                        );
+                        let old_brush = SelectObject(dc, brush);
+                        let old_pen = SelectObject(dc, pen);
+                        let old_font = SelectObject(dc, font);
+                        RoundRect(dc, left, top, left + pill_w, top + pill_h, px(14), px(14));
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        SetTextColor(dc, 0x00ffffff);
+                        let mut tr_rect = RECT {
+                            left: left + px(12),
+                            top,
+                            right: left + pill_w - px(12),
+                            bottom: top + pill_h,
+                        };
+                        DrawTextW(
+                            dc,
+                            wide(&rec).as_ptr(),
+                            -1,
+                            &mut tr_rect,
+                            DT_NOPREFIX | DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old_font);
+                        SelectObject(dc, old_pen);
+                        SelectObject(dc, old_brush);
+                        if !font.is_null() {
+                            DeleteObject(font);
+                        }
+                        if !pen.is_null() {
+                            DeleteObject(pen);
+                        }
+                        if !brush.is_null() {
+                            DeleteObject(brush);
+                        }
+                    }
                 }
             }
             EndPaint(hwnd, &ps);
@@ -666,8 +1148,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.command(hwnd, wp & 0xffff);
                 0
             }
+            OPEN_F8_MENU => {
+                w.open_f8_menu(hwnd);
+                0
+            }
+            HOOK_KEY => {
+                if let Ok(code) = u8::try_from(wp) {
+                    w.event(Input::Key {
+                        code,
+                        down: lp != 0,
+                    });
+                }
+                0
+            }
+            BASELINE_READY => {
+                if let Some(ticket) = w.shared.reconnected_ticket.lock().unwrap().take() {
+                    w.actions.set_ticket(hwnd, ticket);
+                }
+                let access = *w.shared.live_access.lock().unwrap();
+                w.access.set(access);
+                w.switching.set(false);
+                w.resizing.set(false);
+                w.pending.set(None);
+                w.actions.set_reconnect_banner(hwnd, String::new());
+                w.sync_locks();
+                w.update_controls(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            RECONNECT_STATUS => {
+                w.release();
+                ReleaseCapture();
+                let text = w.shared.reconnect_banner.lock().unwrap().clone();
+                w.actions.set_reconnect_banner(hwnd, text);
+                w.update_controls(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_CLIPBOARDUPDATE => {
+                w.actions.on_clipboard_update(hwnd);
+                0
+            }
             exchange::READY => {
+                w.sync_keyboard_hook(hwnd);
                 w.actions.finish(hwnd);
+                w.sync_keyboard_hook(hwnd);
                 w.update_controls(hwnd);
                 0
             }
@@ -739,6 +1264,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.shared
                     .minimized
                     .store(wp == SIZE_MINIMIZED as usize, Ordering::Release);
+                w.sync_keyboard_hook(hwnd);
                 w.update_bar(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -813,27 +1339,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-                if wp < 128 {
-                    let mask = 1u128 << wp;
-                    if w.shortcuts.get() & mask != 0 {
-                        if !down {
-                            w.shortcuts.set(w.shortcuts.get() & !mask);
-                        }
-                        return 0;
+                if wp == usize::from(VK_F8) {
+                    if down && lp & (1 << 30) == 0 {
+                        w.open_f8_menu(hwnd);
                     }
-                    if down
-                        && lp & (1 << 30) == 0
-                        && let Some(id) = exchange::shortcut(wp)
-                    {
-                        w.shortcuts.set(w.shortcuts.get() | mask);
-                        w.shortcut(hwnd, id);
-                        return 0;
-                    }
+                    return 0;
                 }
-                if msg == WM_SYSKEYDOWN && wp == VK_F4 as usize {
+                // Preserve normal Alt+F4 window close ONLY in windowed mode.
+                if msg == WM_SYSKEYDOWN && wp == usize::from(VK_F4) && !w.layout.fullscreen() {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
-                if let Some(code) = keycode((lp >> 16) as u8, lp & (1 << 24) != 0)
+                let scan = ((lp >> 16) & 0xff) as u8;
+                let extended = if wp == usize::from(VK_NUMLOCK) {
+                    true
+                } else if wp == usize::from(VK_PAUSE) {
+                    false
+                } else {
+                    lp & (1 << 24) != 0
+                };
+                if let Some(code) = keycode(scan, extended)
                     && (!down || lp & (1 << 30) == 0)
                 {
                     w.event(Input::Key { code, down });
@@ -841,8 +1365,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_SYSCHAR | WM_CHAR => 0,
+            WM_SETFOCUS => {
+                w.sync_keyboard_hook(hwnd);
+                w.sync_locks();
+                0
+            }
+            WM_ACTIVATE => {
+                w.sync_keyboard_hook(hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_KILLFOCUS | WM_CANCELMODE => {
-                w.shortcuts.set(0);
+                w.sync_keyboard_hook(hwnd);
                 w.release();
                 ReleaseCapture();
                 0
@@ -858,7 +1391,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_DESTROY => {
+                w.destroying.set(true);
+                w.sync_keyboard_hook(hwnd);
+                if w.clipboard_listening.replace(false) {
+                    clipboard::stop_listener(hwnd);
+                }
+                w.actions.stop_clipboard_watch();
                 w.shared.stopped.store(true, Ordering::Release);
+                w.shared.stop_notify.notify_waiters();
+                w.shared.input_ready.notify_waiters();
                 PostQuitMessage(0);
                 0
             }
@@ -873,11 +1414,60 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 type Lane = tokio::sync::Mutex<InputStream>;
 
-async fn send_input(shared: &Shared, lane: &Lane, writer: Writer) -> Result<()> {
+fn sync_view_stats(
+    shared: &Shared,
+    view: &View,
+    base_frames: u64,
+    base_bytes: u64,
+    base_lz4: u64,
+    base_zstd: u64,
+    base_delta: u64,
+) {
+    shared
+        .stats
+        .epoch
+        .store(view.session.epoch, Ordering::Relaxed);
+    shared
+        .stats
+        .frames
+        .store(base_frames + view.frames, Ordering::Relaxed);
+    shared
+        .stats
+        .bytes
+        .store(base_bytes + view.bytes as u64, Ordering::Relaxed);
+    shared
+        .stats
+        .lz4_frames
+        .store(base_lz4 + view.lz4_frames, Ordering::Relaxed);
+    shared
+        .stats
+        .zstd_frames
+        .store(base_zstd + view.zstd_frames, Ordering::Relaxed);
+    shared
+        .stats
+        .delta_frames
+        .store(base_delta + view.delta_frames, Ordering::Relaxed);
+    if view.last_flags != 0 {
+        shared
+            .stats
+            .last_flags
+            .store(view.last_flags, Ordering::Relaxed);
+    }
+    if let Some(bps) = view.rate.estimated_bytes_per_sec() {
+        shared.stats.estimated_bps.store(bps, Ordering::Relaxed);
+    }
+}
+
+async fn send_input(
+    shared: &Shared,
+    lane: &Lane,
+    writer: Writer,
+    conn_stop: &AtomicBool,
+) -> Result<()> {
     loop {
         shared.input_ready.notified().await;
         loop {
-            if shared.stopped.load(Ordering::Acquire) {
+            if shared.stopped.load(Ordering::Acquire) || conn_stop.load(Ordering::Acquire) {
                 return Ok(());
             }
             let mut input = lane.lock().await;
@@ -899,6 +1489,9 @@ async fn send_input(shared: &Shared, lane: &Lane, writer: Writer) -> Result<()> 
 async fn drain(wire: &mut Wire, view: &mut View, shared: &Shared) -> Result<()> {
     while view.pending() > 0 {
         view.advance(wire, None, u64::MAX).await?;
+        if view.completed() {
+            return Ok(());
+        }
         if let Some(log) = &shared.log {
             log.frame(view);
         }
@@ -906,25 +1499,36 @@ async fn drain(wire: &mut Wire, view: &mut View, shared: &Shared) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn frames(
     wire: &mut Wire,
     view: &mut View,
     shared: &Shared,
     window: usize,
     lane: Option<&Lane>,
+    base_frames: u64,
+    base_bytes: u64,
+    base_lz4: u64,
+    base_zstd: u64,
+    base_delta: u64,
 ) -> Result<()> {
     // Wait for the very first baseline before permitting asynchronous input.
-    let mut first = match lane {
-        Some(lane) => Some(lane.lock().await),
-        None => None,
+    let mut first = if view.frames == 0 {
+        match lane {
+            Some(lane) => Some(lane.lock().await),
+            None => None,
+        }
+    } else {
+        None
     };
+    let mut baseline_announced = view.frames > 0;
     while !shared.stopped.load(Ordering::Acquire) {
         // Shadows use inline polls so input, release and access changes
         // share one ordered stream. Stop accepting events until the reply.
         let access = shared.change_access.lock().unwrap().take();
         let previous_size = view.session.size;
         let resize = shared.resize.lock().unwrap().take();
-        let input = if lane.is_none() {
+        let input = if lane.is_none() && view.frames > 0 {
             shared.inputs.lock().unwrap().take()
         } else {
             Vec::new()
@@ -940,10 +1544,29 @@ async fn frames(
             };
             view.advance(wire, config, u64::MAX).await?
         };
+        if view.completed() {
+            return Ok(());
+        }
         if let Some(log) = &shared.log {
             log.frame(view);
         }
+        sync_view_stats(
+            shared,
+            view,
+            base_frames,
+            base_bytes,
+            base_lz4,
+            base_zstd,
+            base_delta,
+        );
         first.take();
+        if !baseline_announced && view.frames > 0 {
+            baseline_announced = true;
+            // SAFETY: wake-up signal only; no pointer is passed.
+            unsafe {
+                PostMessageW(window as HWND, BASELINE_READY, 0, 0);
+            }
+        }
         if let Some(size) = resize {
             // Stop the sender across both resize and the new baseline ACK.
             // The UI already cleared old coordinates and queued ReleaseAll.
@@ -953,10 +1576,25 @@ async fn frames(
             };
             let previous = view.session.size;
             drain(wire, view, shared).await?;
+            if view.completed() {
+                return Ok(());
+            }
             let ok = view.resize(wire, size).await?;
+            if view.completed() {
+                return Ok(());
+            }
             if let Some(log) = &shared.log {
                 log.frame(view);
             }
+            sync_view_stats(
+                shared,
+                view,
+                base_frames,
+                base_bytes,
+                base_lz4,
+                base_zstd,
+                base_delta,
+            );
             if view.session.size != previous
                 && let Some(ref mut input) = guard
             {
@@ -1018,35 +1656,342 @@ async fn frames(
             // The server owns pacing during an open window.
             continue;
         } else if shared.minimized.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::select! {
+                _ = shared.stop_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
         } else if !changed {
             let idle = Duration::from_millis(10);
             if lane.is_some() {
                 // One coalesced permit can also arrive during the prior
                 // response. Never cancel a partially read frame to consume it.
-                let _ = tokio::time::timeout(idle, shared.input_sent.notified()).await;
+                tokio::select! {
+                    _ = shared.stop_notify.notified() => {}
+                    _ = tokio::time::timeout(idle, shared.input_sent.notified()) => {}
+                }
             } else {
-                tokio::time::sleep(idle).await;
+                tokio::select! {
+                    _ = shared.stop_notify.notified() => {}
+                    _ = tokio::time::sleep(idle) => {}
+                }
             }
         }
     }
     drain(wire, view, shared).await
 }
 
-async fn stream(mut wire: Wire, mut view: View, shared: Arc<Shared>, window: usize) -> Result<()> {
-    if view.shadow_access.is_some() || std::env::var("XBRIDGE_INPUT").as_deref() == Ok("inline") {
-        frames(&mut wire, &mut view, &shared, window, None).await?;
+#[allow(clippy::too_many_arguments)]
+async fn stream_connection(
+    wire: &mut Wire,
+    view: &mut View,
+    shared: &Shared,
+    window: usize,
+    inline: bool,
+    base_frames: u64,
+    base_bytes: u64,
+    base_lz4: u64,
+    base_zstd: u64,
+    base_delta: u64,
+) -> Result<()> {
+    if view.shadow_access.is_some() || inline {
+        frames(
+            wire,
+            view,
+            shared,
+            window,
+            None,
+            base_frames,
+            base_bytes,
+            base_lz4,
+            base_zstd,
+            base_delta,
+        )
+        .await
     } else {
         let lane = Lane::new(InputStream::new(view.session.epoch));
         let writer = wire.writer();
-        tokio::try_join!(
+        let conn_stop = AtomicBool::new(false);
+        let outcome = tokio::select! {
             biased;
-            frames(&mut wire, &mut view, &shared, window, Some(&lane)),
-            send_input(&shared, &lane, writer),
-        )?;
+            res = frames(
+                wire,
+                view,
+                shared,
+                window,
+                Some(&lane),
+                base_frames,
+                base_bytes,
+                base_lz4,
+                base_zstd,
+                base_delta,
+            ) => res,
+            res = send_input(shared, &lane, writer, &conn_stop) => res,
+        };
+        conn_stop.store(true, Ordering::Release);
+        shared.input_ready.notify_waiters();
+        outcome
     }
-    view.detach(&mut wire).await?;
-    wire.finish().await
+}
+
+#[derive(Clone)]
+struct SessionRoute {
+    gateway: Connection,
+    item: ClusterInfo,
+    user: String,
+    peer: Option<Connection>,
+}
+
+#[derive(Clone)]
+enum ReconnectRoute {
+    Direct(Box<Connection>),
+    Session(Box<SessionRoute>),
+}
+
+impl ReconnectRoute {
+    async fn connect(&self) -> Result<Wire> {
+        match self {
+            Self::Direct(ep) => (**ep).clone().login(None).await,
+            Self::Session(s) => Ok(s
+                .gateway
+                .for_session(&s.item, &s.user, s.peer.as_ref())
+                .await?
+                .1),
+        }
+    }
+}
+
+enum ReconnectAttempt {
+    Connected(Box<(Wire, View, Option<Ticket>)>),
+    SessionEnded,
+    Fatal(anyhow::Error),
+    Retry(anyhow::Error),
+}
+
+fn is_terminal_auth_or_proto(msg: &str) -> bool {
+    msg.contains("authentication required or invalid credentials")
+        || msg.contains("access denied by role policy")
+        || msg.contains("incompatible X-Bridge protocol")
+        || msg.contains("X-Bridge version mismatch")
+}
+
+async fn try_reconnect_once(
+    route: &ReconnectRoute,
+    id: Id,
+    last_epoch: u64,
+    access: Option<ShadowAccess>,
+    shared: &Shared,
+) -> ReconnectAttempt {
+    let attempt = async {
+        let mut wire = route.connect().await?;
+        let details = match wire.request(Control::Get(id)).await {
+            Ok(Control::Details(info)) => info,
+            Ok(_) => anyhow::bail!("unexpected session details reply"),
+            Err(e) => return Err(e),
+        };
+        if !details.live {
+            return Ok(None);
+        }
+        // If another primary viewer connected while we were disconnected, its
+        // attach incremented `epoch` and currently holds `busy`. Do not fight it.
+        if access.is_none() && details.busy && details.epoch > last_epoch {
+            return Ok(None);
+        }
+        let (mut view, ticket) = if let Some(desired) = access {
+            let v = match View::attach_shadow(&mut wire, id, desired).await {
+                Ok(v) => v,
+                Err(_) if desired == ShadowAccess::SharedInput => {
+                    View::attach_shadow(&mut wire, id, ShadowAccess::ViewOnly).await?
+                }
+                Err(e) => return Err(e),
+            };
+            (v, None)
+        } else {
+            let v = View::attach(&mut wire, id).await?;
+            let t = v.authorize(&mut wire).await?;
+            (v, Some(t))
+        };
+        view.measure = shared.log.is_some();
+        view.damage = Some(Arc::clone(&shared.damage));
+        view.step(&mut wire, &[]).await?;
+        if view.completed() {
+            let _ = wire.finish().await;
+            return Ok(None);
+        }
+        Ok(Some((wire, view, ticket)))
+    };
+
+    match tokio::time::timeout(Duration::from_secs(12), attempt).await {
+        Err(_) => ReconnectAttempt::Retry(anyhow::anyhow!("reconnect attempt timed out")),
+        Ok(Ok(None)) => ReconnectAttempt::SessionEnded,
+        Ok(Ok(Some(triple))) => ReconnectAttempt::Connected(Box::new(triple)),
+        Ok(Err(err)) => {
+            let msg = format!("{err:#}");
+            if msg.contains("session unavailable") {
+                ReconnectAttempt::SessionEnded
+            } else if is_terminal_auth_or_proto(&msg) {
+                ReconnectAttempt::Fatal(err)
+            } else {
+                ReconnectAttempt::Retry(err)
+            }
+        }
+    }
+}
+
+async fn sleep_interruptible(shared: &Shared, total_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    while !shared.stopped.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let slice = (deadline - now).min(Duration::from_millis(100));
+        tokio::select! {
+            biased;
+            _ = shared.stop_notify.notified() => {
+                if shared.stopped.load(Ordering::Acquire) {
+                    return false;
+                }
+            }
+            _ = tokio::time::sleep(slice) => {}
+        }
+    }
+    false
+}
+
+async fn stream_with_reconnect(
+    mut wire: Wire,
+    mut view: View,
+    route: ReconnectRoute,
+    shared: Arc<Shared>,
+    window: usize,
+    inline: bool,
+) -> Result<()> {
+    let mut base_frames = 0u64;
+    let mut base_bytes = 0u64;
+    let mut base_lz4 = 0u64;
+    let mut base_zstd = 0u64;
+    let mut base_delta = 0u64;
+    sync_view_stats(&shared, &view, 0, 0, 0, 0, 0);
+
+    loop {
+        let run = stream_connection(
+            &mut wire,
+            &mut view,
+            &shared,
+            window,
+            inline,
+            base_frames,
+            base_bytes,
+            base_lz4,
+            base_zstd,
+            base_delta,
+        )
+        .await;
+
+        if shared.stopped.load(Ordering::Acquire) {
+            if run.is_ok() && !view.completed() {
+                let _ = tokio::time::timeout(Duration::from_millis(900), async {
+                    view.detach(&mut wire).await?;
+                    wire.finish().await
+                })
+                .await;
+            }
+            return Ok(());
+        }
+
+        if view.completed() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), wire.finish()).await;
+            return Ok(());
+        }
+
+        let mut last_err = match run {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+
+        base_frames += view.frames;
+        base_bytes += view.bytes as u64;
+        base_lz4 += view.lz4_frames;
+        base_zstd += view.zstd_frames;
+        base_delta += view.delta_frames;
+        let last_epoch = view.session.epoch;
+        let access = *shared.live_access.lock().unwrap();
+        let previous_size = view.session.size;
+
+        *shared.inputs.lock().unwrap() = InputQueue::default();
+        *shared.resize.lock().unwrap() = None;
+        *shared.change_access.lock().unwrap() = None;
+
+        let mut reconnected = false;
+        for (idx, &delay_ms) in RECONNECT_BACKOFF_MS.iter().enumerate() {
+            if shared.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let attempt = idx + 1;
+            let total = RECONNECT_BACKOFF_MS.len();
+            let banner = if launcher::zh() {
+                format!("连接中断 — 正在自动重连（第 {attempt}/{total} 次）…")
+            } else {
+                format!("Connection lost — Reconnecting (attempt {attempt}/{total})…")
+            };
+            *shared.reconnect_banner.lock().unwrap() = banner;
+            // SAFETY: signal only; UI thread reads the owned mutex string.
+            unsafe {
+                PostMessageW(window as HWND, RECONNECT_STATUS, 0, 0);
+            }
+
+            if !sleep_interruptible(&shared, delay_ms).await {
+                return Ok(());
+            }
+
+            match try_reconnect_once(&route, shared.session_id, last_epoch, access, &shared).await {
+                ReconnectAttempt::Connected(boxed) => {
+                    let (next_wire, next_view, next_ticket) = *boxed;
+                    let new_size = next_view.session.size;
+                    let new_access = next_view.shadow_access;
+                    *shared.active_desktop.lock().unwrap() = next_view.desktop.clone();
+                    *shared.live_access.lock().unwrap() = new_access;
+                    *shared.reconnected_ticket.lock().unwrap() = Some(next_ticket);
+                    shared.reconnect_banner.lock().unwrap().clear();
+                    if new_size != previous_size {
+                        *shared.result.lock().unwrap() = Some((new_size, true));
+                        unsafe {
+                            PostMessageW(window as HWND, SIZE_READY, 0, 0);
+                        }
+                    }
+                    sync_view_stats(
+                        &shared,
+                        &next_view,
+                        base_frames,
+                        base_bytes,
+                        base_lz4,
+                        base_zstd,
+                        base_delta,
+                    );
+                    unsafe {
+                        PostMessageW(window as HWND, BASELINE_READY, 0, 0);
+                        PostMessageW(window as HWND, FRAME_READY, 0, 0);
+                    }
+                    wire = next_wire;
+                    view = next_view;
+                    reconnected = true;
+                    break;
+                }
+                ReconnectAttempt::SessionEnded => return Ok(()),
+                ReconnectAttempt::Fatal(err) => return Err(err),
+                ReconnectAttempt::Retry(err) => {
+                    last_err = err;
+                }
+            }
+        }
+
+        if !reconnected {
+            if shared.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            return Err(last_err);
+        }
+    }
 }
 
 pub enum Target<'a> {
@@ -1082,13 +2027,29 @@ pub fn open(
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let (mut wire, id, access) = match target {
-        Target::Direct(id, access) => (runtime.block_on(endpoint.login(None))?, id, access),
+    let (mut wire, id, access, reconnect_route) = match target {
+        Target::Direct(id, access) => {
+            let wire = runtime.block_on(endpoint.login(None))?;
+            let route = ReconnectRoute::Direct(Box::new(endpoint.clone()));
+            (wire, id, access, route)
+        }
         Target::Session(item, user, peer) => {
-            let (route, wire) = runtime.block_on(endpoint.for_session(item, user, peer))?;
-            endpoint = route;
+            let gateway = endpoint.clone();
+            let (route_conn, wire) = runtime.block_on(endpoint.for_session(item, user, peer))?;
+            endpoint = route_conn;
             let shadow = item.info.busy || !item.owner.is_empty() && item.owner != user;
-            (wire, item.info.id, shadow.then_some(ShadowAccess::ViewOnly))
+            let route = ReconnectRoute::Session(Box::new(SessionRoute {
+                gateway,
+                item: item.clone(),
+                user: user.to_owned(),
+                peer: peer.cloned(),
+            }));
+            (
+                wire,
+                item.info.id,
+                shadow.then_some(ShadowAccess::ViewOnly),
+                route,
+            )
         }
     };
     let (mut view, ticket) = if let Some(access) = access {
@@ -1102,9 +2063,10 @@ pub fn open(
         (view, Some(ticket))
     };
     let size = view.session.size;
+    let session_name = view.session.name.clone();
     let class = wide("XBridge.Desktop");
     register(&class, Some(wndproc))?;
-    let caption = format!("{}  ·  X-Bridge", view.session.name);
+    let caption = format!("{session_name}  ·  X-Bridge");
     let title = wide(&caption);
     let log = log_path.map(timing::Log::create).transpose()?;
     view.measure = log.is_some();
@@ -1117,19 +2079,41 @@ pub fn open(
     // mode it saturates at a full repaint until the next dirty-mode drain.
     let damage = Arc::default();
     view.damage = Some(Arc::clone(&damage));
+    let stats = Stats::default();
+    stats.epoch.store(view.session.epoch, Ordering::Relaxed);
     let w = Box::new(Window {
-        desktop: view.desktop.clone(),
         size: Cell::new(size),
         resizing: Cell::new(false),
         pending: Cell::new(None),
         shared: Arc::new(Shared {
+            session_id: id,
+            session_name,
+            depth,
+            connected_at: Instant::now(),
+            active_desktop: Mutex::new(view.desktop.clone()),
             log,
             damage,
             updates: (depth > 1 && access.is_none()).then_some(UpdateWindowConfig {
                 depth,
                 period_ms: 16,
             }),
-            ..Shared::default()
+            inputs: Mutex::default(),
+            input_ready: tokio::sync::Notify::new(),
+            input_sent: tokio::sync::Notify::new(),
+            stop_notify: tokio::sync::Notify::new(),
+            resize: Mutex::default(),
+            result: Mutex::default(),
+            cursor: Mutex::default(),
+            notice: Mutex::default(),
+            change_access: Mutex::default(),
+            confirmed: Mutex::default(),
+            live_access: Mutex::new(access),
+            reconnect_banner: Mutex::default(),
+            reconnected_ticket: Mutex::default(),
+            stats,
+            stopped: AtomicBool::new(false),
+            wake_pending: AtomicBool::new(false),
+            minimized: AtomicBool::new(false),
         }),
         held: Cell::new(0),
         wheel: Cell::new(0),
@@ -1141,9 +2125,11 @@ pub fn open(
         dirty: Cell::new(dirty_paint),
         scaled: RefCell::new(ScaledSurface::default()),
         scaled_dirty: RefCell::new(None),
-        shortcuts: Cell::new(0),
         access: Cell::new(access),
         switching: Cell::new(false),
+        modal_depth: Cell::new(0),
+        clipboard_listening: Cell::new(false),
+        destroying: Cell::new(false),
     });
     // SAFETY: all arguments remain valid until CreateWindowExW returns.
     // The window's context stays allocated through destruction.
@@ -1176,6 +2162,10 @@ pub fn open(
             DestroyWindow(h);
             return Err(e);
         }
+        if access.is_none() {
+            w.clipboard_listening.set(clipboard::start_listener(h));
+            w.actions.start_clipboard_watch(h);
+        }
         w.assistance(h);
         // Physical key forwarding uses the remote input method. Do not
         // simultaneously compose a second string in the local IME.
@@ -1189,7 +2179,9 @@ pub fn open(
     let window = hwnd as usize;
     let shared = w.shared.clone();
     let worker = runtime.spawn(async move {
-        let result = stream(wire, view, shared.clone(), window).await;
+        let result =
+            stream_with_reconnect(wire, view, reconnect_route, shared.clone(), window, inline)
+                .await;
         if !shared.stopped.load(Ordering::Acquire) {
             // SAFETY: signal only. No pointer is passed in the message.
             unsafe {
@@ -1200,7 +2192,8 @@ pub fn open(
     });
     let ui = event_loop();
     w.shared.stopped.store(true, Ordering::Release);
-    w.shared.input_ready.notify_one();
+    w.shared.stop_notify.notify_waiters();
+    w.shared.input_ready.notify_waiters();
     // SAFETY: in case the message loop itself failed, detach the context
     // from any remaining window before its Box goes out of scope.
     unsafe {

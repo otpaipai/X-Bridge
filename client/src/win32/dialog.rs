@@ -168,6 +168,22 @@ pub(super) fn confirm(owner: HWND, title: &str, body: &str, action: &str) -> boo
         ) == IDYES
     }
 }
+pub(super) fn info(owner: HWND, title: &str, body: &str) {
+    let formatted = body.replace("\r\n", "\n").replace('\n', "\r\n");
+    if fallback(owner, title, &formatted, None).is_some_and(|id| id != -1) {
+        return;
+    }
+    // SAFETY: both strings remain live throughout this modal call.
+    unsafe {
+        MessageBoxW(
+            owner,
+            wide(&formatted).as_ptr(),
+            wide(title).as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
 pub(super) fn error(body: &str) {
     if fallback(null_mut(), "操作未完成", body, None).is_some_and(|id| id != -1) {
         return;

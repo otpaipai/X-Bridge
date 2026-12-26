@@ -1,9 +1,21 @@
-//! Access CF_UNICODETEXT only on the UI thread after a user command.
-//! No watcher is installed. Files, rich text and images never leave the host.
+//! Access CF_UNICODETEXT only on the UI thread. Files, rich text and images
+//! never leave the host.
 use super::*;
 use anyhow::Context;
 use windows_sys::Win32::System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT};
 use xb_protocol::exchange::{TEXT_LIMIT, text};
+
+pub fn start_listener(hwnd: HWND) -> bool {
+    // SAFETY: registers hwnd to receive WM_CLIPBOARDUPDATE on its UI thread.
+    unsafe { AddClipboardFormatListener(hwnd) != 0 }
+}
+
+pub fn stop_listener(hwnd: HWND) {
+    // SAFETY: paired with a prior successful AddClipboardFormatListener on hwnd.
+    unsafe {
+        let _ = RemoveClipboardFormatListener(hwnd);
+    }
+}
 
 struct Guard;
 impl Guard {
@@ -75,4 +87,12 @@ pub fn write(hwnd: HWND, expected: u32, s: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Write remote UTF-8 text from an active `Clipboard::Watch` stream and return
+/// the post-write clipboard sequence number for echo suppression.
+pub fn write_auto(hwnd: HWND, s: &str) -> Result<u32> {
+    let rev = revision();
+    write(hwnd, rev, s)?;
+    Ok(revision())
 }
