@@ -12,8 +12,8 @@ int main(int argc, char **argv) {
     const char *owned = getenv("XB_TEST_DISPLAY");
     unsigned number = 0;
     char tail;
-    if (!name || !owned || strcmp(owned,name) || sscanf(name,":%u%c",&number,&tail)!=1 ||
-        number < 300 || number >= 3000)
+    if (!name || !owned || strcmp(owned,name) || !getenv("XAUTHORITY") ||
+        sscanf(name,":%u%c",&number,&tail)!=1 || number >= 65536)
         return 2;
     Display *d=XOpenDisplay(name);
     if (!d) return 1;

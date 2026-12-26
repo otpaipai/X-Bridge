@@ -34,8 +34,8 @@ int main(int argc,char **argv)
     if (argc!=1 && !(argc==3 && !strcmp(argv[1],"--hold-after")
             && sscanf(argv[2],"%u%c",&duration,&tail)==1 && duration>=1 && duration<=180))
         return 2;
-    if (!name || !owned || strcmp(name,owned) ||
-        sscanf(name,":%u%c",&display,&tail)!=1 || display<300 || display>=3000)
+    if (!name || !owned || strcmp(name,owned) || !getenv("XAUTHORITY") ||
+        sscanf(name,":%u%c",&display,&tail)!=1 || display>=65536)
         return 2;
     Display *d=XOpenDisplay(name);
     if (!d || DefaultDepth(d,0)!=24 || DisplayWidth(d,0)<X+W || DisplayHeight(d,0)<Y+H)

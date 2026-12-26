@@ -109,7 +109,7 @@ def exercise(home,env,tool,app):
     time.sleep(.55)
     snap('restore','r',True)
     snap('back-to-origin','t')
-    hot(env,'1')
+    hot(env,'fit')
     time.sleep(.25)
     # In fit mode a full repaint is the interpolation oracle. Use a solid
     # base and a changed patch, and require both to affect the fitted image.

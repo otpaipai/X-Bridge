@@ -37,8 +37,8 @@ int main(void) {
     const char *name=getenv("DISPLAY"),*owned=getenv("XB_TEST_DISPLAY");
     unsigned display;
     char tail;
-    if (!name || !owned || strcmp(name,owned) ||
-        sscanf(name,":%u%c",&display,&tail)!=1 || display<300 || display>=3000) return 2;
+    if (!name || !owned || strcmp(name,owned) || !getenv("XAUTHORITY") ||
+        sscanf(name,":%u%c",&display,&tail)!=1 || display>=65536) return 2;
     Display *d=XOpenDisplay(name);
     if (!d || DefaultDepth(d,0)!=24 || DisplayWidth(d,0)!=1280 || DisplayHeight(d,0)!=800)
         return 3;

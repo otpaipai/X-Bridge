@@ -27,7 +27,45 @@ def chord(env,*keys):
 
 
 def hot(env,key):
-    chord(env,37,64,key)
+    """Drive viewer actions through the unified F8 popup menu (F8 = X11 keycode 74)."""
+    is_fs='1920x1080+0+0' in tree(env)
+    base=1 if is_fs else 0
+    chord(env,74)
+    time.sleep(.2)
+    def pick(top,sub=None):
+        seq=[110,*([116]*top)]
+        if sub is not None:
+            seq.extend([114,*([116]*sub)])
+        seq.append(36)
+        for code in seq:
+            chord(env,code)
+        time.sleep(.15)
+    if key in ('f','w'):
+        pick(0)
+    elif key=='m':
+        pick(1+base)
+    elif key=='i':
+        pick(2+base,6)
+    elif key=='fit':
+        pick(3+base,0)
+    elif key=='1':
+        pick(3+base,1)
+    elif key=='a':
+        pick(3+base,3)
+    elif key=='c':
+        pick(4+base,1)
+    elif key=='v':
+        pick(4+base,2)
+    elif key=='u':
+        pick(4+base,3)
+    elif key=='d':
+        pick(4+base,4)
+    elif key=='q':
+        for code in (115,36):
+            chord(env,code)
+        time.sleep(.15)
+    else:
+        raise ValueError(f'unknown F8 menu action {key!r}')
 
 
 def tree(env):
@@ -97,9 +135,9 @@ def check(env,work,home,name):
         require(compare(env,home)==(320,140),'unscaled fullscreen not centered')
         hot(env,'m')
         require(compare(env,home)==(320,140),'virtual screen placement')
-        hot(env,'m')
+        hot(env,'w')
         require(compare(env,home)==pos,'restore placement')
-        hot(env,'1')
+        hot(env,'fit')
     hot(env,'a')
     hot(env,'f')
     wait_for(lambda:'1920 × 1080' in tree(env))

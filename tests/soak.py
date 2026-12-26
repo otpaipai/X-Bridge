@@ -54,7 +54,7 @@ def main():
             xid=terminal(desktop_ready(home))[0]
             ident=(home/'.run/status').read_text()
             number,xserver,_=map(int,ident.split())
-            require(300<=number<3000,'display outside fixture')
+            require(0<=number<65536,'display outside fixture')
             epoch=cycle=0
             with process([BUILD/'scene','panning'],env=xenv(home)) as app, \
                     (out/'samples.csv').open('w',newline='') as output:

@@ -19,7 +19,7 @@ TRAJECTORY = [(20,0),(43,12),(92,39),(133,23),(133,56),(96,108),(54,108),(0,0)]
 
 def xenv(home):
     number,_,_=(home/'.run/status').read_text().split()
-    require(300<=int(number)<3000,'display guard')
+    require(0<=int(number)<65536,'display guard')
     return dict(PATH='/usr/bin:/bin', HOME=str(home), XDG_RUNTIME_DIR=str(home/'.run'),
                 DISPLAY=':'+number, XB_TEST_DISPLAY=':'+number,
                 XAUTHORITY=str(home/'.run/Xauthority'),LANG='C.UTF-8')

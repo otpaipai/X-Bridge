@@ -31,8 +31,8 @@ static uint64_t now_us(void) {
 static int allowed(const char *name,const char *guard) {
     unsigned n;
     char end;
-    return name && guard && !strcmp(name,guard) &&
-        sscanf(name,":%u%c",&n,&end)==1 && n>=300 && n<3000;
+    return name && guard && !strcmp(name,guard) && getenv("XAUTHORITY") &&
+        sscanf(name,":%u%c",&n,&end)==1 && n<65536;
 }
 
 static XImage *read_view(Eye *e) {

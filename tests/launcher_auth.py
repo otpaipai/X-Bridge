@@ -116,7 +116,7 @@ def run(work, service, env, secret):
         wait_for(lambda: 'Viewing' not in tree(env) and '416x76+' not in tree(env))
         wait_for(lambda: 'IsUnMapped' in sp.check_output(['xwininfo', '-id', popup], env=env, text=True))
         mtime = config.stat().st_mtime_ns
-        chord(env, 64, 70)
+        hot(env, 'q')
         wait_for(lambda: not cli(endpoint, 'info', sid)['busy'])
         wait_for(lambda: config.stat().st_mtime_ns > mtime)
         print('Full screen notice cleared and capsule hidden', flush=True)
@@ -139,7 +139,6 @@ def run(work, service, env, secret):
                 wait_for(lambda: mode in tree(env), 4)
 
             send(env, 'm 300 400\nb 1 1\nb 1 0\n')
-            hot(env, 'r')
             menu('Shared input')
             menu('View only')
             mtime = config.stat().st_mtime_ns

@@ -15,7 +15,7 @@ from links import SERVER, certificates, cli, require, service, ssh_pair, ssh, tl
 
 def status(home):
     display, server, manager = map(int, (home/'.run/status').read_text().split())
-    require(300 <= display < 3000, 'unexpected display')
+    require(0 <= display < 65536, 'unexpected display')
     return display, server, manager
 
 
@@ -62,7 +62,8 @@ def stop_display(home):
         proc = Path('/proc', str(server))
         require((proc/'exe').resolve().name == 'Xvfb', 'unexpected executable')
         args = (proc/'cmdline').read_bytes().split(b'\0')
-        require(f':{display}'.encode() in args and os.fsencode(home/'.run/Xauthority') in args,
+        require((f':{display}'.encode() in args or b'-displayfd' in args)
+                and os.fsencode(home/'.run/Xauthority') in args,
                 'unauthorized display')
         signal.pidfd_send_signal(fd, signal.SIGTERM)
     finally:

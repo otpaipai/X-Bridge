@@ -22,8 +22,8 @@ int main(int argc,char **argv) {
     const char *name=getenv("DISPLAY"), *guard=getenv("XB_TEST_DISPLAY");
     int number,x,y,seconds;
     char rest;
-    if (argc!=4 || !name || !guard || strcmp(name,guard) ||
-        sscanf(name,":%d%c",&number,&rest)!=1 || number<300 || number>=3000 ||
+    if (argc!=4 || !name || !guard || strcmp(name,guard) || !getenv("XAUTHORITY") ||
+        sscanf(name,":%d%c",&number,&rest)!=1 || number<0 || number>=65536 ||
         sscanf(argv[1],"%d%c",&x,&rest)!=1 || sscanf(argv[2],"%d%c",&y,&rest)!=1 ||
         sscanf(argv[3],"%d%c",&seconds,&rest)!=1 || seconds<1 || seconds>12) return 2;
     Display *d=XOpenDisplay(name);

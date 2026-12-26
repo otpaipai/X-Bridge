@@ -170,7 +170,7 @@ int main(int argc,char **argv) {
     const char *name=getenv("DISPLAY"), *guard=getenv("XB_TEST_DISPLAY");
     if (argc<3 || !name || !guard || strcmp(name,guard) || name[0]!=':' ||
         !getenv("XAUTHORITY")) return 2;
-    number(name+1,300,2999);
+    number(name+1,0,65535);
     int w=number(argv[2],1920,3840);
     if (w!=1920 && w!=2560 && w!=3840) return 2;
     Display *d=XOpenDisplay(name);

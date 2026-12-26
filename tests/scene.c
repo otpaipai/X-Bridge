@@ -746,8 +746,8 @@ int main(int argc, char **argv)
     const char *display = getenv("DISPLAY"), *owned = getenv("XB_TEST_DISPLAY");
     unsigned n;
     char tail;
-    if (!owned || !display || strcmp(display, owned) ||
-        sscanf(display, ":%u%c", &n, &tail) != 1 || n < 300)
+    if (!owned || !display || strcmp(display, owned) || !getenv("XAUTHORITY") ||
+        sscanf(display, ":%u%c", &n, &tail) != 1 || n >= 65536)
         fail("use the isolated driver");
     oracle = getenv("XB_TEST_ORACLE");
     d = XOpenDisplay(display);

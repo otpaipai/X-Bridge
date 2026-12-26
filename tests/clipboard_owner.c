@@ -11,8 +11,8 @@ int main(int argc, char **argv) {
     const char *name=getenv("DISPLAY"), *owned=getenv("XB_TEST_DISPLAY");
     unsigned n=0;
     char tail;
-    if (argc!=2 || !name || !owned || strcmp(name,owned) ||
-        sscanf(name,":%u%c",&n,&tail)!=1 || n<300 || n>=3000) return 2;
+    if (argc!=2 || !name || !owned || strcmp(name,owned) || !getenv("XAUTHORITY") ||
+        sscanf(name,":%u%c",&n,&tail)!=1 || n>=65536) return 2;
     Display *d=XOpenDisplay(name);
     if (!d) return 3;
     Window w=XCreateSimpleWindow(d,DefaultRootWindow(d),0,0,1,1,0,0,0);

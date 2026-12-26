@@ -196,8 +196,8 @@ int main(int argc,char **argv)
     unsigned n,cycles;
     int x,y;
     char extra;
-    if (!display || !owned || strcmp(display,owned) ||
-        sscanf(display,":%u%c",&n,&extra)!=1 || n<300 || n>=3000) return 2;
+    if (!display || !owned || strcmp(display,owned) || !getenv("XAUTHORITY") ||
+        sscanf(display,":%u%c",&n,&extra)!=1 || n>=65536) return 2;
     Display *d=XOpenDisplay(display);
     if (!d || DefaultDepth(d,0)!=24 || DisplayWidth(d,0)<X+W || DisplayHeight(d,0)<Y+H)
         return 3;
