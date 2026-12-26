@@ -252,7 +252,10 @@ pub async fn splice_routed_with_dlp(
 
     loop {
         tokio::select! {
-            up = client.read(MAX_BODY) => {
+            // While a `Bind` is in flight, stop reading from the client so a
+            // pipelined `Bind` + clipboard/file request cannot be forwarded to a
+            // looser backend before `proxy_bound_channel` inspects it.
+            up = client.read(MAX_BODY), if pending_bind.is_none() => {
                 let Ok(pkt) = up else {
                     return Ok(());
                 };
@@ -293,6 +296,10 @@ pub async fn splice_routed_with_dlp(
                     };
                     return proxy_bound_channel(client, backend, epoch, ch, node_policy, &ctx)
                         .await;
+                }
+                if pending_bind.is_some() && Control::decode(&pkt).is_ok() {
+                    // Any other control reply (e.g. `Denied`) settles the bind.
+                    pending_bind = None;
                 }
                 client.send(&pkt).await?;
             }
@@ -463,6 +470,64 @@ mod tests {
         assert_eq!(events[1]["details"]["operation"], "watch");
         assert_eq!(events[2]["details"]["operation"], "download");
         assert_eq!(events[2]["details"]["filename"], "design.gds");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routed_splice_blocks_pipelined_bind_and_request() -> Result<()> {
+        use xb_protocol::control::{Id, Ticket};
+        let (audit, buf) = AuditLogger::memory(Some("gw01"));
+        let ctx = DlpAuditContext {
+            audit,
+            user: Some("alice".into()),
+            peer: Some("10.0.0.9".into()),
+            session: None,
+        };
+        let node_policy = DlpPolicy {
+            clipboard: ClipboardPolicy::ClientToServerOnly,
+            files: FilePolicy::UploadOnly,
+        };
+        let epoch = 7u64;
+        let ticket = Ticket {
+            id: Id([9; 16]),
+            epoch,
+            key: [1; 32],
+        };
+        let (c_io, gw_c_io) = tokio::io::duplex(1 << 16);
+        let (gw_b_io, b_io) = tokio::io::duplex(1 << 16);
+        let mut client = Wire::new(c_io);
+        let mut backend = Wire::new(b_io);
+        let ctx_cl = ctx.clone();
+        let gw = tokio::spawn(async move {
+            splice_routed_with_dlp(Wire::new(gw_c_io), Wire::new(gw_b_io), node_policy, &ctx_cl)
+                .await
+        });
+        // A malicious client pipelines Bind + a forbidden s2c Read without
+        // waiting for Bound.
+        client
+            .control(Control::Bind(ticket, Channel::Clipboard))
+            .await?;
+        client.send(&Clipboard::Read.encode(epoch)?).await?;
+        // Looser backend: answers Bound slowly, then serves whatever arrives.
+        let Control::Bind(_, Channel::Clipboard) = backend.recv().await? else {
+            panic!("expected Bind at backend");
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        backend
+            .control(Control::Bound(epoch, Channel::Clipboard))
+            .await?;
+        let Control::Bound(..) = client.recv().await? else {
+            panic!("expected Bound at client");
+        };
+        let reply = Clipboard::decode(client.read(TEXT_LIMIT).await?, epoch)?;
+        assert_eq!(reply, Clipboard::Unsupported);
+        gw.await??;
+        assert!(
+            backend.read(TEXT_LIMIT).await.is_err(),
+            "pipelined Clipboard::Read leaked to the looser backend"
+        );
+        let raw = String::from_utf8(buf.lock().unwrap().clone())?;
+        assert!(raw.contains("\"dlp_blocked\""), "{raw}");
         Ok(())
     }
 }

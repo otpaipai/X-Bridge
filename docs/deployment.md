@@ -293,17 +293,20 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 
 ## 6. 数据出口策略、审计日志与 PAM 双因素
 
-以下参数用于 `xb-server serve`（会话服务）与 `xb-server node`（网关）；可接受的取值请以对应子命令的 `--help` 为准。系统部署时写入 `/etc/xbridge/node.env` 的 `XBRIDGE_SESSION_EXTRA_ARGS`（`xbridge-session@<UID>.service`）与 `XBRIDGE_NODE_EXTRA_ARGS`（`xbridge-node.service`），个人服务写入 `user.env` 的 `XBRIDGE_EXTRA_ARGS`。值按空白切分，不经过 shell。
+以下参数同时适用于 `xb-server serve`（会话服务）与 `xb-server node`（网关）。系统部署时写入 `/etc/xbridge/node.env` 的 `XBRIDGE_NODE_EXTRA_ARGS`（`xbridge-node.service`）与 `XBRIDGE_SESSION_EXTRA_ARGS`（`xbridge-session@<UID>.service`），个人服务写入 `user.env` 的 `XBRIDGE_EXTRA_ARGS`。值按空白切分，不经过 shell。网关会把自身策略与用户会话服务上报的策略取交集（逐方向取更严格者），用户自建的宽松会话服务无法绕过网关策略；建议网关与会话单元写入同一策略，使经 SSH 网关的连接同样受限。
 
-- `--clipboard-policy <策略>`：限制自动 `CLIPBOARD` / `PRIMARY` 剪贴板桥接（例如在受限 EDA 网络中关闭方向或整体关闭）。默认保持原有双向文本同步。
-- `--file-policy <策略>`：限制 `~/X-Bridge/Inbox`、`~/X-Bridge/Outbox` 文件通道的上传和下载方向。默认不变。Shadow（协同）连接始终不能访问剪贴板与文件通道。
-- `--audit-log <路径>`：追加记录登录、会话与策略决定，另同时写入 `journald`（`authpriv`）。文件必须可由服务账户写入（网关为 `xbridge-node`，会话单元为桌面用户），并在 `ProtectSystem=strict` 下加入单元的 `ReadWritePaths`，例如放在 `/var/lib/xbridge-node/`。日志内容与格式以服务端实现为准，部署前先在测试账户上核对。
+- `--clipboard-policy bidirectional|c2s-only|s2c-only|off`（默认 `bidirectional`）：限制剪贴板方向。`c2s-only` 只允许本机 → 远端粘贴（远端 `Clipboard::Read` 返回 `Unsupported`，后台 `Watch` 不下发任何远端文本）；`s2c-only` 只允许远端 → 本机复制；`off` 双向关闭。
+- `--file-policy bidirectional|upload-only|download-only|off`（默认 `bidirectional`）：限制 `~/X-Bridge/Inbox`（上传）与 `~/X-Bridge/Outbox`（列表/下载）文件通道方向，被拒绝的请求返回 `FileMessage::Rejected`。Shadow（协同）连接始终不能访问剪贴板与文件通道。
+- 桌面配置 `/etc/xbridge/profiles.d/*.conf` 可再写 `clipboard_policy=` / `file_policy=`（取值同上）对单个桌面进一步收紧，与命令行策略取交集；取值非法时该配置拒绝加载。
+- `--audit-log stderr|off|<路径>`：结构化 JSON 审计日志（每行一个对象：`{"ts_ms","event","user","peer","node","session","outcome","details"}`）。事件包括 `auth_login`、`auth_mfa_challenge`、`device_pair`、`device_revoke`、`session_create`、`session_attach`、`session_terminate`、`shadow_attach`、`file_upload` / `file_download`（`details` 含 `filename`、`bytes` 与 `sha256:<64 位十六进制>`）以及 `dlp_blocked`（`channel`、`operation`、`policy`）。网关默认 `stderr`（进入 `journald`），会话服务默认 `off`。指定路径时以追加方式、`0600` 权限打开（拒绝符号链接），文件须可由服务账户写入（网关为 `xbridge-node`，`/var/lib/xbridge-node/` 已在单元的 `ReadWritePaths` 中）。原有 `AUDIT ...` / `xbridge-auth:` 文本行保持不变。
 
 ~~~text
-# /etc/xbridge/node.env
-XBRIDGE_SESSION_EXTRA_ARGS=--clipboard-policy off --file-policy off
-XBRIDGE_NODE_EXTRA_ARGS=--audit-log /var/lib/xbridge-node/audit.log
+# /etc/xbridge/node.env —— 洁净室：允许粘贴/上传进入，禁止任何数据流出
+XBRIDGE_NODE_EXTRA_ARGS=--clipboard-policy c2s-only --file-policy upload-only --audit-log /var/lib/xbridge-node/audit.jsonl
+XBRIDGE_SESSION_EXTRA_ARGS=--clipboard-policy c2s-only --file-policy upload-only
 ~~~
+
+0.9 查看器连接后通过 `QueryPolicy` 获取生效策略，将被禁止的复制/发送/上传/下载菜单置灰并在“连接状态…”中显示；0.6–0.8 查看器不感知策略，但服务端照常拒绝。
 
 **PAM 双因素（2FA）**　网关口令登录经 `xbridge-pam.service` 使用 `/etc/pam.d/xbridge`。安装一次性口令模块后（Debian/Ubuntu 为 `libpam-google-authenticator`，RHEL 系为 EPEL 的 `google-authenticator`），在 `auth` 行之后增加：
 
@@ -312,4 +315,6 @@ auth required pam_google_authenticator.so nullok
 ~~~
 
 各用户先运行 `google-authenticator` 登记；全部登记后去掉 `nullok`。这是 PAM 配置，`/etc/pam.d/xbridge` 作为配置文件升级时保留。会话服务的 `/etc/pam.d/xbridge-session` 只包含 `account` 与 `session`，不要加入 `auth`。修改后用测试账户验证再对外开放；PAM 失败计数写入 `/run/faillock`，锁定的账户请用 `faillock --user <名> --reset` 解除。
+
+网关把 PAM 的追加提示（OTP、Duo 菜单等，最多 6 轮、整段对话 90 秒内完成）以 `AuthChallenge` 转发给客户端：Windows 查看器弹出“双因素身份验证 / Two-Factor Authentication”对话框，`xb-client` 命令行在终端提示输入（关闭回显）；无终端的自动化脚本可设置 `XB_OTP_RESPONSE`。挑战令牌仅在当前连接内有效，断开即取消 PAM 对话。0.8 及更早的客户端无法完成多因素登录，会收到 `Unauthorized`；已配对设备证书（mTLS）登录不经过 PAM，不受影响。
 
