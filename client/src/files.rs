@@ -24,6 +24,13 @@ pub enum Outcome {
     Complete(u64),
 }
 
+/// Return `true` when the server rejected the file operation (`FileMessage::Rejected`
+/// or `Control::Denied(Denial::Forbidden)`), e.g. under a server DLP policy.
+pub fn is_rejected(err: &anyhow::Error) -> bool {
+    xb_transport::as_denial(err) == Some(xb_protocol::control::Denial::Forbidden)
+        || format!("{err:#}").contains("transfer refused")
+}
+
 /// Keep partial data on the destination filesystem and publish with an
 /// atomic, non-replacing link. Never truncate a file selected in a dialog.
 pub(crate) struct Pending(PathBuf);

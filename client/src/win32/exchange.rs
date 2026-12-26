@@ -20,9 +20,9 @@ use tokio::{
     sync::{oneshot, watch},
 };
 use windows_sys::Win32::UI::Controls::Dialogs::*;
-use xb_client::{connection::Connection, files};
+use xb_client::{connection::Connection, dlp::DlpGate, files};
 use xb_protocol::{
-    control::{ShadowAccess, Ticket},
+    control::{ClipboardPolicy, Denial, DlpPolicy, ShadowAccess, Ticket},
     exchange::{Clipboard, check_name},
 };
 
@@ -441,6 +441,7 @@ pub struct Actions {
     reconnect_banner: RefCell<String>,
     pub combined_banner: RefCell<String>,
     shadow: Cell<Option<ShadowAccess>>,
+    dlp: Cell<DlpPolicy>,
     last_status: RefCell<String>,
     sending: Cell<bool>,
     auto_clipboard: Cell<bool>,
@@ -470,6 +471,7 @@ impl Actions {
         handle: Handle,
         endpoint: Connection,
         ticket: Option<Ticket>,
+        dlp: DlpPolicy,
         title: String,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -495,6 +497,7 @@ impl Actions {
             reconnect_banner: RefCell::default(),
             combined_banner: RefCell::default(),
             shadow: Cell::new(None),
+            dlp: Cell::new(dlp),
             last_status: RefCell::default(),
             sending: Cell::new(false),
             auto_clipboard: Cell::new(true),
@@ -518,8 +521,26 @@ impl Actions {
     pub fn file_rate_summary(&self) -> String {
         rate_label(self.rate.get())
     }
+    pub fn set_dlp(&self, hwnd: HWND, dlp: DlpPolicy) {
+        self.dlp.set(dlp);
+        if !self.dlp_gate().clipboard_watch {
+            self.stop_clipboard_watch();
+        } else if self.watch_stop.borrow().is_none() {
+            self.start_clipboard_watch(hwnd);
+        }
+    }
+    fn dlp_gate(&self) -> DlpGate {
+        DlpGate::evaluate(
+            self.dlp.get(),
+            self.shadow.get().is_some() || self.ticket.borrow().is_none(),
+            self.activity.get() == FileActivity::Idle,
+            self.auto_clipboard.get(),
+        )
+    }
     pub fn auto_clipboard_enabled(&self) -> bool {
-        self.auto_clipboard.get() && self.ticket.borrow().is_some()
+        self.auto_clipboard.get()
+            && self.ticket.borrow().is_some()
+            && self.dlp.get().clipboard != ClipboardPolicy::Disabled
     }
     pub fn is_modal_open(&self) -> bool {
         self.modal_depth.get() > 0
@@ -533,7 +554,7 @@ impl Actions {
     }
     pub fn start_clipboard_watch(&self, hwnd: HWND) {
         self.stop_clipboard_watch();
-        if !self.auto_clipboard.get() {
+        if !self.dlp_gate().clipboard_watch {
             return;
         }
         let Some(ticket) = self.ticket.borrow().clone() else {
@@ -571,6 +592,16 @@ impl Actions {
         if self.ticket.borrow().is_none() {
             return;
         }
+        if self.dlp.get().clipboard == ClipboardPolicy::Disabled {
+            self.status(
+                hwnd,
+                tr(
+                    "Clipboard disabled by server DLP policy",
+                    "服务器安全策略已禁用剪贴板",
+                ),
+            );
+            return;
+        }
         let next = !self.auto_clipboard.get();
         self.auto_clipboard.set(next);
         if next {
@@ -588,7 +619,7 @@ impl Actions {
         }
     }
     pub fn on_clipboard_update(&self, hwnd: HWND) {
-        if !self.auto_clipboard.get() {
+        if !self.dlp_gate().clipboard_outbound {
             return;
         }
         let Some(ticket) = self.ticket.borrow().clone() else {
@@ -687,15 +718,26 @@ impl Actions {
             }
             return;
         }
-        menu::check(root, AUTO_CLIPBOARD, self.auto_clipboard.get());
+        let gate = self.dlp_gate();
+        menu::check(
+            root,
+            AUTO_CLIPBOARD,
+            self.auto_clipboard.get() && gate.menu_auto_clipboard,
+        );
         for (i, &rate) in self.rates.iter().enumerate() {
             menu::check(root, RATE + i, self.rate.get() == rate);
         }
-        let idle = self.activity.get() == FileActivity::Idle;
         let cancellable = self.cancel.borrow().is_some();
         // SAFETY: the menu tree remains owned by the viewer in both modes.
         unsafe {
-            for (id, enabled) in [(CANCEL, cancellable), (UPLOAD, idle), (DOWNLOAD, idle)] {
+            for (id, enabled) in [
+                (AUTO_CLIPBOARD, gate.menu_auto_clipboard),
+                (COPY, gate.menu_copy),
+                (SEND, gate.menu_send),
+                (CANCEL, cancellable),
+                (UPLOAD, gate.menu_upload),
+                (DOWNLOAD, gate.menu_download),
+            ] {
                 EnableMenuItem(
                     root,
                     id as u32,
@@ -799,9 +841,30 @@ impl Actions {
         }
     }
     fn perform(&self, hwnd: HWND, action: usize) -> Result<()> {
+        let dlp = self.dlp.get();
         match action {
             AUTO_CLIPBOARD => self.toggle_auto_clipboard(hwnd),
             COPY | SEND => {
+                if action == COPY && !dlp.allows_clipboard_write() {
+                    self.status(
+                        hwnd,
+                        tr(
+                            "Remote -> local clipboard disabled by server DLP policy",
+                            "服务器安全策略已禁止从远端复制剪贴板",
+                        ),
+                    );
+                    return Ok(());
+                }
+                if action == SEND && !dlp.allows_clipboard_read() {
+                    self.status(
+                        hwnd,
+                        tr(
+                            "Local -> remote clipboard disabled by server DLP policy",
+                            "服务器安全策略已禁止发送本机剪贴板到远端",
+                        ),
+                    );
+                    return Ok(());
+                }
                 if self.sending.get() {
                     return Ok(());
                 }
@@ -833,6 +896,26 @@ impl Actions {
                 });
             }
             UPLOAD | DOWNLOAD => {
+                if action == UPLOAD && !dlp.allows_file_upload() {
+                    self.status(
+                        hwnd,
+                        tr(
+                            "File upload disabled by server DLP policy",
+                            "服务器安全策略已禁止上传文件",
+                        ),
+                    );
+                    return Ok(());
+                }
+                if action == DOWNLOAD && !dlp.allows_file_download() {
+                    self.status(
+                        hwnd,
+                        tr(
+                            "File download disabled by server DLP policy",
+                            "服务器安全策略已禁止下载文件",
+                        ),
+                    );
+                    return Ok(());
+                }
                 if self.activity.get() != FileActivity::Idle {
                     self.status(
                         hwnd,
@@ -904,7 +987,7 @@ impl Actions {
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
                 Reply::RemoteWatchText(s) => {
-                    if !self.auto_clipboard.get() {
+                    if !self.dlp_gate().clipboard_watch {
                         continue;
                     }
                     let normalized = s.replace("\r\n", "\n");
@@ -938,6 +1021,18 @@ impl Actions {
                                 "Text sent. Paste in the remote app",
                                 "文本已发送，可在远端应用中粘贴",
                             ),
+                            Err(ref err)
+                                if xb_transport::as_denial(err) == Some(Denial::Forbidden) =>
+                            {
+                                tr(
+                                    "Clipboard blocked by server DLP policy",
+                                    "剪贴板操作被服务器安全策略拦截",
+                                )
+                            }
+                            Err(ref err) if xb_client::clipboard::is_unsupported(err) => tr(
+                                "Clipboard blocked by server policy or unavailable",
+                                "剪贴板被服务器安全策略拦截或当前不可用",
+                            ),
                             _ => tr(
                                 "Clipboard unavailable or too large",
                                 "剪贴板不可用或内容超限",
@@ -958,6 +1053,13 @@ impl Actions {
                             tr(
                                 "Cancellation requested. Check destination",
                                 "已请求取消，请核对目标文件",
+                            ),
+                        ),
+                        Some(Err(ref err)) if files::is_rejected(err) => self.status(
+                            hwnd,
+                            tr(
+                                "File transfer blocked by server DLP policy or unavailable",
+                                "文件传输被服务器安全策略拒绝或目标不可用",
                             ),
                         ),
                         Some(Err(_)) => self.status(

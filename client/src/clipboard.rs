@@ -13,6 +13,26 @@ use xb_protocol::{
 };
 use xb_transport::Wire;
 
+/// Typed error returned when the server replies `Clipboard::Unsupported`
+/// (e.g. blocked by DLP policy, empty/non-text selection, or timeout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardUnsupported;
+
+impl std::fmt::Display for ClipboardUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no supported clipboard text, invalid size, selection timeout, or policy block")
+    }
+}
+impl std::error::Error for ClipboardUnsupported {}
+
+/// Return `true` if `err` represents a server `Clipboard::Unsupported` reply
+/// (or a `Denial::Forbidden` channel refusal).
+pub fn is_unsupported(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<ClipboardUnsupported>().is_some())
+        || xb_transport::as_denial(err) == Some(xb_protocol::control::Denial::Forbidden)
+}
+
 pub async fn exchange(
     endpoint: &Connection,
     ticket: &Ticket,
@@ -30,9 +50,7 @@ pub async fn exchange(
     channel.finish().await?;
     match (&reply, reading) {
         (Clipboard::Value(_), true) | (Clipboard::Done, false) => Ok(reply),
-        (Clipboard::Unsupported, _) => {
-            bail!("no supported clipboard text, invalid size, or selection timeout")
-        }
+        (Clipboard::Unsupported, _) => Err(anyhow::Error::new(ClipboardUnsupported)),
         _ => bail!("unexpected clipboard response"),
     }
 }
@@ -54,12 +72,12 @@ pub async fn watch(
                 .await?;
             loop {
                 let packet = channel.read(TEXT_LIMIT).await?;
-                if let Clipboard::Value(s) = Clipboard::decode(packet, ticket.epoch)? {
-                    on_value(s);
+                match Clipboard::decode(packet, ticket.epoch)? {
+                    Clipboard::Value(s) => on_value(s),
+                    Clipboard::Unsupported => return Ok(false),
+                    _ => {}
                 }
             }
-            #[allow(unreachable_code)]
-            Ok::<(), anyhow::Error>(())
         };
         let outcome = tokio::select! {
             biased;
@@ -67,16 +85,21 @@ pub async fn watch(
                 if *stop.borrow() {
                     break;
                 }
-                Ok(())
+                Ok(true)
             }
             res = run_once => res,
         };
-        if *stop.borrow() {
+        if *stop.borrow() || matches!(outcome, Ok(false)) {
+            break;
+        }
+        if let Err(ref e) = outcome
+            && xb_transport::as_denial(e) == Some(xb_protocol::control::Denial::Forbidden)
+        {
             break;
         }
         let retry_delay = match outcome {
             Err(ref e) if format!("{e:#}").contains("elapsed") => Duration::from_millis(50),
-            Ok(()) => Duration::from_millis(50),
+            Ok(_) => Duration::from_millis(50),
             Err(_) => Duration::from_secs(1),
         };
         tokio::select! {

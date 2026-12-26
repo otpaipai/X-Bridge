@@ -25,7 +25,7 @@ use windows_sys::Win32::{
     },
 };
 use xb_client::{
-    connection::{self, Connection},
+    connection::{self, Connection, MfaChallenge, MfaPrompter},
     pairing::Pairing,
     profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile},
     site::{self, Login, certs_ready},
@@ -62,6 +62,7 @@ const PAIR: i32 = 121;
 const NEW_PROFILE: i32 = 122;
 const FINISHED: u32 = WM_APP + 20;
 const VIEWER_EXITED: u32 = WM_APP + 21;
+const MFA_REQUEST: u32 = WM_APP + 22;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
 const NAVY: u32 = 0x122337;
@@ -207,6 +208,7 @@ struct Reply {
 }
 
 type ResultSlot = Arc<Mutex<Option<(Job, Result<Reply>)>>>;
+type MfaSlot = Arc<Mutex<Option<(MfaChallenge, std::sync::mpsc::SyncSender<Option<String>>)>>>;
 
 impl Job {
     fn work(&mut self) -> Result<Reply> {
@@ -754,6 +756,7 @@ struct Launcher {
     active_viewers: Arc<AtomicUsize>,
     launcher_closed: Cell<bool>,
     result: ResultSlot,
+    mfa: MfaSlot,
     status: RefCell<String>,
 }
 
@@ -1839,6 +1842,7 @@ impl Launcher {
             site::connection(&site, mode, devices().as_deref(), password)?
         };
         connection.endpoint.file_mbps = site.file_mbps;
+        connection.set_mfa_prompter(self.mfa_prompter(h));
         let peer = match &action {
             Action::Open(row) | Action::Terminate(row) => site::known_peer(
                 &self.history.borrow(),
@@ -1878,6 +1882,28 @@ impl Launcher {
             },
         );
         Ok(())
+    }
+
+    fn mfa_prompter(&self, h: HWND) -> MfaPrompter {
+        let slot = self.mfa.clone();
+        let window = h as usize;
+        Arc::new(move |challenge: &MfaChallenge| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            {
+                let mut guard = ffi::lock_unpoison(&slot);
+                if let Some((_, old_tx)) = guard.take() {
+                    let _ = old_tx.try_send(None);
+                }
+                *guard = Some((challenge.clone(), tx));
+            }
+            // SAFETY: wake-up signal only; challenge and reply channel stay in `slot`.
+            let posted = unsafe { PostMessageW(window as HWND, MFA_REQUEST, 0, 0) };
+            if posted == 0 {
+                let _ = ffi::lock_unpoison(&slot).take();
+                return Ok(None);
+            }
+            Ok(rx.recv().unwrap_or(None))
+        })
     }
 
     fn dispatch(&self, h: HWND, mut job: Job) {
@@ -2858,6 +2884,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ui.complete(h);
                     0
                 }
+                MFA_REQUEST => {
+                    if let Some((challenge, tx)) = ffi::lock_unpoison(&ui.mfa).take() {
+                        let owner = if IsWindowVisible(h) != 0 {
+                            h
+                        } else {
+                            null_mut()
+                        };
+                        let answer = dialog::prompt_challenge(owner, &challenge);
+                        let _ = tx.try_send(answer);
+                    }
+                    0
+                }
                 VIEWER_EXITED => {
                     if ui.launcher_closed.get() && ui.active_viewers.load(Ordering::Acquire) == 0 {
                         DestroyWindow(h);
@@ -2900,6 +2938,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     0
                 }
                 WM_DESTROY => {
+                    if let Some((_, tx)) = ffi::lock_unpoison(&ui.mfa).take() {
+                        let _ = tx.try_send(None);
+                    }
                     PostQuitMessage(0);
                     0
                 }
@@ -2969,6 +3010,7 @@ pub fn run() -> Result<()> {
         active_viewers: Arc::new(AtomicUsize::new(0)),
         launcher_closed: Cell::new(false),
         result: Arc::new(Mutex::new(None)),
+        mfa: Arc::new(Mutex::new(None)),
         status: RefCell::new(String::new()),
     });
     // SAFETY: all pointers are valid through creation, and the Box remains

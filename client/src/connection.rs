@@ -6,14 +6,59 @@ use std::{sync::Arc, time::Duration};
 use xb_protocol::{
     Size,
     control::{
-        AuthState, Channel, ClusterInfo, Control, Denial, Info, LaunchCatalog, LoginRequest,
-        MAX_CONTROL, Ticket,
+        AuthState, Channel, ClusterInfo, Control, Denial, DlpPolicy, FEAT_MFA_DLP, Info,
+        LaunchCatalog, LoginRequest, MAX_CHALLENGE_RESPONSE, MAX_CONTROL, Ticket,
     },
 };
 use xb_transport::{
-    ClientEndpoint, Wire,
-    portable::{SshCredential, SshHostPolicy, open_direct},
+    ClientEndpoint, ProtocolFailure, Wire,
+    portable::{SshCredential, SshHostPolicy, SshInteractiveChallenge, SshPrompter, open_direct},
 };
+
+/// Maximum interactive PAM / 2FA challenge rounds accepted for a single login.
+pub const MAX_MFA_ROUNDS: usize = 6;
+
+/// One interactive authentication prompt (PAM 2FA / OTP, SSH
+/// `keyboard-interactive`, or encrypted SSH private-key passphrase).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MfaChallenge {
+    pub header: String,
+    pub info: String,
+    pub prompt: String,
+    pub echo: bool,
+}
+
+/// Blocking callback answering one [`MfaChallenge`]. Returning `Ok(None)`
+/// cancels authentication. Always invoked on a blocking thread via
+/// `tokio::task::spawn_blocking`.
+pub type MfaPrompter = Arc<dyn Fn(&MfaChallenge) -> Result<Option<String>> + Send + Sync>;
+
+/// Bridge a generic [`MfaPrompter`] to `xb_transport::portable::SshPrompter`
+/// for SSH `keyboard-interactive` OTP prompts and encrypted SSH private-key
+/// passphrases.
+pub fn ssh_prompter(prompter: MfaPrompter) -> SshPrompter {
+    Arc::new(move |challenge: SshInteractiveChallenge| {
+        let mut answers = Vec::with_capacity(challenge.prompts.len());
+        for (prompt, echo) in challenge.prompts {
+            let prompt = if prompt.trim().is_empty() {
+                "Response: ".to_owned()
+            } else {
+                prompt
+            };
+            let item = MfaChallenge {
+                header: challenge.name.clone(),
+                info: challenge.instructions.clone(),
+                prompt,
+                echo,
+            };
+            match prompter(&item)? {
+                Some(answer) => answers.push(answer),
+                None => bail!("multi-factor authentication cancelled"),
+            }
+        }
+        Ok(answers)
+    })
+}
 
 #[derive(Clone)]
 struct Password {
@@ -27,6 +72,7 @@ pub struct Connection {
     password: Option<Password>,
     pub ssh_host_fp: Option<String>,
     route: Option<(String, Option<String>)>,
+    mfa_prompter: Option<MfaPrompter>,
 }
 
 pub fn host_port(address: &str, default: u16) -> Result<(&str, u16)> {
@@ -73,11 +119,19 @@ impl From<ClientEndpoint> for Connection {
             password: None,
             ssh_host_fp: None,
             route: None,
+            mfa_prompter: None,
         }
     }
 }
 
 impl Connection {
+    pub fn set_mfa_prompter(&mut self, prompter: impl Into<Option<MfaPrompter>>) {
+        self.mfa_prompter = prompter.into();
+    }
+
+    pub fn mfa_prompter(&self) -> Option<&MfaPrompter> {
+        self.mfa_prompter.as_ref()
+    }
     pub fn password(&mut self, user: String, secret: String) -> Result<()> {
         ensure!(
             !secret.is_empty()
@@ -118,14 +172,14 @@ impl Connection {
                 .ssh_host_fp
                 .clone()
                 .map_or(SshHostPolicy::Prompt, SshHostPolicy::Fingerprint);
-            let (wire, fp, _) = open_direct(
-                host,
-                port,
-                &pw.user,
-                SshCredential::Password(pw.secret.to_string()),
-                policy,
-            )
-            .await?;
+            let credential = match &self.mfa_prompter {
+                Some(prompter) => SshCredential::PasswordMfa {
+                    password: pw.secret.to_string(),
+                    prompter: ssh_prompter(Arc::clone(prompter)),
+                },
+                None => SshCredential::Password(pw.secret.to_string()),
+            };
+            let (wire, fp, _) = open_direct(host, port, &pw.user, credential, policy).await?;
             self.ssh_host_fp = Some(fp);
             wire
         } else {
@@ -140,7 +194,14 @@ impl Connection {
                     self.endpoint.tofu = false;
                 }
                 if let Some(pw) = &self.password {
-                    let identity = authenticate(&mut wire, &pw.user, &pw.secret, pair).await?;
+                    let identity = authenticate(
+                        &mut wire,
+                        &pw.user,
+                        &pw.secret,
+                        pair,
+                        self.mfa_prompter.as_ref(),
+                    )
+                    .await?;
                     if let Some(device) = pair {
                         ensure!(
                             identity.paired_fingerprint.as_deref() == Some(device.fingerprint()),
@@ -248,25 +309,83 @@ impl Connection {
     }
 }
 
-async fn authenticate(
+pub async fn authenticate(
     wire: &mut Wire,
     user: &str,
     password: &str,
     device: Option<&Pairing>,
+    prompter: Option<&MfaPrompter>,
 ) -> Result<AuthState> {
     let request = LoginRequest {
         user: user.into(),
         password: password.into(),
         pair: device.map(Pairing::request),
     };
-    let Control::Identity(state) = wire.request(Control::Authenticate(request)).await? else {
-        bail!("expected login response");
-    };
-    ensure!(
-        state.authenticated && state.user == user,
-        "login was not confirmed"
-    );
-    Ok(state)
+    let mut response = wire.request(Control::Authenticate(request)).await?;
+    for round in 0..=MAX_MFA_ROUNDS {
+        match response {
+            Control::Identity(state) => {
+                ensure!(
+                    state.authenticated && state.user == user,
+                    "login was not confirmed"
+                );
+                return Ok(state);
+            }
+            Control::AuthChallenge {
+                token,
+                prompt,
+                echo,
+                info,
+            } => {
+                if round == MAX_MFA_ROUNDS {
+                    bail!("multi-factor authentication exceeded {MAX_MFA_ROUNDS} rounds");
+                }
+                let Some(prompter) = prompter else {
+                    bail!("server requires multi-factor authentication");
+                };
+                let challenge = MfaChallenge {
+                    header: String::new(),
+                    info,
+                    prompt,
+                    echo,
+                };
+                let cb = Arc::clone(prompter);
+                let answer = tokio::task::spawn_blocking(move || cb(&challenge))
+                    .await
+                    .context("multi-factor authentication prompt task failed")??;
+                let Some(answer) = answer else {
+                    bail!("multi-factor authentication cancelled");
+                };
+                ensure!(
+                    answer.len() <= MAX_CHALLENGE_RESPONSE && !answer.as_bytes().contains(&0),
+                    "invalid authentication challenge response"
+                );
+                response = wire
+                    .request(Control::AuthRespond {
+                        token,
+                        response: answer,
+                    })
+                    .await?;
+            }
+            _ => bail!("expected login response"),
+        }
+    }
+    unreachable!()
+}
+
+/// Query the server's active DLP policy when `FEAT_MFA_DLP` was negotiated,
+/// falling back gracefully to `DlpPolicy::default()` against 0.6–0.8 servers.
+pub async fn query_policy(wire: &mut Wire) -> Result<DlpPolicy> {
+    if !wire.negotiated().has(FEAT_MFA_DLP) {
+        return Ok(DlpPolicy::default());
+    }
+    wire.control(Control::QueryPolicy).await?;
+    match Control::decode(&wire.read(MAX_CONTROL).await?)? {
+        Control::Policy(policy) => Ok(policy),
+        Control::Denied(Denial::Protocol) => Ok(DlpPolicy::default()),
+        Control::Denied(reason) => Err(anyhow::Error::new(ProtocolFailure::Denied(reason))),
+        _ => bail!("expected DLP policy response"),
+    }
 }
 
 // Only unsupported requests fall back. A denial of access, malformed reply or
@@ -337,4 +456,256 @@ pub async fn create_desktop(
         bail!("expected new session");
     };
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use xb_protocol::control::{ClipboardPolicy, FilePolicy, Requirements};
+
+    fn ok_identity(user: &str) -> AuthState {
+        AuthState {
+            authenticated: true,
+            user: user.into(),
+            is_admin: false,
+            paired_fingerprint: None,
+        }
+    }
+
+    async fn run_mfa_rounds(rounds: usize) -> Result<AuthState> {
+        let (a, b) = tokio::io::duplex(8192);
+        let mut client = Wire::new(a);
+        let mut server = Wire::new(b);
+        let seen = Arc::new(Mutex::new(Vec::<MfaChallenge>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let prompter: MfaPrompter = Arc::new(move |c| {
+            let mut log = seen_cb.lock().unwrap();
+            let idx = log.len() + 1;
+            log.push(c.clone());
+            Ok(Some(format!("ans-{idx}")))
+        });
+
+        let server_task = async {
+            let Control::Authenticate(req) = server.recv().await? else {
+                bail!("expected Authenticate");
+            };
+            assert_eq!(req.user, "alice");
+            assert_eq!(req.password, "pw");
+            for r in 1..=rounds {
+                server
+                    .control(Control::AuthChallenge {
+                        token: format!("tok-{r}"),
+                        prompt: format!("Prompt {r}: "),
+                        echo: r % 2 == 1,
+                        info: format!("Banner round {r}"),
+                    })
+                    .await?;
+                let Control::AuthRespond { token, response } = server.recv().await? else {
+                    bail!("expected AuthRespond for round {r}");
+                };
+                assert_eq!(token, format!("tok-{r}"));
+                assert_eq!(response, format!("ans-{r}"));
+            }
+            server
+                .control(Control::Identity(ok_identity("alice")))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+
+        let client_task = authenticate(&mut client, "alice", "pw", None, Some(&prompter));
+        let ((), state) = tokio::try_join!(server_task, client_task)?;
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), rounds);
+        for (i, item) in log.iter().enumerate() {
+            let r = i + 1;
+            assert_eq!(item.prompt, format!("Prompt {r}: "));
+            assert_eq!(item.info, format!("Banner round {r}"));
+            assert_eq!(item.echo, r % 2 == 1);
+        }
+        Ok(state)
+    }
+
+    #[tokio::test]
+    async fn authenticate_handles_zero_one_two_three_and_six_mfa_rounds() -> Result<()> {
+        for rounds in [0, 1, 2, 3, MAX_MFA_ROUNDS] {
+            let state = run_mfa_rounds(rounds).await?;
+            assert!(state.authenticated);
+            assert_eq!(state.user, "alice");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authenticate_fails_cleanly_without_prompter() -> Result<()> {
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = Wire::new(a);
+        let mut server = Wire::new(b);
+        let server_task = async {
+            let _ = server.recv().await?;
+            server
+                .control(Control::AuthChallenge {
+                    token: "t1".into(),
+                    prompt: "OTP: ".into(),
+                    echo: false,
+                    info: String::new(),
+                })
+                .await
+        };
+        let (srv, cli) = tokio::join!(
+            server_task,
+            authenticate(&mut client, "alice", "pw", None, None)
+        );
+        srv?;
+        let err = cli.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("server requires multi-factor authentication"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authenticate_propagates_user_cancel() -> Result<()> {
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = Wire::new(a);
+        let mut server = Wire::new(b);
+        let cancel: MfaPrompter = Arc::new(|_| Ok(None));
+        let server_task = async {
+            let _ = server.recv().await?;
+            server
+                .control(Control::AuthChallenge {
+                    token: "t1".into(),
+                    prompt: "Verification code: ".into(),
+                    echo: true,
+                    info: "Enter code".into(),
+                })
+                .await
+        };
+        let (srv, cli) = tokio::join!(
+            server_task,
+            authenticate(&mut client, "alice", "pw", None, Some(&cancel))
+        );
+        srv?;
+        let err = cli.unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authenticate_rejects_exceeding_max_mfa_rounds() -> Result<()> {
+        let (a, b) = tokio::io::duplex(8192);
+        let mut client = Wire::new(a);
+        let mut server = Wire::new(b);
+        let prompter: MfaPrompter = Arc::new(|_| Ok(Some("123456".into())));
+        let server_task = async {
+            let _ = server.recv().await?;
+            for r in 1..=MAX_MFA_ROUNDS {
+                server
+                    .control(Control::AuthChallenge {
+                        token: format!("t{r}"),
+                        prompt: "Code: ".into(),
+                        echo: false,
+                        info: String::new(),
+                    })
+                    .await?;
+                let Control::AuthRespond { .. } = server.recv().await? else {
+                    bail!("expected AuthRespond");
+                };
+            }
+            // 7th challenge exceeds MAX_MFA_ROUNDS
+            server
+                .control(Control::AuthChallenge {
+                    token: "t7".into(),
+                    prompt: "Too many: ".into(),
+                    echo: false,
+                    info: String::new(),
+                })
+                .await
+        };
+        let (srv, cli) = tokio::join!(
+            server_task,
+            authenticate(&mut client, "alice", "pw", None, Some(&prompter))
+        );
+        srv?;
+        let err = cli.unwrap_err();
+        assert!(err.to_string().contains("exceeded"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn ssh_prompter_bridges_multi_prompt_passphrase_and_cancel() -> Result<()> {
+        let captured = Arc::new(Mutex::new(Vec::<MfaChallenge>::new()));
+        let cap = Arc::clone(&captured);
+        let prompter: MfaPrompter = Arc::new(move |c| {
+            cap.lock().unwrap().push(c.clone());
+            Ok(Some(format!("reply:{}", c.prompt)))
+        });
+        let bridged = ssh_prompter(prompter);
+        let answers = bridged(SshInteractiveChallenge {
+            name: "Duo".into(),
+            instructions: "Select option".into(),
+            prompts: vec![("Option: ".into(), true), ("Passcode: ".into(), false)],
+        })?;
+        assert_eq!(answers, vec!["reply:Option: ", "reply:Passcode: "]);
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].header, "Duo");
+        assert_eq!(seen[0].info, "Select option");
+        assert!(seen[0].echo);
+        assert!(!seen[1].echo);
+
+        let cancel: MfaPrompter = Arc::new(|_| Ok(None));
+        let cancel_bridge = ssh_prompter(cancel);
+        let err = cancel_bridge(SshInteractiveChallenge {
+            name: "SSH key passphrase".into(),
+            instructions: "Enter passphrase".into(),
+            prompts: vec![("SSH key passphrase".into(), false)],
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_policy_negotiates_dlp_and_falls_back_for_legacy_servers() -> Result<()> {
+        // v0.9 server with FEAT_MFA_DLP returns custom policy
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = Wire::new(a);
+        let mut server = Wire::new(b);
+        let expected = DlpPolicy {
+            clipboard: ClipboardPolicy::ClientToServerOnly,
+            files: FilePolicy::UploadOnly,
+        };
+        tokio::try_join!(client.hello(), server.accept_hello())?;
+        let (srv, pol) = tokio::try_join!(
+            async {
+                assert_eq!(server.recv().await?, Control::QueryPolicy);
+                server.control(Control::Policy(expected)).await
+            },
+            query_policy(&mut client)
+        )?;
+        let () = srv;
+        assert_eq!(pol, expected);
+
+        // Legacy v0.8 server without FEAT_MFA_DLP: client must not send QueryPolicy
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = Wire::new(a);
+        let mut server = Wire::new(b);
+        let v08 = Requirements {
+            features: 0x1ffff,
+            max_body: 72 * 1024 * 1024,
+            version: "0.8.0".into(),
+        };
+        tokio::try_join!(client.hello(), async {
+            let Control::Hello(_) = server.recv().await? else {
+                bail!("expected Hello");
+            };
+            server.control(Control::Welcome(v08.clone())).await
+        })?;
+        assert!(!client.negotiated().has(FEAT_MFA_DLP));
+        assert_eq!(query_policy(&mut client).await?, DlpPolicy::default());
+        Ok(())
+    }
 }

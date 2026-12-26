@@ -13,7 +13,7 @@ use std::{
 };
 use xb_protocol::{
     HEADER, MAX_BODY, Op, ROOT, Stamp, applied,
-    control::{Control, Denial, Id, Info, MAX_CONTROL, ShadowAccess, Ticket},
+    control::{Control, Denial, DlpPolicy, Id, Info, MAX_CONTROL, ShadowAccess, Ticket},
     live::{
         ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, RateEstimator, decode_live,
         idle, poll,
@@ -63,6 +63,7 @@ pub struct View {
     pub cursor: Option<CursorShape>,
     pub assist: AssistNotice,
     pub shadow_access: Option<ShadowAccess>,
+    pub dlp: DlpPolicy,
     pub cursor_changes: usize,
     pub cursor_bytes: usize,
     pub measure: bool,
@@ -95,6 +96,15 @@ impl View {
     }
 
     async fn attach_mode(wire: &mut Wire, id: Id, access: Option<ShadowAccess>) -> Result<Self> {
+        let dlp = match crate::connection::query_policy(wire).await {
+            Ok(policy) => policy,
+            Err(err)
+                if access.is_some() && xb_transport::as_denial(&err) == Some(Denial::Forbidden) =>
+            {
+                DlpPolicy::default()
+            }
+            Err(err) => return Err(err),
+        };
         let request = match access {
             None => Control::Attach(id),
             Some(access) => Control::AttachShadow {
@@ -136,6 +146,7 @@ impl View {
             cursor: None,
             assist: AssistNotice::default(),
             shadow_access: access,
+            dlp,
             cursor_changes: 0,
             cursor_bytes: 0,
             measure: false,
