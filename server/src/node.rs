@@ -11,7 +11,7 @@ use crate::{
     auth::{
         AccountDirectory, AuthLimiter, AuthorizedCertCache, NssAccount, PasswordAuthMode,
         check_admin_shadow_policy, default_user_config_dir, ensure_auto_tls, fingerprint_matches,
-        save_paired_cert, verify_secret,
+        log_auth_attempt, save_paired_cert, verify_secret,
     },
     cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions},
     ingress,
@@ -749,6 +749,7 @@ impl NodeGateway {
                             if let Err(denied) =
                                 self.limiter.check_allowed(Some(peer_ip), &req.user)
                             {
+                                log_auth_attempt(&req.user, Some(peer_ip), "rate_limited");
                                 eprintln!("AUDIT RATE_LIMIT user={} peer={peer_ip}", req.user);
                                 wire.control(Control::Denied(denied)).await?;
                                 continue;
@@ -765,6 +766,7 @@ impl NodeGateway {
                                     &self.pam_service,
                                     &req.user,
                                     &req.password,
+                                    Some(peer_ip),
                                 )
                                 .await
                                 .unwrap_or(false)
@@ -773,10 +775,12 @@ impl NodeGateway {
                             };
                             self.limiter.record(Some(peer_ip), &req.user, ok);
                             let Some(acct) = acct_opt.filter(|_| ok) else {
+                                log_auth_attempt(&req.user, Some(peer_ip), "fail");
                                 eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", req.user);
                                 wire.control(Control::Denied(Denial::Unauthorized)).await?;
                                 continue;
                             };
+                            log_auth_attempt(&acct.user, Some(peer_ip), "ok");
                             let fp = match &req.pair {
                                 Some(pair) => Some(self.persist_device_pair(&acct, pair).await?),
                                 None => None,
@@ -1226,9 +1230,10 @@ async fn splice_packets(
                 Ok(p) => p,
                 Err(_) => return Ok::<_, anyhow::Error>(()),
             };
-            if restrict_shadow_controls
-                && let Ok(ctrl) = Control::decode(&pkt)
-                && matches!(
+            if restrict_shadow_controls && let Ok(ctrl) = Control::decode(&pkt) {
+                if let Control::SetShadowAccess(_, access) = ctrl {
+                    eprintln!("AUDIT SET_SHADOW_ACCESS access={access:?}");
+                } else if matches!(
                     ctrl,
                     Control::Resize(..)
                         | Control::Authorize(_)
@@ -1238,12 +1243,12 @@ async fn splice_packets(
                         | Control::CreateSized(..)
                         | Control::CreateDesktop { .. }
                         | Control::Attach(_)
-                )
-            {
-                to_client
-                    .send(&Control::Denied(Denial::Forbidden).encode()?)
-                    .await?;
-                continue;
+                ) {
+                    to_client
+                        .send(&Control::Denied(Denial::Forbidden).encode()?)
+                        .await?;
+                    continue;
+                }
             }
             to_backend.send(&pkt).await?;
         }

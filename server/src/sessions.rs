@@ -1,6 +1,6 @@
 use crate::display::{Display, Launch};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
     sync::{
@@ -514,14 +514,15 @@ impl Registry {
     }
 
     pub fn attach(&self, id: Id) -> Result<Lease> {
-        let mut sessions = self.entries.lock().unwrap();
-        let entry = sessions.get_mut(&id).ok_or(Denial::Unavailable)?;
-        if entry.primary_busy {
-            return Err(Denial::Busy);
-        }
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|_| Denial::Unavailable)?;
-        entry.info.epoch = entry.info.epoch.checked_add(1).ok_or(Denial::Capacity)?;
+        let mut sessions = self.entries.lock().unwrap();
+        let entry = sessions.get_mut(&id).ok_or(Denial::Unavailable)?;
+        let next_epoch = entry.info.epoch.checked_add(1).ok_or(Denial::Capacity)?;
+        if let Some(old_grant) = entry.grant.take() {
+            let _ = old_grant.alive.send(false);
+        }
+        entry.info.epoch = next_epoch;
         entry.primary_busy = true;
         sync_entry_assist(entry);
         let ticket = Ticket {
@@ -533,7 +534,7 @@ impl Registry {
         entry.grant = Some(Grant {
             ticket: ticket.clone(),
             alive,
-            clipboard: Arc::new(Semaphore::new(1)),
+            clipboard: Arc::new(Semaphore::new(4)),
             files: Arc::new(Semaphore::new(1)),
         });
         Ok(Lease {
@@ -545,6 +546,8 @@ impl Registry {
             hub: entry.hub.clone(),
             shadow_id: None,
             shadow_access: None,
+            held_buttons: Mutex::new(BTreeSet::new()),
+            held_keys: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -602,6 +605,8 @@ impl Registry {
             hub: entry.hub.clone(),
             shadow_id: Some(viewer_id),
             shadow_access: Some(access_atom),
+            held_buttons: Mutex::new(BTreeSet::new()),
+            held_keys: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -632,14 +637,25 @@ impl Registry {
     pub fn terminate(&self, id: Id, expected: u64) -> Result<()> {
         let mut sessions = self.entries.lock().unwrap();
         let info = &sessions.get(&id).ok_or(Denial::Unavailable)?.info;
-        if info.epoch != expected {
+        if expected != 0 && info.epoch != expected {
             return Err(Denial::Stale);
         }
-        if info.busy {
-            return Err(Denial::Busy);
-        }
-        let removed = sessions.remove(&id);
+        let mut removed = sessions.remove(&id);
         drop(sessions);
+        if let Some(entry) = &mut removed {
+            if let Some(grant) = entry.grant.take() {
+                let _ = grant.alive.send(false);
+            }
+            for slot in entry.shadows.values() {
+                let _ = slot.alive.send(false);
+            }
+            if let Some(disp) = &entry.display {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while Arc::strong_count(disp) > 1 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
         drop(removed);
         Ok(())
     }
@@ -654,6 +670,8 @@ pub struct Lease {
     pub hub: Arc<MirrorHub>,
     shadow_id: Option<u64>,
     shadow_access: Option<Arc<AtomicU8>>,
+    held_buttons: Mutex<BTreeSet<u8>>,
+    held_keys: Mutex<BTreeSet<u8>>,
 }
 
 impl Lease {
@@ -672,17 +690,90 @@ impl Lease {
         }
     }
 
+    pub fn filter_input(&self, raw: &[Input]) -> Vec<Input> {
+        let mut buttons = self.held_buttons.lock().unwrap();
+        let mut keys = self.held_keys.lock().unwrap();
+        let mut out = Vec::with_capacity(raw.len());
+        for event in raw {
+            match *event {
+                Input::Button { button, down } => {
+                    if !(4..=7).contains(&button) {
+                        if down {
+                            buttons.insert(button);
+                        } else {
+                            buttons.remove(&button);
+                        }
+                    }
+                    out.push(Input::Button { button, down });
+                }
+                Input::Key { code, down } => {
+                    if down {
+                        keys.insert(code);
+                    } else {
+                        keys.remove(&code);
+                    }
+                    out.push(Input::Key { code, down });
+                }
+                Input::ReleaseAll => {
+                    for button in std::mem::take(&mut *buttons) {
+                        out.push(Input::Button {
+                            button,
+                            down: false,
+                        });
+                    }
+                    for code in std::mem::take(&mut *keys) {
+                        out.push(Input::Key { code, down: false });
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    pub fn drain_held_releases(&self) -> Vec<Input> {
+        let buttons = std::mem::take(&mut *self.held_buttons.lock().unwrap());
+        let keys = std::mem::take(&mut *self.held_keys.lock().unwrap());
+        let mut releases = Vec::with_capacity(buttons.len() + keys.len());
+        for button in buttons {
+            releases.push(Input::Button {
+                button,
+                down: false,
+            });
+        }
+        for code in keys {
+            releases.push(Input::Key { code, down: false });
+        }
+        releases
+    }
+
+    fn release_held_on_display(&self) {
+        let releases = self.drain_held_releases();
+        if !releases.is_empty()
+            && let Some(display) = &self.display
+            && let Ok(mut d) = display.lock()
+            && !d.finished()
+        {
+            let _ = d.input(&releases);
+        }
+    }
+
     pub fn set_shadow_access(&self, access: ShadowAccess) -> Result<()> {
         let (Some(vid), Some(atom)) = (self.shadow_id, &self.shadow_access) else {
             return Err(Denial::Forbidden);
         };
         atom.store(access as u8, Ordering::Release);
-        let mut sessions = self.registry.entries.lock().unwrap();
-        let entry = sessions.get_mut(&self.info.id).ok_or(Denial::Unavailable)?;
-        if !entry.shadows.contains_key(&vid) {
-            return Err(Denial::Unavailable);
+        {
+            let mut sessions = self.registry.entries.lock().unwrap();
+            let entry = sessions.get_mut(&self.info.id).ok_or(Denial::Unavailable)?;
+            if !entry.shadows.contains_key(&vid) {
+                return Err(Denial::Unavailable);
+            }
+            sync_entry_assist(entry);
         }
-        sync_entry_assist(entry);
+        if access == ShadowAccess::ViewOnly {
+            self.release_held_on_display();
+        }
         Ok(())
     }
 
@@ -702,6 +793,8 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        self.release_held_on_display();
+
         if let Some(vid) = self.shadow_id {
             let mut still_any = true;
             let removed = {
@@ -727,20 +820,17 @@ impl Drop for Lease {
             return;
         }
 
-        // Primary lease drop: stop auxiliary streams first.
+        // Primary lease drop: guard against evicted older epoch clobbering a newer takeover.
         let (grant, should_disconnect) = {
             let mut entries = self.registry.entries.lock().unwrap();
             if let Some(entry) = entries.get_mut(&self.info.id) {
-                let grant = if entry.info.epoch == self.info.epoch {
-                    entry.grant.take()
-                } else {
-                    None
-                };
-                if entry.info.epoch == self.info.epoch {
+                let is_current = entry.info.epoch == self.info.epoch;
+                let grant = if is_current { entry.grant.take() } else { None };
+                if is_current {
                     entry.primary_busy = false;
                     sync_entry_assist(entry);
                 }
-                (grant, !entry.info.busy)
+                (grant, is_current && !entry.info.busy)
             } else {
                 (None, false)
             }
@@ -782,12 +872,20 @@ mod tests {
             r.bind(&bad, Channel::Files).err(),
             Some(Denial::Unavailable)
         );
-        let text = r.bind(&ticket, Channel::Clipboard).unwrap();
+        let text1 = r.bind(&ticket, Channel::Clipboard).unwrap();
+        let text2 = r.bind(&ticket, Channel::Clipboard).unwrap();
+        let text3 = r.bind(&ticket, Channel::Clipboard).unwrap();
+        let text4 = r.bind(&ticket, Channel::Clipboard).unwrap();
+        assert_eq!(
+            r.bind(&ticket, Channel::Clipboard).err(),
+            Some(Denial::Busy)
+        );
         let files = r.bind(&ticket, Channel::Files).unwrap();
         assert_eq!(r.bind(&ticket, Channel::Files).err(), Some(Denial::Busy));
-        assert!(*text.active.borrow());
+        assert!(*text1.active.borrow());
+        drop((text2, text3, text4));
         drop(primary);
-        assert!(!*text.active.borrow());
+        assert!(!*text1.active.borrow());
         assert!(!*files.active.borrow());
         let next = r.attach(a.id).unwrap();
         assert_eq!(
@@ -823,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn ownership_lease_and_reconnect() {
+    fn ownership_lease_takeover_and_force_terminate() {
         let a = Registry::default();
         let b = Registry::default();
         let s = a
@@ -831,17 +929,138 @@ mod tests {
             .unwrap();
         assert_eq!(b.get(s.id), Err(Denial::Unavailable));
         assert_eq!(b.terminate(s.id, 0), Err(Denial::Unavailable));
-        let first = a.attach(s.id).unwrap();
-        assert_eq!(a.attach(s.id).err(), Some(Denial::Busy));
-        assert_eq!(a.terminate(s.id, 1), Err(Denial::Busy));
-        drop(first);
-        let second = a.attach(s.id).unwrap();
-        assert_eq!(second.info.epoch, 2);
-        assert_eq!(a.terminate(s.id, 1), Err(Denial::Stale));
-        drop(second);
+
+        // Same-owner seamless takeover while lease1 is still held!
+        let lease1 = a.attach(s.id).unwrap();
+        assert_eq!(lease1.info.epoch, 1);
+        let clip1 = a.bind(&lease1.ticket, Channel::Clipboard).unwrap();
+        assert!(*lease1.active.borrow());
+        assert!(*clip1.active.borrow());
+
+        let lease2 = a.attach(s.id).unwrap();
+        assert_eq!(lease2.info.epoch, 2);
+        assert!(!*lease1.active.borrow());
+        assert!(!*clip1.active.borrow());
+        assert!(*lease2.active.borrow());
+        assert_eq!(
+            a.bind(&lease1.ticket, Channel::Clipboard).err(),
+            Some(Denial::Unavailable)
+        );
+
+        // CRITICAL: dropping evicted lease1 AFTER lease2 took over must NOT clobber
+        // lease2's primary_busy flag or grant!
+        drop(lease1);
+        let cur = a.get(s.id).unwrap();
+        assert!(cur.busy);
+        assert_eq!(cur.epoch, 2);
+        assert!(*lease2.active.borrow());
+        let clip2 = a.bind(&lease2.ticket, Channel::Clipboard).unwrap();
+        let files2 = a.bind(&lease2.ticket, Channel::Files).unwrap();
+        assert!(*clip2.active.borrow());
+        assert!(*files2.active.borrow());
+
+        // Stale epoch is still rejected, while matching epoch (or 0) force-terminates busy session!
         assert_eq!(a.terminate(s.id, 1), Err(Denial::Stale));
         a.terminate(s.id, 2).unwrap();
+        assert!(!*lease2.active.borrow());
+        assert!(!*clip2.active.borrow());
+        assert!(!*files2.active.borrow());
         assert!(a.list().is_empty());
+        drop(lease2);
+    }
+
+    #[test]
+    fn per_lease_key_and_button_isolation_on_release_all_and_disconnect() {
+        let r = Registry::default();
+        let s = r
+            .create("shared-eda".into(), Size { w: 1280, h: 720 }, None)
+            .unwrap();
+        r.entries.lock().unwrap().get_mut(&s.id).unwrap().info.live = true;
+
+        let primary = r.attach(s.id).unwrap();
+        let shadow = r
+            .attach_shadow(s.id, ShadowAccess::SharedInput, "admin".into(), true)
+            .unwrap();
+
+        // Primary holds Shift_L (50), left button (1), and scrolls wheel (4 — not tracked as held).
+        let p_out = primary.filter_input(&[
+            Input::Key {
+                code: 50,
+                down: true,
+            },
+            Input::Button {
+                button: 1,
+                down: true,
+            },
+            Input::Button {
+                button: 4,
+                down: true,
+            },
+        ]);
+        assert_eq!(p_out.len(), 3);
+
+        // Shadow holds 'a' (38) and right button (3).
+        let s_out = shadow.filter_input(&[
+            Input::Key {
+                code: 38,
+                down: true,
+            },
+            Input::Button {
+                button: 3,
+                down: true,
+            },
+        ]);
+        assert_eq!(s_out.len(), 2);
+
+        // Shadow focus-loss ReleaseAll releases ONLY shadow's button 3 and key 38!
+        let s_rel = shadow.filter_input(&[Input::ReleaseAll]);
+        assert_eq!(
+            s_rel,
+            vec![
+                Input::Button {
+                    button: 3,
+                    down: false,
+                },
+                Input::Key {
+                    code: 38,
+                    down: false,
+                },
+            ]
+        );
+        // Primary's Shift_L (50) and button 1 are STILL held!
+        assert_eq!(*primary.held_keys.lock().unwrap(), BTreeSet::from([50]));
+        assert_eq!(*primary.held_buttons.lock().unwrap(), BTreeSet::from([1]));
+
+        // Shadow presses 'b' (56) and abruptly disconnects -> drains ONLY key 56, leaving primary untouched!
+        shadow.filter_input(&[Input::Key {
+            code: 56,
+            down: true,
+        }]);
+        assert_eq!(
+            shadow.drain_held_releases(),
+            vec![Input::Key {
+                code: 56,
+                down: false,
+            }]
+        );
+        drop(shadow);
+        assert_eq!(*primary.held_keys.lock().unwrap(), BTreeSet::from([50]));
+        assert_eq!(*primary.held_buttons.lock().unwrap(), BTreeSet::from([1]));
+
+        // Primary ReleaseAll now releases primary's button 1 and key 50.
+        assert_eq!(
+            primary.filter_input(&[Input::ReleaseAll]),
+            vec![
+                Input::Button {
+                    button: 1,
+                    down: false,
+                },
+                Input::Key {
+                    code: 50,
+                    down: false,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -900,13 +1119,22 @@ mod tests {
         // Primary disconnects while admin is still viewing -> owner can reclaim Primary!
         drop(primary);
         assert!(r.get(s.id).unwrap().busy);
-        assert_eq!(r.terminate(s.id, 1), Err(Denial::Busy));
         let reclaimed = r.attach(s.id).unwrap();
         assert_eq!(reclaimed.hub.total_viewers(), 2);
 
         drop(admin);
         assert!(reclaimed.hub.assist_for(None).viewers.is_empty());
         assert_eq!(reclaimed.hub.total_viewers(), 1);
+
+        // Force-terminate cancels active primary and shadow viewers immediately
+        let admin2 = r
+            .attach_shadow(s.id, ShadowAccess::ViewOnly, "admin_li".into(), true)
+            .unwrap();
+        assert!(*reclaimed.active.borrow());
+        assert!(*admin2.active.borrow());
+        r.terminate(s.id, reclaimed.info.epoch).unwrap();
+        assert!(!*reclaimed.active.borrow());
+        assert!(!*admin2.active.borrow());
     }
 
     #[test]

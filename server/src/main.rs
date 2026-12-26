@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use auth::{
     AuthLimiter, AuthorizedCertCache, PasswordAuthMode, authorized_dir_for_home,
     current_os_account, default_user_config_dir, ensure_auto_tls, list_paired_devices,
-    revoke_paired_device, save_paired_cert, set_passwd_entry, verify_secret,
+    log_auth_attempt, revoke_paired_device, save_paired_cert, set_passwd_entry, verify_secret,
 };
 use clap::{Args, Parser, Subcommand};
 use cluster::{NodePublisher, cluster_nodes_dir, default_node_name, read_user_cluster_sessions};
@@ -33,6 +33,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixListener, UnixStream},
     sync::Semaphore,
 };
@@ -41,7 +42,7 @@ use xb_protocol::control::{
     AuthState, Channel, ClusterInfo, Control, Denial, DesktopProfile, LaunchCatalog,
     MAX_CLUSTER_SESSIONS, TlsBootstrap,
 };
-use xb_protocol::{MAX_PIXELS, Size};
+use xb_protocol::{MAX_PIXELS, MAX_SIDE, Size};
 use xb_transport::{
     DynamicTlsGate, TlsGate, Wire,
     cert::{fingerprint_sha256, parse_pem_cert},
@@ -351,6 +352,29 @@ struct ConnContext {
     from_ingress: bool,
 }
 
+fn session_capacity(default_cap: Size, requested: Size) -> std::result::Result<Size, Denial> {
+    xb_protocol::control::desktop_size(requested).map_err(|_| Denial::Geometry)?;
+    let expanded = Size {
+        w: default_cap.w.max(requested.w),
+        h: default_cap.h.max(requested.h),
+    };
+    if expanded.w <= MAX_SIDE
+        && expanded.h <= MAX_SIDE
+        && expanded.pixels().is_ok_and(|p| p <= MAX_PIXELS)
+    {
+        return Ok(expanded);
+    }
+    let max_w = ((MAX_PIXELS / requested.h as usize) as u32)
+        .min(MAX_SIDE)
+        .max(requested.w);
+    let w = default_cap.w.min(max_w).max(requested.w);
+    let max_h = ((MAX_PIXELS / w as usize) as u32)
+        .min(MAX_SIDE)
+        .max(requested.h);
+    let h = default_cap.h.min(max_h).max(requested.h);
+    Ok(Size { w, h })
+}
+
 #[derive(Clone)]
 struct TlsBootstrapInfo {
     fingerprint: String,
@@ -465,6 +489,7 @@ impl Service {
                     }
                     Authenticate(req) => {
                         if let Err(denied) = self.limiter.check_allowed(ctx.peer_ip, &req.user) {
+                            log_auth_attempt(&req.user, ctx.peer_ip, "rate_limited");
                             wire.control(Denied(denied)).await?;
                             continue;
                         }
@@ -476,6 +501,7 @@ impl Service {
                                 &self.pam_service,
                                 &req.user,
                                 &req.password,
+                                ctx.peer_ip,
                             )
                             .await
                             .unwrap_or(false)
@@ -484,9 +510,11 @@ impl Service {
                         };
                         self.limiter.record(ctx.peer_ip, &req.user, ok);
                         if !ok {
+                            log_auth_attempt(&req.user, ctx.peer_ip, "fail");
                             wire.control(Denied(Denial::Unauthorized)).await?;
                             continue;
                         }
+                        log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
                         let fp = match &req.pair {
                             Some(pair) => {
                                 let saved = save_paired_cert(&self.authorized_dir, pair)?;
@@ -612,74 +640,85 @@ impl Service {
                     profile,
                 } => {
                     if let Some(sz) = size
-                        && self
-                            .live
-                            .as_ref()
-                            .is_none_or(|c| sz.w > c.capacity.w || sz.h > c.capacity.h)
+                        && self.live.is_none()
+                        && sz != self.size
                     {
                         Err(Denial::Geometry)
                     } else {
                         let target_size = size.unwrap_or(self.size);
-                        let pool = self.registry.clone();
                         let mut config = self.live.clone();
-                        if let Some(c) = &mut config {
-                            c.size = target_size;
-                        }
-                        let res = match self.launch_limit.clone().try_acquire_owned() {
-                            Ok(ticket) => {
-                                tokio::task::spawn_blocking(move || {
-                                    let _ticket = ticket;
-                                    pool.create_with_profile(
-                                        name,
-                                        target_size,
-                                        config.as_ref(),
-                                        profile.as_deref(),
-                                    )
-                                    .map(Details)
-                                })
-                                .await?
-                            }
-                            Err(_) => Err(Denial::Capacity),
+                        let cap_res = match &mut config {
+                            Some(c) => session_capacity(c.capacity, target_size).map(|cap| {
+                                c.size = target_size;
+                                c.capacity = cap;
+                            }),
+                            None => xb_protocol::control::desktop_size(target_size)
+                                .map(|_| ())
+                                .map_err(|_| Denial::Geometry),
                         };
-                        if res.is_ok() {
-                            self.sync_cluster_snapshot();
+                        match cap_res {
+                            Err(denied) => Err(denied),
+                            Ok(()) => {
+                                let pool = self.registry.clone();
+                                let res = match self.launch_limit.clone().try_acquire_owned() {
+                                    Ok(ticket) => {
+                                        tokio::task::spawn_blocking(move || {
+                                            let _ticket = ticket;
+                                            pool.create_with_profile(
+                                                name,
+                                                target_size,
+                                                config.as_ref(),
+                                                profile.as_deref(),
+                                            )
+                                            .map(Details)
+                                        })
+                                        .await?
+                                    }
+                                    Err(_) => Err(Denial::Capacity),
+                                };
+                                if res.is_ok() {
+                                    self.sync_cluster_snapshot();
+                                }
+                                res
+                            }
                         }
-                        res
                     }
                 }
-                CreateSized(_, size)
-                    if self
-                        .live
-                        .as_ref()
-                        .is_none_or(|c| size.w > c.capacity.w || size.h > c.capacity.h) =>
-                {
-                    Err(Denial::Geometry)
-                }
+                CreateSized(_, _) if self.live.is_none() => Err(Denial::Geometry),
                 Create(_) | CreateSized(_, _) => {
                     let (name, size) = match message {
                         Create(name) => (name, self.size),
                         CreateSized(name, size) => (name, size),
                         _ => unreachable!(),
                     };
-                    let pool = self.registry.clone();
                     let mut config = self.live.clone();
-                    if let Some(c) = &mut config {
-                        c.size = size;
-                    }
-                    let res = match self.launch_limit.clone().try_acquire_owned() {
-                        Ok(ticket) => {
-                            tokio::task::spawn_blocking(move || {
-                                let _ticket = ticket;
-                                pool.create(name, size, config.as_ref()).map(Details)
-                            })
-                            .await?
-                        }
-                        Err(_) => Err(Denial::Capacity),
+                    let cap_res = match &mut config {
+                        Some(c) => session_capacity(c.capacity, size).map(|cap| {
+                            c.size = size;
+                            c.capacity = cap;
+                        }),
+                        None => Ok(()),
                     };
-                    if res.is_ok() {
-                        self.sync_cluster_snapshot();
+                    match cap_res {
+                        Err(denied) => Err(denied),
+                        Ok(()) => {
+                            let pool = self.registry.clone();
+                            let res = match self.launch_limit.clone().try_acquire_owned() {
+                                Ok(ticket) => {
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ticket = ticket;
+                                        pool.create(name, size, config.as_ref()).map(Details)
+                                    })
+                                    .await?
+                                }
+                                Err(_) => Err(Denial::Capacity),
+                            };
+                            if res.is_ok() {
+                                self.sync_cluster_snapshot();
+                            }
+                            res
+                        }
                     }
-                    res
                 }
                 Get(id) => self.registry.get(id).map(Details),
                 Bind(ticket, channel) if self.live.is_some() => {
@@ -742,13 +781,33 @@ impl Service {
                     Ok(lease) => {
                         self.sync_cluster_snapshot();
                         wire.control(Attached(lease.info.clone())).await?;
-                        let stamp = match &self.trace {
-                            Some(trace) => trace.serve(&mut wire, lease.info.epoch).await?,
+                        let outcome = match &self.trace {
+                            Some(trace) => live::LiveOutcome::Detached(
+                                trace.serve(&mut wire, lease.info.epoch).await?,
+                            ),
                             None => live::serve(&mut wire, &lease, &self.render).await?,
                         };
                         drop(lease);
-                        self.sync_cluster_snapshot();
-                        Ok(Detached(stamp))
+                        match outcome {
+                            live::LiveOutcome::Detached(stamp) => {
+                                self.sync_cluster_snapshot();
+                                Ok(Detached(stamp))
+                            }
+                            live::LiveOutcome::Evicted => {
+                                self.sync_cluster_snapshot();
+                                let _ = wire.finish().await;
+                                return Ok(());
+                            }
+                            live::LiveOutcome::Completed(stamp) => {
+                                self.registry.reap();
+                                self.sync_cluster_snapshot();
+                                if drain_after_complete(&mut wire, stamp).await {
+                                    continue;
+                                }
+                                let _ = wire.finish().await;
+                                return Ok(());
+                            }
+                        }
                     }
                 },
                 AttachShadow {
@@ -767,10 +826,28 @@ impl Service {
                         Ok(lease) => {
                             self.sync_cluster_snapshot();
                             wire.control(Attached(lease.info.clone())).await?;
-                            let stamp = live::serve(&mut wire, &lease, &self.render).await?;
+                            let outcome = live::serve(&mut wire, &lease, &self.render).await?;
                             drop(lease);
-                            self.sync_cluster_snapshot();
-                            Ok(Detached(stamp))
+                            match outcome {
+                                live::LiveOutcome::Detached(stamp) => {
+                                    self.sync_cluster_snapshot();
+                                    Ok(Detached(stamp))
+                                }
+                                live::LiveOutcome::Evicted => {
+                                    self.sync_cluster_snapshot();
+                                    let _ = wire.finish().await;
+                                    return Ok(());
+                                }
+                                live::LiveOutcome::Completed(stamp) => {
+                                    self.registry.reap();
+                                    self.sync_cluster_snapshot();
+                                    if drain_after_complete(&mut wire, stamp).await {
+                                        continue;
+                                    }
+                                    let _ = wire.finish().await;
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }
@@ -784,6 +861,45 @@ impl Service {
 
 fn uid() -> u32 {
     rustix::process::getuid().as_raw()
+}
+
+async fn drain_after_complete(wire: &mut Wire, stamp: xb_protocol::Stamp) -> bool {
+    let drain_until = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    while let Ok(Ok(pkt)) =
+        tokio::time::timeout_at(drain_until, wire.read(xb_protocol::MAX_BODY)).await
+    {
+        if let Ok(Control::Detach(_)) = Control::decode(&pkt) {
+            let _ = wire.control(Control::Detached(stamp)).await;
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_dynamic_server_tls(
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    auto_tls: bool,
+    tls_dir: &Path,
+    tls_host: &[String],
+) -> Result<(PathBuf, PathBuf, String, Vec<u8>)> {
+    match (cert, key) {
+        (Some(c), Some(k)) => {
+            let der = parse_pem_cert(&fs::read(c)?)?;
+            let fp = fingerprint_sha256(&der);
+            Ok((c.to_path_buf(), k.to_path_buf(), fp, der))
+        }
+        (None, None) if auto_tls => {
+            let bundle = ensure_auto_tls(tls_dir, tls_host)?;
+            Ok((
+                bundle.cert_path,
+                bundle.key_path,
+                bundle.fingerprint,
+                bundle.cert_der,
+            ))
+        }
+        _ => bail!("supply --auto-tls or both --cert and --key with --listen"),
+    }
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -929,15 +1045,13 @@ async fn serve(mut args: Serve) -> Result<()> {
         }
         let profiles = args.profiles.context("profile root")?;
         private_dir(&profiles.join("session"))?;
-        let capacity = args.max_size.unwrap_or({
-            if size.w <= 4096 && size.h <= 2160 {
-                Size { w: 4096, h: 2160 }
-            } else {
-                size
-            }
-        });
+        let capacity = match args.max_size {
+            Some(cap) => cap,
+            None => session_capacity(Size { w: 4096, h: 2160 }, size)
+                .map_err(|_| anyhow::anyhow!("unsupported geometry"))?,
+        };
         ensure!(
-            capacity.w >= size.w && capacity.h >= size.h,
+            capacity.w >= size.w && capacity.h >= size.h && capacity.pixels()? <= MAX_PIXELS,
             "desktop exceeds --max-size"
         );
         let desktop = DesktopSession::resolve(
@@ -1005,22 +1119,14 @@ async fn serve(mut args: Serve) -> Result<()> {
         let tcp = TcpListener::bind(addr).await?;
         let local_port = tcp.local_addr()?.port();
         if use_dynamic_tls {
-            let (cert_path, key_path, srv_fp, srv_der) = if args.auto_tls {
-                let tls_dir = args.tls_dir.clone().unwrap_or_else(|| cfg_root.join("tls"));
-                let bundle = ensure_auto_tls(&tls_dir, &args.tls_host)?;
-                (
-                    bundle.cert_path,
-                    bundle.key_path,
-                    bundle.fingerprint,
-                    bundle.cert_der,
-                )
-            } else {
-                let c = args.cert.clone().context("--cert required with --listen")?;
-                let k = args.key.clone().context("--key required with --listen")?;
-                let der = parse_pem_cert(&fs::read(&c)?)?;
-                let fp = fingerprint_sha256(&der);
-                (c, k, fp, der)
-            };
+            let tls_dir = args.tls_dir.clone().unwrap_or_else(|| cfg_root.join("tls"));
+            let (cert_path, key_path, srv_fp, srv_der) = resolve_dynamic_server_tls(
+                args.cert.as_deref(),
+                args.key.as_deref(),
+                args.auto_tls,
+                &tls_dir,
+                &args.tls_host,
+            )?;
             let mut static_allowed = BTreeSet::new();
             for p in &args.allow_client {
                 static_allowed.insert(parse_pem_cert(&fs::read(p)?)?);
@@ -1312,10 +1418,61 @@ fn resolve_local_socket(explicit: Option<PathBuf>) -> PathBuf {
     resolve_local_socket_with(explicit, env_sock, uid(), xdg, home)
 }
 
-async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {
-    let path = resolve_local_socket(explicit);
-    private_dir(&path)?;
-    let socket = UnixStream::connect(&path)
+const DEFAULT_ACTIVATE_SOCKET: &str = "/run/xbridge-activate/activate.sock";
+
+fn is_cold_start_connect_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
+            matches!(
+                ioe.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        })
+    })
+}
+
+async fn send_activate_request(activate_sock: &Path, payload: &str) -> Result<bool> {
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        UnixStream::connect(activate_sock),
+    )
+    .await
+    .context("activator socket connect timeout")?
+    .with_context(|| format!("connecting to activator {}", activate_sock.display()))?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .context("activator write timeout")??;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reader.read_line(&mut line),
+    )
+    .await
+    .context("activator response timeout")??;
+    Ok(line.trim() == "OK")
+}
+
+async fn try_activate_local_service(activate_sock: &Path, my_uid: u32) -> Result<()> {
+    let uid_req = format!("{my_uid}\n");
+    if send_activate_request(activate_sock, &uid_req).await? {
+        return Ok(());
+    }
+    if send_activate_request(activate_sock, "ACTIVATE\n").await? {
+        return Ok(());
+    }
+    bail!(
+        "local service activation via {} was rejected",
+        activate_sock.display()
+    )
+}
+
+async fn connect_local_socket(path: &Path) -> Result<Wire> {
+    private_dir(path)?;
+    let socket = UnixStream::connect(path)
         .await
         .with_context(|| format!("connecting to local service socket {}", path.display()))?;
     ensure!(socket.peer_cred()?.uid() == uid(), "wrong service owner");
@@ -1324,11 +1481,91 @@ async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {
     Ok(wire)
 }
 
+async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {
+    let has_explicit =
+        explicit.is_some() || std::env::var_os("XBRIDGE_SOCKET").is_some_and(|v| !v.is_empty());
+    let path = resolve_local_socket(explicit);
+    match connect_local_socket(&path).await {
+        Ok(wire) => Ok(wire),
+        Err(first_err) => {
+            let activate_path = Path::new(DEFAULT_ACTIVATE_SOCKET);
+            if has_explicit
+                || !is_cold_start_connect_error(&first_err)
+                || fs::symlink_metadata(activate_path).is_err()
+            {
+                return Err(first_err);
+            }
+            try_activate_local_service(activate_path, uid()).await?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+            loop {
+                let candidate = resolve_local_socket(None);
+                match connect_local_socket(&candidate).await {
+                    Ok(wire) => return Ok(wire),
+                    Err(err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(
+                                err.context("activated local user service did not become ready")
+                            );
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_display_token(raw: &str) -> Option<String> {
+    let tok = raw.split_whitespace().next()?;
+    let num = tok.strip_prefix(':').unwrap_or(tok);
+    (!num.is_empty() && num.len() <= 6 && num.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!(":{num}"))
+}
+
+fn default_profile_roots(my_uid: u32, xdg_runtime_dir: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(6);
+    if let Some(env_dir) = std::env::var_os("XBRIDGE_PROFILES_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env_dir));
+    }
+    candidates.push(PathBuf::from(format!("/var/lib/xbridge-{my_uid}")));
+    candidates.push(PathBuf::from(format!("/var/tmp/xbridge-{my_uid}")));
+    candidates.push(PathBuf::from(format!("/tmp/xbridge-profiles-{my_uid}")));
+    if let Some(xdg) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(xdg.join("xbridge/profiles"));
+    }
+    candidates.push(PathBuf::from(format!(
+        "/run/user/{my_uid}/xbridge/profiles"
+    )));
+    candidates
+        .into_iter()
+        .filter(|dir| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == my_uid))
+        .collect()
+}
+
+fn read_display_number_in(root: &Path, id: xb_protocol::control::Id) -> Option<String> {
+    let run_dir = root.join(id.to_string()).join(".run");
+    if let Ok(text) = fs::read_to_string(run_dir.join("display"))
+        && let Some(disp) = parse_display_token(&text)
+    {
+        return Some(disp);
+    }
+    let text = fs::read_to_string(run_dir.join("status")).ok()?;
+    parse_display_token(&text)
+}
+
 fn read_display_number(profiles: Option<&Path>, id: xb_protocol::control::Id) -> Option<String> {
-    let status = profiles?.join(id.to_string()).join(".run/status");
-    let text = fs::read_to_string(status).ok()?;
-    let disp = text.split_whitespace().next()?;
-    Some(format!(":{disp}"))
+    if let Some(explicit) = profiles {
+        return read_display_number_in(explicit, id);
+    }
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    for root in default_profile_roots(uid(), xdg) {
+        if let Some(disp) = read_display_number_in(&root, id) {
+            return Some(disp);
+        }
+    }
+    None
 }
 
 fn session_json(s: &xb_protocol::control::Info, profiles: Option<&Path>) -> serde_json::Value {
@@ -1444,17 +1681,7 @@ async fn local_kill(args: LocalKill) -> Result<()> {
         );
     }
     let target = &matches[0];
-    if target.busy {
-        let _ = wire.finish().await;
-        bail!(
-            "session '{}' ({}) is currently attached; detach viewer first",
-            target.name,
-            target.id
-        );
-    }
-    let reply = wire
-        .request(Control::Terminate(target.id, target.epoch))
-        .await?;
+    let reply = wire.request(Control::Terminate(target.id, 0)).await?;
     ensure!(
         reply == Control::Terminated(target.id),
         "unexpected terminate reply"
@@ -1754,6 +1981,140 @@ mod tests {
         client.finish().await?;
         srv_task.await??;
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_session_capacity_handles_ultrawide_portrait_and_dual_4k() {
+        let def = Size { w: 4096, h: 2160 };
+        // Standard 1080p preserves full 4096x2160 resize headroom
+        assert_eq!(
+            session_capacity(def, Size { w: 1920, h: 1080 }),
+            Ok(Size { w: 4096, h: 2160 })
+        );
+        // 32:9 Super-Ultrawide 5120x1440 -> expands to 5120x2160 (11.06 MP <= 16.58 MP)
+        let uw = session_capacity(def, Size { w: 5120, h: 1440 }).unwrap();
+        assert!(uw.w >= 5120 && uw.h >= 1440 && uw.pixels().unwrap() <= MAX_PIXELS);
+        assert_eq!(uw, Size { w: 5120, h: 2160 });
+        // Portrait QHD 1440x2560 -> expands to 4096x2560 (10.48 MP <= 16.58 MP)
+        let portrait = session_capacity(def, Size { w: 1440, h: 2560 }).unwrap();
+        assert_eq!(portrait, Size { w: 4096, h: 2560 });
+        // Dual 4K 7680x2160 -> exact MAX_PIXELS budget
+        assert_eq!(
+            session_capacity(def, Size { w: 7680, h: 2160 }),
+            Ok(Size { w: 7680, h: 2160 })
+        );
+        // Stacked Dual 4K 3840x4320 -> fits within MAX_PIXELS without exceeding budget
+        let stacked = session_capacity(def, Size { w: 3840, h: 4320 }).unwrap();
+        assert_eq!(stacked, Size { w: 3840, h: 4320 });
+        assert!(stacked.pixels().unwrap() <= MAX_PIXELS);
+        // Exceeding MAX_PIXELS -> Denial::Geometry
+        assert_eq!(
+            session_capacity(def, Size { w: 7680, h: 2161 }),
+            Err(Denial::Geometry)
+        );
+    }
+
+    #[test]
+    fn explicit_cert_and_key_take_precedence_over_auto_tls_and_display_lookup_works() -> Result<()>
+    {
+        let root =
+            std::env::temp_dir().join(format!("xb-main-ops-{}", getrandom::u64().unwrap_or(77)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+
+        // 1. Explicit --cert and --key prioritize over --auto-tls
+        let explicit = xb_transport::cert::generate_server_identity(&["localhost".into()], 30)?;
+        let cert_p = root.join("explicit.pem");
+        let key_p = root.join("explicit.key");
+        fs::write(&cert_p, explicit.cert_pem.as_bytes())?;
+        fs::write(&key_p, explicit.key_pem.as_bytes())?;
+        let auto_dir = root.join("unused-auto-tls");
+        let (c_out, k_out, fp_out, _) =
+            resolve_dynamic_server_tls(Some(&cert_p), Some(&key_p), true, &auto_dir, &[])?;
+        assert_eq!(c_out, cert_p);
+        assert_eq!(k_out, key_p);
+        assert_eq!(fp_out, explicit.fingerprint);
+        assert!(!auto_dir.exists());
+
+        // 2. read_display_number prefers .run/display and falls back to .run/status and XDG profiles
+        let id = xb_protocol::control::Id([0xab; 16]);
+        let xdg = root.join("xdg-run");
+        let run_dir = xdg
+            .join("xbridge/profiles")
+            .join(id.to_string())
+            .join(".run");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&run_dir)?;
+        fs::write(run_dir.join("status"), "315 100 101\n")?;
+        let candidates = default_profile_roots(uid(), Some(xdg.clone()));
+        assert!(candidates.contains(&xdg.join("xbridge/profiles")));
+        assert_eq!(
+            read_display_number_in(&xdg.join("xbridge/profiles"), id).as_deref(),
+            Some(":315")
+        );
+        fs::write(run_dir.join("display"), ":42\n")?;
+        assert_eq!(
+            read_display_number_in(&xdg.join("xbridge/profiles"), id).as_deref(),
+            Some(":42")
+        );
+        fs::write(run_dir.join("display"), "7\n")?;
+        assert_eq!(
+            read_display_number_in(&xdg.join("xbridge/profiles"), id).as_deref(),
+            Some(":7")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cold_start_activator_supports_uid_and_activate_handshakes() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("xb-act-test-{}", getrandom::u64().unwrap_or(88)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+
+        // Mock 1: standard systemd xb-activate (<uid>\n -> OK\n)
+        let sock1 = root.join("activate1.sock");
+        let listener1 = UnixListener::bind(&sock1)?;
+        let expected_uid = uid();
+        let t1 = tokio::spawn(async move {
+            let (stream, _) = listener1.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            assert_eq!(line, format!("{expected_uid}\n"));
+            let mut s = reader.into_inner();
+            s.write_all(b"OK\n").await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        try_activate_local_service(&sock1, expected_uid).await?;
+        t1.await??;
+
+        // Mock 2: fallback "ACTIVATE\n" protocol
+        let sock2 = root.join("activate2.sock");
+        let listener2 = UnixListener::bind(&sock2)?;
+        let t2 = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (stream, _) = listener2.accept().await?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await?;
+                let mut s = reader.into_inner();
+                if attempt == 0 {
+                    s.write_all(b"ERR unknown\n").await?;
+                } else {
+                    assert_eq!(line, "ACTIVATE\n");
+                    s.write_all(b"OK\n").await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        try_activate_local_service(&sock2, expected_uid).await?;
+        t2.await??;
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
