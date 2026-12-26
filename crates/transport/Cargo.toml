@@ -19,7 +19,7 @@ ring.workspace = true
 sha2.workspace = true
 pem-rfc7468.workspace = true
 getrandom.workspace = true
-russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm"], optional = true }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "key-encryption"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 
