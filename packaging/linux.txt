@@ -1,9 +1,9 @@
-X-Bridge Ubuntu 26.04 x86_64 开发预览
+X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 
 本目录可作为 /opt/xbridge 的内容，也可以从其他路径启动。没有自动安装或开机启动。
 先核对发行包 SHA256SUMS，再在解压目录执行 sha256sum -c SHA256SUMS 和 ./check-runtime.sh。
 启动命令、入口配置、操作和卸载见 docs/deployment.md。核对配套 Windows 包 BUILD.txt 的源码摘要。
-运行环境需要 XFCE、D-Bus、xterm、X11 和软件渲染库。
+运行环境需要 D-Bus、xterm、X11 和软件渲染库；XFCE 为推荐桌面（.deb/.rpm 仅作 Recommends，可改用 --desktop xstartup 或 light-eda 轻量桌面）。
 首次配置原生直连推荐用 --auto-tls（配合 xb-server passwd 或系统 PAM 口令认证，支持临时登录与多客户端热配对），
 也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 3），详见 docs/deployment.md 第 1 节与第 4 节。
 多用户/HPC 集群节点可使用 ./xb-server node 对接 NIS/LDAP 用户组与模式 1 管理员协同同屏（自动隔离其他管理员桌面）。
@@ -17,7 +17,7 @@ X-Bridge Ubuntu 26.04 x86_64 开发预览
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.8.0 客户端和服务端（兼容协商 0.6.0–0.7.0 运行中的旧会话守护进程）。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.9.0 客户端和服务端（兼容协商 0.6.0–0.8.0 运行中的旧会话守护进程）。
 客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 
@@ -25,5 +25,9 @@ X-Bridge Ubuntu 26.04 x86_64 开发预览
 停止用户服务将关闭它管理的各个桌面。请先保存工作。保持默认回环或按内网策略部署，
 在正式验收前只使用测试账户。本包不包含证书、私钥、用户桌面或 SSH 配置。
 
-Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3。修改见 xserver/。
-systemd/ 是可选模板，请按部署文档配置账户和路径。Linux 其他版本尚未实测。
+Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3，SHA-1 使用静态链接的 libmd（见 notices/libmd.txt）。修改见 xserver/。
+全部 Linux 程序按 glibc 2.28 构建（packaging/build_compat.sh），目标 Ubuntu 20.04+、Debian 10+、RHEL/Rocky/AlmaLinux 8/9 与 SLES 15。
+安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_0.9.0~preview-1_amd64.deb；
+RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-0.9.0~preview-1.el8.x86_64.rpm（SLES 用 zypper install）。
+数据出口策略 --clipboard-policy、--file-policy 与审计日志 --audit-log、PAM 双因素（2FA）配置见 /etc/xbridge/node.env 与 docs/deployment.md 第 6 节。
+systemd/ 是可选模板，请按部署文档配置账户和路径。各发行版的实测范围见 docs/deployment.md，其他版本请先运行 check-runtime.sh 自行核对。

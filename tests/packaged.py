@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import os
 import re
+import shutil
 import subprocess as sp
 import sys
 import tarfile
@@ -34,9 +35,13 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     require('PrivateTmp=yes' not in bundled_session,'bundled xbridge-session@.service must not set PrivateTmp=yes')
 
     deb_mod=load_deb_module()
-    require(deb_mod.DEFAULT_DEB_VERSION=='0.8.0~preview-1','expected 0.8.0~preview-1 default deb version')
+    require(deb_mod.DEFAULT_DEB_VERSION=='0.9.0~preview-1','expected 0.9.0~preview-1 default deb version')
+    require(deb_mod.VERSION.startswith('0.9.'),f'expected a 0.9.x package version, got {deb_mod.VERSION}')
 
-    tar_version=linux_archive.name.removeprefix('X-Bridge-').removesuffix('-preview-ubuntu-26.04-x64.tar.gz')
+    tar_version=linux_archive.name.removeprefix('X-Bridge-')
+    for suffix in ('-preview-linux-glibc2.28-x64.tar.gz','-preview-ubuntu-26.04-x64.tar.gz'):
+        tar_version=tar_version.removesuffix(suffix)
+    require(tar_version.startswith('0.9.'),f'expected 0.9.x Linux archive, got {linux_archive.name}')
     candidate_deb=dist/f'xbridge_{tar_version}~preview-1_amd64.deb'
     if not candidate_deb.is_file():
         candidate_deb=deb_mod.build_deb(
@@ -117,11 +122,31 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     control_txt=(deb_ctrl/'control').read_text()
     depends_line=next((ln for ln in control_txt.splitlines() if ln.startswith('Depends:')),'')
     for required_pkg in ('libxfont2','libgl1','libglx-mesa0','libgl1-mesa-dri',
-                         'libpixman-1-0','libxau6','libxdmcp6','libssl3t64',
+                         'libpixman-1-0','libxau6','libxdmcp6',
                          'libfreetype6','libfontenc1','libzstd1','libbz2-1.0',
-                         'libpng16-16t64','libbrotli1'):
+                         'libpng16-16t64','libbrotli1','libpam0g','passwd','adduser',
+                         'openssh-client','x11-xkb-utils','x11-xserver-utils','xauth',
+                         'xkb-data','xfonts-base'):
         require(re.search(rf'\b{re.escape(required_pkg)}\b',depends_line) is not None,
                 f'missing {required_pkg} in DEBIAN/control Depends')
+    require('libc6 (>= 2.28)' in depends_line,'DEBIAN/control must depend on libc6 (>= 2.28)')
+    for desktop_pkg in ('xfce4-session','xfwm4','xfce4-panel','xfdesktop4','thunar'):
+        require(re.search(rf'\b{re.escape(desktop_pkg)}\b',depends_line) is None,
+                f'{desktop_pkg} must be a Recommends, not a hard Depends')
+    recommends_line=next((ln for ln in control_txt.splitlines() if ln.startswith('Recommends:')),'')
+    for recommended in ('xfce4-session','xfwm4','xfce4-panel','xfce4-terminal','thunar',
+                        'xfdesktop4','xterm','fcitx5','fcitx5-chinese-addons','fonts-noto-cjk'):
+        require(re.search(rf'\b{re.escape(recommended)}\b',recommends_line) is not None,
+                f'missing {recommended} in DEBIAN/control Recommends')
+    xvfb_needed=deb_mod.xvfb_needed(deb_root/'opt/xbridge/Xvfb')
+    uses_libcrypto=any(n.startswith('libcrypto.so.3') for n in xvfb_needed)
+    require(('libssl3t64 | libssl3' in depends_line)==uses_libcrypto,
+            'libssl may be a dependency only when Xvfb links libcrypto.so.3')
+    if deb_mod.COMPAT_TAR.name==linux_archive.name or linux_archive.name.endswith('glibc2.28-x64.tar.gz'):
+        require(not any(n.startswith(('libmd.so','libcrypto.so')) for n in xvfb_needed),
+                f'compat Xvfb must not need libmd/libcrypto: {xvfb_needed}')
+
+    verify_rpm_package(dist,work,linux_archive)
 
     # P1-15 & P1-16: PAM pam_nologin.so and non-colliding user.env default port
     for pam_file in ('xbridge','xbridge-session'):
@@ -129,6 +154,25 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
         require('account required pam_nologin.so' in pam_txt,f'missing pam_nologin.so in /etc/pam.d/{pam_file}')
     user_env=(deb_root/'etc/xbridge/user.env').read_text()
     require('XBRIDGE_LISTEN=127.0.0.1:14501' in user_env,'user.env should default to 127.0.0.1:14501')
+
+
+def verify_rpm_package(dist,work,linux_archive):
+    """Build (or reuse) the pure-Python .rpm, validate it, and check it is reproducible."""
+    rpm_mod=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
+    candidate=dist/rpm_mod.RPM_NAME
+    if not candidate.is_file():
+        candidate=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'built-rpm')
+    rpm_mod.verify_rpm(candidate)
+    first=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm')
+    second=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm2')
+    require(first.read_bytes()==second.read_bytes(),'.rpm build is not deterministic')
+    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'~preview-1.el8.x86_64.rpm','unexpected .rpm name')
+    data=candidate.read_bytes()
+    require(data[:4]==bytes.fromhex('edabeedb'),'.rpm lead magic')
+    system_rpm=shutil.which('rpm')
+    if system_rpm:
+        sp.run([system_rpm,'--nosignature','-qpl',str(candidate)],check=True,capture_output=True,timeout=30)
+        sp.run([system_rpm,'-K','--nosignature',str(candidate)],check=True,capture_output=True,timeout=30)
 
 
 def verify(directory):
@@ -198,12 +242,12 @@ def main():
         if args.full:
             cases.extend([('auxiliary.py',100),('duplex.py',100),('exchange_viewer.py',280),
                           ('slow_link.py',350)])
-            if any(name.startswith(('X-Bridge-0.3.','X-Bridge-0.4.','X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.')) for name in names):
+            if any(name.startswith(('X-Bridge-0.3.','X-Bridge-0.4.','X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.','X-Bridge-0.9.')) for name in names):
                 cases.extend([('provision.py',100),('window.py',130),('paint_viewer.py',160),
                               ('launcher_profiles.py',140),('wake.py',150),
                               ('files.py',180),('scroll.py',200),('navigation.py',180),
                               ('drag_visible.py',200)])
-            if any(name.startswith(('X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.')) for name in names):
+            if any(name.startswith(('X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.','X-Bridge-0.9.')) for name in names):
                 cases.extend([('cluster_auth_shadow.py',150),('launcher_auth.py',200)])
         for name,deadline in cases:
             test=[sys.executable, ROOT/'tests'/name]

@@ -7,11 +7,13 @@ All scripts, systemd units, config files, and DEBIAN maintainer scripts live as
 standalone files under packaging/assets/.
 """
 from pathlib import Path
+import argparse
 import hashlib
 import math
 import os
 import shutil
 import subprocess as sp
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -19,25 +21,53 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
-DEFAULT_VERSION = '0.8.0'
+DEFAULT_VERSION = '0.9.0'
 DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
 
-# Direct + transitive Xvfb & Mesa llvmpipe ELF runtime dependencies verified on
-# Ubuntu 26.04 amd64 (`apt-cache show`). Note: libbrotlidec.so.1 ships in libbrotli1.
-DEPENDS = (
-    'libc6 (>= 2.38), libpam0g, libssl3t64, libxfont2, libgl1, libglx-mesa0, '
-    'libgl1-mesa-dri, libpixman-1-0, libxau6, libxdmcp6, '
-    'libfreetype6, libfontenc1, libzstd1, libbz2-1.0, libpng16-16t64, libbrotli1, '
-    'python3, dbus-user-session | dbus-x11, x11-common, x11-xserver-utils, '
-    'xfce4-session, xfwm4, xfce4-settings, xfce4-panel, xfdesktop4, thunar, xterm, '
-    'x11-xkb-utils, xkb-data, xfonts-base'
+# Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).
+# libssl is added only when the shipped Xvfb really links libcrypto (see xvfb_needed()).
+# python3 runs xb-activate-daemon. The full XFCE desktop is only Recommended so that
+# headless nodes can use another desktop, xstartup or the bundled light-eda profile.
+DEPENDS_BASE = (
+    'libc6 (>= 2.28)', 'libpam0g', 'passwd', 'adduser', 'openssh-client',
+    'x11-xkb-utils', 'x11-xserver-utils', 'xauth', 'xkb-data', 'xfonts-base',
+    'dbus-user-session | dbus-x11', 'libxfont2', 'libgl1', 'libglx-mesa0',
+    'libgl1-mesa-dri', 'libpixman-1-0', 'libxau6', 'libxdmcp6', 'libfreetype6',
+    'libfontenc1', 'libzstd1', 'libbz2-1.0', 'libpng16-16t64 | libpng16-16',
+    'libbrotli1', 'python3',
 )
+LIBSSL_DEPENDS = 'libssl3t64 | libssl3'
+DEPENDS = ', '.join(DEPENDS_BASE)
+RECOMMENDS = (
+    'xfce4-session', 'xfwm4', 'xfce4-panel', 'xfce4-terminal', 'thunar', 'xfdesktop4',
+    'xterm', 'fcitx5', 'fcitx5-chinese-addons', 'fonts-noto-cjk',
+    'openssl', 'openssh-server', 'numactl',
+)
+COMPAT_TAR_SUFFIX = '-linux-glibc2.28-x64'
+LEGACY_TAR_SUFFIX = '-ubuntu-26.04-x64'
+
+
+def xvfb_needed(path: Path) -> list[str]:
+    """Return the DT_NEEDED sonames of an ELF file (empty when readelf is missing)."""
+    try:
+        out = sp.check_output(['readelf', '-d', str(path)], text=True, stderr=sp.DEVNULL)
+    except (OSError, sp.CalledProcessError):
+        return []
+    return [line.split('[', 1)[1].split(']', 1)[0] for line in out.splitlines()
+            if '(NEEDED)' in line and '[' in line]
+
+
+def depends_for(xvfb: Path | None) -> str:
+    deps = list(DEPENDS_BASE)
+    if xvfb is not None and any(n.startswith('libcrypto.so.3') for n in xvfb_needed(xvfb)):
+        deps.insert(1, LIBSSL_DEPENDS)
+    return ', '.join(deps)
 
 
 def _resolve_version() -> str:
     raw = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
     parts = tuple(int(p) for p in raw.split('.')[:3] if p.isdigit())
-    return DEFAULT_VERSION if parts < (0, 8, 0) else raw
+    return DEFAULT_VERSION if parts < (0, 9, 0) else raw
 
 
 def _resolve_source_date_epoch() -> int:
@@ -56,7 +86,8 @@ def _resolve_source_date_epoch() -> int:
 VERSION = _resolve_version()
 DEB_VERSION = f'{VERSION}~preview-1' if VERSION != DEFAULT_VERSION else DEFAULT_DEB_VERSION
 DEB_NAME = f'xbridge_{DEB_VERSION}_amd64.deb'
-LINUX_TAR = OUT / f'X-Bridge-{VERSION}-preview-ubuntu-26.04-x64.tar.gz'
+LINUX_TAR = OUT / f'X-Bridge-{VERSION}-preview{LEGACY_TAR_SUFFIX}.tar.gz'
+COMPAT_TAR = OUT / f'X-Bridge-{VERSION}-preview{COMPAT_TAR_SUFFIX}.tar.gz'
 
 
 def copy_asset(src: Path, dest: Path, mode: int) -> None:
@@ -77,84 +108,109 @@ def _clamp_timestamps(root: Path, epoch: int) -> None:
     os.utime(root, (epoch, epoch), follow_symlinks=False)
 
 
+def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb') -> None:
+    """Lay out the installed tree (/opt, /usr, /etc) shared by the .deb and .rpm builders."""
+    tar_stem = tar_path.name.removesuffix('.tar.gz')
+    prefix = f'{tar_stem}/'
+    opt = stage / 'opt/xbridge'
+    opt.mkdir(parents=True, exist_ok=True, mode=0o755)
+
+    with tarfile.open(tar_path, 'r:gz') as tar:
+        for member in tar.getmembers():
+            if not member.name.startswith(prefix):
+                continue
+            rel = member.name[len(prefix):]
+            if not rel or rel.startswith('systemd/'):
+                continue
+            dest = opt / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = tar.extractfile(member)
+            if data is not None:
+                dest.write_bytes(data.read())
+                dest.chmod(member.mode & 0o777)
+
+    # Standalone helper scripts from packaging/assets/bin/
+    for script_name in ('xb-gateway', 'xb-user-serve', 'xb-session-serve', 'xb-node-serve'):
+        copy_asset(ASSETS / 'bin' / script_name, opt / script_name, 0o755)
+    copy_asset(ASSETS / 'bin/xb-activate-daemon.py', opt / 'xb-activate-daemon', 0o755)
+
+    usr_bin = stage / 'usr/bin'
+    usr_bin.mkdir(parents=True, exist_ok=True, mode=0o755)
+    for prog in ('xb-server', 'xb-client', 'xb-replay'):
+        (usr_bin / prog).symlink_to(f'/opt/xbridge/{prog}')
+
+    # Standalone configuration files from packaging/assets/config/. RHEL-family PAM
+    # stacks use system-auth/password-auth, Debian-family ones common-*.
+    pam_suffix = '.rpm' if flavor == 'rpm' else ''
+    configs = [
+        (f'pam.d/xbridge{pam_suffix}', 'etc/pam.d/xbridge'),
+        (f'pam.d/xbridge-session{pam_suffix}', 'etc/pam.d/xbridge-session'),
+        ('sshd_config.d/xbridge.conf', 'etc/ssh/sshd_config.d/xbridge.conf'),
+        ('xbridge/user.env', 'etc/xbridge/user.env'),
+        ('xbridge/node.env', 'etc/xbridge/node.env'),
+        ('xbridge/xstartup.example', 'etc/xbridge/xstartup.example'),
+        ('xbridge/profiles.d/light-eda.conf.example', 'etc/xbridge/profiles.d/light-eda.conf.example'),
+        ('xbridge/pre-session.d/00-site-env.sh.example', 'etc/xbridge/pre-session.d/00-site-env.sh.example'),
+    ]
+    if flavor == 'deb':
+        configs.insert(3, ('ufw/xbridge', 'etc/ufw/applications.d/xbridge'))
+    for src_rel, dst_rel in configs:
+        copy_asset(ASSETS / 'config' / src_rel, stage / dst_rel, 0o644)
+
+    # Standalone systemd units from packaging/assets/systemd/
+    units = (
+        ('user/xbridge.service', 'usr/lib/systemd/user/xbridge.service'),
+        ('system/xbridge-activate.socket', 'usr/lib/systemd/system/xbridge-activate.socket'),
+        ('system/xbridge-activate.service', 'usr/lib/systemd/system/xbridge-activate.service'),
+        ('system/xbridge-pam.service', 'usr/lib/systemd/system/xbridge-pam.service'),
+        ('system/xbridge-node.service', 'usr/lib/systemd/system/xbridge-node.service'),
+        ('system/xbridge-session@.service', 'usr/lib/systemd/system/xbridge-session@.service'),
+    )
+    for src_rel, dst_rel in units:
+        copy_asset(ASSETS / 'systemd' / src_rel, stage / dst_rel, 0o644)
+
+    doc_dir = stage / 'usr/share/doc/xbridge'
+    doc_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    copy_asset(opt / 'notices/cargo.txt', doc_dir / 'copyright', 0o644)
+
+
+def ensure_linux_tar(tar_path: Path, rebuild: bool, compat: bool, bin_dir: Path | None) -> None:
+    if rebuild or not tar_path.is_file():
+        if compat or bin_dir is not None:
+            cmd = [sys.executable, str(ROOT / 'packaging/bundle.py'), '--linux-only']
+            cmd += ['--bin-dir', str(bin_dir)] if bin_dir is not None else ['--compat']
+            sp.run(cmd, cwd=ROOT, check=True)
+        else:
+            sp.run(['bash', str(ROOT / 'packaging/build.sh')], cwd=ROOT, check=True)
+    if not tar_path.is_file():
+        raise FileNotFoundError(f'Missing Linux bundle {tar_path}')
+
+
 def build_deb(
     rebuild_tar: bool = False,
     linux_tar: Path | None = None,
     out_dir: Path | None = None,
     deb_version: str | None = None,
     source_date_epoch: int | None = None,
+    compat: bool = False,
+    bin_dir: Path | None = None,
 ) -> Path:
-    tar_path = linux_tar or LINUX_TAR
+    compat = compat or bin_dir is not None
+    tar_path = linux_tar or (COMPAT_TAR if compat else LINUX_TAR)
     target_out = out_dir or OUT
     pkg_version = deb_version or DEB_VERSION
     epoch = _resolve_source_date_epoch() if source_date_epoch is None else int(source_date_epoch)
     pkg_name = f'xbridge_{pkg_version}_amd64.deb'
-    if (rebuild_tar or not tar_path.is_file()) and linux_tar is None:
-        sp.run(['bash', str(ROOT / 'packaging/build.sh')], cwd=ROOT, check=True)
-    if not tar_path.is_file():
+    if linux_tar is None:
+        ensure_linux_tar(tar_path, rebuild_tar, compat, bin_dir)
+    elif not tar_path.is_file():
         raise FileNotFoundError(f'Missing Linux bundle {tar_path}')
 
-    tar_stem = tar_path.name.removesuffix('.tar.gz')
-    prefix = f'{tar_stem}/'
     with tempfile.TemporaryDirectory(prefix='xbridge-deb-') as tmp:
         stage = Path(tmp) / 'pkg'
-        opt = stage / 'opt/xbridge'
-        opt.mkdir(parents=True, mode=0o755)
-
-        with tarfile.open(tar_path, 'r:gz') as tar:
-            for member in tar.getmembers():
-                if not member.name.startswith(prefix):
-                    continue
-                rel = member.name[len(prefix):]
-                if not rel or rel.startswith('systemd/'):
-                    continue
-                dest = opt / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                data = tar.extractfile(member)
-                if data is not None:
-                    dest.write_bytes(data.read())
-                    dest.chmod(member.mode & 0o777)
-
-        # Standalone helper scripts from packaging/assets/bin/
-        for script_name in ('xb-gateway', 'xb-user-serve', 'xb-session-serve', 'xb-node-serve'):
-            copy_asset(ASSETS / 'bin' / script_name, opt / script_name, 0o755)
-        copy_asset(ASSETS / 'bin/xb-activate-daemon.py', opt / 'xb-activate-daemon', 0o755)
-
-        usr_bin = stage / 'usr/bin'
-        usr_bin.mkdir(parents=True, mode=0o755)
-        for prog in ('xb-server', 'xb-client', 'xb-replay'):
-            (usr_bin / prog).symlink_to(f'/opt/xbridge/{prog}')
-
-        # Standalone configuration files from packaging/assets/config/
-        configs = (
-            ('pam.d/xbridge', 'etc/pam.d/xbridge'),
-            ('pam.d/xbridge-session', 'etc/pam.d/xbridge-session'),
-            ('sshd_config.d/xbridge.conf', 'etc/ssh/sshd_config.d/xbridge.conf'),
-            ('ufw/xbridge', 'etc/ufw/applications.d/xbridge'),
-            ('xbridge/user.env', 'etc/xbridge/user.env'),
-            ('xbridge/node.env', 'etc/xbridge/node.env'),
-            ('xbridge/xstartup.example', 'etc/xbridge/xstartup.example'),
-            ('xbridge/profiles.d/light-eda.conf.example', 'etc/xbridge/profiles.d/light-eda.conf.example'),
-            ('xbridge/pre-session.d/00-site-env.sh.example', 'etc/xbridge/pre-session.d/00-site-env.sh.example'),
-        )
-        for src_rel, dst_rel in configs:
-            copy_asset(ASSETS / 'config' / src_rel, stage / dst_rel, 0o644)
-
-        # Standalone systemd units from packaging/assets/systemd/
-        units = (
-            ('user/xbridge.service', 'usr/lib/systemd/user/xbridge.service'),
-            ('system/xbridge-activate.socket', 'usr/lib/systemd/system/xbridge-activate.socket'),
-            ('system/xbridge-activate.service', 'usr/lib/systemd/system/xbridge-activate.service'),
-            ('system/xbridge-pam.service', 'usr/lib/systemd/system/xbridge-pam.service'),
-            ('system/xbridge-node.service', 'usr/lib/systemd/system/xbridge-node.service'),
-            ('system/xbridge-session@.service', 'usr/lib/systemd/system/xbridge-session@.service'),
-        )
-        for src_rel, dst_rel in units:
-            copy_asset(ASSETS / 'systemd' / src_rel, stage / dst_rel, 0o644)
-
-        doc_dir = stage / 'usr/share/doc/xbridge'
-        doc_dir.mkdir(parents=True, mode=0o755)
-        copy_asset(opt / 'notices/cargo.txt', doc_dir / 'copyright', 0o644)
+        stage.mkdir(mode=0o755)
+        populate_stage(stage, tar_path, 'deb')
+        depends = depends_for(stage / 'opt/xbridge/Xvfb')
 
         # Compute Installed-Size in KiB and md5sums
         total_bytes = 0
@@ -179,15 +235,16 @@ Priority: optional
 Architecture: amd64
 Installed-Size: {installed_kib}
 Maintainer: X-Bridge Developers <noreply@xbridge.local>
-Depends: {DEPENDS}
-Recommends: fcitx5, fcitx5-pinyin, fonts-noto-cjk, numactl, openssh-server, openssl
+Depends: {depends}
+Recommends: {', '.join(RECOMMENDS)}
 Description: Lossless X11 remote desktop server and client for EDA and HPC
  X-Bridge provides a persistent, lossless X11 remote desktop optimized for
  CAD/EDA and multi-node HPC environments. Includes the custom capture Xvfb,
  xb-server (with automatic TLS bootstrap, Linux PAM / NIS / LDAP login via
  isolated xbridge-pam.service, on-demand per-user session activation,
  hot-reloaded device certificate pairing, and Mode 1 admin shadow co-viewing),
- and CLI verification tools.
+ and CLI verification tools. Binaries require glibc 2.28 or newer; the full
+ XFCE desktop is recommended, not required.
 """
         write_text(debian / 'control', control, 0o644)
         copy_asset(ASSETS / 'debian/conffiles', debian / 'conffiles', 0o644)
@@ -219,4 +276,10 @@ Description: Lossless X11 remote desktop server and client for EDA and HPC
 
 if __name__ == '__main__':
     os.umask(0o022)
-    build_deb(rebuild_tar='--rebuild' in os.sys.argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--rebuild', action='store_true', help='rebuild the Linux archive first')
+    parser.add_argument('--compat', action='store_true',
+                        help='package the glibc 2.28 binaries from build/compat/bin')
+    parser.add_argument('--bin-dir', type=Path, help='package binaries from this directory (implies --compat)')
+    args = parser.parse_args()
+    build_deb(rebuild_tar=args.rebuild, compat=args.compat, bin_dir=args.bin_dir)

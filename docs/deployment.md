@@ -2,7 +2,7 @@
 
 [构建](../README.md) · [接入记录](benchmarks/p2.md) · [交互验证](benchmarks/p8.md) · [协议](protocol.md)
 
-建议先用测试账号及回环监听。所有命令都使用普通用户。示例假定当前路径为源码根目录。服务器在 Ubuntu 26.04 上构建，其他 Linux 发行版需要在本地重新核对 Xorg、XFCE 和库版本。
+建议先用测试账号及回环监听。所有命令都使用普通用户。示例假定当前路径为源码根目录。0.9.0 起 Linux 程序统一按 glibc 2.28 构建（`packaging/build_compat.sh`），目标为 Ubuntu 20.04+、Debian 10+、RHEL / Rocky / AlmaLinux 8 与 9、SLES 15；开发验证仍在 Ubuntu 26.04 上进行，其他发行版请在本地核对 Xorg、桌面和库版本（运行 `check-runtime.sh`）。
 
 ## 1. 用户独立服务
 
@@ -240,7 +240,7 @@ target/release/xb-client --ssh workstation --ssh-config ./ssh_config --jump jump
 
 独立运行 `xb-server ingress`。它以一个专用普通账户运行，验证 TLS 1.3 和客户证书，按完整叶证书找到配置的一条路由。用户服务和入口通过 Linux 抽象 Unix 套接字通信，双方各自核验内核报告的对端 UID。入口和用户服务需在同一网络命名空间内。入口账户可访问其代理的用户服务，不能与普通桌面用户共用。用户独立 TLS 模式无需这一步。
 
-[用户服务模板](../packaging/systemd/xbridge-session@.service) 的实例名是数字 UID，每个需要使用的账号启一个实例（`.deb` 包中由 `xbridge-activate.socket` 按需激活），启用 `PAMName=xbridge-session`（对应 `/etc/pam.d/xbridge-session` 的 `pam_nologin.so` + `common-account` + `common-session`，在维护期支持 `/etc/nologin` 拦截，并完整应用 `/etc/security/limits.conf` 资源限制、用户默认 `umask` 与 `systemd-logind` 会话，内置 `LimitNOFILE=524288` 保底，同时共享 `/tmp/.X11-unix` 以便 SSH `DISPLAY=:<N>` 投屏），并声明 `After=local-fs.target remote-fs.target systemd-user-sessions.service nss-user-lookup.target` 确保在 NFS `$HOME` 与 NIS/LDAP 就绪后启动。`.deb` 包中的 `/etc/xbridge/node.env` 遵循 Debian Policy §10.7.3 保持纯静态 conffile（升级绝不 `sed` 篡改：未指定 `--node-name` 时自动回退为系统主机名，`INGRESS_UID` 留空时由 `xb-session-serve` 自动解析 `xbridge-node` 系统账户 UID），`xbridge-node.service` 不持有 `SupplementaryGroups=shadow`，而是通过 `XB_PAM_SOCKET=/run/xbridge-pam/pam.sock` 调用独立特权隔离服务 `xbridge-pam.service` 执行 PAM 校验，并在 `ProtectSystem=strict` 下显式放行 `-/run/faillock` PAM 锁定计数、将认证审计日志写入 `journald`（`authpriv`）。[入口模板](../packaging/systemd/xbridge-ingress.service) 只启动一个实例（所有单元模板与脚本统一维护在 `packaging/assets/` 下）。在独立静态 `ingress` 模式的 `/etc/xbridge/ingress.env` 中填写 `INGRESS_UID=实际数字`。按实际环境配置模板中的账户、程序路径、证书、监听地址和端口。模板未在本机安装。SSH 子系统使用 `/opt/xbridge/xb-server gateway`（或 `.deb` 封装的 `/opt/xbridge/xb-gateway`，自动将无 `XDG_RUNTIME_DIR` 时的运行套接字与缓存放在节点本地 `/tmp/xbridge-run-<UID>` 和 `/var/tmp/xbridge-<UID>`，遇到不兼容的存活会话守护进程时直接报错而非重复拉起分脑进程），不依赖 TLS 入口进程。
+[用户服务模板](../packaging/systemd/xbridge-session@.service) 的实例名是数字 UID，每个需要使用的账号启一个实例（`.deb` 包中由 `xbridge-activate.socket` 按需激活），启用 `PAMName=xbridge-session`（对应 `/etc/pam.d/xbridge-session` 的 `pam_nologin.so` + `common-account` + `common-session`，在维护期支持 `/etc/nologin` 拦截，并完整应用 `/etc/security/limits.conf` 资源限制、用户默认 `umask` 与 `systemd-logind` 会话，内置 `LimitNOFILE=524288` 保底，同时共享 `/tmp/.X11-unix` 以便 SSH `DISPLAY=:<N>` 投屏），并声明 `After=local-fs.target remote-fs.target systemd-user-sessions.service nss-user-lookup.target` 确保在 NFS `$HOME` 与 NIS/LDAP 就绪后启动。`.deb` 包中的 `/etc/xbridge/node.env` 遵循 Debian Policy §10.7.3 保持纯静态 conffile（升级绝不 `sed` 篡改：未指定 `--node-name` 时自动回退为系统主机名，`INGRESS_UID` 留空时由 `xb-session-serve` 自动解析 `xbridge-node` 系统账户 UID），`xbridge-node.service` 不持有 `SupplementaryGroups=shadow`，而是通过 `XB_PAM_SOCKET=/run/xbridge-pam/pam.sock` 调用独立特权隔离服务 `xbridge-pam.service` 执行 PAM 校验，并在 `ProtectSystem=strict` 下显式放行 `-/run/faillock` PAM 锁定计数、将认证审计日志写入 `journald`（`authpriv`）。[入口模板](../packaging/systemd/xbridge-ingress.service) 只启动一个实例（所有单元模板与脚本统一维护在 `packaging/assets/` 下）。在独立静态 `ingress` 模式的 `/etc/xbridge/ingress.env` 中填写 `INGRESS_UID=实际数字`。按实际环境配置模板中的账户、程序路径、证书、监听地址和端口。模板未在本机安装。SSH 子系统使用 `/opt/xbridge/xb-server gateway`（或 `.deb` / `.rpm` 封装的 `/opt/xbridge/xb-gateway`，自动将无 `XDG_RUNTIME_DIR` 时的运行套接字与缓存放在节点本地 `/tmp/xbridge-run-<UID>` 和 `/var/tmp/xbridge-<UID>`，遇到不兼容的存活会话守护进程时直接报错而非重复拉起分脑进程），不依赖 TLS 入口进程。
 
 `/etc/xbridge/routes.json` 示例中每条记录绑定一个受信客户端公开证书。路由和证书路径必须是绝对路径，文件归 root 或入口账户所有，不能允许组或其他用户写。目录也应由受信管理员维护。服务私钥仅对入口账户可读。同一证书不能映射两次。`channel` 默认值为 `default`，与用户服务的 `--channel` 相同。
 
@@ -277,12 +277,39 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 
 ## 5. 预览包的安装、升级和移除
 
-0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图、自适应帧压缩与跨帧掩码，0.4.0 增加服务端本机建会话与 `xstartup` 桌面环境配置、启动器分级预设与新建桌面规格卡片、全屏浮动工具条与正交缩放开关，0.5.0 增加 `--auto-tls` 免手动导证书、账号口令临时登录与多客户端热配对、SSH 一键自动配对 TLS、HPC 多节点会话发现与 NIS/LDAP 管理员模式 1 协同同屏，0.5.1 增加跨发行版原生 `Xsession` + 登录 Shell（含 `tcsh/csh`）桌面启动链、多用户按需会话激活、`Lanczos-2`/`Catmull-Rom` 高清缩放重采样与全屏悬浮胶囊窗亚像素抗锯齿渲染，0.6.0 增加每会话桌面规格目录（`/etc/xbridge/profiles.d/*.conf`）与客户端按会话选桌面环境及目标计算节点、集群全局前置环境钩子（`/etc/xbridge/pre-session.d/*.sh`）、完整 PAM 会话栈（`/etc/pam.d/xbridge-session` 继承 `limits.conf`/用户 `umask`/`logind` 并设 `LimitNOFILE=524288`）及共享 NFS `$HOME` 节点本地运行时隔离，0.7.0 增加 `F8` 查看器菜单与特殊按键快捷键、自动双向剪贴板与 X11 `PRIMARY` 中键选区同步、`7680×2160` 超宽/双 4K 像素容量、共享 `/tmp/.X11-unix` 支持 SSH `DISPLAY=:<N>` 投屏、完整无头 `Xvfb`/Mesa `llvmpipe` 运行时依赖声明及零停机 `.deb` 热升级，0.8.0 增加向后兼容能力位协商、独立 `xbridge-pam.service` 权限分离（移除 `xbridge-node.service` 的 `SupplementaryGroups=shadow`）、企业 LDAP/SSSD/AD 高 UID（`>= 65534`）按需激活与并发线程池、独立 `packaging/assets/` 资源目录及基于 `SOURCE_DATE_EPOCH` 的可复现 `.deb` 构建。请尽量成对更新 Linux 服务和 Windows 程序（0.8.0 兼容协商运行中的 0.6.0–0.7.0 会话守护进程）。新版握手会核对基础能力与消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
+0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图、自适应帧压缩与跨帧掩码，0.4.0 增加服务端本机建会话与 `xstartup` 桌面环境配置、启动器分级预设与新建桌面规格卡片、全屏浮动工具条与正交缩放开关，0.5.0 增加 `--auto-tls` 免手动导证书、账号口令临时登录与多客户端热配对、SSH 一键自动配对 TLS、HPC 多节点会话发现与 NIS/LDAP 管理员模式 1 协同同屏，0.5.1 增加跨发行版原生 `Xsession` + 登录 Shell（含 `tcsh/csh`）桌面启动链、多用户按需会话激活、`Lanczos-2`/`Catmull-Rom` 高清缩放重采样与全屏悬浮胶囊窗亚像素抗锯齿渲染，0.6.0 增加每会话桌面规格目录（`/etc/xbridge/profiles.d/*.conf`）与客户端按会话选桌面环境及目标计算节点、集群全局前置环境钩子（`/etc/xbridge/pre-session.d/*.sh`）、完整 PAM 会话栈（`/etc/pam.d/xbridge-session` 继承 `limits.conf`/用户 `umask`/`logind` 并设 `LimitNOFILE=524288`）及共享 NFS `$HOME` 节点本地运行时隔离，0.7.0 增加 `F8` 查看器菜单与特殊按键快捷键、自动双向剪贴板与 X11 `PRIMARY` 中键选区同步、`7680×2160` 超宽/双 4K 像素容量、共享 `/tmp/.X11-unix` 支持 SSH `DISPLAY=:<N>` 投屏、完整无头 `Xvfb`/Mesa `llvmpipe` 运行时依赖声明及零停机 `.deb` 热升级，0.9.0 增加 glibc 2.28 通用 Linux 构建、纯 Python 可复现 `.rpm`（RHEL/Rocky/Alma 8–9、SLES）、XFCE 改为 `Recommends`、数据出口策略与审计日志、PAM 双因素配置示例，0.8.0 增加向后兼容能力位协商、独立 `xbridge-pam.service` 权限分离（移除 `xbridge-node.service` 的 `SupplementaryGroups=shadow`）、企业 LDAP/SSSD/AD 高 UID（`>= 65534`）按需激活与并发线程池、独立 `packaging/assets/` 资源目录及基于 `SOURCE_DATE_EPOCH` 的可复现 `.deb` 构建。请尽量成对更新 Linux 服务和 Windows 程序（0.9.0 兼容协商运行中的 0.6.0–0.8.0 会话守护进程）。新版握手会核对基础能力与消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
 
-两个包分别供 Ubuntu 26.04 x86_64 和 Windows x64 使用。核对从可信渠道得到的发行包 SHA256SUMS，解压到独立目录，再核对两端 BUILD.txt 末行的源码摘要。包内 SHA256SUMS 可用于发现解压损坏，摘要本身不提供发布方身份认证。这是未签名的开发预览。
+两个包分别供 Linux x86_64（glibc 2.28 及以上）和 Windows x64 使用。核对从可信渠道得到的发行包 SHA256SUMS，解压到独立目录，再核对两端 BUILD.txt 末行的源码摘要。包内 SHA256SUMS 可用于发现解压损坏，摘要本身不提供发布方身份认证。这是未签名的开发预览。
 
 **用户独立运行**　在 Linux 解压目录用普通用户运行 `sha256sum -c SHA256SUMS` 和 `./check-runtime.sh`，再按第 1 节启动。Windows 端解压后运行 `xb-viewer.exe`。无需写入系统安装目录。不要把私钥放在将来会替换的发行目录。只有管理员选择系统部署时，才需要放置程序、配置 systemd 模板、SSH 子系统和证书路由。
 
-**升级（含 `.deb` 零停机热升级）**　在 Ubuntu 26.04 系统部署中使用 `sudo apt install ./xbridge_0.8.0~preview-1_amd64.deb` 安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——正在跑数天版图/电路仿真的桌面保持存活不断线，终端会打印已保留的活跃会话单元提示，待用户后续主动重启个人会话守护进程时自然切换至新版二进制（而仅在 `apt remove` 卸载或 `deconfigure` 时 `prerm` 才会停止全部服务）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；只更新独立入口时连接重连后可接回用户服务会话，手动替换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
+**构建通用包**　在装有 Zig 0.13.0、`cargo-zigbuild`、`meson`/`ninja` 与固定 `libmd-dev` 包的构建机上依次执行：`packaging/build_compat.sh`（产出 `build/compat/bin` 下 `Xvfb`、`xb-server`、`xb-client`、`xb-pam-auth`、`xb-replay`，并用 `readelf --version-info` 核对均不高于 `GLIBC_2.28`、`Xvfb` 不依赖 `libmd`/`libcrypto`、二进制不含构建机 `$HOME` 路径），再 `python3 packaging/bundle.py --compat`（打包 Linux 归档并加入 `notices/libmd.txt`；加 `--linux-only` 可跳过 Windows），最后 `python3 packaging/deb.py --compat` 与 `python3 packaging/rpm.py --compat` 生成 `.deb` 和 `.rpm`。两者均由 `SOURCE_DATE_EPOCH` 驱动，可复现；`python3 packaging/rpm.py --verify dist/xbridge-*.rpm` 可独立校验 RPM 结构、摘要、`%config(noreplace)` 标志、脚本语法并用 `cpio -idm` 试解包。
+
+**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-0.9.0~preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。RPM 版 PAM 栈包含 `system-auth`（而非 Debian 的 `common-auth`）。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
+
+**升级（含 `.deb` 零停机热升级）**　在 Debian / Ubuntu 系统部署中使用 `sudo apt install ./xbridge_0.9.0~preview-1_amd64.deb` 安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——正在跑数天版图/电路仿真的桌面保持存活不断线，终端会打印已保留的活跃会话单元提示，待用户后续主动重启个人会话守护进程时自然切换至新版二进制（而仅在 `apt remove` 卸载或 `deconfigure` 时 `prerm` 才会停止全部服务）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；只更新独立入口时连接重连后可接回用户服务会话，手动替换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
 
 **移除**　先检查会话列表并保存远端工作。关闭查看器不会终止会话。通过客户端显式注销后，停止自己启动的进程。系统部署需由管理员停用对应服务和本项目的 SSH 子系统配置。移除发行目录不影响其他 Linux 服务。Windows 的连接偏好位于 `%LOCALAPPDATA%\X-Bridge`。证书目录、SSH 配置、私钥、用户资料和应用文档应分别按实际保留要求处理。不要批量清理整个 HOME、SSH 目录、X11 套接字或显示号。
+
+## 6. 数据出口策略、审计日志与 PAM 双因素
+
+以下参数用于 `xb-server serve`（会话服务）与 `xb-server node`（网关）；可接受的取值请以对应子命令的 `--help` 为准。系统部署时写入 `/etc/xbridge/node.env` 的 `XBRIDGE_SESSION_EXTRA_ARGS`（`xbridge-session@<UID>.service`）与 `XBRIDGE_NODE_EXTRA_ARGS`（`xbridge-node.service`），个人服务写入 `user.env` 的 `XBRIDGE_EXTRA_ARGS`。值按空白切分，不经过 shell。
+
+- `--clipboard-policy <策略>`：限制自动 `CLIPBOARD` / `PRIMARY` 剪贴板桥接（例如在受限 EDA 网络中关闭方向或整体关闭）。默认保持原有双向文本同步。
+- `--file-policy <策略>`：限制 `~/X-Bridge/Inbox`、`~/X-Bridge/Outbox` 文件通道的上传和下载方向。默认不变。Shadow（协同）连接始终不能访问剪贴板与文件通道。
+- `--audit-log <路径>`：追加记录登录、会话与策略决定，另同时写入 `journald`（`authpriv`）。文件必须可由服务账户写入（网关为 `xbridge-node`，会话单元为桌面用户），并在 `ProtectSystem=strict` 下加入单元的 `ReadWritePaths`，例如放在 `/var/lib/xbridge-node/`。日志内容与格式以服务端实现为准，部署前先在测试账户上核对。
+
+~~~text
+# /etc/xbridge/node.env
+XBRIDGE_SESSION_EXTRA_ARGS=--clipboard-policy off --file-policy off
+XBRIDGE_NODE_EXTRA_ARGS=--audit-log /var/lib/xbridge-node/audit.log
+~~~
+
+**PAM 双因素（2FA）**　网关口令登录经 `xbridge-pam.service` 使用 `/etc/pam.d/xbridge`。安装一次性口令模块后（Debian/Ubuntu 为 `libpam-google-authenticator`，RHEL 系为 EPEL 的 `google-authenticator`），在 `auth` 行之后增加：
+
+~~~text
+auth required pam_google_authenticator.so nullok
+~~~
+
+各用户先运行 `google-authenticator` 登记；全部登记后去掉 `nullok`。这是 PAM 配置，`/etc/pam.d/xbridge` 作为配置文件升级时保留。会话服务的 `/etc/pam.d/xbridge-session` 只包含 `account` 与 `session`，不要加入 `auth`。修改后用测试账户验证再对外开放；PAM 失败计数写入 `/run/faillock`，锁定的账户请用 `faillock --user <名> --reset` 解除。
+

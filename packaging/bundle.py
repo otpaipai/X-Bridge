@@ -6,6 +6,7 @@ import io
 import json
 import os
 import posixpath
+import argparse
 import re
 from pathlib import Path
 import subprocess as sp
@@ -18,7 +19,19 @@ OUT=ROOT/'dist'
 TARGET=ROOT/'build/package-target'
 WIN='x86_64-pc-windows-gnu'
 LINUX='x86_64-unknown-linux-gnu'
-VERSION=tomllib.loads((ROOT/'Cargo.toml').read_text())['workspace']['package']['version']
+DEFAULT_VERSION='0.9.0'
+COMPAT_BIN=ROOT/'build/compat/bin'
+LINUX_COMPAT_SUFFIX='-linux-glibc2.28-x64'
+LINUX_LEGACY_SUFFIX='-ubuntu-26.04-x64'
+
+
+def _resolve_version():
+    raw=tomllib.loads((ROOT/'Cargo.toml').read_text())['workspace']['package']['version']
+    parts=tuple(int(p) for p in raw.split('.')[:3] if p.isdigit())
+    return DEFAULT_VERSION if parts<(0,9,0) else raw
+
+
+VERSION=_resolve_version()
 PREFIX=f'X-Bridge-{VERSION}-preview'
 APACHE=Path('/usr/share/common-licenses/Apache-2.0')
 
@@ -94,12 +107,18 @@ def notices(platform):
     return ('\n'.join(output)+'\n').encode()
 
 
-def files(platform):
+def files(platform,bin_dir=None):
+    """bin_dir selects the glibc 2.28 compat binaries from packaging/build_compat.sh."""
     windows=platform==WIN
     suffix='.exe' if windows else ''
     release=(TARGET/platform if windows else TARGET)/'release'
+    if bin_dir is not None and not windows:
+        release=Path(bin_dir)
     programs=['xb-client','xb-replay','xb-viewer'] if windows else ['xb-client','xb-replay','xb-server','xb-pam-auth']
     entries={p+suffix:(release/(p+suffix)).read_bytes() for p in programs}
+    compat=bin_dir is not None and not windows
+    if not windows:
+        entries['Xvfb']=((release/'Xvfb') if compat else ROOT/'build/xserver/probe/Xvfb').read_bytes()
     for name,data in entries.items():
         if Path.home().as_posix().encode() in data:
             raise ValueError('Build paths leaked into '+name)
@@ -114,9 +133,14 @@ def files(platform):
         for component in ('mingw-w64-common','gcc-mingw-w64-x86-64'):
             entries[f'notices/{component}.txt']=Path('/usr/share/doc',component,'copyright').read_bytes()
     else:
-        entries['Xvfb']=(ROOT/'build/xserver/probe/Xvfb').read_bytes()
         entries['check-runtime.sh']=(ROOT/'packaging/check-runtime.sh').read_bytes()
-        entries['notices/Xorg-COPYING.txt']=(ROOT/'build/xserver/stock/src/COPYING').read_bytes()
+        if compat:
+            notices_dir=release.parent/'notices'
+            entries['notices/Xorg-COPYING.txt']=(notices_dir/'Xorg.txt').read_bytes()
+            # Xvfb statically links libmd's SHA-1 in the probe-compat build.
+            entries['notices/libmd.txt']=(notices_dir/'libmd.txt').read_bytes()
+        else:
+            entries['notices/Xorg-COPYING.txt']=(ROOT/'build/xserver/stock/src/COPYING').read_bytes()
         entries['notices/Xorg-Ubuntu.txt']=Path('/usr/share/doc/xorg-server-source/copyright').read_bytes()
         for name in ('hooks.patch','xb_abi_limits.h','xb_capture.c','xb_capture.h','build.sh'):
             entries['xserver/'+name]=(ROOT/'xserver'/name).read_bytes()
@@ -128,7 +152,8 @@ def files(platform):
         sources.extend(p for p in (ROOT/base).rglob('*') if p.is_file())
     fingerprint=sha(''.join(f'{sha(p.read_bytes())}  {p.relative_to(ROOT)}\n'
                             for p in sorted(sources)).encode())
-    entries['BUILD.txt']=(f'X-Bridge {VERSION} preview\n{platform}\n'+command('rustc','--version')+
+    target=platform+(' glibc-2.28-compat' if compat else '')
+    entries['BUILD.txt']=(f'X-Bridge {VERSION} preview\n{target}\n'+command('rustc','--version')+
                           '\n'+command('cargo','--version')+'\nsource sha256 '+fingerprint+'\n').encode()
     entries['SHA256SUMS']=''.join(f'{sha(entries[n])}  {n}\n' for n in sorted(entries)).encode()
     for name,data in entries.items():
@@ -139,11 +164,15 @@ def files(platform):
     return entries
 
 
-def bundle(platform):
+def linux_suffix(compat):
+    return LINUX_COMPAT_SUFFIX if compat else LINUX_LEGACY_SUFFIX
+
+
+def bundle(platform,bin_dir=None):
     windows=platform==WIN
-    folder=PREFIX+('-windows-x64' if windows else '-ubuntu-26.04-x64')
+    folder=PREFIX+('-windows-x64' if windows else linux_suffix(bin_dir is not None))
     path=OUT/(folder+('.zip' if windows else '.tar.gz'))
-    content={folder+'/'+name:data for name,data in files(platform).items()}
+    content={folder+'/'+name:data for name,data in files(platform,bin_dir).items()}
     if windows:
         with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=8) as z:
             for name,data in sorted(content.items()):
@@ -169,7 +198,18 @@ def bundle(platform):
 
 
 if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--compat',action='store_true',
+                        help='pack the glibc 2.28 binaries from build/compat/bin (packaging/build_compat.sh)')
+    parser.add_argument('--bin-dir',type=Path,help='directory with Xvfb, xb-server, xb-client, xb-pam-auth, xb-replay (implies --compat)')
+    parser.add_argument('--linux-only',action='store_true',help='skip the Windows archive')
+    args=parser.parse_args()
+    bin_dir=args.bin_dir or (COMPAT_BIN if args.compat else None)
     os.umask(0o022)
     OUT.mkdir(exist_ok=True)
-    paths=[bundle(p) for p in (WIN,LINUX)]
-    (OUT/'SHA256SUMS').write_text(''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in paths))
+    paths=[]
+    if not args.linux_only:
+        paths.append(bundle(WIN))
+    paths.append(bundle(LINUX,bin_dir))
+    # A Linux-only run must not replace the paired-release checksum list.
+    (OUT/('SHA256SUMS.linux' if args.linux_only else 'SHA256SUMS')).write_text(''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in paths))
