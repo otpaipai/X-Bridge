@@ -2,7 +2,7 @@ use super::*;
 use std::io::{self, Read, Write};
 
 pub const HEADER: usize = 32;
-pub const MAX_BODY: usize = 36 * 1024 * 1024;
+pub const MAX_BODY: usize = 72 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"XBR1";
 pub const FRAME: u16 = 1;
 pub const APPLIED: u16 = 2;
@@ -245,8 +245,11 @@ pub(crate) fn encode_frame_options(
                 rect(&mut v, r);
                 words(&mut v, &[dx as u32, dy as u32, patch.key()]);
                 if xeda
-                    && let Some(image) = xb_image_codec::encode(r.size.w, r.size.h, bgra)
-                        .map_err(|_| Error::Pixels)?
+                    && let Some(image) = match xb_image_codec::encode(r.size.w, r.size.h, bgra) {
+                        Ok(img) => img,
+                        Err(xb_image_codec::Error::Geometry) => None,
+                        Err(_) => return Err(Error::Pixels),
+                    }
                 {
                     words(&mut v, &[image.len() as u32]);
                     v.extend_from_slice(&image);
@@ -266,8 +269,11 @@ pub(crate) fn encode_frame_options(
                 if xeda
                     && *dst == ROOT
                     && bgra.len() >= 4096
-                    && let Some(image) = xb_image_codec::encode(r.size.w, r.size.h, bgra)
-                        .map_err(|_| Error::Pixels)?
+                    && let Some(image) = match xb_image_codec::encode(r.size.w, r.size.h, bgra) {
+                        Ok(img) => img,
+                        Err(xb_image_codec::Error::Geometry) => None,
+                        Err(_) => return Err(Error::Pixels),
+                    }
                 {
                     op_header(&mut v, 10, *dst);
                     rect(&mut v, *r);

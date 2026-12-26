@@ -110,6 +110,7 @@ pub enum Input {
     Button { button: u8, down: bool },
     Key { code: u8, down: bool },
     ReleaseAll,
+    SyncLocks { caps: bool, num: bool },
 }
 
 pub fn poll(stamp: Stamp, events: &[Input]) -> Result<Packet> {
@@ -134,6 +135,7 @@ fn packet(tag: u16, stamp: Stamp, prefix: &[u8], events: &[Input]) -> Result<Pac
             }
             Input::Key { code, down } if code >= 8 => body.extend([3, code, u8::from(down)]),
             Input::ReleaseAll => body.push(4),
+            Input::SyncLocks { caps, num } => body.extend([5, u8::from(caps), u8::from(num)]),
             _ => return Err(Error::Bounds),
         }
     }
@@ -233,6 +235,13 @@ fn parse_events(mut bytes: &[u8], size: Size) -> Result<Vec<Input>> {
                 tail,
             ),
             [4, tail @ ..] => (Input::ReleaseAll, tail),
+            [5, c @ 0..=1, n @ 0..=1, tail @ ..] => (
+                Input::SyncLocks {
+                    caps: *c == 1,
+                    num: *n == 1,
+                },
+                tail,
+            ),
             _ => return Err(Error::Unsupported),
         };
         bytes = rest;
@@ -406,7 +415,7 @@ pub fn decode_live(p: &Packet) -> Result<Frame> {
 /// At most one cursor update may precede the response to a Poll. The frame
 /// header names the previously confirmed image, not a new drawing transaction.
 pub const CURSOR: u16 = 34;
-pub const CURSOR_LIMIT: u16 = 128;
+pub const CURSOR_LIMIT: u16 = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CursorShape {

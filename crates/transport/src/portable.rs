@@ -246,7 +246,7 @@ async fn connect_site(site: &Site, stream: impl ByteStream + 'static) -> Result<
 
 async fn tcp(host: &str, port: u16) -> Result<TcpStream> {
     let stream = TcpStream::connect((host, port)).await?;
-    stream.set_nodelay(true)?;
+    super::endpoint::configure_tcp(&stream)?;
     Ok(stream)
 }
 

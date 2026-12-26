@@ -52,7 +52,7 @@ impl Geometry {
     fn new(width: u32, height: u32) -> Result<Self> {
         if !(1..=8192).contains(&width)
             || !(1..=8192).contains(&height)
-            || width * height > 4096 * 2160
+            || width * height > 7680 * 2160
         {
             return Err(Error::Geometry);
         }

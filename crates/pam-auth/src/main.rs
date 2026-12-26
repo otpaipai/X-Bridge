@@ -18,6 +18,7 @@ mod linux {
     };
 
     const PAM_SUCCESS: c_int = 0;
+    const PAM_RHOST: c_int = 4;
     const PAM_PROMPT_ECHO_OFF: c_int = 1;
     const PAM_PROMPT_ECHO_ON: c_int = 2;
     const PAM_ERROR_MSG: c_int = 3;
@@ -55,6 +56,8 @@ mod linux {
         pamh: *mut *mut PamHandle,
     ) -> c_int;
     type FnPamAuth = unsafe extern "C" fn(pamh: *mut PamHandle, flags: c_int) -> c_int;
+    type FnPamSetItem =
+        unsafe extern "C" fn(pamh: *mut PamHandle, item_type: c_int, item: *const c_void) -> c_int;
     type FnPamEnd = unsafe extern "C" fn(pamh: *mut PamHandle, pam_status: c_int) -> c_int;
 
     extern "C" fn conversation(
@@ -134,6 +137,9 @@ mod linux {
         ) else {
             return 3;
         };
+        let c_rhost = std::env::var("XB_PAM_RHOST")
+            .ok()
+            .and_then(|v| sanitize_rhost(&v));
 
         unsafe {
             let lib = dlopen(c"libpam.so.0".as_ptr(), RTLD_NOW);
@@ -142,13 +148,20 @@ mod linux {
                 return 4;
             }
             let s_start = dlsym(lib, c"pam_start".as_ptr());
+            let s_set_item = dlsym(lib, c"pam_set_item".as_ptr());
             let s_auth = dlsym(lib, c"pam_authenticate".as_ptr());
             let s_acct = dlsym(lib, c"pam_acct_mgmt".as_ptr());
             let s_end = dlsym(lib, c"pam_end".as_ptr());
-            if s_start.is_null() || s_auth.is_null() || s_acct.is_null() || s_end.is_null() {
+            if s_start.is_null()
+                || s_set_item.is_null()
+                || s_auth.is_null()
+                || s_acct.is_null()
+                || s_end.is_null()
+            {
                 return 4;
             }
             let pam_start: FnPamStart = std::mem::transmute(s_start);
+            let pam_set_item: FnPamSetItem = std::mem::transmute(s_set_item);
             let pam_authenticate: FnPamAuth = std::mem::transmute(s_auth);
             let pam_acct_mgmt: FnPamAuth = std::mem::transmute(s_acct);
             let pam_end: FnPamEnd = std::mem::transmute(s_end);
@@ -162,12 +175,45 @@ mod linux {
             if rc != PAM_SUCCESS || pamh.is_null() {
                 return 1;
             }
+            if let Some(ref rhost) = c_rhost {
+                rc = pam_set_item(pamh, PAM_RHOST, rhost.as_ptr().cast());
+                if rc != PAM_SUCCESS {
+                    let _ = pam_end(pamh, rc);
+                    return 1;
+                }
+            }
             rc = pam_authenticate(pamh, PAM_DISALLOW_NULL_AUTHTOK);
             if rc == PAM_SUCCESS {
                 rc = pam_acct_mgmt(pamh, 0);
             }
             let _ = pam_end(pamh, rc);
             if rc == PAM_SUCCESS { 0 } else { 1 }
+        }
+    }
+
+    pub(crate) fn sanitize_rhost(val: &str) -> Option<CString> {
+        if val.is_empty() {
+            return None;
+        }
+        CString::new(val).ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn rhost_accepts_non_empty_c_strings_only() {
+            assert_eq!(sanitize_rhost(""), None);
+            assert_eq!(sanitize_rhost("10.0.0.1\0bad"), None);
+            assert_eq!(
+                sanitize_rhost("192.168.1.42").unwrap().to_str().unwrap(),
+                "192.168.1.42"
+            );
+            assert_eq!(
+                sanitize_rhost("2001:db8::9").unwrap().to_str().unwrap(),
+                "2001:db8::9"
+            );
         }
     }
 }

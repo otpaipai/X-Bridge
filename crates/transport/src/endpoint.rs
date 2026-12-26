@@ -32,6 +32,134 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+pub const DEFAULT_TLS_PORT: u16 = 14500;
+
+pub(crate) fn configure_tcp(stream: &TcpStream) -> Result<()> {
+    stream.set_nodelay(true)?;
+    #[cfg(unix)]
+    {
+        rustix::net::sockopt::set_socket_keepalive(stream, true)?;
+        #[cfg(target_os = "linux")]
+        {
+            rustix::net::sockopt::set_tcp_keepidle(stream, Duration::from_secs(10))?;
+            rustix::net::sockopt::set_tcp_keepintvl(stream, Duration::from_secs(3))?;
+            rustix::net::sockopt::set_tcp_keepcnt(stream, 3)?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sock = socket2::SockRef::from(stream);
+        sock.set_keepalive(true)?;
+        sock.set_tcp_keepalive(
+            &socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(10))
+                .with_interval(Duration::from_secs(3)),
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_tls_endpoint(endpoint: &str) -> Result<(&str, u16)> {
+    let endpoint = endpoint.trim();
+    ensure!(!endpoint.is_empty(), "empty TLS endpoint");
+    if let Some(rest_after_open) = endpoint.strip_prefix('[') {
+        let (inner, rest) = rest_after_open
+            .split_once(']')
+            .context("unclosed '[' in TLS endpoint")?;
+        ensure!(
+            !inner.is_empty() && !inner.contains(['[', ']']),
+            "invalid bracketed TLS host"
+        );
+        if rest.is_empty() {
+            return Ok((inner, DEFAULT_TLS_PORT));
+        }
+        let port_str = rest
+            .strip_prefix(':')
+            .context("unexpected characters after ']' in TLS endpoint")?;
+        let port = port_str.parse::<u16>().context("invalid TLS port")?;
+        ensure!(port > 0, "invalid TLS port");
+        return Ok((inner, port));
+    }
+    ensure!(
+        !endpoint.contains(['[', ']']),
+        "unexpected brackets in TLS endpoint"
+    );
+    match endpoint.split_once(':') {
+        None => Ok((endpoint, DEFAULT_TLS_PORT)),
+        Some((host, port_str)) if !port_str.contains(':') => {
+            ensure!(!host.is_empty(), "missing TLS host");
+            let port = port_str.parse::<u16>().context("invalid TLS port")?;
+            ensure!(port > 0, "invalid TLS port");
+            Ok((host, port))
+        }
+        Some(_) => {
+            endpoint
+                .parse::<std::net::Ipv6Addr>()
+                .context("bare IPv6 address with port must use [address]:port")?;
+            Ok((endpoint, DEFAULT_TLS_PORT))
+        }
+    }
+}
+
+fn split_ssh_target(target: &str) -> Result<(String, Option<u16>)> {
+    validate_host(target)?;
+    let (user_prefix, host_part) = match target.split_once('@') {
+        Some((user, rest)) => {
+            ensure!(
+                !user.is_empty() && !user.contains(['@', ':', '[', ']']),
+                "invalid SSH user"
+            );
+            ensure!(
+                !rest.is_empty() && !rest.starts_with('-'),
+                "invalid SSH host"
+            );
+            (Some(user), rest)
+        }
+        None => (None, target),
+    };
+    let (clean_host, port) = if let Some(after_open) = host_part.strip_prefix('[') {
+        let (inner, rest) = after_open
+            .split_once(']')
+            .context("unclosed '[' in SSH target")?;
+        ensure!(
+            !inner.is_empty() && !inner.starts_with('-') && !inner.contains(['[', ']', '@']),
+            "invalid bracketed SSH host"
+        );
+        let port = if rest.is_empty() {
+            None
+        } else {
+            let port_str = rest
+                .strip_prefix(':')
+                .context("unexpected characters after ']' in SSH target")?;
+            let p = port_str.parse::<u16>().context("invalid SSH port")?;
+            ensure!(p > 0, "invalid SSH port");
+            Some(p)
+        };
+        (inner, port)
+    } else {
+        ensure!(
+            !host_part.contains(['[', ']']),
+            "unexpected brackets in SSH target"
+        );
+        match host_part.split_once(':') {
+            None => (host_part, None),
+            Some((h, port_str)) if !port_str.contains(':') => {
+                ensure!(!h.is_empty() && !h.starts_with('-'), "invalid SSH host");
+                let p = port_str.parse::<u16>().context("invalid SSH port")?;
+                ensure!(p > 0, "invalid SSH port");
+                (h, Some(p))
+            }
+            Some(_) => (host_part, None),
+        }
+    };
+    let destination = match user_prefix {
+        Some(u) => format!("{u}@{clean_host}"),
+        None => clean_host.to_owned(),
+    };
+    validate_host(&destination)?;
+    Ok((destination, port))
+}
+
 fn certs(file: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let chain = CertificateDer::pem_file_iter(file)?.collect::<std::result::Result<Vec<_>, _>>()?;
     ensure!(!chain.is_empty(), "empty certificate chain");
@@ -211,7 +339,7 @@ impl<R: Clone> TlsGate<R> {
         &self,
         stream: TcpStream,
     ) -> Result<(impl ByteStream + 'static + use<R>, R)> {
-        stream.set_nodelay(true)?;
+        configure_tcp(&stream)?;
         let tls = timeout(HANDSHAKE, self.acceptor.accept(stream)).await??;
         let peer = tls
             .get_ref()
@@ -376,7 +504,7 @@ impl<R: Clone + Send + Sync + 'static> DynamicTlsGate<R> {
         &self,
         stream: TcpStream,
     ) -> Result<(impl ByteStream + 'static + use<R>, Option<(R, String)>)> {
-        stream.set_nodelay(true)?;
+        configure_tcp(&stream)?;
         let tls = timeout(HANDSHAKE, self.acceptor.accept(stream)).await??;
         let peer_cert = tls
             .get_ref()
@@ -401,7 +529,7 @@ pub struct ClientEndpoint {
     /// Maximum file payload in Mbit/s for both directions (0 = unlimited).
     #[arg(long)]
     pub file_mbps: Option<u16>,
-    /// TLS server host:port. IPv6 addresses use [address]:port.
+    /// TLS server host or host:port (defaults to port 14500). IPv6 addresses with a port use [address]:port.
     #[arg(long, conflicts_with = "ssh", required_unless_present = "ssh")]
     pub tls: Option<String>,
     #[arg(long, requires = "tls")]
@@ -491,12 +619,7 @@ impl ClientEndpoint {
         trust: ClientServerTrust,
         client_identity: Option<(&Path, &Path)>,
     ) -> Result<(Wire, String, Vec<u8>)> {
-        let (host, port) = endpoint.rsplit_once(':').context("expected host:port")?;
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        let port = port.parse::<u16>()?;
+        let (host, port) = parse_tls_endpoint(endpoint)?;
         let name = ServerName::try_from(host.to_owned())?;
 
         let observed = Arc::new(Mutex::new(None));
@@ -564,7 +687,7 @@ impl ClientEndpoint {
         };
 
         let socket = TcpStream::connect((host, port)).await?;
-        socket.set_nodelay(true)?;
+        configure_tcp(&socket)?;
         let tls = match TlsConnector::from(Arc::new(config))
             .connect(name, socket)
             .await
@@ -651,7 +774,7 @@ impl ClientEndpoint {
     }
 
     async fn subsystem(&self, host: &str) -> Result<Wire> {
-        validate_host(host)?;
+        let (clean_host, port) = split_ssh_target(host)?;
         let mut cmd = self.openssh()?;
         cmd.args([
             "-T",
@@ -674,9 +797,12 @@ impl ClientEndpoint {
             // Direct means direct. Any jump is selected explicitly above.
             cmd.arg("-oProxyCommand=none");
         }
+        if let Some(p) = port {
+            cmd.arg("-p").arg(p.to_string());
+        }
         let mut child = cmd
             .arg("--")
-            .arg(host)
+            .arg(&clean_host)
             .arg("xbridge")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -752,6 +878,96 @@ fn reject_option_and_command_strings() {
     for s in ["dev-server", "user@host", "[::1]:2200"] {
         validate_host(s).unwrap();
     }
+}
+
+#[test]
+fn openssh_target_splits_ipv6_brackets_and_ports() {
+    assert_eq!(
+        split_ssh_target("example.com").unwrap(),
+        ("example.com".to_owned(), None)
+    );
+    assert_eq!(
+        split_ssh_target("example.com:2222").unwrap(),
+        ("example.com".to_owned(), Some(2222))
+    );
+    assert_eq!(split_ssh_target("::1").unwrap(), ("::1".to_owned(), None));
+    assert_eq!(split_ssh_target("[::1]").unwrap(), ("::1".to_owned(), None));
+    assert_eq!(
+        split_ssh_target("[::1]:2200").unwrap(),
+        ("::1".to_owned(), Some(2200))
+    );
+    assert_eq!(
+        split_ssh_target("alice@[::1]:2200").unwrap(),
+        ("alice@::1".to_owned(), Some(2200))
+    );
+    assert_eq!(
+        split_ssh_target("alice@example.com:2222").unwrap(),
+        ("alice@example.com".to_owned(), Some(2222))
+    );
+    for bad in [
+        "",
+        "[-oProxyCommand]:22",
+        "[::1]:0",
+        "[::1]:70000",
+        "[::1",
+        "::1]",
+        "example.com:0",
+        "example.com:notaport",
+        "@example.com",
+        "alice@",
+    ] {
+        assert!(split_ssh_target(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn tls_endpoint_defaults_missing_port_to_14500() {
+    assert_eq!(
+        parse_tls_endpoint("192.168.1.10").unwrap(),
+        ("192.168.1.10", 14500)
+    );
+    assert_eq!(
+        parse_tls_endpoint("192.168.1.10:8443").unwrap(),
+        ("192.168.1.10", 8443)
+    );
+    assert_eq!(
+        parse_tls_endpoint("cad01.hpc.local").unwrap(),
+        ("cad01.hpc.local", 14500)
+    );
+    assert_eq!(parse_tls_endpoint("[::1]").unwrap(), ("::1", 14500));
+    assert_eq!(parse_tls_endpoint("::1").unwrap(), ("::1", 14500));
+    assert_eq!(
+        parse_tls_endpoint("2001:db8::1").unwrap(),
+        ("2001:db8::1", 14500)
+    );
+    assert_eq!(parse_tls_endpoint("[::1]:14500").unwrap(), ("::1", 14500));
+    assert_eq!(parse_tls_endpoint("[::1]:9443").unwrap(), ("::1", 9443));
+    for bad in [
+        "",
+        "[]",
+        "[::1",
+        "::1]",
+        "[::1]:0",
+        "[::1]:70000",
+        "example.com:0",
+        "example.com:abc",
+        ":14500",
+        "not:an:ipv6",
+    ] {
+        assert!(parse_tls_endpoint(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configure_tcp_enables_nodelay_and_keepalive() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let client = TcpStream::connect(addr).await?;
+    configure_tcp(&client)?;
+    assert!(client.nodelay()?);
+    assert!(rustix::net::sockopt::socket_keepalive(&client)?);
+    Ok(())
 }
 
 #[cfg(test)]

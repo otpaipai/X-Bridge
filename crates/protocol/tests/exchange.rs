@@ -130,12 +130,20 @@ fn clipboard_accepts_only_bounded_utf8_in_current_epoch() {
         Value("".into()),
         Done,
         Unsupported,
+        Watch,
     ] {
         let p = m.clone().encode(3).unwrap();
         assert_eq!(Clipboard::decode(p.clone(), 3).unwrap(), m);
         assert!(Clipboard::decode(p.clone(), 9).is_err());
         assert!(Clipboard::decode(Packet { flags: 1, ..p }, 3).is_err());
     }
+    let mut non_empty_watch = Watch.encode(3).unwrap();
+    assert_eq!(non_empty_watch.tag, 45);
+    non_empty_watch.body.push(b'x');
+    assert_eq!(
+        Clipboard::decode(non_empty_watch, 3),
+        Err(Error::Unsupported)
+    );
     assert!(Write("a\0b".into()).encode(1).is_err());
     assert!(Value("a".repeat(TEXT_LIMIT + 1)).encode(1).is_err());
     let mut invalid = Write("valid".into()).encode(1).unwrap();
@@ -146,6 +154,16 @@ fn clipboard_accepts_only_bounded_utf8_in_current_epoch() {
 #[test]
 fn geometry_is_bounded_and_ordered() {
     let size = parse_size("3840x2160").unwrap();
+    for valid_ultrawide in ["5120x1440", "1440x2560", "5120x2880", "7680x2160"] {
+        let sz = parse_size(valid_ultrawide).unwrap();
+        let pkt = Control::CreateSized("Ultrawide".into(), sz)
+            .encode()
+            .unwrap();
+        assert_eq!(
+            Control::decode(&pkt).unwrap(),
+            Control::CreateSized("Ultrawide".into(), sz)
+        );
+    }
     let stamp = Stamp {
         epoch: 42,
         frame: 11,
@@ -165,6 +183,7 @@ fn geometry_is_bounded_and_ordered() {
         "0x300",
         "319x240",
         "640x239",
+        "7681x2160",
         "8192x8192",
         "-10x500",
         "640",

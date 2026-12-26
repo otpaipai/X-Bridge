@@ -323,7 +323,7 @@ fn bounds_and_work_are_checked_before_allocating() {
             rect: r,
             rgb: 0
         };
-        9
+        16
     ]);
     assert_eq!(d.clone().apply(&frame(2, ops)), Err(Error::Limit));
 }

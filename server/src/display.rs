@@ -2805,6 +2805,7 @@ impl Display {
                     self.release()?;
                     continue;
                 }
+                Input::SyncLocks { .. } => continue,
             };
             let wheel = kind == BUTTON_PRESS_EVENT && (4..=7).contains(&detail);
             // XTEST orders the next request after this one on this client
