@@ -22,6 +22,7 @@
 #include "damage.h"
 #include "dix.h"
 #include "dixstruct.h"
+#include "globals.h"
 #include <X11/Xproto.h>
 #include "privates.h"
 #include "randrstr.h"
@@ -100,6 +101,8 @@ static struct {
 static DevPrivateKeyRec serial_key, ordinary_key;
 static uint64_t visible_serial;
 static uint32_t next_serial;
+static unsigned screen_dpi_x, screen_dpi_y;
+static CARD32 last_mm_w, last_mm_h;
 
 /* Optional XBD1 diagnostics, local to the control socket's owner. All areas
  * count clipping at each operation, so two writes can cover one pixel twice.
@@ -1009,6 +1012,8 @@ open_slot(WindowPtr root)
         return FALSE;
     }
     RegionNull(&dirty);
+    screen_dpi_x = screen_dpi_y = 0;
+    last_mm_w = last_mm_h = 0;
     split_copies = with_tree || raster_ops || visible_pixmaps || with_masks ||
         getenv("XB_SPLIT_COPIES") != NULL;
     slot = ptr;
@@ -1342,6 +1347,32 @@ xb_boundary(WindowPtr root, Atom property, CARD32 frame)
     publish(root, frame);
 }
 
+static unsigned
+resolve_dpi(unsigned px, CARD32 mm, unsigned saved, CARD32 last_mm)
+{
+    if (saved && mm == last_mm)
+        return saved;
+    if (!last_mm && monitorResolution > 0 && px > 0 &&
+        mm == ((uint64_t)px * 254 + (uint64_t)(unsigned)monitorResolution * 5) /
+              ((uint64_t)(unsigned)monitorResolution * 10))
+        return (unsigned)monitorResolution;
+    if (px > 0 && mm > 0) {
+        uint64_t dpi = ((uint64_t)px * 254 + (uint64_t)mm * 5) /
+                       ((uint64_t)mm * 10);
+        if (dpi > 0 && dpi <= UINT16_MAX)
+            return (unsigned)dpi;
+    }
+    return 100;
+}
+
+static CARD32
+dpi_to_mm(unsigned px, unsigned dpi)
+{
+    uint64_t mm = ((uint64_t)px * 254 + (uint64_t)dpi * 5) /
+                  ((uint64_t)dpi * 10);
+    return mm > 0 ? (CARD32)mm : 1;
+}
+
 /* Xvfb keeps the original screen pixmap and stride when changing its visible
  * root. Advertise only the selected mode to applications, so independent
  * XRandR requests cannot silently change the capture geometry. All work is
@@ -1358,12 +1389,23 @@ live_size(ScreenPtr screen, unsigned width, unsigned height)
         return FALSE;
     RROutputPtr output = priv->outputs[0];
     RRCrtcPtr crtc = priv->crtcs[0];
-    if (output->numModes != 1 || crtc->numOutputs != 1 || crtc->outputs[0] != output)
+    if (output->numModes < 1 || !output->modes || !output->modes[0] ||
+        crtc->numOutputs < 0 || crtc->numOutputs > 1 ||
+        (crtc->numOutputs == 1 && crtc->outputs[0] != output))
         return FALSE;
-    if (width == w && height == h) {
+    if (width == w && height == h && output->numModes == 1 &&
+        crtc->numOutputs == 1 && crtc->mode == output->modes[0] &&
+        screen->width > 0 && (unsigned)screen->width == width &&
+        screen->height > 0 && (unsigned)screen->height == height) {
         RRScreenSetSizeRange(screen, w, h, w, h);
         return TRUE;
     }
+    unsigned cur_w = screen->width > 0 ? (unsigned)screen->width : 0;
+    unsigned cur_h = screen->height > 0 ? (unsigned)screen->height : 0;
+    unsigned dpi_x = resolve_dpi(cur_w, screen->mmWidth,
+                                 screen_dpi_x, last_mm_w);
+    unsigned dpi_y = resolve_dpi(cur_h, screen->mmHeight,
+                                 screen_dpi_y, last_mm_h);
     char name[32];
     xRRModeInfo info = { .width = width, .height = height };
     info.nameLength = snprintf(name, sizeof(name), "%ux%u", width, height);
@@ -1381,15 +1423,19 @@ live_size(ScreenPtr screen, unsigned width, unsigned height)
     Bool ok = RRCrtcNotify(crtc, mode, 0, 0, RR_Rotate_0, NULL, 1, &output);
     /* Release the server-created resource when no output uses it. Avoid
      * unbounded mode growth while dragging a local window edge. */
-    if (!old->userScreen && old->refcnt == 2)
+    if (old != mode && !old->userScreen && old->refcnt == 2)
         FreeResource(old->mode.id, RT_NONE);
     RRModeDestroy(old);
     if (!ok)
         return FALSE;
     RRScreenSetSizeRange(screen, width, height, width, height);
-    if (!RRScreenSizeSet(screen, width, height, (width * 254 + 500) / 1000,
-                         (height * 254 + 500) / 1000))
+    if (!RRScreenSizeSet(screen, width, height,
+                         dpi_to_mm(width, dpi_x), dpi_to_mm(height, dpi_y)))
         return FALSE;
+    screen_dpi_x = dpi_x;
+    screen_dpi_y = dpi_y;
+    last_mm_w = screen->mmWidth;
+    last_mm_h = screen->mmHeight;
     w = width;
     h = height;
     force_reset(FORCED);
