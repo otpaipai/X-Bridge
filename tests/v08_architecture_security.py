@@ -247,6 +247,7 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
             (FEATURES_V06, MAX_BODY_V06, '0.6.0'),
             (FEATURES_V07, MAX_BODY, '0.7.0'),
             (FEATURES_V08, MAX_BODY, '0.8.0'),
+            (0x3FFFF, MAX_BODY, '0.9.0'),
         ]:
             s, tag, body = unix_hello(sock, feat, mbody, ver)
             try:
@@ -264,7 +265,8 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
         try:
             require(tag == TAG_INCOMPATIBLE, ('missing baseline must reject with Incompatible', tag))
             got_f, got_m, _got_v = unpack_req(body)
-            require(got_f == FEATURES_V08 and got_m == MAX_BODY, ('bad Incompatible payload', got_f, got_m))
+            # The server advertises its own feature set: 0.8 bits plus any newer ones (0.9 adds FEAT_MFA_DLP).
+            require(got_f & FEATURES_V08 == FEATURES_V08 and got_m == MAX_BODY, ('bad Incompatible payload', got_f, got_m))
         finally:
             s.close()
 
