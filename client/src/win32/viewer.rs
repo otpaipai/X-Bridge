@@ -753,9 +753,10 @@ impl Window {
             } else {
                 format!("{banner}  ·  {text}")
             };
-            self.bar.progress(
+            self.bar.flash(
                 hwnd,
                 self.actions.percent(),
+                &banner,
                 &display,
                 self.layout.anchor_rect(),
             );
@@ -825,22 +826,31 @@ impl Window {
             exchange::WINDOWED | exchange::FULLSCREEN | exchange::SPAN => {
                 if id != self.layout.window_mode() {
                     self.bar.hide();
-                    self.layout.set_window_mode(hwnd, id);
+                    let notice = self.layout.set_window_mode(hwnd, id);
                     self.sync_keyboard_hook(hwnd);
+                    if let Some(text) = notice {
+                        self.show_display_notice(hwnd, text);
+                    } else {
+                        self.update_bar(hwnd);
+                    }
                 }
             }
             exchange::MONITOR_FIRST..=exchange::MONITOR_LAST => {
                 self.bar.hide();
-                let notice = self
+                let (notice, stale) = self
                     .layout
                     .toggle_monitor(hwnd, id - exchange::MONITOR_FIRST);
                 self.sync_keyboard_hook(hwnd);
-                if let Some(text) = notice {
+                if stale {
                     let menu = self.layout.menu(hwnd);
                     if !menu.is_null() {
                         exchange::refresh_monitors_menu(menu, &self.actions);
                     }
+                }
+                if let Some(text) = notice {
                     self.show_display_notice(hwnd, text);
+                } else {
+                    self.update_bar(hwnd);
                 }
             }
             exchange::FIT => self.set_scale(hwnd, Scale::Fit),

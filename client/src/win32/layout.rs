@@ -38,6 +38,7 @@ pub struct Layout {
     restore: Cell<Option<Restore>>,
     selected_monitors: RefCell<Vec<String>>,
     anchor_rect: Cell<Option<RECT>>,
+    has_region: Cell<bool>,
 }
 
 /// Enumerate physical monitors in deterministic spatial order (left-to-right, top-to-bottom).
@@ -77,13 +78,16 @@ pub(super) fn enumerate_monitors() -> Vec<MonitorInfo> {
     }
     let mut monitors = Vec::new();
     // SAFETY: EnumDisplayMonitors invokes `collect` synchronously on this thread.
-    unsafe {
+    let ok = unsafe {
         EnumDisplayMonitors(
             null_mut(),
             null(),
             Some(collect),
             (&mut monitors as *mut Vec<MonitorInfo>) as LPARAM,
-        );
+        )
+    };
+    if ok == 0 {
+        return Vec::new();
     }
     sort_monitors(monitors)
 }
@@ -117,34 +121,55 @@ fn current_monitor_key(hwnd: HWND, monitors: &[MonitorInfo]) -> Option<String> {
         .map(|m| m.key.clone())
 }
 
-fn clear_window_region(hwnd: HWND) {
-    // SAFETY: passing NULL clears any custom region and restores the full window rectangle.
-    unsafe {
-        SetWindowRgn(hwnd, null_mut(), 1);
+fn clear_window_region(hwnd: HWND, has_region: &Cell<bool>) -> bool {
+    if !has_region.get() {
+        return true;
     }
+    // SAFETY: passing NULL clears any custom region and restores the full window rectangle.
+    let ok = unsafe { SetWindowRgn(hwnd, null_mut(), 1) } != 0;
+    if ok {
+        has_region.set(false);
+    }
+    ok
 }
 
-fn apply_window_region(hwnd: HWND, local_rects: Option<&[MonitorRect]>) {
+fn apply_window_region(
+    hwnd: HWND,
+    local_rects: Option<&[MonitorRect]>,
+    has_region: &Cell<bool>,
+) -> bool {
     let Some(rects) = local_rects else {
-        clear_window_region(hwnd);
-        return;
+        return clear_window_region(hwnd, has_region);
     };
+    if rects.is_empty() {
+        return false;
+    }
     // SAFETY: SetWindowRgn takes ownership of `combined` only when it returns non-zero.
+    // Any creation or CombineRgn failure aborts before touching the window region.
     unsafe {
         let combined = CreateRectRgn(0, 0, 0, 0);
         if combined.is_null() {
-            return;
+            return false;
         }
         for r in rects {
             let part = CreateRectRgn(r.left, r.top, r.right, r.bottom);
-            if !part.is_null() {
-                CombineRgn(combined, combined, part, RGN_OR);
-                DeleteObject(part);
+            if part.is_null() {
+                DeleteObject(combined);
+                return false;
+            }
+            let rc = CombineRgn(combined, combined, part, RGN_OR);
+            DeleteObject(part);
+            if rc == 0 {
+                DeleteObject(combined);
+                return false;
             }
         }
         if SetWindowRgn(hwnd, combined, 1) == 0 {
             DeleteObject(combined);
+            return false;
         }
+        has_region.set(true);
+        true
     }
 }
 
@@ -381,34 +406,40 @@ impl Layout {
         }
     }
 
-    pub fn toggle_monitor(&self, hwnd: HWND, index: usize) -> Option<&'static str> {
+    pub fn toggle_monitor(&self, hwnd: HWND, index: usize) -> (Option<&'static str>, bool) {
         let monitors = enumerate_monitors();
         let Some(clicked) = monitors.get(index) else {
-            return Some(launcher::tr(
-                "Monitor list changed; please reopen the menu",
-                "显示器列表已变化，请重新打开菜单选择",
-            ));
+            return (
+                Some(launcher::tr(
+                    "Monitor list changed; please reopen the menu",
+                    "显示器列表已变化，请重新打开菜单选择",
+                )),
+                true,
+            );
         };
         let current = self.active_monitor_keys(hwnd, &monitors);
         match toggle_monitor_selection(&monitors, &current, &clicked.key) {
-            None => {
-                self.set_window_mode(hwnd, exchange::WINDOWED);
-                None
-            }
+            None => (self.set_window_mode(hwnd, exchange::WINDOWED), false),
             Some(next) => {
                 self.selected_monitors.replace(next);
                 if self.enter_fullscreen(hwnd, FullscreenMode::Selected) {
-                    self.reframe_with_notice(hwnd)
+                    (self.reframe_with_notice(hwnd), false)
                 } else {
-                    None
+                    (
+                        Some(launcher::tr(
+                            "Could not enter full screen mode",
+                            "无法进入全屏模式",
+                        )),
+                        false,
+                    )
                 }
             }
         }
     }
 
-    pub fn set_window_mode(&self, hwnd: HWND, id: usize) {
+    pub fn set_window_mode(&self, hwnd: HWND, id: usize) -> Option<&'static str> {
         if id == self.window_mode() {
-            return;
+            return None;
         }
         // SAFETY: preserve placement and the detached menu across fullscreen
         // modes. Scrollbars belong to the current scale, not the saved one.
@@ -416,7 +447,7 @@ impl Layout {
             if id == exchange::WINDOWED {
                 self.anchor_rect.set(None);
                 self.selected_monitors.borrow_mut().clear();
-                clear_window_region(hwnd);
+                clear_window_region(hwnd, &self.has_region);
                 if let Some(original) = self.restore.take() {
                     let bars = (WS_HSCROLL | WS_VSCROLL) as isize;
                     let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -433,7 +464,7 @@ impl Layout {
                         SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE,
                     );
                 }
-                return;
+                return None;
             }
             let mode = if id == exchange::SPAN {
                 FullscreenMode::Span
@@ -442,7 +473,12 @@ impl Layout {
             };
             self.selected_monitors.borrow_mut().clear();
             if self.enter_fullscreen(hwnd, mode) {
-                self.reframe(hwnd);
+                self.reframe_with_notice(hwnd)
+            } else {
+                Some(launcher::tr(
+                    "Could not enter full screen mode",
+                    "无法进入全屏模式",
+                ))
             }
         }
     }
@@ -464,23 +500,37 @@ impl Layout {
         unsafe {
             let (x, y, w, h, region_rects, anchor, notice) = match mode {
                 FullscreenMode::Span => {
-                    self.anchor_rect.set(None);
-                    (
+                    let (vx, vy, vw, vh) = (
                         GetSystemMetrics(SM_XVIRTUALSCREEN),
                         GetSystemMetrics(SM_YVIRTUALSCREEN),
                         GetSystemMetrics(SM_CXVIRTUALSCREEN),
                         GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                        None,
-                        None,
-                        None,
-                    )
+                    );
+                    if vw <= 0 || vh <= 0 {
+                        self.set_window_mode(hwnd, exchange::WINDOWED);
+                        return (
+                            false,
+                            Some(launcher::tr(
+                                "Unable to detect monitors; returned to windowed mode",
+                                "无法获取显示器信息，已退回窗口模式",
+                            )),
+                        );
+                    }
+                    (vx, vy, vw, vh, None, None, None)
                 }
                 FullscreenMode::Single => {
                     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     let mut info: MONITORINFO = std::mem::zeroed();
                     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                     if GetMonitorInfoW(monitor, &mut info) == 0 {
-                        return (false, None);
+                        self.set_window_mode(hwnd, exchange::WINDOWED);
+                        return (
+                            false,
+                            Some(launcher::tr(
+                                "Unable to detect monitors; returned to windowed mode",
+                                "无法获取显示器信息，已退回窗口模式",
+                            )),
+                        );
                     }
                     let r = info.rcMonitor;
                     (
@@ -500,18 +550,36 @@ impl Layout {
                     let Some(resolved) =
                         resolve_monitor_selection(&monitors, &selected, fallback.as_deref())
                     else {
-                        return (false, None);
+                        self.set_window_mode(hwnd, exchange::WINDOWED);
+                        return (
+                            false,
+                            Some(launcher::tr(
+                                "Unable to detect monitors; returned to windowed mode",
+                                "无法获取显示器信息，已退回窗口模式",
+                            )),
+                        );
                     };
                     self.selected_monitors.replace(resolved.effective_keys);
+                    let clipped = resolved.region_rects.is_some();
                     let notice = if resolved.replaced_all {
                         Some(launcher::tr(
                             "Selected monitors disconnected; moved to available display",
                             "所选显示器已断开，已切回可用屏幕",
                         ))
+                    } else if resolved.fell_back && clipped {
+                        Some(launcher::tr(
+                            "Disconnected monitor removed; selection has gaps and hides part of the screen. Press F8 for single monitor",
+                            "已断开的显示器已移除；组合有空隙，部分远端画面不可见。F8 可切回单屏",
+                        ))
                     } else if resolved.fell_back {
                         Some(launcher::tr(
                             "Disconnected monitor removed from selection",
                             "已断开的显示器已从组合中移除",
+                        ))
+                    } else if clipped {
+                        Some(launcher::tr(
+                            "Selection has gaps; part of the remote screen is hidden. Press F8 for single monitor",
+                            "组合有空隙，部分远端画面不可见。F8 可切回单屏",
                         ))
                     } else {
                         None
@@ -535,7 +603,7 @@ impl Layout {
                 }
             };
             self.anchor_rect.set(anchor);
-            SetWindowPos(
+            if SetWindowPos(
                 hwnd,
                 null_mut(),
                 x,
@@ -543,8 +611,27 @@ impl Layout {
                 w,
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            apply_window_region(hwnd, region_rects.as_deref());
+            ) == 0
+            {
+                self.set_window_mode(hwnd, exchange::WINDOWED);
+                return (
+                    false,
+                    Some(launcher::tr(
+                        "Could not position full screen window; returned to windowed mode",
+                        "无法调整全屏窗口位置，已退回窗口模式",
+                    )),
+                );
+            }
+            if !apply_window_region(hwnd, region_rects.as_deref(), &self.has_region) {
+                self.set_window_mode(hwnd, exchange::WINDOWED);
+                return (
+                    false,
+                    Some(launcher::tr(
+                        "Could not clip selected monitors; returned to windowed mode",
+                        "无法裁剪显示器组合区域，已退回窗口模式",
+                    )),
+                );
+            }
             (true, notice)
         }
     }
