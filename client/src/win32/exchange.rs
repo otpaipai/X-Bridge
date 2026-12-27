@@ -64,8 +64,12 @@ pub const SEND_ALT_TAB: usize = 361;
 pub const SEND_SUPER: usize = 362;
 pub const SEND_CAD: usize = 363;
 pub const SEND_PRINT: usize = 364;
+// Display monitor-subset command IDs stay isolated at >= 5000 (no overlap with file transfer IDs).
+pub const MONITOR_FIRST: usize = 5000;
+pub const MONITOR_LAST: usize = MONITOR_FIRST + xb_client::interaction::MAX_MONITORS - 1;
+pub const MONITORS_MODE: usize = 5020;
 // File limits may include a custom command-line value after the presets.
-const _: () = assert!(ZOOM_LAST < RATE && RATE + 16 < SEND_F8);
+const _: () = assert!(ZOOM_LAST < RATE && RATE + 16 < SEND_F8 && MONITOR_LAST < MONITORS_MODE);
 
 pub(super) struct Menu<'a>(HMENU, &'a menu::Labels, usize);
 impl<'a> Menu<'a> {
@@ -268,6 +272,85 @@ pub(super) fn add_resolutions(
     Ok(())
 }
 
+fn populate_monitors_submenu(sub: HMENU, labels: &menu::Labels) -> Result<()> {
+    let monitors = layout::enumerate_monitors();
+    if monitors.is_empty() {
+        let text = tr("No displays detected", "未检测到显示器");
+        // Keep MONITOR_FIRST present so later WM_DISPLAYCHANGE refreshes can locate this submenu.
+        // SAFETY: AppendMenuW copies the label synchronously.
+        ensure!(
+            unsafe {
+                AppendMenuW(
+                    sub,
+                    MF_STRING | MF_GRAYED,
+                    MONITOR_FIRST,
+                    wide(text).as_ptr(),
+                )
+            } != 0,
+            "cannot add monitor placeholder"
+        );
+        return labels.style(sub, text, false);
+    }
+    for (i, m) in monitors
+        .iter()
+        .take(xb_client::interaction::MAX_MONITORS)
+        .enumerate()
+    {
+        let text = xb_client::interaction::format_monitor_label(i + 1, m, launcher::zh());
+        // SAFETY: AppendMenuW copies the label synchronously.
+        ensure!(
+            unsafe { AppendMenuW(sub, MF_STRING, MONITOR_FIRST + i, wide(&text).as_ptr()) } != 0,
+            "cannot add monitor item"
+        );
+        labels.style(sub, &text, false)?;
+    }
+    Ok(())
+}
+
+fn find_monitors_submenu(menu: HMENU) -> HMENU {
+    // SAFETY: walks a live menu tree owned by the viewer UI thread.
+    unsafe {
+        let count = GetMenuItemCount(menu);
+        for i in 0..count {
+            let sub = GetSubMenu(menu, i);
+            if !sub.is_null() {
+                let found = find_monitors_submenu(sub);
+                if !found.is_null() {
+                    return found;
+                }
+            } else {
+                let id = GetMenuItemID(menu, i);
+                if id != u32::MAX && (MONITOR_FIRST..=MONITOR_LAST).contains(&(id as usize)) {
+                    return menu;
+                }
+            }
+        }
+    }
+    null_mut()
+}
+
+pub(super) fn refresh_monitors_menu(root: HMENU, actions: &Actions) {
+    let sub = find_monitors_submenu(root);
+    if sub.is_null() {
+        return;
+    }
+    // SAFETY: clears and repopulates the existing Selected monitors submenu in place on the UI thread.
+    unsafe {
+        while GetMenuItemCount(sub) > 0 {
+            if DeleteMenu(sub, 0, MF_BYPOSITION) == 0 {
+                break;
+            }
+        }
+    }
+    let _ = populate_monitors_submenu(sub, &actions.labels);
+}
+
+fn build_monitors_menu<'a>(labels: &'a menu::Labels) -> Result<Menu<'a>> {
+    let sub = Menu::popup(labels)?;
+    populate_monitors_submenu(sub.raw(), labels)?;
+    Ok(sub)
+}
+
 fn populate_display_scale_items(menu: &Menu<'_>, actions: &Actions) -> Result<()> {
     menu.item(FIT, tr("Fit to window", "自动缩放（适应窗口）"))?;
     menu.item(NATIVE, tr("Actual size (100%)", "不缩放（100% 原始像素）"))?;
@@ -336,6 +419,10 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
         tr("Full screen (F8 opens the menu)", "全屏显示（F8 打开菜单）"),
     )?;
     menu.item(SPAN, tr("All monitors", "跨所有显示器"))?;
+    menu.submenu(
+        tr("Selected monitors", "指定显示器组合"),
+        build_monitors_menu(labels)?,
+    )?;
     menu.separator()?;
     populate_display_scale_items(&menu, actions)?;
     root.append(display, menu, true)?;
@@ -362,6 +449,10 @@ pub(super) fn build_f8_menu<'a>(actions: &'a Actions, is_fullscreen: bool) -> Re
     }
     popup.item(FULLSCREEN, tr("Full screen", "全屏显示"))?;
     popup.item(SPAN, tr("All monitors", "跨所有显示器"))?;
+    popup.submenu(
+        tr("Selected monitors", "指定显示器组合"),
+        build_monitors_menu(labels)?,
+    )?;
     popup.separator()?;
 
     popup.submenu(tr("Send Keys", "发送按键"), build_send_keys(labels)?)?;

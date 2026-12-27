@@ -303,6 +303,7 @@ const LEAVE: usize = 2;
 const WIDTH: i32 = 416;
 const STRIP_HEIGHT: i32 = 7;
 const COLLAPSE_AFTER: Duration = Duration::from_secs(4);
+const TRANSIENT_AFTER: Duration = Duration::from_secs(6);
 const EXIT: usize = 3;
 const CANCEL: usize = 4;
 
@@ -339,6 +340,8 @@ pub(super) struct Capsule {
     away_since: Cell<Option<Instant>>,
     percent: Cell<Option<u8>>,
     notice: RefCell<String>,
+    persistent_notice: RefCell<String>,
+    transient_since: Cell<Option<Instant>>,
     offset: Cell<i32>,
     surface: RefCell<Option<CachedSurface>>,
 }
@@ -458,6 +461,8 @@ impl Capsule {
         self.dragging.set(false);
         self.collapsed.set(false);
         self.away_since.set(None);
+        self.transient_since.set(None);
+        self.notice.replace(self.persistent_notice.borrow().clone());
         self.surface.replace(None);
         // SAFETY: no timers or visible pixels are needed while hidden.
         unsafe {
@@ -500,6 +505,10 @@ impl Capsule {
     /// Reveal an idle bar only at the top four rows (centered or at the user's
     /// dragged horizontal position). Do not jump to the pointer mid-transfer.
     pub(super) fn reveal(&self, owner: HWND, pointer: Option<POINT>) {
+        self.reveal_on(owner, pointer, None);
+    }
+
+    pub(super) fn reveal_on(&self, owner: HWND, pointer: Option<POINT>, preferred: Option<RECT>) {
         let h = self.window.get();
         if h.is_null() {
             return;
@@ -513,16 +522,25 @@ impl Capsule {
         // SAFETY: monitor rectangles and the pointer are in desktop
         // coordinates, including negative origins on secondary monitors.
         unsafe {
-            let monitor = match pointer {
-                Some(p) => MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
-                None => MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST),
+            let r = if let Some(p) = pointer {
+                let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONULL);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of_val(&info) as u32;
+                if GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return;
+                }
+                info.rcMonitor
+            } else if let Some(rect) = preferred {
+                rect
+            } else {
+                let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of_val(&info) as u32;
+                if GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return;
+                }
+                info.rcMonitor
             };
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of_val(&info) as u32;
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return;
-            }
-            let r = info.rcMonitor;
             let width = r.right - r.left;
             let center = r.left + width / 2;
             let dpi = (GetDpiForWindow(owner) as i32)
@@ -579,25 +597,73 @@ impl Capsule {
         }
     }
 
-    pub(super) fn progress(&self, owner: HWND, percent: Option<u8>, notice: &str) {
-        let was_empty = self.notice.borrow().is_empty();
-        let updated = self.notice.borrow().as_str() != notice;
-        if updated {
-            self.notice.replace(notice.into());
+    pub(super) fn progress(
+        &self,
+        owner: HWND,
+        percent: Option<u8>,
+        notice: &str,
+        preferred: Option<RECT>,
+    ) {
+        let persistent_changed = self.persistent_notice.borrow().as_str() != notice;
+        if persistent_changed {
+            self.persistent_notice.replace(notice.into());
         }
+        if self.transient_since.get().is_some() {
+            if persistent_changed && !notice.is_empty() {
+                self.transient_since.set(None);
+            } else {
+                self.apply_progress(owner, percent, None, preferred);
+                return;
+            }
+        }
+        self.apply_progress(owner, percent, Some(notice), preferred);
+    }
+
+    pub(super) fn flash(
+        &self,
+        owner: HWND,
+        percent: Option<u8>,
+        persistent: &str,
+        notice: &str,
+        preferred: Option<RECT>,
+    ) {
+        self.persistent_notice.replace(persistent.into());
+        self.transient_since.set(Some(Instant::now()));
+        self.away_since.set(None);
+        self.apply_progress(owner, percent, Some(notice), preferred);
+    }
+
+    fn apply_progress(
+        &self,
+        owner: HWND,
+        percent: Option<u8>,
+        next_notice: Option<&str>,
+        preferred: Option<RECT>,
+    ) {
+        let was_empty = self.notice.borrow().is_empty();
+        let updated = match next_notice {
+            Some(notice) => {
+                let changed = self.notice.borrow().as_str() != notice;
+                if changed {
+                    self.notice.replace(notice.into());
+                }
+                changed
+            }
+            None => false,
+        };
         let previous = self.percent.replace(percent);
         let h = self.window.get();
         if h.is_null() || self.dpi.get() == 0 {
-            if percent.is_some() || !notice.is_empty() {
-                self.reveal(owner, None);
+            if percent.is_some() || !self.notice.borrow().is_empty() {
+                self.reveal_on(owner, None, preferred);
             }
             return;
         }
         if previous == percent && !updated {
             return;
         }
-        if updated && !notice.is_empty() {
-            // Re-expand and reset the 4s timer whenever a fresh notice arrives.
+        if updated && !self.notice.borrow().is_empty() {
+            // Re-expand and reset the timer whenever a fresh notice arrives.
             self.away_since.set(None);
             if self.collapsed.get() {
                 self.set_collapsed(h, false);
@@ -608,14 +674,16 @@ impl Capsule {
             self.set_collapsed(h, false);
             return;
         }
-        if percent.is_none() && notice.is_empty() && self.collapsed.get() {
+        if percent.is_none() && self.notice.borrow().is_empty() && self.collapsed.get() {
             self.hide();
             return;
         }
         // SAFETY: keep an open menu anchored when progress starts or ends.
         // The leave timer hides the bar only after the user has moved away.
         unsafe {
-            if previous.is_some() != percent.is_some() || was_empty != notice.is_empty() {
+            if previous.is_some() != percent.is_some()
+                || was_empty != self.notice.borrow().is_empty()
+            {
                 KillTimer(h, SLIDE);
                 self.offset.set(0);
                 let w = self.px(WIDTH);
@@ -668,13 +736,46 @@ impl Capsule {
                     if self.collapsed.get() {
                         self.set_collapsed(h, false);
                     }
+                } else if self
+                    .transient_since
+                    .get()
+                    .is_some_and(|t| t.elapsed() >= TRANSIENT_AFTER)
+                {
+                    let was_empty = self.notice.borrow().is_empty();
+                    let persistent = self.persistent_notice.borrow().clone();
+                    self.transient_since.set(None);
+                    self.notice.replace(persistent);
+                    self.away_since.set(None);
+                    if self.percent.get().is_none() && self.notice.borrow().is_empty() {
+                        self.hide();
+                    } else if was_empty != self.notice.borrow().is_empty() {
+                        KillTimer(h, SLIDE);
+                        self.offset.set(0);
+                        let w = self.px(WIDTH);
+                        let height = self.height();
+                        SetWindowPos(
+                            h,
+                            null_mut(),
+                            0,
+                            0,
+                            w,
+                            height,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        self.shape(h, w, height);
+                    } else {
+                        self.repaint(h);
+                    }
                 } else if self.percent.get().is_none() && self.notice.borrow().is_empty() {
                     self.hide();
                 } else {
                     if self.hover.take().is_some() {
                         self.repaint(h);
                     }
-                    if self.percent.get().is_none() && !self.notice.borrow().is_empty() {
+                    if self.percent.get().is_none()
+                        && !self.notice.borrow().is_empty()
+                        && self.transient_since.get().is_none()
+                    {
                         let since = self.away_since.get().unwrap_or_else(|| {
                             let now = Instant::now();
                             self.away_since.set(Some(now));
