@@ -19,7 +19,7 @@ OUT=ROOT/'dist'
 TARGET=ROOT/'build/package-target'
 WIN='x86_64-pc-windows-gnu'
 LINUX='x86_64-unknown-linux-gnu'
-DEFAULT_VERSION='0.9.0'
+DEFAULT_VERSION='0.9.1'
 COMPAT_BIN=ROOT/'build/compat/bin'
 LINUX_COMPAT_SUFFIX='-linux-glibc2.28-x64'
 LINUX_LEGACY_SUFFIX='-ubuntu-26.04-x64'
@@ -107,11 +107,11 @@ def notices(platform):
     return ('\n'.join(output)+'\n').encode()
 
 
-def files(platform,bin_dir=None):
+def files(platform,bin_dir=None,win_dir=None):
     """bin_dir selects the glibc 2.28 compat binaries from packaging/build_compat.sh."""
     windows=platform==WIN
     suffix='.exe' if windows else ''
-    release=(TARGET/platform if windows else TARGET)/'release'
+    release=(Path(win_dir) if win_dir is not None else TARGET/platform/'release') if windows else TARGET/'release'
     if bin_dir is not None and not windows:
         release=Path(bin_dir)
     programs=['xb-client','xb-replay','xb-viewer'] if windows else ['xb-client','xb-replay','xb-server','xb-pam-auth']
@@ -168,11 +168,13 @@ def linux_suffix(compat):
     return LINUX_COMPAT_SUFFIX if compat else LINUX_LEGACY_SUFFIX
 
 
-def bundle(platform,bin_dir=None):
+def bundle(platform,bin_dir=None,out_dir=None,win_dir=None):
     windows=platform==WIN
+    target_out=Path(out_dir) if out_dir is not None else OUT
+    target_out.mkdir(parents=True,exist_ok=True)
     folder=PREFIX+('-windows-x64' if windows else linux_suffix(bin_dir is not None))
-    path=OUT/(folder+('.zip' if windows else '.tar.gz'))
-    content={folder+'/'+name:data for name,data in files(platform,bin_dir).items()}
+    path=target_out/(folder+('.zip' if windows else '.tar.gz'))
+    content={folder+'/'+name:data for name,data in files(platform,bin_dir,win_dir).items()}
     if windows:
         with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=8) as z:
             for name,data in sorted(content.items()):
@@ -202,14 +204,17 @@ if __name__=='__main__':
     parser.add_argument('--compat',action='store_true',
                         help='pack the glibc 2.28 binaries from build/compat/bin (packaging/build_compat.sh)')
     parser.add_argument('--bin-dir',type=Path,help='directory with Xvfb, xb-server, xb-client, xb-pam-auth, xb-replay (implies --compat)')
+    parser.add_argument('--win-dir',type=Path,help='directory with xb-client.exe, xb-replay.exe, xb-viewer.exe')
+    parser.add_argument('--out-dir',type=Path,help='output directory (default dist/)')
     parser.add_argument('--linux-only',action='store_true',help='skip the Windows archive')
     args=parser.parse_args()
     bin_dir=args.bin_dir or (COMPAT_BIN if args.compat else None)
+    target_out=args.out_dir or OUT
     os.umask(0o022)
-    OUT.mkdir(exist_ok=True)
+    target_out.mkdir(parents=True,exist_ok=True)
     paths=[]
     if not args.linux_only:
-        paths.append(bundle(WIN))
-    paths.append(bundle(LINUX,bin_dir))
+        paths.append(bundle(WIN,out_dir=target_out,win_dir=args.win_dir))
+    paths.append(bundle(LINUX,bin_dir,out_dir=target_out))
     # A Linux-only run must not replace the paired-release checksum list.
-    (OUT/('SHA256SUMS.linux' if args.linux_only else 'SHA256SUMS')).write_text(''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in paths))
+    (target_out/('SHA256SUMS.linux' if args.linux_only else 'SHA256SUMS')).write_text(''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in paths))

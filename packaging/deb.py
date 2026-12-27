@@ -21,7 +21,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
-DEFAULT_VERSION = '0.9.0'
+DEFAULT_VERSION = '0.9.1'
 DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
 
 # Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).
@@ -70,6 +70,15 @@ def _resolve_version() -> str:
     return DEFAULT_VERSION if parts < (0, 9, 0) else raw
 
 
+def asset_filename_for(deb_version: str) -> str:
+    """Use `.preview` in the filename to match GitHub Releases verbatim.
+
+    The Debian `Version:` field inside DEBIAN/control keeps `~preview` so dpkg
+    sorts preview builds strictly before the final release.
+    """
+    return f"xbridge_{deb_version.replace('~', '.')}_amd64.deb"
+
+
 def _resolve_source_date_epoch() -> int:
     env = os.environ.get('SOURCE_DATE_EPOCH', '').strip()
     if env:
@@ -84,8 +93,8 @@ def _resolve_source_date_epoch() -> int:
 
 
 VERSION = _resolve_version()
-DEB_VERSION = f'{VERSION}~preview-1' if VERSION != DEFAULT_VERSION else DEFAULT_DEB_VERSION
-DEB_NAME = f'xbridge_{DEB_VERSION}_amd64.deb'
+DEB_VERSION = f'{VERSION}~preview-1'
+DEB_NAME = asset_filename_for(DEB_VERSION)
 LINUX_TAR = OUT / f'X-Bridge-{VERSION}-preview{LEGACY_TAR_SUFFIX}.tar.gz'
 COMPAT_TAR = OUT / f'X-Bridge-{VERSION}-preview{COMPAT_TAR_SUFFIX}.tar.gz'
 
@@ -192,7 +201,7 @@ def build_deb(
     out_dir: Path | None = None,
     deb_version: str | None = None,
     source_date_epoch: int | None = None,
-    compat: bool = False,
+    compat: bool = True,
     bin_dir: Path | None = None,
 ) -> Path:
     compat = compat or bin_dir is not None
@@ -200,7 +209,7 @@ def build_deb(
     target_out = out_dir or OUT
     pkg_version = deb_version or DEB_VERSION
     epoch = _resolve_source_date_epoch() if source_date_epoch is None else int(source_date_epoch)
-    pkg_name = f'xbridge_{pkg_version}_amd64.deb'
+    pkg_name = asset_filename_for(pkg_version)
     if linux_tar is None:
         ensure_linux_tar(tar_path, rebuild_tar, compat, bin_dir)
     elif not tar_path.is_file():
@@ -279,7 +288,20 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rebuild', action='store_true', help='rebuild the Linux archive first')
     parser.add_argument('--compat', action='store_true',
-                        help='package the glibc 2.28 binaries from build/compat/bin')
+                        help='package the glibc 2.28 binaries from build/compat/bin (default)')
+    parser.add_argument('--native', action='store_true',
+                        help='package the native host-glibc Linux bundle instead of glibc 2.28 compat')
     parser.add_argument('--bin-dir', type=Path, help='package binaries from this directory (implies --compat)')
+    parser.add_argument('--linux-tar', type=Path, help='use an explicit Linux bundle archive')
+    parser.add_argument('--out-dir', type=Path, help='output directory (default dist/)')
     args = parser.parse_args()
-    build_deb(rebuild_tar=args.rebuild, compat=args.compat, bin_dir=args.bin_dir)
+    if args.native and (args.compat or args.bin_dir is not None):
+        parser.error('--native cannot be combined with --compat or --bin-dir')
+    use_compat = not args.native
+    build_deb(
+        rebuild_tar=args.rebuild,
+        linux_tar=args.linux_tar,
+        out_dir=args.out_dir,
+        compat=use_compat,
+        bin_dir=args.bin_dir,
+    )

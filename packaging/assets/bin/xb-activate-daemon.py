@@ -20,14 +20,15 @@ import socket
 import struct
 import subprocess as sp
 import sys
+from typing import Optional, Tuple
 
 AUTH_ROOT = Path('/var/lib/xbridge-auth')
 FORBIDDEN_UIDS = frozenset((65534, 4294967295))
 FORBIDDEN_ACCOUNTS = frozenset(('root', 'nobody', 'xbridge-node'))
 
 
-def validate_target_uid(text: str) -> tuple[int | None, bytes]:
-    if not (text.isascii() and text.isdigit()):
+def validate_target_uid(text: str) -> Tuple[Optional[int], bytes]:
+    if not text or not all('0' <= ch <= '9' for ch in text):
         return None, b'ERR invalid uid\n'
     target_uid = int(text)
     if target_uid < 1000 or target_uid in FORBIDDEN_UIDS:
@@ -79,8 +80,9 @@ def handle_conn(conn: socket.socket, node_uid: int, node_gid: int) -> None:
     res = sp.run(
         ['/usr/bin/systemctl', 'start', f'xbridge-session@{target_uid}.service'],
         stdin=sp.DEVNULL,
-        capture_output=True,
-        text=True,
+        stdout=sp.PIPE,
+        stderr=sp.PIPE,
+        universal_newlines=True,
         timeout=10,
     )
     if res.returncode != 0:
