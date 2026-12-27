@@ -8,6 +8,7 @@ import importlib.util
 import os
 import re
 import shutil
+import struct
 import subprocess as sp
 import sys
 import tarfile
@@ -46,6 +47,17 @@ def verify_tree(target):
     epochs=[s for s in lines if s.startswith('SOURCE_DATE_EPOCH=')]
     require(len(epochs)==1 and re.fullmatch(r'SOURCE_DATE_EPOCH=[0-9]+',epochs[0]),('epoch',epochs))
     return (lines[-1],int(epochs[0].split('=')[1])),listed
+
+
+def verify_windows_timestamps(target):
+    # e_lfanew points at the PE signature followed by the COFF file header.
+    # TimeDateStamp is four bytes into that header, independent of PE32/PE32+.
+    for name in ('xb-client.exe','xb-replay.exe','xb-viewer.exe'):
+        with (target/name).open('rb') as f:
+            f.seek(0x3c)
+            f.seek(struct.unpack('<I',f.read(4))[0])
+            signature,timestamp=struct.unpack('<4s4xI',f.read(12))
+            require(signature==b'PE\0\0' and timestamp==0,('unexpected PE header or timestamp',name,timestamp))
 
 
 def verify_installation(root,linux):
@@ -290,6 +302,7 @@ def main():
                         require((work/n).resolve().is_relative_to(work),n)
                     z.extractall(work)
                 target=work/name.removesuffix('.zip')
+                verify_windows_timestamps(target)
                 env['XBRIDGE_TEST_WINDOWS']=str(target)
             elif name.endswith('.tar.gz'):
                 with tarfile.open(archive) as a:

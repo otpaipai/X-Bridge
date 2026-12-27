@@ -62,11 +62,12 @@ fi
 # 1. Fresh universal glibc 2.28 Linux binaries (Xvfb + xb-server/client/pam-auth/replay).
 bash packaging/build_compat.sh
 
-# 2. Fresh stripped Windows x64 binaries with remapped build paths.
+# 2. Keep the build epoch in BUILD.txt. Cargo can reuse a Windows binary
+# after the epoch changes, so MinGW must not embed the previous timestamp.
 CARGO_TARGET_DIR="$WIN_TARGET_DIR" \
 CARGO_PROFILE_RELEASE_STRIP=symbols \
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/src/xbridge --remap-path-prefix=$HOME=/builder" \
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/src/xbridge --remap-path-prefix=$HOME=/builder -C link-arg=-Wl,--no-insert-timestamp" \
 cargo build --locked --release --target x86_64-pc-windows-gnu -p xb-client -p xb-replay
 
 for bin in Xvfb xb-server xb-client xb-pam-auth xb-replay; do
