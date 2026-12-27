@@ -40,7 +40,21 @@ fn full(frame: u64, color: u8) -> Frame {
     }
 }
 
+async fn select_desktop(wire: &mut Wire, id: Id) -> Result<()> {
+    assert_eq!(wire.recv().await?, Control::Get(id));
+    wire.control(Control::Details(Info {
+        id,
+        name: "desktop".into(),
+        size: SIZE,
+        epoch: 1,
+        busy: false,
+        live: true,
+    }))
+    .await
+}
+
 async fn server(mut wire: Wire) -> Result<()> {
+    select_desktop(&mut wire, ID).await?;
     assert_eq!(wire.recv().await?, Control::QueryPolicy);
     wire.control(Control::Policy(DlpPolicy::default())).await?;
     assert_eq!(wire.recv().await?, Control::Attach(ID));
@@ -275,6 +289,7 @@ async fn clean_desktop_logout_complete_detaches_without_error() -> Result<()> {
     let mut wire = Wire::new(a);
     let mut peer = Wire::new(b);
     let server = async {
+        select_desktop(&mut peer, ID).await?;
         assert_eq!(peer.recv().await?, Control::QueryPolicy);
         peer.control(Control::Policy(DlpPolicy::default())).await?;
         assert_eq!(peer.recv().await?, Control::Attach(ID));
@@ -398,34 +413,62 @@ async fn clipboard_watch_streams_remote_updates_until_stopped() -> Result<()> {
 
 #[tokio::test]
 async fn view_attach_discovers_dlp_and_skips_query_on_legacy_servers() -> Result<()> {
-    // v0.9 server: negotiates FEAT_MFA_DLP and returns custom DLP policy before Attach
-    let (a, b) = tokio::io::duplex(8192);
-    let mut client = Wire::new(a);
-    let mut server = Wire::new(b);
-    let expected = DlpPolicy {
+    use xb_client::dlp::{DlpGate, summary};
+    // Two profiles on one account, then a reconnect to the restricted one.
+    // A query on an unselected wire would only see the global defaults.
+    let restricted = DlpPolicy {
         clipboard: ClipboardPolicy::ServerToClientOnly,
         files: FilePolicy::Disabled,
     };
-    tokio::try_join!(client.hello(), server.accept_hello())?;
-    let ((), view) = tokio::try_join!(
-        async {
-            assert_eq!(server.recv().await?, Control::QueryPolicy);
-            server.control(Control::Policy(expected)).await?;
-            assert_eq!(server.recv().await?, Control::Attach(ID));
-            server
-                .control(Control::Attached(Info {
-                    id: ID,
-                    name: "dlp-test".into(),
-                    size: SIZE,
-                    epoch: 2,
-                    busy: true,
-                    live: true,
-                }))
-                .await
-        },
-        View::attach(&mut client, ID)
-    )?;
-    assert_eq!(view.dlp, expected);
+    let other = Id([0x56; 16]);
+    let mut menus = Vec::new();
+    for (id, reconnect) in [(ID, false), (other, false), (ID, true)] {
+        let (a, b) = tokio::io::duplex(8192);
+        let mut client = Wire::new(a);
+        let mut server = Wire::new(b);
+        tokio::try_join!(client.hello(), server.accept_hello())?;
+        let ((), view) = tokio::try_join!(
+            async {
+                select_desktop(&mut server, id).await?;
+                let policy = if id == ID {
+                    restricted
+                } else {
+                    DlpPolicy::default()
+                };
+                assert_eq!(server.recv().await?, Control::QueryPolicy);
+                server.control(Control::Policy(policy)).await?;
+                assert_eq!(server.recv().await?, Control::Attach(id));
+                server
+                    .control(Control::Attached(Info {
+                        id,
+                        name: "dlp-test".into(),
+                        size: SIZE,
+                        epoch: 2,
+                        busy: true,
+                        live: true,
+                    }))
+                    .await
+            },
+            async {
+                if reconnect {
+                    let Control::Details(info) = client.request(Control::Get(id)).await? else {
+                        anyhow::bail!("missing reconnect details");
+                    };
+                    View::attach_after_get(&mut client, &info).await
+                } else {
+                    View::attach(&mut client, id).await
+                }
+            }
+        )?;
+        let gate = DlpGate::evaluate(view.dlp, false, true, true);
+        assert_eq!(gate.menu_upload, id == other);
+        assert_eq!(gate.menu_download, id == other);
+        assert_eq!(gate.menu_send, id == other);
+        assert!(gate.menu_copy && gate.clipboard_watch);
+        menus.push((gate, summary(view.dlp, true), summary(view.dlp, false)));
+    }
+    assert_ne!(menus[0], menus[1]);
+    assert_eq!(menus[0], menus[2]);
 
     // v0.8 server: without FEAT_MFA_DLP, client skips QueryPolicy and defaults to bidirectional
     let (a, b) = tokio::io::duplex(8192);

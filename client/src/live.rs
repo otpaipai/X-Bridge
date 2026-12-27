@@ -13,7 +13,9 @@ use std::{
 };
 use xb_protocol::{
     HEADER, MAX_BODY, Op, ROOT, Stamp, applied,
-    control::{Control, Denial, DlpPolicy, Id, Info, MAX_CONTROL, ShadowAccess, Ticket},
+    control::{
+        Control, Denial, DlpPolicy, FEAT_MFA_DLP, Id, Info, MAX_CONTROL, ShadowAccess, Ticket,
+    },
     live::{
         ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, RateEstimator, decode_live,
         idle, poll,
@@ -88,7 +90,22 @@ impl View {
         Ok(ticket)
     }
     pub async fn attach(wire: &mut Wire, id: Id) -> Result<Self> {
+        if wire.negotiated().has(FEAT_MFA_DLP) {
+            // QueryPolicy refers to the last desktop selected on this connection.
+            // The launcher's list and the viewer use separate connections.
+            let Control::Details(info) = wire.request(Control::Get(id)).await? else {
+                bail!("expected session details");
+            };
+            ensure!(info.id == id, "unexpected session details");
+            return Self::attach_after_get(wire, &info).await;
+        }
         Self::attach_mode(wire, id, None).await
+    }
+
+    /// Immediately after Get on this wire, including the reconnect takeover check.
+    pub async fn attach_after_get(wire: &mut Wire, info: &Info) -> Result<Self> {
+        ensure!(info.live, "this session is not an interactive desktop");
+        Self::attach_mode(wire, info.id, None).await
     }
 
     pub async fn attach_shadow(wire: &mut Wire, id: Id, access: ShadowAccess) -> Result<Self> {

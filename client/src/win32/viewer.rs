@@ -1848,7 +1848,7 @@ async fn try_reconnect_once(
     let attempt = async {
         let mut wire = route.connect().await?;
         let details = match wire.request(Control::Get(id)).await {
-            Ok(Control::Details(info)) => info,
+            Ok(Control::Details(info)) if info.id == id => info,
             Ok(_) => anyhow::bail!("unexpected session details reply"),
             Err(e) => return Err(e),
         };
@@ -1870,7 +1870,7 @@ async fn try_reconnect_once(
             };
             (v, None)
         } else {
-            let v = View::attach(&mut wire, id).await?;
+            let v = View::attach_after_get(&mut wire, &details).await?;
             let t = v.authorize(&mut wire).await?;
             (v, Some(t))
         };
