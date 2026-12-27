@@ -167,6 +167,20 @@ def check(env,work,home,name):
     check_geometry(home,'1280x800')
     require(compare(env,home)==pos,'resized window restore')
     hot(env,'a')
+    sizes=['1280x800','1920x1080','1280x800']
+    if name=='tls':
+        # F8 > Display > Remote resolution. Select Ultrawide, then
+        # restore the original size from the common choices.
+        for keys,size in [((115,111,114,110,116,116,116),'3840x1440'),
+                          ((110,116,116),'1280x800')]:
+            chord(env,74)
+            time.sleep(.2)
+            for code in (110,116,116,116,114,110,116,116,116,116,114,*keys,36):
+                chord(env,code)
+            wait_for(lambda:size.replace('x',' × ') in tree(env))
+            check_geometry(home,size)
+            sizes.append(size)
+        require(compare(env,home)==pos,'preset restore changed placement')
     path=home/'Documents'/(name+'-ime.txt')
     path.touch()
     with process(['mousepad','--disable-server',path],env=session_env(home)):
@@ -184,7 +198,7 @@ def check(env,work,home,name):
         wait_for(lambda:path.read_text().rstrip('\n')=='你好',5)
     require(state(home)[2:]==(0,0),'held input')
     return dict(route=name,clipboard=True,ime=True,each_direction=received,layout=name=='tls',
-                sizes=['1280x800','1920x1080','1280x800'],pixel_diff=0)
+                sizes=sizes,pixel_diff=0)
 
 
 def main():

@@ -28,9 +28,7 @@ use windows_sys::Win32::{
 use xb_client::{
     connection::{self, Connection, MfaChallenge, MfaPrompter},
     pairing::Pairing,
-    profiles::{
-        DEFAULT_WINDOW, History, MAX_BYTES, Profile, custom_size, session_label, suggested_name,
-    },
+    profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile, session_label, suggested_name},
     site::{self, Login, certs_ready},
 };
 use xb_protocol::{
@@ -404,7 +402,29 @@ impl Job {
                     Some(profile),
                 )
             } else {
-                let sessions = connection::cluster(&mut wire, admin).await?;
+                let mut sessions = connection::cluster(&mut wire, admin).await?;
+                // Closing a large viewer can leave frames in flight. A list that
+                // races the primary lease drop would offer read-only on resume.
+                // Recheck only our own just-closed primary, never override busy.
+                let closed_primary = match &self.action {
+                    Action::Create { .. } => true,
+                    Action::Open(row) => {
+                        !row.info.busy && (row.owner.is_empty() || row.owner == self.site.user)
+                    }
+                    _ => false,
+                };
+                if closed_primary
+                    && viewer_error.is_none()
+                    && let Some(id) = selected
+                {
+                    for ms in [60, 120, 240, 480] {
+                        if !sessions.iter().any(|r| r.info.id == id && r.info.busy) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        sessions = connection::cluster(&mut wire, admin).await?;
+                    }
+                }
                 let catalog = connection::catalog(&mut wire)
                     .await
                     .unwrap_or(LaunchCatalog {
@@ -1634,115 +1654,64 @@ impl Launcher {
 
     fn size_menu(&self, h: HWND) -> Result<()> {
         let menu = exchange::Menu::popup(&self.labels)?;
-        let mut options: Vec<(usize, Option<Size>, String)> = vec![(
-            1,
-            None,
-            tr("Server default resolution", "默认分辨率（使用服务端设定）").into(),
-        )];
-        let presets = [
-            (Size { w: 1280, h: 800 }, "1280 × 800"),
-            (Size { w: 1920, h: 1080 }, "1920 × 1080   (1080p)"),
-            (Size { w: 2560, h: 1440 }, "2560 × 1440   (2K)"),
-            (Size { w: 3840, h: 2160 }, "3840 × 2160   (4K)"),
-        ];
-        if let Some(mon) = Self::local_monitor_size() {
-            options.push((
-                2,
-                Some(mon),
-                format!(
-                    "{} ({} × {})",
-                    tr("Match local monitor", "匹配本机屏幕"),
-                    mon.w,
-                    mon.h
-                ),
-            ));
-        }
-        for (idx, (sz, label)) in presets.into_iter().enumerate() {
-            options.push((10 + idx, Some(sz), label.into()));
-        }
-        let active = self.new_size.get();
-        let mut current = None;
+        const DEFAULT: usize = 1;
+        const LOCAL: usize = 2;
         let limits = self
             .canvas
             .get()
             .filter(|_| self.new_node.borrow().is_none());
-        for (i, (id, sz, label)) in options.iter().enumerate() {
-            let title = if let Some(canvas) = limits {
-                match canvas.for_size(sz.unwrap_or(canvas.initial)) {
-                    Ok(cap) => format!(
-                        "{label}    ·    {} {} × {}",
-                        tr("Maximum", "上限"),
-                        cap.w,
-                        cap.h
-                    ),
-                    Err(_) => continue,
-                }
-            } else {
-                label.clone()
-            };
-            menu.item(*id, &title)?;
-            if i == 0 {
-                menu.separator()?;
-            }
-            if current.is_none() && *sz == active {
-                current = Some(*id as u32);
-            }
-        }
-        const CUSTOM: usize = 20;
-        menu.separator()?;
-        menu.item(CUSTOM, tr("Custom resolution…", "自定义分辨率…"))?;
-        if current.is_none() && active.is_some() {
-            current = Some(CUSTOM as u32);
-        }
-        let choice = menu.below(h, item(h, NEW_SIZE), current)?;
-        let size = if choice == CUSTOM {
-            let Some(input) = dialog::input(
-                h,
-                tr("Custom resolution", "自定义分辨率"),
-                tr(
-                    "Width × height (e.g. 5120x1440 or 1440x2560)",
-                    "宽 × 高（例如 5120x1440 或 1440x2560）",
-                ),
-            ) else {
-                return Ok(());
-            };
-            let sz = custom_size(&input).context(tr(
-                "Use WIDTHxHEIGHT, minimum 320x240, maximum 8192 per side and 16,588,800 pixels.",
-                "请输入宽x高。最小 320×240，单边至多 8192，总像素至多 16,588,800。",
-            ))?;
+        let label = |size: Size, text: String| -> Option<String> {
             if let Some(canvas) = limits {
-                let cap = canvas.for_size(sz).map_err(|_| {
-                    anyhow::anyhow!(
-                        "{} {} × {}",
-                        tr(
-                            "Unsupported canvas. Server default limit",
-                            "该尺寸不可用，服务器默认上限为"
-                        ),
-                        canvas.capacity.w,
-                        canvas.capacity.h
-                    )
-                })?;
-                if !dialog::confirm(
-                    h,
-                    tr("Custom resolution", "自定义分辨率"),
-                    &format!(
-                        "{} × {}\r\n{} {} × {}",
-                        sz.w,
-                        sz.h,
-                        tr("Session maximum", "此会话上限"),
-                        cap.w,
-                        cap.h
-                    ),
-                    "确定",
-                ) {
-                    return Ok(());
-                }
+                let cap = canvas.for_size(size).ok()?;
+                Some(format!(
+                    "{text}    ·    {} {} × {}",
+                    tr("Maximum", "上限"),
+                    cap.w,
+                    cap.h
+                ))
+            } else {
+                Some(text)
             }
-            Some(sz)
-        } else if let Some((_, size, _)) = options.into_iter().find(|(id, _, _)| *id == choice) {
-            size
-        } else {
-            return Ok(());
+        };
+        let default = tr("Server default resolution", "默认分辨率（使用服务端设定）");
+        let title = limits
+            .and_then(|c| label(c.initial, default.into()))
+            .unwrap_or_else(|| default.into());
+        menu.item(DEFAULT, &title)?;
+        let local = Self::local_monitor_size();
+        if let Some(size) = local
+            && let Some(text) = label(
+                size,
+                format!(
+                    "{} ({} × {})",
+                    tr("Match local monitor", "匹配本机屏幕"),
+                    size.w,
+                    size.h
+                ),
+            )
+        {
+            menu.item(LOCAL, &text)?;
+        }
+        menu.separator()?;
+        exchange::add_resolutions(&menu, label)?;
+        let current = match self.new_size.get() {
+            None => Some(DEFAULT as u32),
+            Some(sz) if Some(sz) == local => Some(LOCAL as u32),
+            Some(sz) => {
+                exchange::check_size(menu.raw(), sz);
+                None
+            }
+        };
+        let choice = menu.below(h, item(h, NEW_SIZE), current)?;
+        let size = match choice {
+            DEFAULT => None,
+            LOCAL => local,
+            other => {
+                let Some(size) = exchange::preset(other) else {
+                    return Ok(());
+                };
+                Some(size)
+            }
         };
         self.new_size.set(size);
         repaint(item(h, NEW_SIZE));

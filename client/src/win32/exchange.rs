@@ -20,8 +20,10 @@ use tokio::{
     sync::{oneshot, watch},
 };
 use windows_sys::Win32::UI::Controls::Dialogs::*;
+use xb_client::profiles::{COMMON, PORTRAIT, ULTRAWIDE, resolution_presets};
 use xb_client::{connection::Connection, dlp::DlpGate, files};
 use xb_protocol::{
+    Size,
     control::{ClipboardPolicy, Denial, DlpPolicy, ShadowAccess, Ticket},
     exchange::{Clipboard, check_name},
 };
@@ -48,12 +50,10 @@ pub const READ_ONLY: usize = 316;
 pub const SHARE_INPUT: usize = 317;
 pub const AUTO_CLIPBOARD: usize = 318;
 pub const CONN_INFO: usize = 319;
-pub const HD: usize = 320;
-pub const FHD: usize = 321;
-pub const QHD: usize = 322;
-pub const UHD: usize = 323;
+pub const SIZE_FIRST: usize = 400;
+pub const SIZE_LAST: usize = SIZE_FIRST + COMMON.len() + ULTRAWIDE.len() + PORTRAIT.len() - 1;
 pub const ZOOMS: [u16; 5] = [50, 75, 125, 150, 200];
-pub const ZOOM_FIRST: usize = UHD + 1;
+pub const ZOOM_FIRST: usize = 324;
 pub const ZOOM_LAST: usize = ZOOM_FIRST + ZOOMS.len() - 1;
 const RATE: usize = 330;
 const RATES: [u16; 8] = [1, 2, 4, 6, 10, 20, 50, 100];
@@ -207,7 +207,55 @@ fn populate_transfer_items(menu: &Menu<'_>, actions: &Actions) -> Result<()> {
     Ok(())
 }
 
-fn populate_display_scale_items(menu: &Menu<'_>) -> Result<()> {
+pub(super) fn preset(id: usize) -> Option<Size> {
+    resolution_presets().nth(id.checked_sub(SIZE_FIRST)?)
+}
+
+pub(super) fn check_size(root: HMENU, active: Size) {
+    for (index, size) in resolution_presets().enumerate() {
+        menu::check(root, SIZE_FIRST + index, size == active);
+    }
+}
+
+/// Keep command IDs stable when some sizes exceed the remote canvas.
+pub(super) fn add_resolutions(
+    menu: &Menu<'_>,
+    label: impl Fn(Size, String) -> Option<String>,
+) -> Result<()> {
+    let mut id = SIZE_FIRST;
+    for (group, items) in [
+        ("", COMMON),
+        (tr("Ultrawide", "超宽屏"), ULTRAWIDE),
+        (tr("Portrait", "竖屏"), PORTRAIT),
+    ] {
+        let child = if group.is_empty() {
+            None
+        } else {
+            Some(Menu::popup(menu.1)?)
+        };
+        let target = child.as_ref().unwrap_or(menu);
+        let mut any = false;
+        for &(w, h) in items {
+            let suffix = match (w, h) {
+                (1920, 1080) => "   (1080p)",
+                (2560, 1440) => "   (2K)",
+                (3840, 2160) => "   (4K)",
+                _ => "",
+            };
+            if let Some(text) = label(Size { w, h }, format!("{w} × {h}{suffix}")) {
+                target.item(id, &text)?;
+                any = true;
+            }
+            id += 1;
+        }
+        if any && let Some(child) = child {
+            menu.submenu(group, child)?;
+        }
+    }
+    Ok(())
+}
+
+fn populate_display_scale_items(menu: &Menu<'_>, actions: &Actions) -> Result<()> {
     menu.item(FIT, tr("Fit to window", "自动缩放（适应窗口）"))?;
     menu.item(NATIVE, tr("Actual size (100%)", "不缩放（100% 原始像素）"))?;
     let zoom = Menu::popup(menu.1)?;
@@ -228,14 +276,13 @@ fn populate_display_scale_items(menu: &Menu<'_>) -> Result<()> {
     let sizes = Menu::popup(menu.1)?;
     sizes.item(RESIZE, tr("Match current window", "匹配当前窗口"))?;
     sizes.separator()?;
-    for (id, label) in [
-        (HD, "1280 × 800"),
-        (FHD, "1920 × 1080   (1080p)"),
-        (QHD, "2560 × 1440   (2K)"),
-        (UHD, "3840 × 2160   (4K)"),
-    ] {
-        sizes.item(id, label)?;
-    }
+    add_resolutions(&sizes, |size, text| {
+        actions
+            .desktop_info
+            .as_ref()
+            .is_none_or(|d| size.w <= d.capacity.w && size.h <= d.capacity.h)
+            .then_some(text)
+    })?;
     menu.submenu(tr("Remote resolution", "更改远端分辨率"), sizes)?;
     let advanced = Menu::popup(menu.1)?;
     advanced.item(DIRTY, tr("Repaint changed regions", "局部脏区重绘"))?;
@@ -277,7 +324,7 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
     )?;
     menu.item(SPAN, tr("All monitors", "跨所有显示器"))?;
     menu.separator()?;
-    populate_display_scale_items(&menu)?;
+    populate_display_scale_items(&menu, actions)?;
     root.append(display, menu, true)?;
 
     // SAFETY: SetMenu transfers ownership only on success.
@@ -307,7 +354,7 @@ pub(super) fn build_f8_menu<'a>(actions: &'a Actions, is_fullscreen: bool) -> Re
     popup.submenu(tr("Send Keys", "发送按键"), build_send_keys(labels)?)?;
 
     let display = Menu::popup(labels)?;
-    populate_display_scale_items(&display)?;
+    populate_display_scale_items(&display, actions)?;
     popup.submenu(tr("Display", "显示"), display)?;
 
     let transfer = Menu::popup(labels)?;
@@ -758,17 +805,16 @@ impl Actions {
                 for id in [
                     FOLLOW,
                     RESIZE,
-                    HD,
-                    FHD,
-                    QHD,
-                    UHD,
                     AUTO_CLIPBOARD,
                     COPY,
                     SEND,
                     UPLOAD,
                     DOWNLOAD,
                     CANCEL,
-                ] {
+                ]
+                .into_iter()
+                .chain(SIZE_FIRST..=SIZE_LAST)
+                {
                     EnableMenuItem(root, id as u32, MF_BYCOMMAND | MF_GRAYED);
                 }
                 for i in 0..self.rates.len() {

@@ -151,9 +151,41 @@ impl Profile {
     }
 }
 
-pub fn custom_size(value: &str) -> Option<Size> {
-    let (w, h) = value.trim().split_once(['x', 'X', '×'])?;
-    parse_size(&format!("{}x{}", w.trim(), h.trim())).ok()
+/// Fixed command order shared by the launcher and the live desktop menus.
+/// Group boundaries keep the first level short even on a laptop screen.
+pub const COMMON: &[(u32, u32)] = &[
+    (1280, 720),
+    (1280, 800),
+    (1600, 900),
+    (1920, 1080),
+    (1920, 1200),
+    (2560, 1440),
+    (2560, 1600),
+    (3840, 2160),
+];
+pub const ULTRAWIDE: &[(u32, u32)] = &[
+    (2560, 1080),
+    (3440, 1440),
+    (3840, 1080),
+    (3840, 1440),
+    (3840, 1600),
+    (5120, 1440),
+    (5120, 2160),
+];
+pub const PORTRAIT: &[(u32, u32)] = &[
+    (1080, 1920),
+    (1200, 1920),
+    (1440, 2560),
+    (1600, 2560),
+    (2160, 3840),
+];
+
+pub fn resolution_presets() -> impl Iterator<Item = Size> {
+    COMMON
+        .iter()
+        .chain(ULTRAWIDE)
+        .chain(PORTRAIT)
+        .map(|&(w, h)| Size { w, h })
 }
 
 pub fn suggested_name(base: &str, sessions: &[ClusterInfo]) -> String {
@@ -304,27 +336,21 @@ mod tests {
     }
 
     #[test]
-    fn custom_canvas_is_bounded_and_persists_by_site() {
+    fn resolution_presets_are_unique_valid_and_persist_by_site() {
         let mut site = Profile::blank(false, "");
         site.host = "example".into();
-        for text in ["5120x1440", "5120 X 1440", " 5120 × 1440 "] {
-            site.desktop_size = custom_size(text);
-            assert_eq!(site.desktop_size, Some(Size { w: 5120, h: 1440 }));
+        let mut seen = std::collections::BTreeSet::new();
+        for size in resolution_presets() {
+            assert!(seen.insert((size.w, size.h)));
+            site.desktop_size = Some(size);
             assert_eq!(
                 Profile::decode(&site.encode(), false, ""),
                 Some(site.clone())
             );
         }
-        for text in [
-            "",
-            "320x239",
-            "8193x512",
-            "8192x8192",
-            "5 120x1440",
-            "-1x244",
-        ] {
-            assert_eq!(custom_size(text), None);
-        }
+        assert!(ULTRAWIDE.contains(&(3840, 1440)));
+        assert!(ULTRAWIDE.contains(&(5120, 1440)));
+        assert!(PORTRAIT.contains(&(1440, 2560)));
         let mut bad = site.encode();
         bad["desktop_size"] = "invalid".into();
         assert!(

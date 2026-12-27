@@ -70,20 +70,18 @@ def run(work,env):
                 time.sleep(.25)
                 click(160,510)
                 wait_for(lambda:'jump' in config.read_text())
-                # New desktop resolution -> last item (custom). Check the
-                # requested value reaches the server and the saved site.
+                # End -> Portrait, Up -> Ultrawide, then select 3840 x 1440.
                 click(670,548)
                 time.sleep(.3)
-                send(env,'k 115 1\nk 115 0\nk 36 1\nk 36 0\n')
-                time.sleep(.5)
-                for code in (11,14,15,10,53,10,13,13,10,36):  # 2561x1441
+                for code in (115,111,114,110,116,116,116):
                     send(env,f'k {code} 1\nk {code} 0\n')
-                time.sleep(.5)
-                send(env,'k 113 1\nk 113 0\nk 36 1\nk 36 0\n')
-                time.sleep(.4)
+                time.sleep(.3)
+                (BUILD/'launcher-wide.bgra').write_bytes(screen(env))
+                send(env,'k 36 1\nk 36 0\n')
+                time.sleep(.3)
                 click(835,548)
                 first=wait_for(attached)
-                require((first['width'],first['height'])==(2561,1441),first)
+                require((first['width'],first['height'])==(3840,1440),first)
                 require(first['epoch']==1 and first['live'],first)
                 sid=first['id']
                 print('created with Windows UI',first['name'],flush=True)
@@ -96,8 +94,8 @@ def run(work,env):
                     require(window.poll() is None,'launcher closed with viewer')
                     require(cli(endpoint,'info',sid)['epoch']==epoch,'wrong desktop')
                 detach(1)
-                require(json.loads(config.read_text())['recent'][0]['desktop_size']=='2561x1441',
-                        'custom canvas not persisted')
+                require(json.loads(config.read_text())['recent'][0]['desktop_size']=='3840x1440',
+                        'selected preset not persisted')
                 (BUILD/'launcher-list.bgra').write_bytes(screen(env))
                 click(520,180,2)
                 second=wait_for(attached)

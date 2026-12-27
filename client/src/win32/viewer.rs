@@ -331,6 +331,7 @@ impl Window {
                 return 0;
             };
             self.layout.update_menu(popup.raw());
+            exchange::check_size(popup.raw(), self.size.get());
             menu::check(popup.raw(), exchange::DIRTY, self.dirty.get());
             self.actions
                 .update_menu(popup.raw(), self.switching.get(), false);
@@ -741,6 +742,7 @@ impl Window {
         let menu = self.layout.menu(hwnd);
         if !menu.is_null() {
             self.layout.update_menu(menu);
+            exchange::check_size(menu, self.size.get());
             menu::check(menu, exchange::DIRTY, self.dirty.get());
             self.actions.update_menu(menu, self.switching.get(), true);
         }
@@ -764,7 +766,7 @@ impl Window {
                     *ffi::lock_unpoison(&self.shared.change_access) = Some(next);
                 }
             }
-            exchange::FOLLOW | exchange::RESIZE | exchange::HD..=exchange::UHD
+            exchange::FOLLOW | exchange::RESIZE | exchange::SIZE_FIRST..=exchange::SIZE_LAST
                 if self.access.get().is_some() =>
             {
                 return;
@@ -810,13 +812,13 @@ impl Window {
                 self.set_scale(hwnd, Scale::Fit);
                 self.match_window(hwnd);
             }
-            exchange::HD..=exchange::UHD => {
+            exchange::SIZE_FIRST..=exchange::SIZE_LAST => {
                 if self.layout.scale() == Scale::Follow {
                     self.set_scale(hwnd, Scale::Fit);
                 }
-                let (w, h) =
-                    [(1280, 800), (1920, 1080), (2560, 1440), (3840, 2160)][id - exchange::HD];
-                self.resize(hwnd, Size { w, h });
+                if let Some(size) = exchange::preset(id) {
+                    self.resize(hwnd, size);
+                }
             }
             exchange::DIRTY => {
                 self.dirty.set(!self.dirty.get());
