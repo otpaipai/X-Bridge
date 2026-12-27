@@ -6,6 +6,16 @@ pub const CHUNK: usize = 64 * 1024;
 pub const FILE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
 pub const NAME_BYTES: usize = 240;
 pub const ENTRIES: usize = 128;
+/// Bound total memory and work for one directory snapshot, independently
+/// of the wire packet size. The user is told when the scan stops early.
+pub const MAX_LISTING: usize = 16_384;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PageEnd {
+    More = 0,
+    Complete = 1,
+    Truncated = 2,
+}
 pub const TEXT_LIMIT: usize = 1024 * 1024;
 const FILE_TAG: u16 = 48;
 
@@ -60,9 +70,22 @@ fn read_name(r: &mut Reader<'_>) -> Result<String> {
     Ok(s.into())
 }
 
+fn put_names(buf: &mut Vec<u8>, names: Vec<String>, end: Option<PageEnd>) -> Result<()> {
+    if names.len() > ENTRIES || (end == Some(PageEnd::More) && names.len() != ENTRIES) {
+        return Err(Error::Limit);
+    }
+    buf.push(names.len() as u8);
+    for name in names {
+        put_name(buf, &name)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum FileMessage {
     List,
+    ListPages,
+    Page(Vec<String>, PageEnd),
     Names(Vec<String>),
     Upload(String, u64),
     /// Single file and maximum payload Mbit/s. Zero is unrestricted.
@@ -79,6 +102,8 @@ impl fmt::Debug for FileMessage {
         use FileMessage::*;
         f.write_str(match self {
             List => "List",
+            ListPages => "ListPages",
+            Page(..) => "Page",
             Names(_) => "Names",
             Upload(..) => "Upload",
             Download(..) => "Download",
@@ -100,14 +125,13 @@ impl FileMessage {
         let mut body = Vec::new();
         let (kind, frame) = match self {
             List => (0, 0),
+            ListPages => (10, 0),
+            Page(names, end) => {
+                put_names(&mut body, names, Some(end))?;
+                (11, end as u64)
+            }
             Names(names) => {
-                if names.len() > ENTRIES {
-                    return Err(Error::Limit);
-                }
-                body.push(names.len() as u8);
-                for name in names {
-                    put_name(&mut body, &name)?;
-                }
+                put_names(&mut body, names, None)?;
                 (1, 0)
             }
             Upload(name, size) => {
@@ -163,16 +187,21 @@ impl FileMessage {
         let mut r = Reader::new(&p.body);
         let message = match kind {
             0 if n == 0 => List,
-            1 if n == 0 => {
+            10 if n == 0 => ListPages,
+            1 | 11 if (kind == 1 && n == 0) || (kind == 11 && n <= 2) => {
                 let count = usize::from(r.take(1)?[0]);
-                if count > ENTRIES {
+                if count > ENTRIES || (kind == 11 && n == 0 && count != ENTRIES) {
                     return Err(Error::Limit);
                 }
-                Names(
-                    (0..count)
-                        .map(|_| read_name(&mut r))
-                        .collect::<Result<_>>()?,
-                )
+                let names = (0..count)
+                    .map(|_| read_name(&mut r))
+                    .collect::<Result<_>>()?;
+                match (kind, n) {
+                    (1, _) => Names(names),
+                    (_, 0) => Page(names, PageEnd::More),
+                    (_, 1) => Page(names, PageEnd::Complete),
+                    _ => Page(names, PageEnd::Truncated),
+                }
             }
             2 => Upload(read_name(&mut r)?, n),
             3 => Download(
@@ -267,5 +296,43 @@ impl Clipboard {
             45 if data.is_empty() => Ok(Self::Watch),
             _ => Err(Error::Unsupported),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_pages_bound_the_count_names_and_terminal_marker() {
+        use FileMessage::*;
+        let full: Vec<_> = (0..ENTRIES).map(|i| format!("{i:03}")).collect();
+        for msg in [
+            List,
+            ListPages,
+            Names(full.clone()),
+            Page(full.clone(), PageEnd::More),
+            Page(vec![], PageEnd::Complete),
+            Page(full, PageEnd::Truncated),
+        ] {
+            let packet = msg.clone().encode(42).unwrap();
+            assert_eq!(msg, FileMessage::decode(packet, 42).unwrap());
+        }
+        assert!(Page(vec![], PageEnd::More).encode(42).is_err());
+        assert!(
+            Page(vec!["x".into(); ENTRIES + 1], PageEnd::Complete)
+                .encode(42)
+                .is_err()
+        );
+        assert!(
+            Page(vec!["bad/name".into()], PageEnd::Complete)
+                .encode(42)
+                .is_err()
+        );
+        let mut bad = Page(vec![], PageEnd::Complete).encode(42).unwrap();
+        bad.stamp.frame = 3;
+        assert!(FileMessage::decode(bad.clone(), 42).is_err());
+        bad.stamp.frame = 0;
+        assert!(FileMessage::decode(bad, 42).is_err());
     }
 }

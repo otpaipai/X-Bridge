@@ -57,6 +57,23 @@ impl Group {
         Ok(retry_on_intr(|| waitid(WaitId::Pid(id), opts))?.is_some())
     }
 
+    pub(super) fn check_startup(&self, server: &Self, grace: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            ensure!(
+                !self.exited()?,
+                "xstartup exited after {:?}. Keep the final desktop or terminal in the foreground (exec xterm)",
+                start.elapsed()
+            );
+            server.alive()?;
+            let remaining = grace.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+    }
+
     pub(super) fn alive(&self) -> Result<()> {
         ensure!(!self.exited()?, "desktop child exited");
         Ok(())

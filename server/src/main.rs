@@ -1397,7 +1397,17 @@ async fn serve(mut args: Serve) -> Result<()> {
         || args.authorized_dir.is_some()
         || effective_pw_auth != PasswordAuthMode::Off;
     let native = if let Some(addr) = args.listen {
-        let tcp = TcpListener::bind(addr).await?;
+        // Preflight cannot reserve the port through exec. Handle a second
+        // user winning that race exactly like the wrapper's setup error.
+        let tcp = TcpListener::bind(addr).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                anyhow::Error::new(e).context(format!(
+                    "TLS address {addr} already in use. For personal services choose another XBRIDGE_LISTEN in ~/.config/xbridge/user.env or use XBRIDGE_NO_LISTEN=1 for SSH only"
+                )).context(InvalidSetup)
+            } else {
+                e.into()
+            }
+        })?;
         let local_port = tcp.local_addr()?.port();
         if use_dynamic_tls {
             let tls_dir = args.tls_dir.clone().unwrap_or_else(|| cfg_root.join("tls"));

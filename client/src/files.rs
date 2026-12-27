@@ -8,8 +8,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use xb_protocol::{
-    control::{Channel, Id, Ticket},
-    exchange::{FILE_LIMIT, FileMessage, check_name},
+    control::{Channel, FEAT_FILE_PAGES, Id, Ticket},
+    exchange::{FILE_LIMIT, FileMessage, MAX_LISTING, PageEnd, check_name},
 };
 use xb_transport::{Wire, transfer::Stream};
 
@@ -20,8 +20,47 @@ pub enum Request {
 }
 
 pub enum Outcome {
-    Names(Vec<String>),
+    Names(Listing),
     Complete(u64),
+}
+
+#[derive(Default)]
+pub struct Listing {
+    pub names: Vec<String>,
+    /// Old backends sent a prefix without an end marker.
+    pub complete: Option<bool>,
+}
+
+impl Listing {
+    fn append(&mut self, reply: FileMessage, paged: bool) -> Result<bool> {
+        let (page, end) = match reply {
+            FileMessage::Names(names) if self.names.is_empty() => {
+                // A new gateway may still be forwarding to an old desktop.
+                self.names = names;
+                return Ok(true);
+            }
+            FileMessage::Page(page, end) if paged => (page, end),
+            _ => bail!("expected an Outbox page"),
+        };
+        ensure!(
+            self.names.len() + page.len() <= MAX_LISTING
+                && (end != PageEnd::More || self.names.len() + page.len() < MAX_LISTING)
+                && (self.names.is_empty() || !page.is_empty()),
+            "invalid Outbox listing size"
+        );
+        for name in page {
+            ensure!(
+                self.names.last().is_none_or(|prev| prev < &name),
+                "unordered Outbox listing"
+            );
+            self.names.push(name);
+        }
+        if end == PageEnd::More {
+            return Ok(false);
+        }
+        self.complete = Some(end == PageEnd::Complete);
+        Ok(true)
+    }
 }
 
 /// Return `true` when the server rejected the file operation (`FileMessage::Rejected`
@@ -129,11 +168,11 @@ pub async fn run(
     };
     let outcome = match request {
         Request::List => {
-            stream.send(List).await?;
-            let Names(names) = stream.receive().await? else {
-                bail!("expected a file list");
-            };
-            Outcome::Names(names)
+            let paged = stream.wire.negotiated().has(FEAT_FILE_PAGES);
+            stream.send(if paged { ListPages } else { List }).await?;
+            let mut listing = Listing::default();
+            while !listing.append(stream.receive().await?, paged)? {}
+            Outcome::Names(listing)
         }
         Request::Send(path) => {
             let name = path
@@ -203,7 +242,21 @@ pub async fn command(
         Outcome::Complete(bytes) => {
             serde_json::json!({"epoch":epoch,"bytes":bytes,"elapsed_us":started.elapsed().as_micros() as u64})
         }
-        Outcome::Names(names) => serde_json::json!({"epoch":epoch,"names":names}),
+        Outcome::Names(listing) => {
+            let warning = match listing.complete {
+                Some(true) => None,
+                Some(false) => {
+                    Some("Outbox scan limit reached. Use receive with an exact file name.")
+                }
+                None => Some(
+                    "Legacy Outbox listing may be incomplete. Use receive with an exact file name.",
+                ),
+            };
+            if let Some(text) = warning {
+                eprintln!("{text}");
+            }
+            serde_json::json!({"epoch":epoch,"names":listing.names,"complete":listing.complete})
+        }
     };
     crate::output(message)
 }
@@ -212,6 +265,34 @@ pub async fn command(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn outbox_never_marks_legacy_or_incomplete_results_as_complete() {
+        use FileMessage::{Names, Page};
+        let mut old = Listing::default();
+        assert!(old.append(Names(vec!["old".into()]), true).unwrap());
+        assert_eq!(old.complete, None);
+        let mut page = Listing::default();
+        assert!(
+            !page
+                .append(Page(vec!["a".into()], PageEnd::More), true)
+                .unwrap()
+        );
+        assert!(page.append(Names(Vec::new()), true).is_err());
+        assert!(
+            page.append(Page(vec!["a".into()], PageEnd::Complete), true)
+                .is_err()
+        );
+        assert!(
+            page.append(Page(vec!["b".into()], PageEnd::Truncated), true)
+                .unwrap()
+        );
+        assert_eq!(page.complete, Some(false));
+        let mut close = Listing::default();
+        assert!(close.append(Page(vec![], PageEnd::Complete), true).unwrap());
+        assert!(close.names.is_empty());
+        assert_eq!(close.complete, Some(true));
+    }
 
     #[tokio::test]
     async fn pending_publish_and_fat32_fallback_never_overwrite_existing_file() -> Result<()> {

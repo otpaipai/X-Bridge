@@ -97,9 +97,25 @@ def files(env,work,home,name):
     wait_for(lambda:'Transferred' in tree(env))
     outbox=home/'X-Bridge/Outbox'/src.name
     inbox.rename(outbox)
+    if name=='tls':
+        # The only matching file sorts beyond the first 128 entries.
+        for i in range(130):
+            (outbox.parent/f'report-{i:03}.log').write_text(str(i))
     hot(env,'d')
     wait_for(lambda:'"Viewer Exchange  ·  X-Bridge"' in tree(env))
     time.sleep(.3)
+    if name=='tls':
+        # Open the second page, then search the whole snapshot.
+        for key in (110,116,36):
+            chord(env,key)
+        time.sleep(.3)
+        chord(env,110)
+        chord(env,36)
+        wait_for(lambda:'"Outbox"' in tree(env))
+        for key in ('t','l','s',36):
+            chord(env,key)
+        time.sleep(.3)
+        chord(env,110)  # first item is Search
     chord(env,116)
     chord(env,36)
     wait_for(lambda:'Save Outbox file' in tree(env))
@@ -108,6 +124,9 @@ def files(env,work,home,name):
     wait_for(lambda:dest.exists())
     require(dest.read_bytes()==data,'UI download differs')
     outbox.unlink()
+    if name=='tls':
+        for i in range(130):
+            (outbox.parent/f'report-{i:03}.log').unlink()
     return len(data)
 
 

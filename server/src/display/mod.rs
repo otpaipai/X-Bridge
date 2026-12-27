@@ -221,7 +221,13 @@ impl Display {
         let target = config
             .desktop
             .resolve_target(&run_dir, real_user.is_none())?;
-        let script = matches!(target, LaunchTarget::Script { .. });
+        // Only a custom xstartup needs the longer probation. Built-in
+        // desktop entries and generated profiles keep their usual latency.
+        let startup_check = match (&target, &config.desktop) {
+            (LaunchTarget::Script { .. }, DesktopSession::InlineScript { .. }) => 500,
+            (LaunchTarget::Script { .. }, _) => 3000,
+            _ => 0,
+        };
         let desktop_env = if let Some(real) = real_user {
             let (label, login_entry) = build_real_user_session_scripts(
                 &home,
@@ -265,17 +271,10 @@ impl Display {
             }
         };
         let desktop = Group::start(&mut run)?;
-        if script {
-            // Runs on the blocking launch worker before publication. A script
-            // that backgrounds every process does not own a lasting desktop.
-            for _ in 0..25 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                ensure!(
-                    !desktop.exited()?,
-                    "xstartup exited during startup. Keep the final desktop or terminal in the foreground (exec xterm)"
-                );
-                server.alive()?;
-            }
+        if startup_check > 0 {
+            // This is the blocking launch worker. Never publish a transient
+            // desktop to a client or the cluster registry while probing it.
+            desktop.check_startup(&server, std::time::Duration::from_millis(startup_check))?;
         }
         fs::write(
             home.join(".run/status"),

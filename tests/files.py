@@ -102,6 +102,24 @@ def basic(work,home,sid,native,secure):
     require(not list(work.glob('*.part')) and not list(inbox.glob('*.part')),'leftover partial file')
 
 
+def listing(work,home,sid,native,secure):
+    outbox=home/'X-Bridge/Outbox'
+    expected=['芯片 A ③.txt']
+    for count in (127,128,129,131,256,257):
+        while len(expected)<count:
+            name=f'report-{len(expected):03d}.log'
+            (outbox/name).write_text(name)
+            expected.append(name)
+        for ep in (native,secure):
+            result=cli(ep,'files',sid)
+            require(result.get('complete') is True and result['names']==sorted(expected),
+                    ('incomplete or incorrectly sorted Outbox',count,result))
+    dest=work/'last-page'
+    cli(native,'receive',sid,expected[-1],'--out',dest)
+    require(dest.read_text()==expected[-1], 'download from last page')
+    print('Outbox 127/128/129/131/256/257, TLS + SSH: complete and sorted',flush=True)
+
+
 def paced(work,home,sid,native):
     if sp.check_output([CLIENT,'--version']).split()[1]==b'0.2.0':
         return
@@ -138,6 +156,7 @@ def main():
             home=profiles/sid
             desktop_ready(home)
             basic(work,home,sid,native,ssh(work))
+            listing(work,home,sid,native,ssh(work))
             paced(work,home,sid,native)
             rng=random.Random(123)
             for name,ep in [('tls',native),('ssh',ssh(work)),('jump',portable(work,True))]:

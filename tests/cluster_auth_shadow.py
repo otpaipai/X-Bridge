@@ -9,6 +9,7 @@
 from contextlib import ExitStack
 import json
 import os
+import socket
 from pathlib import Path
 import pwd
 import select
@@ -316,6 +317,10 @@ def scenario_hpc_cluster_admin_and_mode1_shadow(work):
         public = cluster_root / "server.pem"
         public.write_text("old")
         public.chmod(0o600)
+        ready = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        ready.settimeout(10)
+        notify = str(cluster_root / "ready.sock")
+        ready.bind(notify)
         p_node = stack.enter_context(process([
             str(SERVER), 'node',
             '--listen', '127.0.0.1:0',
@@ -331,9 +336,11 @@ def scenario_hpc_cluster_admin_and_mode1_shadow(work):
             '--peer-node', f'cad02={cad02_ep}',
             '--peer-cert', str(gw_client_cert),
             '--peer-key', str(gw_client_key),
-        ], stdout=sp.PIPE, stderr=node_err, text=True, umask=0o077))
-        node_port = wait_ready_tls(p_node)
+        ], stdout=sp.PIPE, stderr=node_err, text=True, umask=0o077,
+           env=dict(os.environ, NOTIFY_SOCKET=notify)))
+        require(ready.recv(128) == b'READY=1', 'missing gateway readiness signal')
         require(public.stat().st_mode & 0o777 == 0o644 and public.read_text().startswith('-----BEGIN CERTIFICATE-----'), 'gateway public certificate must be readable under UMask=0077')
+        node_port = wait_ready_tls(p_node)
         node_ep = f'127.0.0.1:{node_port}'
 
         # Create sessions across users and nodes:

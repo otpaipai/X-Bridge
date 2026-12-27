@@ -16,18 +16,21 @@ use windows_sys::Win32::{
     Globalization::GetUserDefaultUILanguage,
     UI::{
         Controls::{
-            DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE,
+            DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+            WM_MOUSELEAVE,
         },
         Input::KeyboardAndMouse::{
-            EnableWindow, GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-            VK_RETURN,
+            EnableWindow, GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+            TrackMouseEvent, VK_CONTROL, VK_MENU, VK_RETURN,
         },
     },
 };
 use xb_client::{
     connection::{self, Connection, MfaChallenge, MfaPrompter},
     pairing::Pairing,
-    profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile},
+    profiles::{
+        DEFAULT_WINDOW, History, MAX_BYTES, Profile, custom_size, session_label, suggested_name,
+    },
     site::{self, Login, certs_ready},
 };
 use xb_protocol::{
@@ -751,6 +754,7 @@ struct Launcher {
     file_mbps: Cell<Option<u16>>,
     paint_full: Cell<bool>,
     new_size: Cell<Option<Size>>,
+    suggested: RefCell<String>,
     catalog: RefCell<LaunchCatalog>,
     canvas: Cell<Option<xb_protocol::control::CanvasLimits>>,
     new_profile: RefCell<String>,
@@ -888,7 +892,7 @@ impl Launcher {
         button(NEW_SIZE, 594, 526, 142, 42)?;
         button(CREATE, 744, 525, 160, 44)?;
         self.switch(h, self.ssh.get());
-        set(h, NAME, tr("My desktop", "我的桌面"));
+        set(h, NAME, &self.suggested.borrow());
         self.layout_advanced(h);
         self.update(h);
         Ok(())
@@ -945,6 +949,7 @@ impl Launcher {
             file_mbps: self.file_mbps.get(),
             paint_full: self.paint_full.get(),
             desktop_profile: self.new_profile.borrow().clone(),
+            desktop_size: self.new_size.get(),
             user: text_of(h, USER),
             remember_device: self.remember.get(),
             last: self.selected(h).map(|s| s.info.id),
@@ -1000,6 +1005,7 @@ impl Launcher {
         self.file_mbps.set(site.file_mbps);
         self.paint_full.set(site.paint_full);
         self.new_profile.replace(site.desktop_profile.clone());
+        self.new_size.set(site.desktop_size);
         self.new_node.replace(None);
         self.fill_user(h, Some(&site));
         set(h, HOST, &site.host);
@@ -1682,11 +1688,64 @@ impl Launcher {
                 current = Some(*id as u32);
             }
         }
-        let choice = menu.below(h, item(h, NEW_SIZE), current)?;
-        if let Some((_, sz, _)) = options.into_iter().find(|(id, _, _)| *id == choice) {
-            self.new_size.set(sz);
-            repaint(item(h, NEW_SIZE));
+        const CUSTOM: usize = 20;
+        menu.separator()?;
+        menu.item(CUSTOM, tr("Custom resolution…", "自定义分辨率…"))?;
+        if current.is_none() && active.is_some() {
+            current = Some(CUSTOM as u32);
         }
+        let choice = menu.below(h, item(h, NEW_SIZE), current)?;
+        let size = if choice == CUSTOM {
+            let Some(input) = dialog::input(
+                h,
+                tr("Custom resolution", "自定义分辨率"),
+                tr(
+                    "Width × height (e.g. 5120x1440 or 1440x2560)",
+                    "宽 × 高（例如 5120x1440 或 1440x2560）",
+                ),
+            ) else {
+                return Ok(());
+            };
+            let sz = custom_size(&input).context(tr(
+                "Use WIDTHxHEIGHT, minimum 320x240, maximum 8192 per side and 16,588,800 pixels.",
+                "请输入宽x高。最小 320×240，单边至多 8192，总像素至多 16,588,800。",
+            ))?;
+            if let Some(canvas) = limits {
+                let cap = canvas.for_size(sz).map_err(|_| {
+                    anyhow::anyhow!(
+                        "{} {} × {}",
+                        tr(
+                            "Unsupported canvas. Server default limit",
+                            "该尺寸不可用，服务器默认上限为"
+                        ),
+                        canvas.capacity.w,
+                        canvas.capacity.h
+                    )
+                })?;
+                if !dialog::confirm(
+                    h,
+                    tr("Custom resolution", "自定义分辨率"),
+                    &format!(
+                        "{} × {}\r\n{} {} × {}",
+                        sz.w,
+                        sz.h,
+                        tr("Session maximum", "此会话上限"),
+                        cap.w,
+                        cap.h
+                    ),
+                    "确定",
+                ) {
+                    return Ok(());
+                }
+            }
+            Some(sz)
+        } else if let Some((_, size, _)) = options.into_iter().find(|(id, _, _)| *id == choice) {
+            size
+        } else {
+            return Ok(());
+        };
+        self.new_size.set(size);
+        repaint(item(h, NEW_SIZE));
         Ok(())
     }
 
@@ -1852,6 +1911,8 @@ impl Launcher {
                             s.info.name
                         )
                     };
+                    let warning =
+                        format!("{}\r\nID {}\r\n\r\n{warning}", session_label(&s), s.info.id);
                     if !dialog::confirm(h, tr("End session", "结束会话"), &warning, "结束会话")
                     {
                         return Ok(());
@@ -2080,6 +2141,11 @@ impl Launcher {
                     SendMessageW(list, LB_RESETCONTENT, 0, 0);
                 }
                 let labels: Vec<_> = reply.sessions.iter().map(|s| wide(&s.info.name)).collect();
+                if text_of(h, NAME) == *self.suggested.borrow() {
+                    let next = suggested_name(tr("My desktop", "我的桌面"), &reply.sessions);
+                    set(h, NAME, &next);
+                    self.suggested.replace(next);
+                }
                 self.sessions.replace(reply.sessions);
                 let invalid_profile = !reply.catalog.profiles.is_empty()
                     && !self.new_profile.borrow().is_empty()
@@ -2446,12 +2512,7 @@ impl Launcher {
             let Some(row) = self.sessions.borrow().get(d.itemID as usize).cloned() else {
                 return;
             };
-            let location = match (row.owner.is_empty(), row.node.is_empty()) {
-                (false, false) => format!("{} @ {}    ·    ", row.owner, row.node),
-                (false, true) => format!("{}    ·    ", row.owner),
-                (true, false) => format!("{}    ·    ", row.node),
-                _ => String::new(),
-            };
+            let subtitle = session_label(&row);
             let own_row = row.owner.is_empty() || row.owner == text_of(h, USER);
             let row = &row.info;
             let title = &row.name;
@@ -2473,18 +2534,7 @@ impl Launcher {
                 bottom: r.top + s.px(y + height),
             };
             g.text(line(5, 27), f.strong, INK, title, DT_LEFT);
-            g.text(
-                line(32, 23),
-                f.small,
-                MUTED,
-                &format!(
-                    "{location}{} × {}    ·    {}",
-                    row.size.w,
-                    row.size.h,
-                    &row.id.to_string()[..8]
-                ),
-                DT_LEFT,
-            );
+            g.text(line(32, 23), f.small, MUTED, &subtitle, DT_LEFT);
             let state = if !row.live {
                 tr("Recording", "录制轨迹")
             } else if row.busy {
@@ -2906,6 +2956,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ui.file_mbps.set(rate);
                         ui.paint_full.set(full);
                         ui.new_profile.replace(desk_prof);
+                        ui.new_size.set(known.as_ref().and_then(|e| e.desktop_size));
+                        repaint(item(h, NEW_SIZE));
                         ui.new_node.replace(None);
                         repaint(item(h, PRESET));
                         repaint(item(h, ADVANCED));
@@ -3044,6 +3096,7 @@ pub fn run() -> Result<()> {
         file_mbps: Cell::new(None),
         paint_full: Cell::new(false),
         new_size: Cell::new(None),
+        suggested: RefCell::new(tr("My desktop", "我的桌面").into()),
         canvas: Cell::new(None),
         catalog: RefCell::new(LaunchCatalog {
             profiles: Vec::new(),
@@ -3102,6 +3155,18 @@ pub fn run() -> Result<()> {
                 }
                 0 => break,
                 _ => {}
+            }
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == b'A' as usize
+                && GetKeyState(VK_CONTROL as i32) < 0
+                && GetKeyState(VK_MENU as i32) >= 0
+                && matches!(
+                    GetDlgCtrlID(msg.hwnd),
+                    HOST | CONFIG | JUMP | USER | PASSWORD | NAME
+                )
+            {
+                SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
+                continue;
             }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize {
                 let id = GetDlgCtrlID(GetFocus());

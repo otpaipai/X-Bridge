@@ -67,13 +67,14 @@ impl Template {
     }
 }
 
-struct ChallengeState {
+struct PromptState {
+    limit: usize,
     result: Option<String>,
 }
 
-unsafe extern "system" fn challenge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+unsafe extern "system" fn prompt_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     ffi::callback_guard(0, || {
-        // SAFETY: DialogBoxIndirectParamW keeps ChallengeState alive on the
+        // SAFETY: DialogBoxIndirectParamW keeps PromptState alive on the
         // calling stack through EndDialog; GWLP_USERDATA is cleared on WM_NCDESTROY.
         unsafe {
             match msg {
@@ -81,12 +82,7 @@ unsafe extern "system" fn challenge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     SetWindowLongPtrW(h, GWLP_USERDATA, lp);
                     let input = GetDlgItem(h, CHALLENGE_INPUT);
                     if !input.is_null() {
-                        SendMessageW(
-                            input,
-                            EM_LIMITTEXT,
-                            xb_protocol::control::MAX_CHALLENGE_RESPONSE,
-                            0,
-                        );
+                        SendMessageW(input, EM_LIMITTEXT, (*(lp as *const PromptState)).limit, 0);
                         SetFocus(input);
                     }
                     0
@@ -113,7 +109,7 @@ unsafe extern "system" fn challenge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                                     as usize
                             };
                             let answer = String::from_utf16_lossy(&buf[..copied]);
-                            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut ChallengeState;
+                            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut PromptState;
                             if !ptr.is_null() {
                                 (*ptr).result = Some(answer);
                             }
@@ -151,13 +147,45 @@ pub(super) fn prompt_challenge(parent: HWND, challenge: &MfaChallenge) -> Option
         .replace('\r', "\n")
         .trim_end_matches('\n')
         .replace('\n', "\r\n");
-    let has_info = !info_text.trim().is_empty();
     let prompt_text = if challenge.prompt.trim().is_empty() {
         launcher::tr("Verification code:", "验证码：")
     } else {
         challenge.prompt.as_str()
     };
 
+    prompt(
+        parent,
+        title,
+        &info_text,
+        prompt_text,
+        challenge.echo,
+        xb_protocol::control::MAX_CHALLENGE_RESPONSE,
+        launcher::tr("Verify", "验证"),
+    )
+}
+
+pub(super) fn input(parent: HWND, title: &str, label: &str) -> Option<String> {
+    prompt(
+        parent,
+        title,
+        "",
+        label,
+        true,
+        256,
+        launcher::tr("OK", "确定"),
+    )
+}
+
+fn prompt(
+    parent: HWND,
+    title: &str,
+    info_text: &str,
+    prompt_text: &str,
+    echo: bool,
+    limit: usize,
+    action: &str,
+) -> Option<String> {
+    let has_info = !info_text.trim().is_empty();
     let width: u16 = 264;
     let margin: u16 = 12;
     let inner_w: u16 = width - margin * 2;
@@ -207,7 +235,7 @@ pub(super) fn prompt_challenge(parent: HWND, challenge: &MfaChallenge) -> Option
                 | WS_TABSTOP
                 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
             WS_EX_CLIENTEDGE,
-            &info_text,
+            info_text,
         );
     }
     t.control(
@@ -217,14 +245,8 @@ pub(super) fn prompt_challenge(parent: HWND, challenge: &MfaChallenge) -> Option
         NO_PREFIX,
         prompt_text,
     );
-    let edit_style = WS_BORDER
-        | WS_TABSTOP
-        | ES_AUTOHSCROLL as u32
-        | if challenge.echo {
-            0
-        } else {
-            ES_PASSWORD as u32
-        };
+    let edit_style =
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32 | if echo { 0 } else { ES_PASSWORD as u32 };
     t.control_ex(
         EDIT,
         CHALLENGE_INPUT,
@@ -238,7 +260,7 @@ pub(super) fn prompt_challenge(parent: HWND, challenge: &MfaChallenge) -> Option
         IDOK,
         [width - margin - 126, btn_y, 60, btn_h],
         WS_GROUP | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        launcher::tr("Verify", "验证"),
+        action,
     );
     t.control(
         BUTTON,
@@ -248,11 +270,14 @@ pub(super) fn prompt_challenge(parent: HWND, challenge: &MfaChallenge) -> Option
         launcher::tr("Cancel", "取消"),
     );
 
-    let mut state = ChallengeState { result: None };
+    let mut state = PromptState {
+        limit,
+        result: None,
+    };
     let ret = t.show_with(
         parent,
-        Some(challenge_proc),
-        (&mut state as *mut ChallengeState) as LPARAM,
+        Some(prompt_proc),
+        (&mut state as *mut PromptState) as LPARAM,
     );
     if ret == IDOK as isize {
         state.result

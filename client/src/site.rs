@@ -159,6 +159,7 @@ pub fn paired_profile(
         window: ssh.window,
         file_mbps: ssh.file_mbps,
         paint_full: ssh.paint_full,
+        desktop_size: ssh.desktop_size,
         ..Profile::blank(false, native_dir)
     })
 }

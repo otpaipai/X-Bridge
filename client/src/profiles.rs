@@ -1,7 +1,11 @@
 //! Local, bounded list of previously authenticated endpoints. This is never
 //! used as a session catalogue. No secrets or paths supplied by the server.
 use serde_json::{Value, json};
-use xb_protocol::{control::Id, window::MAX_DEPTH};
+use xb_protocol::{
+    Size,
+    control::{ClusterInfo, Id, parse_size},
+    window::MAX_DEPTH,
+};
 
 const LIMIT: usize = 8;
 pub const MAX_BYTES: usize = 512 * 1024;
@@ -20,6 +24,8 @@ pub struct Profile {
     pub paint_full: bool,
     /// Preferred desktop environment profile ID on this server (empty = server default).
     pub desktop_profile: String,
+    /// Local choice for the next desktop, independent of the current view.
+    pub desktop_size: Option<Size>,
     pub last: Option<Id>,
     pub server_fp: Option<String>,
     pub ssh_host_fp: Option<String>,
@@ -44,6 +50,7 @@ impl Profile {
             file_mbps: None,
             paint_full: false,
             desktop_profile: String::new(),
+            desktop_size: None,
             last: None,
             server_fp: None,
             ssh_host_fp: None,
@@ -112,6 +119,7 @@ impl Profile {
             window,
             file_mbps: v["file_mbps"].as_u64().and_then(|n| u16::try_from(n).ok()),
             paint_full: v["paint_full"].as_bool().unwrap_or(false),
+            desktop_size: v["desktop_size"].as_str().and_then(|s| parse_size(s).ok()),
             desktop_profile: v["desktop_profile"]
                 .as_str()
                 .filter(|s| *s != "auto" && valid_profile_id(s))
@@ -138,8 +146,43 @@ impl Profile {
             "remember_device":self.remember_device,"device_id":self.device_id,
             "jump":self.jump,"window":self.window,"file_mbps":self.file_mbps,
             "paint_full":self.paint_full,"desktop_profile":self.desktop_profile,
+            "desktop_size":self.desktop_size.map(|s| format!("{}x{}",s.w,s.h)),
             "last":self.last.map(|id|id.to_string())})
     }
+}
+
+pub fn custom_size(value: &str) -> Option<Size> {
+    let (w, h) = value.trim().split_once(['x', 'X', '×'])?;
+    parse_size(&format!("{}x{}", w.trim(), h.trim())).ok()
+}
+
+pub fn suggested_name(base: &str, sessions: &[ClusterInfo]) -> String {
+    for index in 1..=sessions.len() + 1 {
+        let value = if index == 1 {
+            base.to_owned()
+        } else {
+            format!("{base} {index}")
+        };
+        if !sessions.iter().any(|row| row.info.name == value) {
+            return value;
+        }
+    }
+    unreachable!("more candidates than sessions")
+}
+
+pub fn session_label(row: &ClusterInfo) -> String {
+    let location = match (row.owner.is_empty(), row.node.is_empty()) {
+        (false, false) => format!("{} @ {}    ·    ", row.owner, row.node),
+        (false, true) => format!("{}    ·    ", row.owner),
+        (true, false) => format!("{}    ·    ", row.node),
+        _ => String::new(),
+    };
+    format!(
+        "{location}{} × {}    ·    {}",
+        row.info.size.w,
+        row.info.size.h,
+        &row.info.id.to_string()[..8]
+    )
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -231,6 +274,66 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggested_names_preserve_user_choices_and_labels_identify_duplicates() {
+        let entry = |id, name: &str| ClusterInfo {
+            info: xb_protocol::control::Info {
+                id: Id([id; 16]),
+                name: name.into(),
+                size: Size { w: 1920, h: 1080 },
+                epoch: 0,
+                live: true,
+                busy: false,
+            },
+            node: "cad01".into(),
+            owner: "anna".into(),
+            viewers: 0,
+            endpoint: String::new(),
+        };
+        let rows = [
+            entry(1, "我的桌面"),
+            entry(2, "我的桌面"),
+            entry(3, "我的桌面 2"),
+        ];
+        assert_eq!(suggested_name("我的桌面", &rows), "我的桌面 3");
+        assert_eq!(suggested_name("Desk", &rows), "Desk");
+        assert_ne!(session_label(&rows[0]), session_label(&rows[1]));
+        assert!(session_label(&rows[1]).contains("anna @ cad01"));
+        assert!(session_label(&rows[1]).contains("02020202"));
+    }
+
+    #[test]
+    fn custom_canvas_is_bounded_and_persists_by_site() {
+        let mut site = Profile::blank(false, "");
+        site.host = "example".into();
+        for text in ["5120x1440", "5120 X 1440", " 5120 × 1440 "] {
+            site.desktop_size = custom_size(text);
+            assert_eq!(site.desktop_size, Some(Size { w: 5120, h: 1440 }));
+            assert_eq!(
+                Profile::decode(&site.encode(), false, ""),
+                Some(site.clone())
+            );
+        }
+        for text in [
+            "",
+            "320x239",
+            "8193x512",
+            "8192x8192",
+            "5 120x1440",
+            "-1x244",
+        ] {
+            assert_eq!(custom_size(text), None);
+        }
+        let mut bad = site.encode();
+        bad["desktop_size"] = "invalid".into();
+        assert!(
+            Profile::decode(&bad, false, "")
+                .unwrap()
+                .desktop_size
+                .is_none()
+        );
+    }
 
     #[test]
     fn migrates_both_tabs_without_copying_unknown_fields() {

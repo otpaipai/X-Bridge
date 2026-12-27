@@ -12,7 +12,7 @@ from desktop import source
 from links import CLIENT, service, certificates, require, cli, tls
 from v09_commercial_readiness import FEATURES_V09, MAX_BODY, pack_hello
 
-FEATURES=FEATURES_V09 | (1 << 18)  # FEAT_DESKTOP_INFO, advertised since 0.9.3
+FEATURES=FEATURES_V09 | (1 << 18) | (1 << 19)  # DesktopInfo, Outbox pages
 HEADER = struct.Struct('<4sHHIIQQ')
 VERSION=sp.check_output([CLIENT,'--version'],timeout=5).split()[1]
 HELLO=pack_hello(FEATURES,MAX_BODY,VERSION.decode("ascii"))

@@ -591,7 +591,10 @@ impl ClientEndpoint {
             (None, Some(host)) => {
                 let wire = Wire::connect_compatible(|| self.subsystem(host))
                     .await
-                    .with_context(Self::negotiation_error)?;
+                    .with_context(|| format!(
+                        "{}. For SSH subsystem errors ask the administrator to run sudo /opt/xbridge/check-runtime.sh --ssh",
+                        Self::negotiation_error()
+                    ))?;
                 Ok((wire, None))
             }
             _ => bail!("choose one connection method"),

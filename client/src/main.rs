@@ -89,7 +89,7 @@ enum Action {
         id: Id,
         source: PathBuf,
     },
-    /// List eligible user files in the session's X-Bridge/Outbox.
+    /// List Outbox files. JSON complete is true, false (scan limit) or null (legacy).
     Files {
         id: Id,
     },

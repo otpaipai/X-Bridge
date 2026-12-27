@@ -144,7 +144,7 @@ impl DlpAuditContext {
                 );
                 Err("file upload disabled by server DLP policy")
             }
-            FileMessage::List if !policy.allows_file_download() => {
+            FileMessage::List | FileMessage::ListPages if !policy.allows_file_download() => {
                 self.log_dlp_blocked("files", "list", &policy.files.to_string(), None);
                 Err("file download disabled by server DLP policy")
             }
@@ -213,7 +213,17 @@ pub async fn proxy_bound_channel(
                 let _ = backend.finish().await;
                 return Ok(());
             }
-            backend.send(&first).await?;
+            // The node may be newer than a retained desktop or a routed peer.
+            // Keep the old reply intact so the client can mark it unverified.
+            if req == FileMessage::ListPages
+                && !backend
+                    .negotiated()
+                    .has(xb_protocol::control::FEAT_FILE_PAGES)
+            {
+                backend.send(&FileMessage::List.encode(epoch)?).await?;
+            } else {
+                backend.send(&first).await?;
+            }
             splice_packets(client, backend, false).await
         }
     }
@@ -340,6 +350,7 @@ mod tests {
                 .is_ok()
         );
         assert!(ctx.allow_file(c2s, &FileMessage::List).is_err());
+        assert!(ctx.allow_file(c2s, &FileMessage::ListPages).is_err());
         assert!(
             ctx.allow_file(c2s, &FileMessage::Download("a.txt".into(), 0))
                 .is_err()

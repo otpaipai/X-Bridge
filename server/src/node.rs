@@ -585,6 +585,8 @@ pub async fn run(args: Options) -> Result<()> {
         audit,
     };
 
+    // The listener and the public certificate are both visible at READY=1.
+    crate::activator::notify_ready()?;
     println!("ready tls={local_addr}");
     std::io::stdout().flush()?;
     eprintln!(

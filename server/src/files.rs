@@ -17,8 +17,8 @@ use tokio::{
     sync::watch,
 };
 use xb_protocol::{
-    control::DlpPolicy,
-    exchange::{ENTRIES, FILE_LIMIT, FileMessage, check_name},
+    control::{DlpPolicy, FEAT_FILE_PAGES},
+    exchange::{ENTRIES, FILE_LIMIT, FileMessage, MAX_LISTING, PageEnd, check_name},
 };
 use xb_transport::transfer::Stream;
 
@@ -47,21 +47,31 @@ impl Folders {
         );
         Ok((file, meta.len()))
     }
-    fn list(&self) -> Result<Vec<String>> {
+    /// A single directory pass avoids rescanning or using unstable readdir
+    /// offsets between pages. Recheck eligibility when a name is downloaded.
+    fn list(&self, budget: usize) -> Result<(Vec<String>, bool)> {
         let mut names = vec![];
-        for entry in Dir::read_from(&*self.outbox)?.take(4096) {
+        let mut scanned = 0;
+        let mut truncated = false;
+        for entry in Dir::read_from(&*self.outbox)? {
             let entry = entry?;
+            if matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if scanned == budget {
+                truncated = true;
+                break;
+            }
+            scanned += 1;
             if let Ok(name) = entry.file_name().to_str()
                 && self.open(name).is_ok()
             {
                 names.push(name.to_string());
-                if names.len() == ENTRIES {
-                    break;
-                }
             }
         }
-        names.sort();
-        Ok(names)
+        names.sort_unstable();
+        names.dedup();
+        Ok((names, truncated))
     }
     fn create(&self, name: &str) -> Result<(Pending, File)> {
         check_name(name)?;
@@ -226,9 +236,35 @@ pub async fn serve_with_policy(
         bail!("{reason}");
     }
     match msg {
-        List => {
-            let names = tokio::task::spawn_blocking(move || folders.list()).await??;
-            stream.send(Names(names)).await
+        List | ListPages => {
+            let pages = msg == ListPages && stream.wire.negotiated().has(FEAT_FILE_PAGES);
+            let budget = if pages { MAX_LISTING } else { 4096 };
+            let (mut names, truncated) =
+                tokio::task::spawn_blocking(move || folders.list(budget)).await??;
+            if !pages {
+                // A legacy client cannot distinguish a short list from a complete one.
+                ensure!(
+                    !truncated && names.len() <= ENTRIES,
+                    "Outbox needs a client with paging support"
+                );
+                return stream.send(Names(names)).await;
+            }
+            let mut iter = names.drain(..);
+            loop {
+                ensure!(*active.borrow(), "controller detached");
+                let page = iter.by_ref().take(ENTRIES).collect();
+                let end = if iter.len() != 0 {
+                    PageEnd::More
+                } else if truncated {
+                    PageEnd::Truncated
+                } else {
+                    PageEnd::Complete
+                };
+                stream.send(Page(page, end)).await?;
+                if end != PageEnd::More {
+                    return Ok(());
+                }
+            }
         }
         Upload(name, size) => {
             let create_name = name.clone();
@@ -299,6 +335,12 @@ mod tests {
             inbox: Arc::new(File::open(&inbox_dir)?),
             outbox: Arc::new(File::open(&outbox_dir)?),
         };
+        let (names, truncated) = folders.list(1)?;
+        assert_eq!(names, ["netlist.sp"]);
+        assert!(!truncated);
+        fs::write(outbox_dir.join("extra"), b"")?;
+        assert!(folders.list(1)?.1);
+        fs::remove_file(outbox_dir.join("extra"))?;
         let (_alive_tx, active_rx) = watch::channel(true);
         let (audit, buf) = AuditLogger::memory(Some("cad01"));
         let ctx = DlpAuditContext {
@@ -351,6 +393,7 @@ mod tests {
 
         for blocked_msg in [
             FileMessage::List,
+            FileMessage::ListPages,
             FileMessage::Download("netlist.sp".into(), 0),
         ] {
             let (c_io, s_io) = tokio::io::duplex(16 * 1024);
@@ -445,7 +488,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(records.len(), 5);
+        assert_eq!(records.len(), 6);
         assert_eq!(records[0]["event"], "file_upload");
         assert_eq!(records[0]["details"]["filename"], "layout.gds");
         assert_eq!(records[0]["details"]["bytes"], in_payload.len());
@@ -454,14 +497,16 @@ mod tests {
         assert_eq!(records[1]["event"], "dlp_blocked");
         assert_eq!(records[1]["details"]["operation"], "list");
         assert_eq!(records[2]["event"], "dlp_blocked");
-        assert_eq!(records[2]["details"]["operation"], "download");
+        assert_eq!(records[2]["details"]["operation"], "list");
         assert_eq!(records[3]["event"], "dlp_blocked");
-        assert_eq!(records[3]["details"]["operation"], "upload");
+        assert_eq!(records[3]["details"]["operation"], "download");
+        assert_eq!(records[4]["event"], "dlp_blocked");
+        assert_eq!(records[4]["details"]["operation"], "upload");
 
-        assert_eq!(records[4]["event"], "file_download");
-        assert_eq!(records[4]["details"]["filename"], "netlist.sp");
-        assert_eq!(records[4]["details"]["bytes"], out_payload.len());
-        assert_eq!(records[4]["details"]["sha256"], expected_out_sha);
+        assert_eq!(records[5]["event"], "file_download");
+        assert_eq!(records[5]["details"]["filename"], "netlist.sp");
+        assert_eq!(records[5]["details"]["bytes"], out_payload.len());
+        assert_eq!(records[5]["details"]["sha256"], expected_out_sha);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

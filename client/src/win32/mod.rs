@@ -52,6 +52,25 @@ pub fn show_error(s: &str) {
             "",
             "客户端与服务端版本或协议能力不匹配，请使用同一批配套安装包。\n\n",
         )
+    } else if s.contains("authentication required or invalid credentials")
+        || s.contains("authentication rejected")
+    {
+        launcher::tr(
+            "",
+            "登录失败。请核对账号和密码，或切换到临时登录后重试。\n\n",
+        )
+    } else if s.contains("too many authentication attempts") {
+        launcher::tr("", "登录尝试次数过多，请稍后再试。\n\n")
+    } else if s.contains("xbridge subsystem") || s.contains("check-runtime.sh --ssh") {
+        launcher::tr(
+            "",
+            "SSH 连接未完成。请核对账号及主机配置，若子系统未启用，请管理员运行 sudo /opt/xbridge/check-runtime.sh --ssh。\n\n",
+        )
+    } else if s.contains("session unavailable") {
+        launcher::tr(
+            "Check the session and its host. A personal service may require SSH or a tunnel instead of the system gateway.\n\n",
+            "会话不可用。请确认会话仍在运行、节点和入口正确。个人服务请使用 SSH 或个人端口隧道，系统网关默认使用 14500。\n\n",
+        )
     } else if s.contains("X-Bridge negotiation failed") {
         launcher::tr("", "握手未完成，请核对连接入口、登录权限和两端版本。\n\n")
     } else {

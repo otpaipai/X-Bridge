@@ -387,30 +387,99 @@ fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn choose(hwnd: HWND, names: &[String], labels: &menu::Labels) -> Result<Option<String>> {
-    let popup = Menu::popup(labels)?;
-    for (i, name) in names.iter().enumerate() {
-        check_name(name)?;
-        popup.item(i + 1, &name.replace('&', "&&"))?;
+fn choose(hwnd: HWND, listing: &files::Listing, labels: &menu::Labels) -> Result<Option<String>> {
+    const ROWS: usize = 16;
+    const PREV: usize = ROWS + 1;
+    const NEXT: usize = ROWS + 2;
+    const SEARCH: usize = ROWS + 3;
+    const EXACT: usize = ROWS + 4;
+    let mut offset = 0;
+    let mut matches: Vec<_> = listing.names.iter().collect();
+    loop {
+        let popup = Menu::popup(labels)?;
+        let end = (offset + ROWS).min(matches.len());
+        let partial = listing.complete != Some(true);
+        if listing.names.len() > ROWS || partial {
+            let first = if matches.is_empty() { 0 } else { offset + 1 };
+            let note = match listing.complete {
+                Some(true) => "",
+                Some(false) => tr(" · Scan limit reached", " · 已达扫描上限"),
+                None => tr(
+                    " · Older server, possibly incomplete",
+                    " · 旧版服务，可能不完整",
+                ),
+            };
+            popup.item(
+                SEARCH,
+                &format!(
+                    "{}…   {first}–{end} / {}{note}",
+                    tr("Search", "搜索文件"),
+                    matches.len()
+                ),
+            )?;
+            if partial {
+                popup.item(EXACT, tr("Enter exact file name…", "直接输入完整文件名…"))?;
+            }
+            if offset != 0 {
+                popup.item(PREV, tr("Previous page", "上一页"))?;
+            }
+            if end < matches.len() {
+                popup.item(NEXT, tr("Next page", "下一页"))?;
+            }
+            popup.separator()?;
+        }
+        for (i, name) in matches[offset..end].iter().enumerate() {
+            check_name(name)?;
+            popup.item(i + 1, &name.replace('&', "&&"))?;
+        }
+        let mut p = POINT { x: 24, y: 24 };
+        // SAFETY: the popup and owner exist throughout the nested menu loop.
+        let id = unsafe {
+            ClientToScreen(hwnd, &mut p);
+            TrackPopupMenu(
+                popup.0,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+                p.x,
+                p.y,
+                0,
+                hwnd,
+                null(),
+            )
+        } as usize;
+        drop(popup);
+        match id {
+            PREV if offset >= ROWS => offset -= ROWS,
+            NEXT if end < matches.len() => offset = end,
+            SEARCH => {
+                if let Some(query) = dialog::input(
+                    hwnd,
+                    "Outbox",
+                    tr(
+                        "File name contains (leave empty to show all)",
+                        "文件名包含（留空显示所有文件）",
+                    ),
+                ) {
+                    let filter = query.to_lowercase();
+                    matches = listing
+                        .names
+                        .iter()
+                        .filter(|s| filter.is_empty() || s.to_lowercase().contains(&filter))
+                        .collect();
+                    offset = 0;
+                }
+            }
+            EXACT if partial => {
+                if let Some(name) =
+                    dialog::input(hwnd, "Outbox", tr("Exact file name", "完整文件名"))
+                {
+                    check_name(&name)?;
+                    return Ok(Some(name));
+                }
+            }
+            1..=ROWS => return Ok(matches[offset..end].get(id - 1).map(|s| (*s).clone())),
+            _ => return Ok(None),
+        }
     }
-    let mut p = POINT { x: 24, y: 24 };
-    // SAFETY: the popup and owner exist throughout the nested menu loop.
-    let id = unsafe {
-        ClientToScreen(hwnd, &mut p);
-        TrackPopupMenu(
-            popup.0,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
-            p.x,
-            p.y,
-            0,
-            hwnd,
-            null(),
-        )
-    };
-    Ok((id as usize)
-        .checked_sub(1)
-        .and_then(|i| names.get(i))
-        .cloned())
 }
 
 enum Reply {
@@ -1089,16 +1158,20 @@ impl Actions {
                             }
                             self.status(hwnd, &text)
                         }
-                        Some(Ok(files::Outcome::Names(names))) if names.is_empty() => self.status(
-                            hwnd,
-                            tr(
-                                "No files in X-Bridge / Outbox",
-                                "X-Bridge / Outbox 中没有可传输文件",
-                            ),
-                        ),
-                        Some(Ok(files::Outcome::Names(names))) => {
+                        Some(Ok(files::Outcome::Names(listing)))
+                            if listing.names.is_empty() && listing.complete == Some(true) =>
+                        {
+                            self.status(
+                                hwnd,
+                                tr(
+                                    "No files in X-Bridge / Outbox",
+                                    "X-Bridge / Outbox 中没有可传输文件",
+                                ),
+                            )
+                        }
+                        Some(Ok(files::Outcome::Names(listing))) => {
                             self.status(hwnd, "");
-                            if self.save(hwnd, &names).is_err() {
+                            if self.save(hwnd, &listing).is_err() {
                                 self.status(hwnd, tr("Choose a new file name", "请选择新文件名"));
                             }
                         }
@@ -1107,8 +1180,8 @@ impl Actions {
             }
         }
     }
-    fn save(&self, hwnd: HWND, names: &[String]) -> Result<()> {
-        if let Some(name) = self.with_modal(|| choose(hwnd, names, &self.labels))?
+    fn save(&self, hwnd: HWND, listing: &files::Listing) -> Result<()> {
+        if let Some(name) = self.with_modal(|| choose(hwnd, listing, &self.labels))?
             && let Some(destination) = self.with_modal(|| dialog(hwnd, Some(&name)))?
         {
             self.file(hwnd, files::Request::Receive { name, destination });
