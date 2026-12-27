@@ -121,14 +121,45 @@ impl Tree {
         Ok(())
     }
 }
+// Discard only the unpublished tree. No /proc mount is needed. Walk the
+// descriptors without traversing links even when a session is interrupted.
+fn discard(dir: &File, depth: usize) {
+    let Ok(entries) = Dir::read_from(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if unlinkat(dir, name, AtFlags::empty()).is_ok() {
+            continue;
+        }
+        if depth < MAX_DEPTH
+            && let Ok(name) = name.to_str()
+            && let Ok(child) = subdir(dir, name)
+        {
+            discard(&child, depth + 1);
+            let _ = unlinkat(dir, name, AtFlags::REMOVEDIR);
+        }
+    }
+}
 impl Drop for Tree {
     fn drop(&mut self) {
-        if !self.temp.is_empty() {
-            // Linux: pin the original parent through the descriptor even if
-            // the session's exchange directory has since been renamed.
-            use std::os::fd::AsRawFd;
-            let dir = format!("/proc/self/fd/{}/{}", self.parent.as_raw_fd(), self.temp);
-            let _ = std::fs::remove_dir_all(dir);
+        if self.temp.is_empty() {
+            return;
+        }
+        let parent = self.parent.clone();
+        let opened = self.opened.clone();
+        let temp = std::mem::take(&mut self.temp);
+        let cleanup = move || {
+            discard(&opened, 1);
+            let _ = unlinkat(&*parent, temp.as_str(), AtFlags::REMOVEDIR);
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(cleanup);
+        } else {
+            cleanup();
         }
     }
 }
@@ -169,6 +200,7 @@ pub(super) async fn serve(
     );
     let sending = direction == Direction::Upload;
     let mut parents = Vec::new();
+    let mut path = Vec::new();
     let mut staged: Option<Tree> = None;
     // One containing directory and one complete selection, including empty directories.
     let mut scans = 2 * MAX_LISTING;
@@ -188,6 +220,7 @@ pub(super) async fn serve(
             Enter(name) => {
                 ensure!(parents.len() < MAX_DEPTH, "directory depth limit");
                 check_name(&name)?;
+                path.push(name.clone());
                 if sending {
                     let dir = if parents.is_empty() {
                         let tree = Tree::start(folders.inbox.clone(), name)?;
@@ -206,6 +239,7 @@ pub(super) async fn serve(
                 stream.send(Ready(0)).await?;
             }
             Leave => {
+                path.pop();
                 let Some(parent) = parents.pop() else {
                     bail!("cannot leave root")
                 };
@@ -230,12 +264,13 @@ pub(super) async fn serve(
                     active,
                     audit,
                     msg,
+                    &path,
                     staged.as_mut().map(|s| &mut s.receipts),
                 )
                 .await?
             }
             Download(..) if !sending => {
-                transfer(stream, folders.clone(), active, audit, msg, None).await?
+                transfer(stream, folders.clone(), active, audit, msg, &path, None).await?
             }
             End(0) if parents.is_empty() => return stream.send(Stored(0)).await,
             _ => bail!("invalid batch direction or folder state"),

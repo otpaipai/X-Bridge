@@ -170,6 +170,10 @@ target/release/xb-server serve \
 
 ### 查看器操作
 
+**指定显示器组合**　0.9.5 起，窗口“显示”菜单与 F8 提供“指定显示器组合”。菜单按本机空间位置列出最多 16 块屏幕，标明序号、主屏、像素尺寸和起点坐标。窗口模式下选择第一块屏幕后，再次打开菜单可勾选更多屏幕。从单屏或跨所有显示器进入时，以原有屏幕为起点增减选择。取消最后一块会恢复原窗口。组合仅对当前查看窗口生效。
+
+所选屏幕使用系统物理坐标。非相邻、错位或高度不同的屏幕之间可能留下空隙，对应部分的远端画面会被裁掉，未选显示器仍可用于本机工作。建议选择连续、对齐的屏幕。按 F8 可以切回单屏。拔掉某一块时保留仍可用的选择，全部断开时改用可用屏幕。若无法定位或裁剪，退回窗口模式。屏幕组合不改变会话画布上限。
+
 窗口顶部的“会话”提供“发送按键”子菜单、“连接状态…”和“断开并保留桌面”（协同旁路连接另有“仅查看（只读）”/“协同键鼠控制”切换）。“传输”集中处理自动剪贴板同步、手动取回/发送剪贴板文本、文件和限速。“显示”菜单中有两组独立选择，每组只有一项打勾。
 
 - **窗口形态**　选择窗口模式、当前显示器全屏或跨所有显示器。切换时保留画面适配方式。例如选择 125% 后进入全屏，画面仍按 125% 显示。
@@ -197,7 +201,7 @@ target/release/xb-server serve \
 
 **断开、注销与启动器**　关闭查看窗口或选择“断开并保留桌面”只断开连接，应用继续运行。在远端桌面内注销、桌面进程退出或会话被终止时，服务端发送 `Control::Complete`，查看器回复 `Detach` 后干净关闭窗口，不进入自动重连。启动器会话列表中的“注销会话”需再次确认后终止桌面。会话正被其他查看器使用时，启动器提供“结束”（Terminate）按钮，确认后强制断开所有接入画面并关闭桌面及应用。仍有查看窗口打开时，关闭启动器只会隐藏到后台，等所有查看器退出后再结束进程。
 
-**数据出口策略（DLP）提示**　0.9 查看器连接后通过 `QueryPolicy` 获取服务端生效策略：被禁止方向的“自动同步剪贴板”、“取回远端剪贴板文本”、“发送本机剪贴板文本”、“发送到远端 Inbox…”、“从远端 Outbox 保存…”菜单项置灰，“连接状态…”对话框中显示“安全策略 (DLP)”一行。策略配置见第 6 节。
+**数据出口策略（DLP）提示**　0.9 查看器连接后通过 `QueryPolicy` 获取服务端生效策略：被禁止方向的“自动同步剪贴板”、“取回远端剪贴板文本”、“发送本机剪贴板文本”、“发送文件到远端 Inbox（可多选）…”、“发送整个文件夹到 Inbox…”、“浏览 Outbox / 批量保存…”、“从远端 Outbox 保存…”菜单项置灰，“连接状态…”对话框中显示“安全策略 (DLP)”一行。策略配置见第 6 节。
 
 **自动双向剪贴板与 X11 `PRIMARY` 选区同步**　0.7.0 起连接期间默认开启双向 UTF-8 文本剪贴板自动同步（单次上限 1 MiB，自动执行 Windows `CRLF` 与 Linux `LF` 换行转换），同时桥接 Linux X11 `CLIPBOARD` 与 **`PRIMARY` 选区**：在远端 `xterm`、Cadence Virtuoso CIW、`gvim` 等 EDA 工具中用鼠标拖选高亮文本即可直接回到 Windows 粘贴；在 Windows 复制文本后也可直接在远端窗口点击**鼠标中键**（或按 `Ctrl+V` / `Shift+Insert`）粘贴。接收时若本机刚复制了更新内容，保留本机新内容。需要手动同步时，使用“传输 → 取回远端剪贴板文本 / 发送本机剪贴板文本”。协同旁路（Shadow）连接不访问宿主剪贴板与文件通道。
 
@@ -208,6 +212,15 @@ target/release/xb-server serve \
 单文件上限 8 GiB。仅列出 Outbox 中当前用户拥有的合格普通文件。0.9.4 两端按文件名排序，分包取回目录。Windows 超过 16 项可翻页或搜索，搜索覆盖已取回的所有页。一次最多扫描 16,384 个目录项，含不合格项。若达到上限或服务端较旧，菜单将明确提示，并提供按完整文件名下载的入口。`xb-client files <ID>` 的 JSON 字段 `complete` 分别以 `true`、`false`、`null` 表示完整、达到扫描上限、旧协议无法确认。旧客户端连接新版服务器时，目录超过旧格式的限制会收到拒绝。已知文件名可使用 `xb-client <连接参数> receive <ID> <文件名> --out <新路径>`。
 
 请使用跨平台合法文件名，避免隐藏文件、软链接、硬链接和特殊文件。双方均拒绝覆盖。Windows 下载目录在 NTFS 上用硬链接原子发布；FAT32、exFAT 和 SMB 共享等不支持硬链接的位置自动改用独占创建（`CREATE_NEW`）后复制，同样不会覆盖已有文件。断开时未完成的临时文件会被清理，当前不支持断点续传。
+
+### 批量收发与文件夹
+
+批量和目录操作要求客户端、沿途网关及桌面后端均支持 0.9.5。升级网关后保留的旧桌面可继续使用原单文件收发。若工作尚未保存，请保留旧桌面，另建一个新版桌面使用新功能。
+
+- **发送文件**　在查看器“传输”中选择“发送文件到远端 Inbox（可多选）…”，用 Ctrl 或 Shift 多选同一位置的文件。要保留目录结构，选择“发送整个文件夹到 Inbox…”，通过“浏览”选择文件夹或粘贴完整本机路径。
+- **取回文件**　选“浏览 Outbox / 批量保存…”，双击文件夹进入下一级。可搜索当前目录、刷新、返回上一级、Ctrl / Shift 多选或全选当前筛选结果。选择一个文件夹并点“保存所选”会连同其内容保存。请选择已有的本机目录。原单文件入口仍可另存为新文件名。
+- **完成与取消**　一个批次沿用开始时的限速和方向策略。按顶层项目顺序处理，逐文件传输，保留空目录。每个顶层文件夹在其内容全部收到后才提交。同名冲突、不可传输的子项或取消会停止该批次，已提交的项目保留。不会合并、覆盖或删除已有目标。中断后先确认两端已完成的项目，再选余项重试。
+- **范围**　仅处理 Inbox 与 Outbox，最多 32 层目录，每批最多 16,384 个项目（含子目录），单文件最多 8 GiB。每次目录扫描最多检查 16,384 个条目。隐藏名、特殊文件、链接、不可移植名称或同层仅大小写不同的名称可能阻止整目录传输。目录列表不完整时可选择已列出的文件，递归取回不完整目录时会停止。只传文件内容和目录结构，不复制权限、时间戳或扩展属性。
 
 ### 命令行
 
@@ -222,6 +235,11 @@ target/release/xb-client --ssh workstation clipboard-set "$id" local.txt
 target/release/xb-client --ssh workstation clipboard-get "$id" --out remote.txt
 target/release/xb-client --ssh workstation send "$id" layout.txt
 target/release/xb-client --ssh workstation files "$id"
+# 0.9.5 多项发送，查看根目录和子目录，将所选项目保存到已有目录
+target/release/xb-client --ssh workstation send "$id" notes.txt runs/
+target/release/xb-client --ssh workstation files "$id" --directory .
+target/release/xb-client --ssh workstation files "$id" --directory results/tt
+target/release/xb-client --ssh workstation receive "$id" --from results/tt wave.csv logs --into ./saved
 target/release/xb-client --ssh workstation receive "$id" result.txt --out new-result.txt
 target/release/xb-client --ssh workstation info "$id"
 target/release/xb-client --ssh workstation observe "$id" --ticks 20
@@ -339,9 +357,9 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 
 **复现构建**　0.9.2 起，构建脚本在编译前固定一次 `SOURCE_DATE_EPOCH` 并写入四个包各自的 `BUILD.txt`。Windows 程序的 PE 文件头时间戳固定为 0，避免复用编译缓存时混入前次构建时间。优先使用显式设置的 Unix 秒数，默认取当前 Git 提交时间，解压的无 Git 源码树默认取 0。复现时使用同一提交、相同工具链和打包依赖，将记录的值作为环境变量传给 `make release-packages`。0.9.1 沿用了最后一次代码提交的时间，之后还有一次文档提交。复现该版时，在 `v0.9.1-preview` 源码树运行 `SOURCE_DATE_EPOCH=1798367252 make release-packages`。单独从新版 Linux 便携包重打 DEB 或 RPM 时，未显式指定时间则沿用包内记录。
 
-**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-0.9.4.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。RPM 版 PAM 栈包含 `system-auth`（而非 Debian 的 `common-auth`）。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
+**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-0.9.5.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。RPM 版 PAM 栈包含 `system-auth`（而非 Debian 的 `common-auth`）。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
 
-**升级（含 `.deb` 保留桌面升级）**　在 Debian / Ubuntu 系统部署中使用 `sudo apt install ./xbridge_0.9.4.preview-1_amd64.deb`（文件名使用 `.preview` 与 GitHub 下载名一致，控制字段 `Version` 仍保留 `~preview-1`）安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——正在运行的桌面与作业继续保留，经网关的连接可能短暂断开，查看器需重新附加，终端会打印已保留的活跃会话单元提示，待用户后续主动重启个人会话守护进程时自然切换至新版二进制（而仅在 `apt remove` 卸载或 `deconfigure` 时 `prerm` 才会停止全部服务）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；只更新独立入口时连接重连后可接回用户服务会话，手动替换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
+**升级（含 `.deb` 保留桌面升级）**　在 Debian / Ubuntu 系统部署中使用 `sudo apt install ./xbridge_0.9.5.preview-1_amd64.deb`（文件名使用 `.preview` 与 GitHub 下载名一致，控制字段 `Version` 仍保留 `~preview-1`）安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——正在运行的桌面与作业继续保留，经网关的连接可能短暂断开，查看器需重新附加，终端会打印已保留的活跃会话单元提示，待用户后续主动重启个人会话守护进程时自然切换至新版二进制（而仅在 `apt remove` 卸载或 `deconfigure` 时 `prerm` 才会停止全部服务）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；只更新独立入口时连接重连后可接回用户服务会话，手动替换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
 
 **移除**　DEB 从 0.9.4 起在移除时清理未修改的默认 SSH 子系统片段。自定义内容、主配置中的手工改动和旧包已有配置应由管理员复核，清除包配置前先备份。移除后核对 `sudo sshd -T` 中是否仍有指向已移除文件的条目。Linger 不会自动关闭，确认此账号无其他服务依赖后再决定是否停用。
 

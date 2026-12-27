@@ -1355,13 +1355,13 @@ impl Actions {
                             self.status(hwnd, &message);
                         }
                         Some(Err(ref err))
-                            if err.to_string().contains("batch transfers require") =>
+                            if err.to_string().contains("batch transfers require") || err.to_string().contains("rejected batch transfers") =>
                         {
                             self.status(
                                 hwnd,
                                 tr(
-                                    "Folders require an updated server and gateway (0.9.5+)",
-                                    "批量与目录操作需要 0.9.5 或更新的服务端和网关",
+                                    "Check the file policy and update the server and gateway to 0.9.5+",
+                                    "请检查文件策略，并将网关和桌面服务更新到 0.9.5 或更高版本",
                                 ),
                             )
                         }

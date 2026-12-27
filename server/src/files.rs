@@ -268,7 +268,7 @@ pub async fn serve_with_policy(
             }
         }
         Batch(direction) => tree::serve(stream, folders, active, audit, direction).await,
-        _ => transfer(stream, folders, active, audit, msg, None).await,
+        _ => transfer(stream, folders, active, audit, msg, &[], None).await,
     }
 }
 
@@ -280,9 +280,19 @@ async fn transfer(
     active: &watch::Receiver<bool>,
     audit: &DlpAuditContext,
     msg: FileMessage,
+    path: &[String],
     staged: Option<&mut UploadReceipts>,
 ) -> Result<()> {
     use FileMessage::*;
+    // Only audit the portable path relative to the exchange root.
+    // The storage layer continues to receive one validated component.
+    let relative = |leaf: &str| {
+        if path.is_empty() {
+            leaf.to_owned()
+        } else {
+            format!("{}/{leaf}", path.join("/"))
+        }
+    };
     match msg {
         Upload(name, size) => {
             let create_name = name.clone();
@@ -299,9 +309,9 @@ async fn transfer(
             let active_rx = active.clone();
             tokio::task::spawn_blocking(move || pending.commit(&commit_name, &active_rx)).await??;
             if let Some(logs) = staged {
-                logs.push((name, size, sha256_hex));
+                logs.push((relative(&name), size, sha256_hex));
             } else {
-                audit.log_file_transfer("file_upload", &name, size, &sha256_hex);
+                audit.log_file_transfer("file_upload", &relative(&name), size, &sha256_hex);
             }
             stream.send(Stored(size)).await
         }
@@ -314,7 +324,7 @@ async fn transfer(
             stream.send(Ready(size)).await?;
             stream.transmit(&mut input, size, mbps, |_, _| {}).await?;
             let sha256_hex = input.finalize_hex();
-            audit.log_file_transfer("file_download", &name, size, &sha256_hex);
+            audit.log_file_transfer("file_download", &relative(&name), size, &sha256_hex);
             // A portable SSH client can tear down the channel immediately
             // on exit. Echo the receipt so the last upload of control bytes
             // is known to have reached this endpoint before it disconnects.
@@ -530,6 +540,60 @@ mod tests {
         assert_eq!(records[5]["details"]["bytes"], out_payload.len());
         assert_eq!(records[5]["details"]["sha256"], expected_out_sha);
 
+        // A nested upload is only visible (including its audit receipt)
+        // when its root has been closed. A batch cannot change direction.
+        use xb_protocol::exchange::{Direction, FileMessage::*};
+        for commit in [false, true] {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let (mut sender, mut receiver) = (Wire::new(a), Wire::new(b));
+            let f = folders.clone();
+            let active = active_rx.clone();
+            let log = ctx.clone();
+            let srv = tokio::spawn(async move {
+                let mut stream = Stream {
+                    wire: &mut receiver,
+                    epoch,
+                };
+                serve_with_policy(&mut stream, f, &active, upload_only, &log).await
+            });
+            let mut client = Stream {
+                wire: &mut sender,
+                epoch,
+            };
+            for message in [
+                Batch(Direction::Upload),
+                Enter("library".into()),
+                Enter("cell".into()),
+                Upload("layout.gds".into(), 0),
+            ] {
+                client.send(message).await?;
+                assert_eq!(client.receive().await?, Ready(0));
+            }
+            client
+                .transmit(&mut tokio::io::empty(), 0, 0, |_, _| {})
+                .await?;
+            assert!(!inbox_dir.join("library").exists());
+            assert_eq!(
+                buf.lock().unwrap().iter().filter(|&&b| b == b'\n').count(),
+                6
+            );
+            if !commit {
+                client.send(Download("netlist.sp".into(), 0)).await?;
+                assert!(srv.await?.is_err());
+                continue;
+            }
+            for _ in 0..2 {
+                client.send(Leave).await?;
+                assert_eq!(client.receive().await?, Ready(0));
+            }
+            client.send(End(0)).await?;
+            assert_eq!(client.receive().await?, Stored(0));
+            srv.await??;
+            assert!(inbox_dir.join("library/cell/layout.gds").is_file());
+            let records = String::from_utf8(buf.lock().unwrap().clone())?;
+            let record: Value = serde_json::from_str(records.lines().last().unwrap())?;
+            assert_eq!(record["details"]["filename"], "library/cell/layout.gds");
+        }
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

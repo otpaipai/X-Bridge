@@ -62,6 +62,10 @@ def hot(env,key):
         pick(5+base,3)
     elif key=='d':
         pick(5+base,4)
+    elif key=='folder':
+        pick(5+base,5)
+    elif key=='browse':
+        pick(5+base,6)
     elif key=='q':
         for code in (115,36):
             chord(env,code)
@@ -132,6 +136,40 @@ def files(env,work,home,name):
     return len(data)
 
 
+def folders(env,work,home):
+    folder=work/'batch'
+    (folder/'nested'/'empty').mkdir(parents=True)
+    (folder/'nested'/'signals.txt').write_bytes(b'layout signals')
+    hot(env,'folder')
+    wait_for(lambda:'Send folder to Inbox' in tree(env))
+    save_dialog(env,folder)
+    inbox=home/'X-Bridge/Inbox'/folder.name
+    wait_for(lambda:inbox.exists())
+    require((inbox/'nested'/'empty').is_dir(),'empty directory missing')
+    outbox=home/'X-Bridge/Outbox'
+    inbox.rename(outbox/folder.name)
+    (outbox/'notes.txt').write_bytes(b'text')
+    hot(env,'browse')
+    wait_for(lambda:'Files and folders' in tree(env))
+    time.sleep(.25)
+    # Folder rows precede files. Extend the selection with Shift+End.
+    chord(env,110)
+    chord(env,50,115)
+    chord(env,36)
+    wait_for(lambda:'Save selection to folder' in tree(env))
+    dest=work/'saved'
+    dest.mkdir()
+    save_dialog(env,dest)
+    wait_for(lambda:(dest/'notes.txt').exists())
+    require((dest/'notes.txt').read_bytes()==b'text' and
+            (dest/'batch/nested/signals.txt').read_bytes()==b'layout signals' and
+            (dest/'batch/nested/empty').is_dir(),'incorrect folder selection or data')
+    import shutil
+    shutil.rmtree(outbox/folder.name)
+    (outbox/'notes.txt').unlink()
+    print('Win32 folder upload and multi-selection download passed',flush=True)
+
+
 def check(env,work,home,name):
     inner=xenv(home)
     pos=compare(env,home)
@@ -149,6 +187,7 @@ def check(env,work,home,name):
         require(read_x(env).replace(b'\r\n',b'\n')==other,'local text')
     received=files(env,work,home,name)
     if name=='tls':
+        folders(env,work,home)
         # Unscaled placement on a large monitor and both fullscreen modes.
         hot(env,'1')
         hot(env,'f')

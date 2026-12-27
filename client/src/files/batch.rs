@@ -137,7 +137,7 @@ struct FolderStage {
 }
 impl FolderStage {
     fn start(destination: PathBuf) -> Result<Self> {
-        ensure!(!destination.try_exists()?, "destination already exists");
+        vacant(&destination)?;
         let parent = destination.parent().context("invalid destination")?;
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let id = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +186,39 @@ struct Totals {
     bytes: u64,
 }
 
+pub(super) fn open_source(path: &Path, size: u64) -> Result<tokio::fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let input = opts.open(path)?;
+    let meta = input.metadata()?;
+    check_local(&meta)?;
+    ensure!(
+        meta.is_file() && meta.len() == size,
+        "file changed during upload"
+    );
+    Ok(tokio::fs::File::from_std(input))
+}
+
+pub(super) fn vacant(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => bail!("destination already exists"),
+    }
+}
+
 async fn file(
     stream: &mut Stream<'_>,
     path: &Path,
@@ -198,28 +231,7 @@ async fn file(
     use FileMessage::*;
     if sending {
         ensure!(inspect(path)? == item, "local file changed");
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            );
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-        }
-        let input = opts.open(path)?;
-        let meta = input.metadata()?;
-        check_local(&meta)?;
-        ensure!(
-            meta.is_file() && meta.len() == size,
-            "file changed during upload"
-        );
-        let mut input = tokio::fs::File::from_std(input);
+        let mut input = open_source(path, size)?;
         stream.send(Upload(item.name, size)).await?;
         ensure!(
             stream.receive().await? == Ready(size),
@@ -308,6 +320,9 @@ impl<F: Fn(usize, usize, u64, u64)> Batch<'_, F> {
                 );
                 listing.entries
             };
+            if !children.is_empty() {
+                validate_names(children.iter().map(|e| e.name.as_str()))?;
+            }
             self.remaining = self
                 .remaining
                 .checked_sub(children.len())
@@ -365,7 +380,7 @@ pub(super) async fn run(
             Direction::Download
         }),
     )
-    .await?;
+    .await.context("remote desktop or gateway rejected batch transfers or does not support them (requires 0.9.5+)")?;
     for part in &folder {
         ready(stream, Enter(part.clone())).await?;
     }
@@ -393,7 +408,7 @@ pub(super) async fn run(
                         .binary_search_by(|e| e.name.cmp(&name))
                         .map_err(|_| anyhow::anyhow!("selected entry is unavailable"))?;
                     let path = dest.join(name);
-                    ensure!(!path.try_exists()?, "destination already exists");
+                    vacant(&path)?;
                     roots.push((listing.entries[i].clone(), path));
                 }
             }

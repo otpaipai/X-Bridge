@@ -140,11 +140,50 @@ def batches(work,home,sid,native,secure,jump):
     (partial/'copy').symlink_to(extra)
     rejected(native,'send',sid,partial)
     wait_detach(native,sid)
-    require(not (inbox/partial.name).exists() and not list(inbox.glob('*.part')),'published partial folder')
+    def cleaned():
+        for _ in range(100):
+            if not list(inbox.glob('*.part')):
+                return
+            time.sleep(.02)
+        raise RuntimeError('staging directory was not removed')
+    cleaned()
+    require(not (inbox/partial.name).exists(),'published partial folder')
     partial.rename(outbox/partial.name)
     rejected(native,'receive',sid,partial.name,'--into',out)
     wait_detach(native,sid)
     require(not (out/partial.name).exists() and not list(out.glob('*.part')),'incomplete download exposed')
+    collision=work/'case'
+    collision.mkdir()
+    for fn in ['A','a']:
+        (collision/fn).touch()
+    rejected(native,'send',sid,collision)
+    wait_detach(native,sid)
+    cleaned()
+    require(not (inbox/collision.name).exists(),'case collision published')
+    dangling=work/'dangling'
+    dangling.mkdir()
+    (dangling/source.name).symlink_to('missing')
+    rejected(native,'receive',sid,source.name,'--into',dangling)
+    wait_detach(native,sid)
+    require((dangling/source.name).is_symlink(),'dangling target replaced')
+    # Interrupt a paced folder after a file was staged, before it was committed.
+    interrupted=work/'interrupted'
+    interrupted.mkdir()
+    (interrupted/'a').write_bytes(b'already received')
+    (interrupted/'b').write_bytes(b'0'*(2*1024*1024))
+    with sp.Popen([CLIENT,*native,'--file-mbps','1','send',sid,interrupted],
+                  stdout=sp.DEVNULL,stderr=sp.DEVNULL) as proc:
+        try:
+            until=time.monotonic()+8
+            while not list(inbox.glob('.xb-*.part/a')) and proc.poll() is None and time.monotonic()<until:
+                time.sleep(.02)
+            require(bool(list(inbox.glob('.xb-*.part/a'))),'first item was not staged')
+        finally:
+            proc.terminate()
+            proc.wait(timeout=8)
+    wait_detach(native,sid)
+    cleaned()
+    require(not (inbox/interrupted.name).exists(),'partial tree committed after disconnect')
     for d in [source.name,partial.name]:
         shutil.rmtree(outbox/d)
     (outbox/extra.name).unlink()

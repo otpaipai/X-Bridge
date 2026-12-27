@@ -86,7 +86,7 @@ pub fn is_rejected(err: &anyhow::Error) -> bool {
 pub(crate) struct Pending(PathBuf);
 impl Pending {
     pub fn new(destination: &Path) -> Result<(Self, tokio::fs::File)> {
-        ensure!(!destination.try_exists()?, "destination already exists");
+        batch::vacant(destination)?;
         let dir = destination.parent().context("invalid destination")?;
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -207,14 +207,8 @@ pub async fn run_with_index(
                 .and_then(|n| n.to_str())
                 .context("invalid file name")?;
             check_name(name)?;
-            ensure!(
-                tokio::fs::symlink_metadata(&path).await?.is_file(),
-                "expected a regular file"
-            );
-            let mut file = tokio::fs::File::open(&path).await?;
-            let meta = file.metadata().await?;
-            let size = meta.len();
-            ensure!(meta.is_file() && size <= FILE_LIMIT, "invalid file or size");
+            let size = tokio::fs::symlink_metadata(&path).await?.len();
+            let mut file = batch::open_source(&path, size)?;
             stream.send(Upload(name.into(), size)).await?;
             ensure!(
                 stream.receive().await? == Ready(size),

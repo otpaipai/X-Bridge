@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from capture import BUILD,process,on_termination,sha
-from desktop import desktop_ready,state,terminal,windows,xenv
+from desktop import display_cleanup,desktop_ready,state,terminal,windows,xenv
 from links import BIN_DIR,CLIENT,SERVER,certificates,cli,require,service,ssh_pair,ssh,tls,portable
 from panning import pan
 from resize import check_geometry
@@ -90,9 +90,9 @@ def main():
                     writer.writerow(row)
                     output.flush()
                     (work/f'pan-{epoch}.csv').unlink()
-            cli(native,'terminate',sid,'--epoch',str(epoch))
+            with display_cleanup(number):
+                cli(native,'terminate',sid,'--epoch',str(epoch))
             require(not cli(native,'list'),'stale session')
-            require(not Path(f'/tmp/.X11-unix/X{number}').exists(),'leftover display')
             result=dict(cycles=cycle,epochs=epoch,elapsed_s=elapsed,transitions=cycle*12)
             (out/'complete.json').write_text(json.dumps(result,indent=2)+'\n')
             print('complete',result,flush=True)
