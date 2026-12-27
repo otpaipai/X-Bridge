@@ -313,11 +313,15 @@ def scenario_hpc_cluster_admin_and_mode1_shadow(work):
         # Re-update cad02 serve advertise endpoint via node gateway
         node_log = cluster_root / 'node-cad01.err'
         node_err = stack.enter_context(node_log.open('w+'))
+        public = cluster_root / "server.pem"
+        public.write_text("old")
+        public.chmod(0o600)
         p_node = stack.enter_context(process([
             str(SERVER), 'node',
             '--listen', '127.0.0.1:0',
             '--auto-tls',
             '--tls-dir', str(cluster_root / 'node01-tls'),
+            '--public-cert-out', str(public),
             '--passwd-file', str(pw_file),
             '--password-auth', 'passwd',
             '--accounts-file', str(accounts_file),
@@ -327,8 +331,9 @@ def scenario_hpc_cluster_admin_and_mode1_shadow(work):
             '--peer-node', f'cad02={cad02_ep}',
             '--peer-cert', str(gw_client_cert),
             '--peer-key', str(gw_client_key),
-        ], stdout=sp.PIPE, stderr=node_err, text=True))
+        ], stdout=sp.PIPE, stderr=node_err, text=True, umask=0o077))
         node_port = wait_ready_tls(p_node)
+        require(public.stat().st_mode & 0o777 == 0o644 and public.read_text().startswith('-----BEGIN CERTIFICATE-----'), 'gateway public certificate must be readable under UMask=0077')
         node_ep = f'127.0.0.1:{node_port}'
 
         # Create sessions across users and nodes:

@@ -24,8 +24,8 @@ use authn::{
     AuthLimiter, AuthorizedCertCache, CertIndex, MFA_CONVERSATION_TTL, PamStep, PasswordAuthMode,
     PendingMfa, SecretAuthStart, authorized_dir_for_home, current_os_account,
     default_user_config_dir, ensure_auto_tls, generate_challenge_token, list_paired_device_entries,
-    list_paired_devices, log_auth_attempt, revoke_paired_device, save_paired_cert,
-    save_paired_cert_shared, set_passwd_entry, start_secret_auth,
+    list_paired_devices, log_auth_attempt, revoke_paired_device, save_device, set_passwd_entry,
+    start_secret_auth,
 };
 use clap::Parser;
 use cli::{
@@ -59,7 +59,10 @@ use xb_protocol::control::{
     FEAT_MFA_DLP, FilePolicy, LaunchCatalog, MAX_CLUSTER_SESSIONS, ShadowAccess, TlsBootstrap,
     sanitize_challenge_text,
 };
-use xb_protocol::{MAX_PIXELS, MAX_SIDE, Size};
+use xb_protocol::{
+    MAX_PIXELS, Size,
+    control::{CanvasLimits, FEAT_DESKTOP_INFO, session_capacity},
+};
 use xb_transport::{
     DynamicTlsGate, TlsGate, Wire,
     cert::{fingerprint_sha256, parse_pem_cert},
@@ -73,40 +76,13 @@ struct ConnContext {
     from_ingress: bool,
 }
 
-fn session_capacity(default_cap: Size, requested: Size) -> std::result::Result<Size, Denial> {
-    xb_protocol::control::desktop_size(requested).map_err(|_| Denial::Geometry)?;
-    // Super-ultrawide requests (e.g. 5120x1440) keep their native height instead of
-    // inflating Xvfb backing height to 2160, avoiding ~50% unnecessary RAM usage.
-    // Standard displays (<= default_cap) retain full resize headroom up to MAX_PIXELS.
-    if requested.w > default_cap.w && requested.h <= default_cap.h {
-        return Ok(requested);
-    }
-    let expanded = Size {
-        w: default_cap.w.max(requested.w),
-        h: default_cap.h.max(requested.h),
-    };
-    if expanded.w <= MAX_SIDE
-        && expanded.h <= MAX_SIDE
-        && expanded.pixels().is_ok_and(|p| p <= MAX_PIXELS)
-    {
-        return Ok(expanded);
-    }
-    let max_w = ((MAX_PIXELS / requested.h as usize) as u32)
-        .min(MAX_SIDE)
-        .max(requested.w);
-    let w = default_cap.w.min(max_w).max(requested.w);
-    let max_h = ((MAX_PIXELS / w as usize) as u32)
-        .min(MAX_SIDE)
-        .max(requested.h);
-    let h = default_cap.h.min(max_h).max(requested.h);
-    Ok(Size { w, h })
-}
-
 fn configure_size(launch: &mut Launch, size: Size) -> std::result::Result<(), Denial> {
-    if launch.fixed_capacity && (size.w > launch.capacity.w || size.h > launch.capacity.h) {
-        return Err(Denial::Geometry);
+    launch.capacity = CanvasLimits {
+        initial: launch.size,
+        capacity: launch.capacity,
+        fixed: launch.fixed_capacity,
     }
-    launch.capacity = session_capacity(launch.capacity, size)?;
+    .for_size(size)?;
     launch.size = size;
     Ok(())
 }
@@ -199,16 +175,50 @@ impl Service {
         }
     }
 
+    async fn pair_with_bootstrap(
+        &self,
+        pair: &xb_protocol::control::DevicePair,
+    ) -> Result<(String, TlsBootstrap)> {
+        // SSH pairing needs a usable TLS endpoint before authorizing a device.
+        let tls_snapshot = self.tls_info.lock().unwrap().clone();
+        let boot = match tls_snapshot {
+            Some(info) => TlsBootstrap {
+                fingerprint: info.fingerprint,
+                server_cert_der: info.cert_der,
+                tls_port: info.port,
+            },
+            None => match (&self.public_tls_cert, self.public_tls_port) {
+                (Some(cert_path), Some(port)) if port != 0 => {
+                    let cert_path = cert_path.clone();
+                    let der = tokio::task::spawn_blocking(move || {
+                        let raw = fs::read(&cert_path).with_context(|| {
+                            format!(
+                                "reading gateway public TLS certificate {}",
+                                cert_path.display()
+                            )
+                        })?;
+                        parse_pem_cert(&raw)
+                    })
+                    .await??;
+                    TlsBootstrap {
+                        fingerprint: fingerprint_sha256(&der),
+                        server_cert_der: der,
+                        tls_port: port,
+                    }
+                }
+                _ => bail!("TLS listener is not active on this server"),
+            },
+        };
+        let fp = self.persist_pair(pair).await?;
+        Ok((fp, boot))
+    }
+
     async fn persist_pair(&self, pair: &xb_protocol::control::DevicePair) -> Result<String> {
         let auth_dir = self.authorized_dir.clone();
         let extra_dir = self.extra_authorized_dir.clone();
         let pair_owned = pair.clone();
         let fp = tokio::task::spawn_blocking(move || -> Result<String> {
-            let fp = save_paired_cert(&auth_dir, &pair_owned)?;
-            if let Some(extra) = &extra_dir {
-                save_paired_cert_shared(extra, &pair_owned)?;
-            }
-            Ok(fp)
+            save_device(&auth_dir, extra_dir.as_deref(), &pair_owned)
         })
         .await??;
         self.cert_cache.invalidate(&self.authorized_dir);
@@ -344,7 +354,14 @@ impl Service {
                                 log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
                                 let fp = match &req.pair {
                                     Some(pair) => {
-                                        let f = self.persist_pair(pair).await?;
+                                        let f = match self.persist_pair(pair).await {
+                                            Ok(value) => value,
+                                            Err(e) => {
+                                                eprintln!("device pairing unavailable: {e:#}");
+                                                wire.control(Denied(Denial::Unavailable)).await?;
+                                                continue;
+                                            }
+                                        };
                                         self.audit.emit(
                                             "device_pair",
                                             Some(&self.owner_user),
@@ -539,7 +556,14 @@ impl Service {
                                 log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
                                 let fp = match &mfa.pair {
                                     Some(pair) => {
-                                        let f = self.persist_pair(pair).await?;
+                                        let f = match self.persist_pair(pair).await {
+                                            Ok(value) => value,
+                                            Err(e) => {
+                                                eprintln!("device pairing unavailable: {e:#}");
+                                                wire.control(Denied(Denial::Unavailable)).await?;
+                                                continue;
+                                            }
+                                        };
                                         self.audit.emit(
                                             "device_pair",
                                             Some(&self.owner_user),
@@ -617,7 +641,14 @@ impl Service {
                 }
                 PairDevice(_) if ctx.from_ingress && shadow_conn => Err(Denial::Forbidden),
                 PairDevice(pair) => {
-                    let fp = self.persist_pair(&pair).await?;
+                    let (fp, boot) = match self.pair_with_bootstrap(&pair).await {
+                        Ok(value) => value,
+                        Err(e) => {
+                            eprintln!("device pairing unavailable: {e:#}");
+                            wire.control(Denied(Denial::Unavailable)).await?;
+                            continue;
+                        }
+                    };
                     self.audit.emit(
                         "device_pair",
                         Some(&self.owner_user),
@@ -627,35 +658,6 @@ impl Service {
                         json!({"fingerprint": fp, "label": pair.label}),
                     );
                     ctx.paired_fp = Some(fp);
-                    let tls_snapshot = self.tls_info.lock().unwrap().clone();
-                    let boot = match tls_snapshot {
-                        Some(info) => TlsBootstrap {
-                            fingerprint: info.fingerprint,
-                            server_cert_der: info.cert_der,
-                            tls_port: info.port,
-                        },
-                        None => match (&self.public_tls_cert, self.public_tls_port) {
-                            (Some(cert_path), Some(port)) if port != 0 => {
-                                let cert_path = cert_path.clone();
-                                let der = tokio::task::spawn_blocking(move || {
-                                    let raw = fs::read(&cert_path).with_context(|| {
-                                        format!(
-                                            "reading gateway public TLS certificate {}",
-                                            cert_path.display()
-                                        )
-                                    })?;
-                                    parse_pem_cert(&raw)
-                                })
-                                .await??;
-                                TlsBootstrap {
-                                    fingerprint: fingerprint_sha256(&der),
-                                    server_cert_der: der,
-                                    tls_port: port,
-                                }
-                            }
-                            _ => bail!("TLS listener is not active on this server"),
-                        },
-                    };
                     Ok(Paired(boot))
                 }
                 ListDevices => {
@@ -879,6 +881,25 @@ impl Service {
                         }
                     }
                 }
+                QueryDesktop(_) if !wire.negotiated().has(FEAT_DESKTOP_INFO) => {
+                    Err(Denial::Protocol)
+                }
+                QueryDesktop(_) if shadow_conn => Err(Denial::Forbidden),
+                QueryDesktop(None) => self
+                    .live
+                    .as_ref()
+                    .map(|cfg| {
+                        Canvas(CanvasLimits {
+                            initial: self.size,
+                            capacity: cfg.capacity,
+                            fixed: cfg.fixed_capacity,
+                        })
+                    })
+                    .ok_or(Denial::Unavailable),
+                QueryDesktop(Some(id)) => self
+                    .registry
+                    .desktop_info(id, &self.node_name)
+                    .map(DesktopDetails),
                 Get(id) => {
                     let res = self.registry.get(id).map(Details);
                     if res.is_ok() {
@@ -1180,7 +1201,25 @@ impl Drop for OwnedSocket {
     }
 }
 
+// Only permanent setup errors suppress systemd retries. A runtime failure
+// after a successful start should retain Restart=on-failure semantics.
+#[derive(Debug)]
+struct InvalidSetup;
+impl std::fmt::Display for InvalidSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("service configuration")
+    }
+}
+
 async fn serve(mut args: Serve) -> Result<()> {
+    let _backend_lock = if args.managed {
+        Some(
+            activator::managed_lock(Path::new(&format!("/var/tmp/xbridge-{}", uid())))
+                .context(InvalidSetup)?,
+        )
+    } else {
+        None
+    };
     if args.profile == Profile::Eda {
         args.split = true;
         args.merge_moves = true;
@@ -1279,7 +1318,8 @@ async fn serve(mut args: Serve) -> Result<()> {
             args.xstartup.as_deref(),
             &profiles,
             real_home_user.as_ref().map(|u| u.home.as_path()),
-        )?;
+        )
+        .context(InvalidSetup)?;
         Some(Launch {
             server: server.canonicalize()?,
             profiles,
@@ -1477,6 +1517,9 @@ async fn serve(mut args: Serve) -> Result<()> {
     } else {
         "off".to_string()
     };
+    if args.managed {
+        activator::notify_ready()?;
+    }
     println!("ready tls={tls_addr}");
     std::io::stdout().flush()?;
     if args.auto_tls
@@ -1685,7 +1728,22 @@ fn session_json(s: &xb_protocol::control::Info, profiles: Option<&Path>) -> serd
 }
 
 async fn local_list(args: LocalList) -> Result<()> {
-    let mut wire = local_wire(args.conn.socket).await?;
+    let selected = activator::explicit_socket(&args.conn.socket);
+    let mut wire = match local_wire(args.conn.socket, false, args.conn.json).await {
+        Ok(wire) => wire,
+        Err(e) if !selected && activator::is_cold_start_connect_error(&e) => {
+            if args.conn.json {
+                println!("[]");
+            } else {
+                println!("No active sessions. No running service for uid={}.", uid());
+                eprintln!(
+                    "Listing does not start a service. Use xb-server create NAME (system) or /opt/xbridge/check-runtime.sh --personal before starting the personal service."
+                );
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let Control::Sessions(sessions) = wire.request(Control::List).await? else {
         bail!("unexpected session list response");
     };
@@ -1718,7 +1776,7 @@ async fn local_list(args: LocalList) -> Result<()> {
 }
 
 async fn local_create(args: LocalCreate) -> Result<()> {
-    let mut wire = local_wire(args.conn.socket).await?;
+    let mut wire = local_wire(args.conn.socket, true, args.conn.json).await?;
     let req = match (args.desktop_profile, args.size) {
         (Some(profile), size) => Control::CreateDesktop {
             name: args.name,
@@ -1728,7 +1786,11 @@ async fn local_create(args: LocalCreate) -> Result<()> {
         (None, Some(sz)) => Control::CreateSized(args.name, sz),
         (None, None) => Control::Create(args.name),
     };
-    let Control::Details(info) = wire.request(req).await? else {
+    let Control::Details(info) = wire.request(req).await.map_err(|e| {
+        if xb_transport::as_denial(&e) == Some(Denial::Unavailable) {
+            e.context(format!("desktop did not start. Check the selected desktop and keep xstartup in the foreground (exec xterm). See server stderr, journalctl --user -u xbridge or journalctl -u xbridge-session@{}",uid()))
+        } else { e }
+    })? else {
         bail!("unexpected session creation response");
     };
     wire.finish().await?;
@@ -1756,7 +1818,7 @@ async fn local_kill(args: LocalKill) -> Result<()> {
         !raw.trim().is_empty(),
         "specify a session ID, hex prefix, or name"
     );
-    let mut wire = local_wire(args.socket).await?;
+    let mut wire = local_wire(args.socket, false, args.json).await?;
     let Control::Sessions(sessions) = wire.request(Control::List).await? else {
         bail!("unexpected session list response");
     };
@@ -1901,7 +1963,7 @@ fn daemon_worker_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 16))
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
     let options = Options::parse();
     let is_devices = matches!(options.command, Action::Devices(_));
     if !is_devices {
@@ -1915,9 +1977,39 @@ fn main() -> Result<()> {
         .worker_threads(workers)
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
+    let managed = matches!(&options.command, Action::Serve(args) if args.managed);
+    let result = runtime.block_on(async move {
         match options.command {
             Action::InitTls(args) => provision::create(args),
+            Action::CheckDesktop {
+                desktop,
+                xstartup,
+                profiles,
+                real_home,
+            } => {
+                let profiles = match profiles {
+                    Some(p) => p,
+                    None if real_home => PathBuf::from(format!("/var/lib/xbridge-{}", uid())),
+                    None => std::env::var_os("HOME")
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from)
+                        .context("use --profiles DIR when HOME is unset")?
+                        .join(".local/share/xbridge/desktops"),
+                };
+                let home = if real_home {
+                    Some(current_os_account()?.home)
+                } else {
+                    None
+                };
+                let session = DesktopSession::resolve(
+                    desktop,
+                    xstartup.as_deref(),
+                    &profiles,
+                    home.as_deref(),
+                )?;
+                println!("Desktop ready: {}", session.description()?);
+                Ok(())
+            }
             Action::Serve(args) => serve(*args).await,
             Action::Ingress(args) => ingress::run(args).await,
             Action::Node(args) => node::run(*args).await,
@@ -1931,7 +2023,15 @@ fn main() -> Result<()> {
             Action::Create(args) => local_create(args).await,
             Action::Kill(args) => local_kill(args).await,
         }
-    })
+    });
+    if managed
+        && let Err(e) = &result
+        && e.is::<InvalidSetup>()
+    {
+        eprintln!("X-Bridge service failed: {e:#}");
+        return Ok(std::process::ExitCode::from(78));
+    }
+    result.map(|()| std::process::ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -2046,7 +2146,7 @@ mod tests {
             owner_user: "alice".into(),
             authorized_dir: dir.join("auth"),
             extra_authorized_dir: Some(extra_dir.clone()),
-            public_tls_cert: Some(pub_cert_path),
+            public_tls_cert: Some(pub_cert_path.clone()),
             public_tls_port: Some(14500),
             cert_cache: AuthorizedCertCache::default(),
             cert_index: cert_index.clone(),
@@ -2108,6 +2208,26 @@ mod tests {
 
         // PairDevice writes to both private and 02750/0640 shared dirs and updates CertIndex immediately.
         let dev = xb_transport::cert::generate_client_identity("win11-box", 30)?;
+        for invalid in [None, Some(b"broken PEM")] {
+            if let Some(raw) = invalid {
+                fs::write(&pub_cert_path, raw)?;
+            } else {
+                fs::remove_file(&pub_cert_path)?;
+            }
+            let err = client
+                .request(Control::PairDevice(xb_protocol::control::DevicePair {
+                    label: "win11-box".into(),
+                    cert_der: dev.cert_der.clone(),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(xb_transport::as_denial(&err), Some(Denial::Unavailable));
+            assert_eq!(cert_index.read().unwrap().lookup(&dev.cert_der), None);
+            assert!(
+                matches!(client.request(Control::ListDevices).await?, Control::Devices(items) if items.is_empty())
+            );
+        }
+        fs::write(&pub_cert_path, pub_cert.cert_pem.as_bytes())?;
         let Control::Paired(boot) = client
             .request(Control::PairDevice(xb_protocol::control::DevicePair {
                 label: "win11-box".into(),

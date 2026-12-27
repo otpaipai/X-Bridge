@@ -61,19 +61,25 @@ if [ "$1" = "configure" ]; then
 ----------------------------------------------------------------------
 X-Bridge installed to /opt/xbridge (/usr/bin/xb-server).
 
-Quickstart (choose ONE mode):
-  1) Personal single-user mode (listens on 127.0.0.1:14501 with auto-TLS;
-     edit /etc/xbridge/user.env or ~/.config/xbridge/user.env to change):
-       systemctl --user enable --now xbridge
+Choose one service per account. Check as that user before creating a desktop:
+  /opt/xbridge/check-runtime.sh --desktop auto --real-home
+  No X11 desktop? Install xterm or your desktop environment first.
 
-  2) Multi-user / HPC node gateway mode (listens on 0.0.0.0:14500 with
-     on-demand per-user sessions):
-       sudo usermod -aG xbridge-admins <admin_user>
-       sudo systemctl enable --now xbridge-node
+  System gateway (recommended for remote connections):
+    sudo systemctl enable --now xbridge-node
+    Connect to HOST:14500. SSH uses HOST when the subsystem is configured.
 
-  Note: If UFW firewall is enabled, open TCP port 14500:
-       sudo ufw allow 14500/tcp
+  Personal service (local TLS 127.0.0.1:14501, SSH or a tunnel for remote use):
+    Requires approval to keep services running after logout.
+    sudo loginctl enable-linger "$USER"
+    /opt/xbridge/check-runtime.sh --personal && systemctl --user enable --now xbridge
+
+  xb-server list shows the current service without starting a second one.
+  Disconnect to retain work. Logging out of the desktop or stopping its service closes applications.
 ----------------------------------------------------------------------
 EOF
+fi
+if [ -d /run/systemd/system ]; then
+    /opt/xbridge/check-runtime.sh --ssh || echo "X-Bridge TLS can be used independently of SSH." >&2
 fi
 exit 0

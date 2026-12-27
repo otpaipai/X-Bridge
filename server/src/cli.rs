@@ -16,6 +16,18 @@ pub struct Options {
 pub enum Action {
     /// Create a new private server/client certificate set using local OpenSSL 3.
     InitTls(provision::Options),
+    /// Resolve the selected desktop without starting a service or executing scripts.
+    CheckDesktop {
+        #[arg(long, default_value = "auto")]
+        desktop: DesktopMode,
+        #[arg(long)]
+        xstartup: Option<PathBuf>,
+        #[arg(long)]
+        profiles: Option<PathBuf>,
+        /// Also check the account's ~/.config/xbridge and /etc/xbridge.
+        #[arg(long)]
+        real_home: bool,
+    },
     /// Run a single-user service. Only a private Unix socket is opened unless --listen is supplied.
     Serve(Box<Serve>),
     /// Route authenticated native connections to existing user services.
@@ -113,7 +125,7 @@ pub struct DevicesOptions {
     #[arg(long)]
     pub node_tls_dir: Option<PathBuf>,
     /// Emit machine-readable JSON output.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub json: bool,
 }
 
@@ -146,6 +158,9 @@ impl std::str::FromStr for Profile {
 
 #[derive(Args)]
 pub struct Serve {
+    /// Installed wrappers share one managed backend per UID on this host.
+    #[arg(long, hide = true)]
+    pub managed: bool,
     /// Unix socket in a private directory owned by the current user.
     #[arg(long)]
     pub socket: PathBuf,

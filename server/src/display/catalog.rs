@@ -589,7 +589,7 @@ fn resolve_xsession_spec(mode: DesktopMode) -> Result<XsessionSpec> {
                 }
             }
             anyhow::bail!(
-                "no X11 desktop session found in /usr/share/xsessions (install xfce4, mate, or xterm)"
+                "no X11 desktop session found. Install an X11 desktop or xterm (sudo apt install xterm / sudo dnf install xterm), or configure an executable xstartup"
             )
         }
         DesktopMode::Xstartup => anyhow::bail!("xstartup handled separately"),
@@ -957,6 +957,25 @@ impl DesktopSession {
                 let _ = resolve_xsession_spec(other)?;
                 Ok(Self::Mode(other))
             }
+        }
+    }
+
+    pub(crate) fn description(&self) -> Result<String> {
+        // resolve() only constructs Auto, Mode or Script. None writes a file.
+        match self {
+            Self::Auto {
+                profiles,
+                user_home,
+            } => {
+                if let Some(path) = find_auto_xstartup(profiles, user_home.as_deref(), false) {
+                    return Ok(path.display().to_string());
+                }
+                Ok(resolve_xsession_spec(DesktopMode::Auto)?.name)
+            }
+            Self::Mode(mode) => Ok(resolve_xsession_spec(*mode)?.name),
+            Self::Script(path) => Ok(path.display().to_string()),
+            Self::InlineScript { label, .. } => Ok(label.clone()),
+            Self::Xsession(spec) => Ok(spec.name.clone()),
         }
     }
 

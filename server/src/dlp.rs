@@ -265,6 +265,11 @@ pub async fn splice_routed_with_dlp(
                 let Ok(pkt) = up else {
                     return Ok(());
                 };
+                if pkt.tag == xb_protocol::control::TAG_QUERY_DESKTOP
+                    && !backend.negotiated().has(xb_protocol::control::FEAT_DESKTOP_INFO) {
+                    client.control(Control::Denied(xb_protocol::control::Denial::Protocol)).await?;
+                    continue;
+                }
                 if pkt.tag == TAG_QUERY_POLICY
                     && !backend_has_dlp
                     && matches!(Control::decode(&pkt), Ok(Control::QueryPolicy))

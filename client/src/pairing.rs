@@ -15,6 +15,23 @@ use xb_transport::{
     },
 };
 
+#[derive(Debug)]
+pub struct PairingUnavailable;
+
+impl std::fmt::Display for PairingUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("device pairing unavailable. Retry without pairing or ask the administrator to check the gateway public certificate and authorized directories")
+    }
+}
+
+pub(crate) fn pairing_error(e: anyhow::Error) -> anyhow::Error {
+    if xb_transport::as_denial(&e) == Some(xb_protocol::control::Denial::Unavailable) {
+        e.context(PairingUnavailable)
+    } else {
+        e
+    }
+}
+
 pub struct Pairing {
     label: String,
     identity: GeneratedIdentity,
@@ -62,7 +79,10 @@ impl Pairing {
     }
 
     pub async fn pair(&self, wire: &mut Wire) -> Result<TlsBootstrap> {
-        let Control::Paired(mut boot) = wire.request(Control::PairDevice(self.request())).await?
+        let Control::Paired(mut boot) = wire
+            .request(Control::PairDevice(self.request()))
+            .await
+            .map_err(pairing_error)?
         else {
             anyhow::bail!("expected TLS bootstrap");
         };

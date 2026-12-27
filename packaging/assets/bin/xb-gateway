@@ -30,6 +30,11 @@ find_live_sock() {
     return 1
 }
 
+if [[ -S "/run/xbridge-$uid/service.sock" && -S "/run/user/$uid/xbridge/service.sock" ]]; then
+    echo "xbridge: both system and personal services exist. Select a service with xb-server list --socket before switching modes." >&2
+    exit 1
+fi
+
 live_rc=0
 sock=$(find_live_sock) || live_rc=$?
 if [[ "$live_rc" -eq 0 ]]; then
@@ -39,15 +44,17 @@ elif [[ "$live_rc" -eq 2 ]]; then
 fi
 
 # On-demand activation via systemd xbridge-activate.socket when multi-user mode is present
-if [[ -S /run/xbridge-activate/activate.sock ]] && command -v python3 >/dev/null 2>&1; then
-    python3 - "$uid" <<'PY' >/dev/null 2>&1 || true
+if [[ -S /run/xbridge-activate/activate.sock ]]; then
+    python3 - "$uid" <<'PY'
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5.0)
 s.connect("/run/xbridge-activate/activate.sock")
 s.sendall((sys.argv[1] + "\n").encode())
-s.recv(64)
+reply = s.makefile("rb").readline(512)
 s.close()
+if reply.strip() != b"OK":
+    sys.exit("xbridge: system service unavailable. Check /opt/xbridge/check-runtime.sh --desktop auto and journalctl -u xbridge-session@" + sys.argv[1])
 PY
     for _ in $(seq 1 40); do
         live_rc=0
@@ -59,6 +66,8 @@ PY
         fi
         sleep 0.05
     done
+    echo "xbridge: system service did not start. Check journalctl -u xbridge-session@$uid" >&2
+    exit 1
 fi
 
 # Fallback: auto-spawn per-user background daemon on node-local runtime storage

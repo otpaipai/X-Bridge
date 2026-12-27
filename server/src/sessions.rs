@@ -51,6 +51,7 @@ struct Entry {
     // is removed strictly after Xvfb/XFCE have exited and been waitpid'd (even if
     // an active Lease outlives Registry removal).
     display: Option<SharedDisplay>,
+    desktop_info: Option<xb_protocol::control::DesktopInfo>,
     dlp_policy: DlpPolicy,
     grant: Option<Grant>,
     _permit: OwnedSemaphorePermit,
@@ -538,6 +539,21 @@ impl Registry {
             .ok_or(Denial::Unavailable)
     }
 
+    pub fn desktop_info(&self, id: Id, node: &str) -> Result<xb_protocol::control::DesktopInfo> {
+        let mut details = self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|e| e.desktop_info.clone())
+            .ok_or(Denial::Unavailable)?;
+        details.node = node.to_owned();
+        details
+            .valid()
+            .then_some(details)
+            .ok_or(Denial::Unavailable)
+    }
+
     pub fn session_dlp(&self, id: Id) -> Option<DlpPolicy> {
         self.entries.lock().unwrap().get(&id).map(|e| e.dlp_policy)
     }
@@ -563,7 +579,7 @@ impl Registry {
         let mut buf = [0; 16];
         getrandom::fill(&mut buf).map_err(|_| Denial::Unavailable)?;
         let id = Id(buf);
-        let (display, dlp_policy) = match live {
+        let (display, desktop_info, dlp_policy) = match live {
             None => {
                 if let Some(pid) = profile.map(str::trim)
                     && !pid.is_empty()
@@ -571,7 +587,7 @@ impl Registry {
                 {
                     return Err(Denial::Unavailable);
                 }
-                (None, DlpPolicy::default())
+                (None, None, DlpPolicy::default())
             }
             Some(cfg) => {
                 xb_protocol::control::desktop_size(size).map_err(|_| Denial::Geometry)?;
@@ -600,7 +616,12 @@ impl Registry {
                 if let Some(dir) = cleanup {
                     launched.attach_cleanup_dir(dir);
                 }
-                (Some(Arc::new(Mutex::new(launched))), effective.dlp_policy)
+                let desktop_info = Some(launched.desktop_info.clone());
+                (
+                    Some(Arc::new(Mutex::new(launched))),
+                    desktop_info,
+                    effective.dlp_policy,
+                )
             }
         };
         let mut sessions = self.entries.lock().unwrap();
@@ -623,6 +644,7 @@ impl Registry {
                 shadows: BTreeMap::new(),
                 hub: Arc::new(MirrorHub::default()),
                 display,
+                desktop_info,
                 dlp_policy,
                 grant: None,
                 _permit: permit,

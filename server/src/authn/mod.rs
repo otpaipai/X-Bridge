@@ -14,7 +14,7 @@ pub use pam::{
 };
 pub use store::{
     AuthorizedCertCache, CertIndex, fingerprint_matches, list_paired_device_entries,
-    list_paired_devices, revoke_paired_device, save_paired_cert, save_paired_cert_shared,
+    list_paired_devices, revoke_paired_device, save_device,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -23,7 +23,7 @@ use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::Write,
     net::IpAddr,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -100,21 +100,30 @@ pub(crate) fn ensure_private_dir_chain(dir: &Path) -> Result<()> {
 pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("missing parent directory")?;
     ensure_private_dir_chain(parent)?;
+    write_atomic(path, bytes, 0o600)
+}
+
+// The caller owns directory policy. Always start private, then set the final
+// mode on the new inode so restrictive service umasks cannot break readers.
+pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let parent = path.parent().context("missing parent directory")?;
     let nonce = getrandom::u64().unwrap_or(0);
     let tmp = parent.join(format!(
         ".tmp-{}-{nonce:016x}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("xb")
     ));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let mut publish = || {
         f.write_all(bytes)?;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.sync_all()?;
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
+        fs::rename(&tmp, path)
+    };
+    if let Err(e) = publish() {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }

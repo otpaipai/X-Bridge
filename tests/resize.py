@@ -49,6 +49,13 @@ def main():
             sid=created['id']
             home=profiles/sid
             status=(home/'.run/status').read_text()
+            for ep in [native,ssh(work)]:
+                details=cli(ep,'info',sid)
+                require((details['max_width'],details['max_height'])==(4096,2160),details)
+                require(details['display']==(home/'.run/display').read_text().strip(),details)
+                require(Path(details['xauthority'])==home/'.run/Xauthority',details)
+                for folder in ['Inbox','Outbox']:
+                    require(Path(details[folder.lower()])==home/'X-Bridge'/folder,details)
             try:
                 xid=terminal(desktop_ready(home))[0]
                 check_geometry(home,'1440x900')
@@ -76,7 +83,7 @@ def main():
                     rows.append(row)
                     print(row,flush=True)
                 cli(native,'resize',sid,'5120x1440',error='desktop size unavailable')
-                cli(native,'resize',sid,'1440x2560',error='desktop size unavailable')
+                cli(native,'resize',sid,'1440x2560',error='current 1280x800, maximum 4096x2160')
                 check_geometry(home,'1280x800')
                 require(terminal(windows(home))[0]==xid,'lost terminal after rejected resize')
                 last=observe(work,ssh(work),sid,15)

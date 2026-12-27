@@ -138,7 +138,19 @@ def main():
             'os.execv("/usr/bin/xterm", ["/usr/bin/xterm"])\n'
         )
         xstartup.chmod(0o700)
+        check = sp.check_output([SERVER, 'check-desktop', '--profiles', custom_profiles],
+                                text=True, timeout=10)
+        require(str(xstartup) in check and not (custom_profiles/'desktop-tag').exists(), check)
         with service(work, source=source(custom_profiles)) as (sock, _):
+            original = xstartup.read_bytes()
+            xstartup.write_text("#!/bin/sh\nxterm &\n")
+            failed = sp.run([SERVER, 'create', 'TooEarly', '--socket', sock],
+                            text=True, capture_output=True, timeout=15)
+            require(failed.returncode and "exec xterm" in failed.stderr and not failed.stdout,
+                    ("false success for background-only xstartup", failed))
+            require(json.loads(sp.check_output([SERVER, 'list', '--socket', sock, '--json'],
+                                               text=True, timeout=10)) == [], "failed session published")
+            xstartup.write_bytes(original)
             created = json.loads(sp.check_output(
                 [SERVER, 'create', 'Test', '--size', '1440x900',
                  '--socket', sock, '--profiles', custom_profiles, '--json'],

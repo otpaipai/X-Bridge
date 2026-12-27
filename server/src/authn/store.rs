@@ -7,9 +7,8 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, DirBuilder, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs::{self, DirBuilder},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -255,32 +254,6 @@ fn ensure_shared_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_atomic_0640(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("missing parent directory")?;
-    ensure_shared_dir(parent)?;
-    let nonce = getrandom::u64().unwrap_or(0);
-    let tmp = parent.join(format!(
-        ".tmp-{}-{nonce:016x}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("xb")
-    ));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o640)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        // Explicitly set 0640 so umask (e.g. 0022/0077) never clears group-read for xbridge-node.
-        f.set_permissions(fs::Permissions::from_mode(0o640))?;
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
 /// Save a paired client certificate into a shared group-readable directory
 /// (e.g. `/var/lib/xbridge-auth/<uid>`) preserving `02750` on the directory and
 /// `0640` on `.pem` files so `xbridge-node` can read them without `chmod 0700`
@@ -288,7 +261,29 @@ fn write_atomic_0640(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn save_paired_cert_shared(dir: &Path, pair: &DevicePair) -> Result<String> {
     let (pem, fp) = validate_and_encode_pair(pair)?;
     let filename = format_paired_filename(pair, &fp);
-    write_atomic_0640(&dir.join(filename), pem.as_bytes())?;
+    ensure_shared_dir(dir)?;
+    super::write_atomic(&dir.join(filename), pem.as_bytes(), 0o640)?;
+    Ok(fp)
+}
+
+/// Publish to both authorized directories or undo a newly created private
+/// entry. Never revoke a pre-existing device on a failed re-registration.
+pub fn save_device(dir: &Path, shared: Option<&Path>, pair: &DevicePair) -> Result<String> {
+    let Some(shared) = shared else {
+        return save_paired_cert(dir, pair);
+    };
+    let (pem, fp) = validate_and_encode_pair(pair)?;
+    ensure_private_dir_chain(dir)?;
+    ensure_shared_dir(shared)?;
+    let private = dir.join(format_paired_filename(pair, &fp));
+    let existed = private.try_exists()?;
+    write_atomic_0600(&private, pem.as_bytes())?;
+    if let Err(e) = save_paired_cert_shared(shared, pair) {
+        if !existed {
+            fs::remove_file(&private).context("rolling back device registration")?;
+        }
+        return Err(e);
+    }
     Ok(fp)
 }
 
@@ -429,6 +424,33 @@ mod tests {
 
         idx.remove_fingerprints(&BTreeSet::from([dev2.fingerprint.clone()]));
         assert!(idx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_store_failure_preserves_only_preexisting_pairs() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("xb-pair-rollback-{}", getrandom::u64().unwrap()));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let shared = root.join("shared");
+        let private = root.join("private");
+        ensure_shared_dir(&shared)?;
+        let dev = generate_client_identity("temporary", 30)?;
+        let pair = DevicePair {
+            label: "temporary".into(),
+            cert_der: dev.cert_der,
+        };
+        // Simulate failure in the second rename after the private PEM is written.
+        fs::create_dir(shared.join(format_paired_filename(&pair, &dev.fingerprint)))?;
+        assert!(save_device(&private, Some(&shared), &pair).is_err());
+        assert!(list_paired_devices(&private)?.is_empty());
+        save_paired_cert(&private, &pair)?;
+        assert!(save_device(&private, Some(&shared), &pair).is_err());
+        assert_eq!(
+            list_paired_devices(&private)?[0].fingerprint,
+            dev.fingerprint
+        );
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

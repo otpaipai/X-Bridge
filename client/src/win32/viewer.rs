@@ -473,9 +473,27 @@ impl Window {
         let file_cap = self.actions.file_rate_summary();
 
         let id_str = self.shared.session_id.to_string();
+        let location = self
+            .actions
+            .desktop_info
+            .as_ref()
+            .map(|d| {
+                format!(
+                    "\n{}  ·  DISPLAY=:{}  ·  {} {} × {}\nXAUTHORITY={}\n{}/Inbox\n{}/Outbox",
+                    d.node,
+                    d.display,
+                    launcher::tr("Maximum", "上限"),
+                    d.capacity.w,
+                    d.capacity.h,
+                    d.authority,
+                    d.exchange,
+                    d.exchange,
+                )
+            })
+            .unwrap_or_default();
         let body = if launcher::zh() {
             format!(
-                "会话名称：{}  (epoch {epoch})\n会话 ID：{id_str}\n接入角色：{role_desc}\n\n远端分辨率：{} × {}\n显示与缩放：{mode_desc}  ·  {scale_desc}\n画面流水：{} 帧窗口  ·  {}\n传输通道：{transport_desc}\n图像编码：{codec_detail}\n累计接收：{frames} 帧  ·  {mib:.2} MiB ({bytes} B)\n估计带宽：{mbps:.1} Mbps\n剪贴板：{clip_desc}  ·  文件限速：{file_cap}\n安全策略 (DLP)：{dlp_desc}\n\n服务器指纹：\n{pin_desc}",
+                "会话名称：{}  (epoch {epoch})\n会话 ID：{id_str}\n接入角色：{role_desc}{location}\n\n远端分辨率：{} × {}\n显示与缩放：{mode_desc}  ·  {scale_desc}\n画面流水：{} 帧窗口  ·  {}\n传输通道：{transport_desc}\n图像编码：{codec_detail}\n累计接收：{frames} 帧  ·  {mib:.2} MiB ({bytes} B)\n估计带宽：{mbps:.1} Mbps\n剪贴板：{clip_desc}  ·  文件限速：{file_cap}\n安全策略 (DLP)：{dlp_desc}\n\n服务器指纹：\n{pin_desc}",
                 self.shared.session_name,
                 size.w,
                 size.h,
@@ -488,7 +506,7 @@ impl Window {
             )
         } else {
             format!(
-                "Session: {}  (epoch {epoch})\nSession ID: {id_str}\nRole: {role_desc}\n\nResolution: {} × {}\nDisplay & scale: {mode_desc}  ·  {scale_desc}\nPipeline: {} frame window  ·  {}\nTransport: {transport_desc}\nCompression: {codec_detail}\nReceived: {frames} frames  ·  {mib:.2} MiB ({bytes} B)\nEstimated link rate: {mbps:.1} Mbps\nClipboard: {clip_desc}  ·  File cap: {file_cap}\nDLP policy: {dlp_desc}\n\nPinned fingerprint:\n{pin_desc}",
+                "Session: {}  (epoch {epoch})\nSession ID: {id_str}\nRole: {role_desc}{location}\n\nResolution: {} × {}\nDisplay & scale: {mode_desc}  ·  {scale_desc}\nPipeline: {} frame window  ·  {}\nTransport: {transport_desc}\nCompression: {codec_detail}\nReceived: {frames} frames  ·  {mib:.2} MiB ({bytes} B)\nEstimated link rate: {mbps:.1} Mbps\nClipboard: {clip_desc}  ·  File cap: {file_cap}\nDLP policy: {dlp_desc}\n\nPinned fingerprint:\n{pin_desc}",
                 self.shared.session_name,
                 size.w,
                 size.h,
@@ -686,10 +704,25 @@ impl Window {
                 self.actions
                     .status(hwnd, &format!("{} × {}", size.w, size.h));
             } else {
-                self.actions.status(
-                    hwnd,
-                    launcher::tr("Size exceeds server limit", "尺寸超过服务器上限"),
-                );
+                let hint = if let Some(d) = &self.actions.desktop_info {
+                    format!(
+                        "{} {} × {}  ·  {} {} × {}",
+                        launcher::tr("Unchanged", "保留原尺寸"),
+                        size.w,
+                        size.h,
+                        launcher::tr("Maximum", "上限"),
+                        d.capacity.w,
+                        d.capacity.h
+                    )
+                } else {
+                    format!(
+                        "{} {} × {}",
+                        launcher::tr("Resize failed. Unchanged", "调整失败，保留原尺寸"),
+                        size.w,
+                        size.h
+                    )
+                };
+                self.actions.status(hwnd, &hint);
             }
             if let Some(pending) = self.pending.take() {
                 self.resize(hwnd, pending);
@@ -2113,6 +2146,11 @@ pub fn open(
             )
         }
     };
+    let desktop_info = if access.is_none() {
+        runtime.block_on(xb_client::connection::desktop_info(&mut wire, id))?
+    } else {
+        None
+    };
     let (mut view, ticket) = if let Some(access) = access {
         (
             runtime.block_on(View::attach_shadow(&mut wire, id, access))?,
@@ -2182,7 +2220,14 @@ pub fn open(
         wheel: Cell::new(0),
         hwheel: Cell::new(0),
         cursor: cursor::Pointer::default(),
-        actions: exchange::Actions::new(runtime.handle().clone(), endpoint, ticket, dlp, caption),
+        actions: exchange::Actions::new(
+            runtime.handle().clone(),
+            endpoint,
+            ticket,
+            dlp,
+            caption,
+            desktop_info,
+        ),
         layout: layout::Layout::default(),
         bar: menu::Capsule::default(),
         dirty: Cell::new(dirty_paint),

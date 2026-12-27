@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 uid=$(id -u)
+if [[ -S "/run/user/$uid/xbridge/service.sock" ]]; then
+    echo "Personal X-Bridge service is running. Reconnect via SSH or save work before switching to system mode." >&2
+    exit 78
+fi
 if [[ -r /etc/default/locale ]]; then
     # shellcheck disable=SC1091
     source /etc/default/locale || true
@@ -74,7 +78,7 @@ if [[ -n "${XBRIDGE_SESSION_EXTRA_ARGS:-}" ]]; then
     read -r -a EXTRA <<<"$XBRIDGE_SESSION_EXTRA_ARGS"
 fi
 
-exec /opt/xbridge/xb-server serve \
+exec /opt/xbridge/xb-server serve --managed \
     --socket "/run/xbridge-${uid}/service.sock" \
     --profiles "/var/lib/xbridge-${uid}" \
     --xvfb /opt/xbridge/Xvfb \

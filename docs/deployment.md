@@ -2,11 +2,32 @@
 
 [构建](../README.md) · [接入记录](benchmarks/p2.md) · [交互验证](benchmarks/p8.md) · [协议](protocol.md)
 
-建议先用测试账号及回环监听。所有命令都使用普通用户。示例假定当前路径为源码根目录。0.9.0 起 Linux 程序统一按 glibc 2.28 构建（`packaging/build_compat.sh`），目标为 Ubuntu 20.04+、Debian 10+、RHEL / Rocky / AlmaLinux 8 与 9、SLES 15；开发验证仍在 Ubuntu 26.04 上进行，其他发行版请在本地核对 Xorg、桌面和库版本（运行 `check-runtime.sh`）。
+建议先用测试账号及回环监听。以普通用户操作，需要管理员权限的步骤标出了 `sudo`。示例假定当前路径为源码根目录。0.9.0 起 Linux 程序统一按 glibc 2.28 构建（`packaging/build_compat.sh`），目标为 Ubuntu 20.04+、Debian 10+、RHEL / Rocky / AlmaLinux 8 与 9、SLES 15；开发验证仍在 Ubuntu 26.04 上进行，其他发行版请在本地核对 Xorg、桌面和库版本（运行 `check-runtime.sh`）。
+
+## 安装 DEB 或 RPM 后先选一个入口
+
+同一节点上的同一个账号只选一种托管服务。用目标普通账号执行 `/opt/xbridge/check-runtime.sh --desktop auto --real-home`。精简安装没有可用 X11 桌面时，可先装 `sudo apt install xterm` 或 `sudo dnf install xterm`。xterm 能提供持久终端，完整桌面请安装 XFCE 等环境。Ubuntu 最小 MATE 的 familiar 面板若出现小程序加载失败，可核对 `mate-indicator-applet`、`mate-applet-brisk-menu` 和 `mate-applets`。
+
+| 使用场景 | 启动操作 | Windows 连接地址 |
+|---|---|---|
+| 需要远程直连或多人共用服务器 | 管理员执行 `sudo systemctl enable --now xbridge-node` | 原生直连填服务器名或 `HOST:14500` |
+| 本机个人服务 | 按下方步骤确认允许注销后继续运行 | SSH 填服务器名。TLS 默认仅监听服务器的 `127.0.0.1:14501`，需先建隧道 |
+
+个人服务跟随 systemd 用户管理器。未启用 Linger 时，最后一个登录退出后可能连带关闭桌面。0.9.3 的个人单元在启动前检查该项。经管理员同意后执行以下命令。Linger 影响该用户的全部用户服务，安装包不会代为启用。
+
+~~~bash
+sudo loginctl enable-linger "$USER"
+/opt/xbridge/check-runtime.sh --personal && systemctl --user enable --now xbridge
+xb-server list
+~~~
+
+`xb-server list` 只查询现有服务，文本模式在标准错误中显示实际套接字。没有服务时，`xb-server create NAME` 和 SSH 入口可按需激活系统服务。若升级前已经有两个服务，请分别检查 `xb-server list --socket "/run/xbridge-$(id -u)/service.sock"` 与 `xb-server list --socket "/run/user/$(id -u)/xbridge/service.sock"`。先保存工作、注销不再使用的桌面，再停用对应服务。关闭查看器可以保留桌面，注销桌面、结束会话、停止后端服务或重启服务器都会结束应用。
+
+若需 SSH，管理员执行 `sudo /opt/xbridge/check-runtime.sh --ssh`。部分 EL8 系统未加载 `sshd_config.d`。按检查结果确认全局配置中只有一条 `Subsystem xbridge /opt/xbridge/xb-gateway`，位于首个 Match 前。保留已有管理连接，先用 `sudo /usr/sbin/sshd -t` 和上述命令复查，通过后重载本机 SSH 服务并另开连接验证。安装包不会改写站点主配置。
 
 ## 1. 用户独立服务
 
-每个 Linux 用户启动一个会话服务。它能管理多个 XFCE 桌面。需要增强版 Xvfb、dbus-run-session、xfce4-session、xfwm4、xfsettingsd、xfce4-panel、xfdesktop、Thunar 和 xterm。测试还用到 Mousepad。无需启动已有图形桌面。
+以下是独立运行的另一种方式。已使用托管服务时无需再执行。每个服务可管理多个桌面，手工启动的前台进程需保持运行。基础依赖、桌面检查和升级见第 5 节。
 
 ### 首次配置原生直连
 
@@ -22,7 +43,7 @@ make all
 
 ~~~bash
 printf '%s\n' '请替换为强口令' | target/release/xb-server passwd --stdin
-run="$XDG_RUNTIME_DIR/xbridge"
+run="${XDG_RUNTIME_DIR:-$HOME/.local/share/xbridge/run}/xbridge"
 profiles="$HOME/.local/share/xbridge/desktops"
 install -d -m 700 "$run" "$profiles"
 target/release/xb-server serve \
@@ -60,7 +81,7 @@ target/release/xb-server init-tls --output "$base/pair" \
 ### 启动服务
 
 ~~~bash
-run="$XDG_RUNTIME_DIR/xbridge"
+run="${XDG_RUNTIME_DIR:-$HOME/.local/share/xbridge/run}/xbridge"
 profiles="$HOME/.local/share/xbridge/desktops"
 install -d -m 700 "$run" "$profiles"
 keys="$HOME/.config/xbridge/pair/server"
@@ -75,7 +96,7 @@ target/release/xb-server serve \
 - 首次试跑可直接执行 `make desktop`，测试自动生成短期证书、临时配置并回收测试进程。若使用已有证书，修改 `keys` 与文件名。服务端证书应含客户端实际输入的 DNS 名称或 IP 的 SAN，客户端证书用于 clientAuth。客户端、服务端的私钥分别保管。命令行只接受路径。
 - 服务只绑定显式指定的地址。回环示例只能从本机接入（`.deb` 个人单用户服务 `/etc/xbridge/user.env` 默认监听 `127.0.0.1:14501`，避免与占用 `0.0.0.0:14500` 的系统多用户网关 `xbridge-node.service` 端口冲突）。部署到内网时将它替换为服务器相应接口地址，按实际访问范围配置网络策略。一个端口承载该服务内的所有授权桌面。`14500` 是启动器补全的默认端口，不随桌面或 X11 显示号递增。
 - 要仅用 SSH，去掉 `--listen`、`--ca`、`--cert`、`--key`、`--allow-client` 五项。保留本机 Unix 套接字及会话进程。两种入口同时启用时也共用一个会话目录。
-- 新会话默认 1920×1080，可用 `--width`、`--height` 改初值，也可在启动器新建桌面时单独选择初始分辨率。0.7.0 起单会话像素预算上限提升至 `7680×2160`（最多 `16,588,800` 像素，单边最多 `8192`，原生支持 `5120×1440` 32∶9 带鱼屏、`1440×2560` 竖屏 2K、`5120×2880` 与双 4K `7680×2160` 跨屏铺展）。可用 `--max-size 2560x1440` 等限制每个桌面的容量。显式上限分别约束宽度和高度，对普通新建、按规格新建及在线调整都生效。超限调整会保留原有画面尺寸。未指定上限时，可按新桌面的初始尺寸扩展默认背板。
+- 新会话默认 1920×1080，可用 `--width`、`--height` 改初值，也可在启动器新建桌面时单独选择初始分辨率。0.7.0 起单会话像素预算上限提升至 `7680×2160`（最多 `16,588,800` 像素，单边最多 `8192`，原生支持 `5120×1440` 32∶9 带鱼屏、`1440×2560` 竖屏 2K、`5120×2880` 与双 4K `7680×2160` 跨屏铺展）。可用 `--max-size 2560x1440` 等限制每个桌面的容量。显式上限分别约束宽度和高度，对普通新建、按规格新建及在线调整都生效。超限调整会保留原有画面尺寸。未指定上限时，新建可按初始尺寸扩展默认画布。普通 1280×800 会话通常可在线调整至 4096×2160。要用 1440×2560 或 5120×1440，请按目标尺寸新建。Windows 新建菜单会显示当前节点的可调上限。
 - 默认桌面环境由 `--desktop auto|xfce|mate|gnome|openbox|xterm|xstartup` 控制（默认 `auto`），同时支持**按会话动态选择桌面规格**：客户端连接后可自动拉取当前节点已安装的 `/usr/share/xsessions/*.desktop`、管理员发布的 `/etc/xbridge/profiles.d/*.conf`（如 `id=light-eda`、`label=轻量 EDA 环境 (xfwm4 + 终端)`、`exec=...`）以及内置 `light-eda` / `xterm` / `xstartup` 目录项，在同一用户守护进程内按需并存启动完整桌面或超轻量 EDA 窗口环境。
 - 启用 `--real-home`（`.deb` 与生产服务默认开启）时，会话使用用户真实 `HOME`、`USER` 与登录 Shell（兼容 `bash`/`zsh`/`sh`/`ksh`/`tcsh`/`csh`，自动加载 `/etc/profile.d/*` 环境模块与用户配置），并在启动桌面或 `xstartup` 前按字典序执行管理员只读前置钩子 `/etc/xbridge/pre-session.d/*.sh`（仅加载 `root` 拥有且非组/全局可写的脚本，可用于统一预载 Environment Modules、许可证变量或开启 `XBRIDGE_CLEAN_DE_LIBS=1` 将用户 `LD_LIBRARY_PATH` 转存至 `XB_USER_LD_LIBRARY_PATH` 以保护桌面守护进程），再按 `~/.config/xbridge/xstartup` → `profiles/xstartup` → `/etc/xbridge/xstartup` → 系统原生 `Xsession`（Debian/Ubuntu `/etc/X11/Xsession`、RHEL/Rocky `/etc/X11/xinit/Xsession`）顺序启动桌面，同时将 `XDG_RUNTIME_DIR`、`ICEAUTHORITY` 与会话日志隔离在节点本地目录，避免共享 NFS `$HOME` 锁竞争与 `.xsession-errors` 互相覆盖。不带 `--real-home` 时保持独立测试沙箱目录 `profiles/<session_id>`。
 - 在服务端本机可直接通过本地 Unix 套接字免证书管理会话：`xb-server create "工作台" --size 2560x1440 --desktop-profile light-eda --socket "$run/service.sock" --profiles "$profiles"`、`xb-server list --socket "$run/service.sock"`、`xb-server kill 工作台 --socket "$run/service.sock"`（或设置 `XBRIDGE_SOCKET` 省略 `--socket`），便于在集群登录机预建后台会话后再由 Windows 客户端接回。
@@ -84,6 +105,13 @@ target/release/xb-server serve \
 - `--pixels` 强制只发无损补图。`--audit` 为测试取整屏并逐像素核对，会影响性能。`--trace` 只接收合成记录，不能代替桌面。实验图形开关见[架构](architecture.md)。
 - 每个新桌面的 `HOME`、Xauthority、运行目录、D-Bus 和桌面配置位于 `profiles/<session_id>` 下。会话不会读取原有桌面的自动启动项。应用仍享有所属 Linux UID 的权限，同 UID 下的多个桌面无操作系统级隔离。新 HOME 会影响应用配置、许可证搜索路径和文件保存位置。
 - 关闭客户端仅断开，应用继续运行。注销会终止桌面及其应用，保留该 HOME 的文件。服务进程本身退出也会终止它管理的桌面。服务重启不能恢复原进程，可将 TLS 监听独立为第 4 节的入口以便维护。不要把持久目录放在临时文件系统中。
+
+### 投屏、文件位置与迁移旧启动脚本
+
+- 在 Windows 按 **F8 → 连接状态**，或用同一账号执行 `xb-client <连接参数> info <ID>`。0.9.3 两端协商后，主控可查看节点、画布上限、显示号、X11 授权文件路径和收发目录。在同一个节点上用同一账号设置 `DISPLAY` 和 `XAUTHORITY` 即可投屏。示例为 `DISPLAY=:7 XAUTHORITY="/实际路径/.run/Xauthority" xterm`。显示号和路径每个桌面不同。
+- 系统包的托管服务默认使用真实主目录，收件目录为 `~/X-Bridge/Inbox`。上面的便携示例默认使用 `~/.local/share/xbridge/desktops/<ID>/X-Bridge/Inbox`。发给 Windows 的文件放在同级 `Outbox`。独立桌面的文件在注销后仍保留。
+- X-Bridge 不自动导入 `~/.vnc/xstartup`、`~/.config/tigervnc/xstartup` 或 `~/.xinitrc`。先检查旧脚本依赖及环境，再显式指定 `--xstartup /绝对路径`。也可将审阅过的副本保存到 `~/.config/xbridge/xstartup`（真实主目录模式）或 `"$profiles/xstartup"`（独立模式），设为可执行并限制写权限，例如 `chmod 700`。保留正确的解释器首行，最后以前台命令接管，例如 `exec xterm`。只有 `xterm &` 时脚本会立即退出，服务会拒绝这次创建。
+- `check-runtime.sh --xstartup /绝对路径` 只检查入口，不执行脚本。启动失败可查前台标准错误、`journalctl --user -u xbridge` 或 `sudo journalctl -u xbridge-session@$(id -u)`。独立模式还可查 `"$profiles/<ID>/.run/session.log"`。如果只需检查公共依赖，可运行 `./check-runtime.sh --basic`。
 
 ## 2. Windows 端
 
@@ -297,7 +325,7 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 
 两个包分别供 Linux x86_64（glibc 2.28 及以上）和 Windows x64 使用。核对从可信渠道得到的发行包 SHA256SUMS，解压到独立目录，再核对两端 BUILD.txt 末行的源码摘要。包内 SHA256SUMS 可用于发现解压损坏，摘要本身不提供发布方身份认证。这是未签名的开发预览。
 
-**用户独立运行**　在 Linux 解压目录用普通用户运行 `sha256sum -c SHA256SUMS` 和 `./check-runtime.sh`，再按第 1 节启动。预检要求 D-Bus、`xkbcomp` 和 XKB 的 `evdev` 键盘规则。缺少特定桌面的可选组件只给出提示。按实际选择准备桌面，例如 `--desktop xterm` 需要 xterm，内置 `light-eda` 需要 xfwm4 和一种终端（xfce4-terminal 或 xterm）。Windows 端解压后运行 `xb-viewer.exe`。无需写入系统安装目录。不要把私钥放在将来会替换的发行目录。只有管理员选择系统部署时，才需要放置程序、配置 systemd 模板、SSH 子系统和证书路由。
+**用户独立运行**　在 Linux 解压目录用普通用户运行 `sha256sum -c SHA256SUMS` 和 `./check-runtime.sh`，再按第 1 节启动。预检要求 D-Bus、`xkbcomp` 和 XKB 的 `evdev` 键盘规则。默认同时解析 auto 桌面。可选组件缺失只提示，指定的入口不可用则失败。按实际选择准备桌面，例如 `--desktop xterm` 需要 xterm，内置 `light-eda` 需要 xfwm4 和一种终端（xfce4-terminal 或 xterm）。Windows 端解压后运行 `xb-viewer.exe`。无需写入系统安装目录。不要把私钥放在将来会替换的发行目录。只有管理员选择系统部署时，才需要放置程序、配置 systemd 模板、SSH 子系统和证书路由。
 
 **构建通用包**　在装有 Zig 0.13.0、`cargo-zigbuild`、`meson`/`ninja` 与固定 `libmd-dev` 包的构建机上直接执行 `make release-packages`（或 `bash packaging/release.sh`）：脚本会先编译 `build/compat/bin`（`Xvfb`、`xb-server`、`xb-client`、`xb-pam-auth`、`xb-replay`，校验均不高于 `GLIBC_2.28`、无 `libmd`/`libcrypto` 动态依赖且无构建机 `$HOME` 路径泄露）和 `build/package-target` 下的 Windows x64 二进制，在输出目录下新建临时目录打包全部四件交付物，写入与 GitHub Release 下载名一致的统一四行 `SHA256SUMS`，完成 `rpm.py --verify` 与 `tests/packaged.py` 验收（`make release-packages-full` 附加 `--full`）后，仅通过 `os.replace` 替换本版的五个文件（`SHA256SUMS` 最后更新），保留输出目录中的其他历史版本与无关文件。
 
@@ -305,9 +333,9 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 
 **复现构建**　0.9.2 起，构建脚本在编译前固定一次 `SOURCE_DATE_EPOCH` 并写入四个包各自的 `BUILD.txt`。Windows 程序的 PE 文件头时间戳固定为 0，避免复用编译缓存时混入前次构建时间。优先使用显式设置的 Unix 秒数，默认取当前 Git 提交时间，解压的无 Git 源码树默认取 0。复现时使用同一提交、相同工具链和打包依赖，将记录的值作为环境变量传给 `make release-packages`。0.9.1 沿用了最后一次代码提交的时间，之后还有一次文档提交。复现该版时，在 `v0.9.1-preview` 源码树运行 `SOURCE_DATE_EPOCH=1798367252 make release-packages`。单独从新版 Linux 便携包重打 DEB 或 RPM 时，未显式指定时间则沿用包内记录。
 
-**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-0.9.2.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。RPM 版 PAM 栈包含 `system-auth`（而非 Debian 的 `common-auth`）。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
+**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-0.9.3.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。RPM 版 PAM 栈包含 `system-auth`（而非 Debian 的 `common-auth`）。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
 
-**升级（含 `.deb` 保留桌面升级）**　在 Debian / Ubuntu 系统部署中使用 `sudo apt install ./xbridge_0.9.2.preview-1_amd64.deb`（文件名使用 `.preview` 与 GitHub 下载名一致，控制字段 `Version` 仍保留 `~preview-1`）安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——正在运行的桌面与作业继续保留，经网关的连接可能短暂断开，查看器需重新附加，终端会打印已保留的活跃会话单元提示，待用户后续主动重启个人会话守护进程时自然切换至新版二进制（而仅在 `apt remove` 卸载或 `deconfigure` 时 `prerm` 才会停止全部服务）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；只更新独立入口时连接重连后可接回用户服务会话，手动替换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
+**升级（含 `.deb` 保留桌面升级）**　在 Debian / Ubuntu 系统部署中使用 `sudo apt install ./xbridge_0.9.3.preview-1_amd64.deb`（文件名使用 `.preview` 与 GitHub 下载名一致，控制字段 `Version` 仍保留 `~preview-1`）安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——正在运行的桌面与作业继续保留，经网关的连接可能短暂断开，查看器需重新附加，终端会打印已保留的活跃会话单元提示，待用户后续主动重启个人会话守护进程时自然切换至新版二进制（而仅在 `apt remove` 卸载或 `deconfigure` 时 `prerm` 才会停止全部服务）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；只更新独立入口时连接重连后可接回用户服务会话，手动替换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
 
 **移除**　先检查会话列表并保存远端工作。关闭查看器不会终止会话。通过客户端显式注销后，停止自己启动的进程。系统部署需由管理员停用对应服务和本项目的 SSH 子系统配置。移除发行目录不影响其他 Linux 服务。Windows 的连接偏好位于 `%LOCALAPPDATA%\X-Bridge`。证书目录、SSH 配置、私钥、用户资料和应用文档应分别按实际保留要求处理。不要批量清理整个 HOME、SSH 目录、X11 套接字或显示号。
 

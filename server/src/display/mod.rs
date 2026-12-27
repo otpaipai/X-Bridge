@@ -87,6 +87,7 @@ pub struct Display {
     audit: bool,
     _runtime_files: RuntimeFiles,
     pub folders: crate::files::Folders,
+    pub desktop_info: xb_protocol::control::DesktopInfo,
     pub clipboard: crate::clipboard::Service,
     cleanup_dir: ProfileCleanup,
 }
@@ -217,8 +218,11 @@ impl Display {
                 .env("CLUTTER_IM_MODULE", "fcitx")
                 .env("SDL_IM_MODULE", "fcitx");
         }
+        let target = config
+            .desktop
+            .resolve_target(&run_dir, real_user.is_none())?;
+        let script = matches!(target, LaunchTarget::Script { .. });
         let desktop_env = if let Some(real) = real_user {
-            let target = config.desktop.resolve_target(&run_dir, false)?;
             let (label, login_entry) = build_real_user_session_scripts(
                 &home,
                 real,
@@ -237,7 +241,6 @@ impl Display {
                 .arg(login_entry);
             label
         } else {
-            let target = config.desktop.resolve_target(&run_dir, true)?;
             match target {
                 LaunchTarget::Script { label, path, .. } => {
                     run.env("XDG_CURRENT_DESKTOP", &label).arg("--").arg(path);
@@ -262,6 +265,18 @@ impl Display {
             }
         };
         let desktop = Group::start(&mut run)?;
+        if script {
+            // Runs on the blocking launch worker before publication. A script
+            // that backgrounds every process does not own a lasting desktop.
+            for _ in 0..25 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                ensure!(
+                    !desktop.exited()?,
+                    "xstartup exited during startup. Keep the final desktop or terminal in the foreground (exec xterm)"
+                );
+                server.alive()?;
+            }
+        }
         fs::write(
             home.join(".run/status"),
             format!("{display} {} {}\n", server.0.id(), desktop.0.id()),
@@ -293,6 +308,17 @@ impl Display {
             audit: config.audit,
             _runtime_files: files,
             folders,
+            desktop_info: xb_protocol::control::DesktopInfo {
+                id,
+                node: String::new(),
+                display,
+                capacity: config.capacity,
+                exchange: exchange_base
+                    .join("X-Bridge")
+                    .to_string_lossy()
+                    .into_owned(),
+                authority: auth.to_string_lossy().into_owned(),
+            },
             clipboard,
             cleanup_dir: ProfileCleanup::empty(),
         })

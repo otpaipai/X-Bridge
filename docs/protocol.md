@@ -92,12 +92,15 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 | 100 | AuthChallenge | `FEAT_MFA_DLP` | 服务端 → 客户端。令牌（≤ 64 字节）、提示（≤ 256）、是否回显 u8、累计的 PAM 信息文本（≤ 512，可含换行）。一次登录至多 6 轮、90 秒 |
 | 101 | AuthRespond | `FEAT_MFA_DLP` | 客户端 → 服务端。令牌、回答（≤ 256，可为空）。令牌只在当前连接内有效 |
 | 102 / 103 | QueryPolicy / Policy | `FEAT_MFA_DLP` | 无 / `ClipboardPolicy` u8 与 `FilePolicy` u8，各为 0 双向、1 仅 c2s（上传）、2 仅 s2c（下载）、3 关闭 |
+| 104 | QueryDesktop | `FEAT_DESKTOP_INFO` | 空正文查询本节点新建规格，16 字节会话 ID 查询本人桌面 |
+| 105 | Canvas | `FEAT_DESKTOP_INFO` | 初始尺寸、画布尺寸、固定上限 u8 |
+| 106 | DesktopDetails | `FEAT_DESKTOP_INFO` | ID、节点名、显示号 u32、画布尺寸、交换目录和授权文件路径（各 u16 字节数及 UTF-8，最多 4096 字节）。仅发送路径 |
 
 编号 92 已由上表 Assist 占用。`Policy` 为网关、用户会话服务和桌面规格三方策略逐方向取交集的结果。方向以远端会话为参照：`allows_clipboard_read` 表示远端可以读取查看器剪贴板，对应 c2s（本机 → 远端，客户端发送 Write）；`allows_clipboard_write` 表示远端可以写入查看器剪贴板，对应 s2c（远端 → 本机，客户端发送 Read 或 Watch）。`FilePolicy` 的上传是查看器 → Inbox，下载是 Outbox → 查看器。
 
 ### 能力协商
 
-基础能力集合 `MIN_COMPAT_FEATURES` = `0x1fff`（8191）：0x01 包含基础指令和无损实时帧，0x02 为 Logic、Line，0x04 为 DefineMask、Mask，0x08 为 XEDA，0x10 为光标，0x20 为附加通道，0x40 为动态尺寸，0x80 为独立输入消息，0x100 为有界流水发送，0x200 为无损 Scroll，0x400 为下载限速，0x800 为 Zstd 与可逆行内字节差分帧编码，0x1000 为跨帧掩码引用。可选能力如下，0.9.0 和 0.9.1 本端声明 `NEGOTIATE` = `0x3ffff`。
+基础能力集合 `MIN_COMPAT_FEATURES` = `0x1fff`（8191）：0x01 包含基础指令和无损实时帧，0x02 为 Logic、Line，0x04 为 DefineMask、Mask，0x08 为 XEDA，0x10 为光标，0x20 为附加通道，0x40 为动态尺寸，0x80 为独立输入消息，0x100 为有界流水发送，0x200 为无损 Scroll，0x400 为下载限速，0x800 为 Zstd 与可逆行内字节差分帧编码，0x1000 为跨帧掩码引用。可选能力如下，0.9.0–0.9.2 声明 `NEGOTIATE` = `0x3ffff`，0.9.3 声明 `0x7ffff`。
 
 | 位 | 名称 | 引入版本 | 内容 |
 |---|---|---|---|
@@ -106,6 +109,7 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 | `0x8000` | `FEAT_V07_INPUT_CLIP` | 0.7 | `SyncLocks` 输入、剪贴板 Watch 与 `PRIMARY` 同步 |
 | `0x10000` | `FEAT_DEVICE_MGMT` | 0.8 | 已配对设备列表与吊销（类型 96–99） |
 | `0x20000` | `FEAT_MFA_DLP` | 0.9 | 多轮 PAM / 2FA 挑战（100–101）与 DLP 策略查询（102–103） |
+| `0x40000` | `FEAT_DESKTOP_INFO` | 0.9.3 | 可选桌面信息（104–106），旧后端回退原有 Info，管理员协助不提供路径 |
 
 实现能力与服务端实际启用的优化开关分离。
 

@@ -202,6 +202,7 @@ struct Job {
 struct Reply {
     sessions: Vec<ClusterInfo>,
     catalog: LaunchCatalog,
+    canvas: Option<xb_protocol::control::CanvasLimits>,
     selected: Option<Id>,
     paired: Option<Profile>,
     viewer_error: Option<anyhow::Error>,
@@ -409,8 +410,14 @@ impl Job {
                     });
                 (sessions, catalog, None)
             };
+            let canvas = if paired.is_none() {
+                connection::canvas_limits(&mut wire).await?
+            } else {
+                None
+            };
             wire.finish().await?;
             Ok(Reply {
+                canvas,
                 sessions,
                 catalog,
                 selected,
@@ -745,6 +752,7 @@ struct Launcher {
     paint_full: Cell<bool>,
     new_size: Cell<Option<Size>>,
     catalog: RefCell<LaunchCatalog>,
+    canvas: Cell<Option<xb_protocol::control::CanvasLimits>>,
     new_profile: RefCell<String>,
     new_node: RefCell<Option<String>>,
     forced: Option<u8>,
@@ -1016,6 +1024,7 @@ impl Launcher {
         self.linked.set(false);
         self.active.take();
         self.sessions.borrow_mut().clear();
+        self.canvas.set(None);
         self.catalog.replace(LaunchCatalog {
             profiles: Vec::new(),
             nodes: Vec::new(),
@@ -1647,8 +1656,25 @@ impl Launcher {
         }
         let active = self.new_size.get();
         let mut current = None;
+        let limits = self
+            .canvas
+            .get()
+            .filter(|_| self.new_node.borrow().is_none());
         for (i, (id, sz, label)) in options.iter().enumerate() {
-            menu.item(*id, label)?;
+            let title = if let Some(canvas) = limits {
+                match canvas.for_size(sz.unwrap_or(canvas.initial)) {
+                    Ok(cap) => format!(
+                        "{label}    ·    {} {} × {}",
+                        tr("Maximum", "上限"),
+                        cap.w,
+                        cap.h
+                    ),
+                    Err(_) => continue,
+                }
+            } else {
+                label.clone()
+            };
+            menu.item(*id, &title)?;
             if i == 0 {
                 menu.separator()?;
             }
@@ -1767,6 +1793,22 @@ impl Launcher {
                 let node = self.new_node.borrow().clone().filter(|n| {
                     cat.nodes.len() > 1 && cat.nodes.first() != Some(n) && cat.nodes.contains(n)
                 });
+                if node.is_none()
+                    && let Some(limits) = self.canvas.get()
+                {
+                    ensure!(
+                        limits
+                            .for_size(self.new_size.get().unwrap_or(limits.initial))
+                            .is_ok(),
+                        "{} {} × {}",
+                        tr(
+                            "Choose a smaller resolution. Maximum",
+                            "请选择较小的尺寸，服务器上限为"
+                        ),
+                        limits.capacity.w,
+                        limits.capacity.h
+                    );
+                }
                 Action::Create {
                     name,
                     size: self.new_size.get(),
@@ -1790,7 +1832,7 @@ impl Launcher {
                     let warning = if s.info.busy {
                         if zh() {
                             format!(
-                                "会话 “{}” 当前处于使用中状态。\r\n强制结束会断开所有已接入画面并关闭桌面及所有应用，未保存的内容可能丢失。",
+                                "会话 “{}” 当前处于使用中状态。\r\n结束会话会断开所有查看器并关闭全部应用，未保存的内容可能丢失。",
                                 s.info.name
                             )
                         } else {
@@ -1801,7 +1843,7 @@ impl Launcher {
                         }
                     } else if zh() {
                         format!(
-                            "会话 “{}”\r\n注销会关闭桌面和所有应用，未保存的内容可能丢失。",
+                            "会话 “{}”\r\n结束会话会关闭所有应用，未保存的内容可能丢失。若要保留桌面，请仅断开连接。",
                             s.info.name
                         )
                     } else {
@@ -1810,7 +1852,7 @@ impl Launcher {
                             s.info.name
                         )
                     };
-                    if !dialog::confirm(h, tr("End session", "注销会话"), &warning, "注销会话")
+                    if !dialog::confirm(h, tr("End session", "结束会话"), &warning, "结束会话")
                     {
                         return Ok(());
                     }
@@ -1963,7 +2005,19 @@ impl Launcher {
                     self.update(h);
                 }
                 repaint(h);
-                if xb_client::reconnect::is_timeout(&e) {
+                if e.is::<xb_client::pairing::PairingUnavailable>() && zh() {
+                    show_error(
+                        "设备配对暂不可用。请取消勾选“记住并配对此电脑”后临时登录，或继续使用 SSH。请管理员检查网关公开证书及设备目录。",
+                    );
+                } else if matches!(job.action, Action::Create { .. })
+                    && zh()
+                    && xb_transport::as_denial(&e)
+                        == Some(xb_protocol::control::Denial::Unavailable)
+                {
+                    show_error(
+                        "桌面未能启动。请检查所选 X11 桌面是否已安装。自定义 xstartup 应以前台命令结尾（如 exec xterm）。查看服务日志可用 journalctl --user -u xbridge 或 journalctl -u xbridge-session@$(id -u)。",
+                    );
+                } else if xb_client::reconnect::is_timeout(&e) {
                     let raw = format!("{e:#}");
                     let message = if zh() {
                         format!(
@@ -2046,6 +2100,7 @@ impl Launcher {
                 if invalid_node {
                     self.new_node.replace(None);
                 }
+                self.canvas.set(reply.canvas);
                 self.catalog.replace(reply.catalog);
                 unsafe {
                     for label in &labels {
@@ -2457,13 +2512,7 @@ impl Launcher {
                     bottom: r.top + s.px(56),
                 };
                 g.block(pill, RED_HOVER_BG, RED_HOVER_EDGE);
-                g.text(
-                    pill,
-                    f.small_strong,
-                    RED,
-                    tr("Terminate", "结束"),
-                    DT_CENTER,
-                );
+                g.text(pill, f.small_strong, RED, tr("End", "结束"), DT_CENTER);
             } else {
                 g.text(
                     RECT {
@@ -2629,7 +2678,7 @@ impl Launcher {
                 tr("Join as viewer", "只读协助")
             }
             ATTACH => tr("Connect", "连接"),
-            TERMINATE => tr("End session", "注销会话"),
+            TERMINATE => tr("End session", "结束会话"),
             CREATE => tr("Create & open", "新建并连接"),
             _ => "",
         };
@@ -2995,6 +3044,7 @@ pub fn run() -> Result<()> {
         file_mbps: Cell::new(None),
         paint_full: Cell::new(false),
         new_size: Cell::new(None),
+        canvas: Cell::new(None),
         catalog: RefCell::new(LaunchCatalog {
             profiles: Vec::new(),
             nodes: Vec::new(),

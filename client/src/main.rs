@@ -503,6 +503,7 @@ async fn main() -> Result<()> {
             output(info(&s))?;
         }
         Action::Resize { id, sizes } => {
+            let details = connection::desktop_info(&mut wire, id).await?;
             let mut view = live::View::attach(&mut wire, id).await?;
             view.step(&mut wire, &[]).await?;
             let mut applied = 0;
@@ -515,8 +516,20 @@ async fn main() -> Result<()> {
             let mut summary = info(&view.session);
             summary["resets"] = json!(view.resets);
             summary["accepted"] = json!(applied);
+            let current = view.session.size;
             view.detach(&mut wire).await?;
-            ensure!(applied == sizes.len(), "desktop size unavailable");
+            if let Some(request) = sizes.get(applied) {
+                let hint = details
+                    .map(|d| format!("maximum {}x{}", d.capacity.w, d.capacity.h))
+                    .unwrap_or_else(|| "check the server canvas limits".into());
+                bail!(
+                    "desktop size unavailable. Requested {}x{}, current {}x{}, {hint}. For a larger canvas create a session at the target size",
+                    request.w,
+                    request.h,
+                    current.w,
+                    current.h
+                );
+            }
             output(summary)?;
         }
         Action::Info { id } => {
@@ -524,7 +537,19 @@ async fn main() -> Result<()> {
                 bail!("expected details")
             };
             ensure!(s.id == id);
-            output(info(&s))?;
+            let mut row = info(&s);
+            if s.live
+                && let Some(d) = connection::desktop_info(&mut wire, id).await?
+            {
+                row["node"] = json!(d.node);
+                row["display"] = json!(format!(":{}", d.display));
+                row["max_width"] = json!(d.capacity.w);
+                row["max_height"] = json!(d.capacity.h);
+                row["inbox"] = json!(format!("{}/Inbox", d.exchange));
+                row["outbox"] = json!(format!("{}/Outbox", d.exchange));
+                row["xauthority"] = json!(d.authority);
+            }
+            output(row)?;
         }
         Action::Attach {
             id,

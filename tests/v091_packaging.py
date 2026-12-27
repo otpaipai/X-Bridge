@@ -177,6 +177,53 @@ def test_runtime_on_minimal_desktops() -> None:
         assert 'Xvfb' in check(1)
 
 
+def test_service_preflight() -> None:
+    """Use the effective subsystem list, including on hosts ignoring sshd_config.d."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sshd = root / 'sshd'
+        runtime = root / 'check-runtime.sh'
+        text = (ROOT / 'packaging/check-runtime.sh').read_text()
+        runtime.write_text(text.replace('/usr/sbin/sshd', str(sshd)))
+        runtime.chmod(0o755)
+        for line, ok in [('subsystem sftp internal-sftp', False),
+                         ('subsystem xbridge /opt/xbridge/xb-gateway-old', False),
+                         ('subsystem xbridge /opt/xbridge/xb-gateway', True)]:
+            sshd.write_text(f'#!/bin/sh\ntest "$1" = "-T" || exit 1\necho "{line}"\n')
+            sshd.chmod(0o755)
+            result = sp.run([runtime, '--ssh'], text=True, capture_output=True, timeout=5)
+            assert (result.returncode == 0) == ok, result
+            if not ok:
+                assert 'before Match' in result.stderr and 'Subsystem xbridge' in result.stderr
+        for part in ('system/xbridge-session@.service', 'user/xbridge.service'):
+            unit = (ROOT / 'packaging/assets/systemd' / part).read_text()
+            assert 'Type=notify' in unit and 'RestartPreventExitStatus=78' in unit
+        # A disabled linger must block personal startup before creating any profiles.
+        loginctl = root / 'loginctl'
+        loginctl.write_text('#!/bin/sh\necho Linger=no\n')
+        loginctl.chmod(0o755)
+        check = root / 'personal'
+        text = (ROOT / 'packaging/assets/bin/xb-user-serve').read_text()
+        check.write_text(text.replace('/run/xbridge-', str(root / 'xbridge-'))
+                         .replace('/etc/xbridge/', str(root / 'site') + '/')
+                         .replace('/opt/xbridge/xb-server', '/bin/true'))
+        check.chmod(0o755)
+        result = sp.run([check, '--systemd'], env={'PATH': f'{root}:/usr/bin:/bin', 'HOME': tmp},
+                        text=True, capture_output=True, timeout=5)
+        assert result.returncode == 78 and 'enable-linger' in result.stderr, result
+        loginctl.write_text('#!/bin/sh\necho Linger=yes\n')
+        for config, hint in [({}, '127.0.0.1:14501'),
+                             ({'XBRIDGE_LISTEN': '127.0.0.1:16008'}, '127.0.0.1:16008'),
+                             ({'XBRIDGE_LISTEN': ''}, 'TLS disabled'),
+                             ({'XBRIDGE_NO_LISTEN': '1'}, 'TLS disabled')]:
+            env = {'PATH': f'{root}:/usr/bin:/bin', 'HOME': tmp, 'XDG_RUNTIME_DIR': tmp, **config}
+            output = sp.check_output([check, '--check'], env=env, text=True, timeout=5)
+            assert hint in output and f'{tmp}/xbridge/service.sock' in output, output
+            if config:
+                assert '127.0.0.1:14501' not in output, output
+            assert not (root / 'xbridge').exists(), 'preflight created a runtime directory'
+
+
 def test_installed_manifest_and_epoch() -> None:
     deb = load_module('xbridge_install_test', ROOT / 'packaging/deb.py')
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, SOURCE_DATE_EPOCH=''):
@@ -223,6 +270,7 @@ def main() -> int:
     test_node_env_examples_parse_safely()
     test_github_safe_preview_filenames_and_defaults()
     test_runtime_on_minimal_desktops()
+    test_service_preflight()
     test_installed_manifest_and_epoch()
     print('Packaging tests passed (Python 3.6, node.env, filenames, staging, minimal desktops, manifests, epoch)')
     return 0

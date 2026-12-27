@@ -15,10 +15,52 @@ if [[ -n "${HOME:-}" && -r "${HOME}/.config/xbridge/user.env" ]]; then
     source "${HOME}/.config/xbridge/user.env"
 fi
 
+LISTEN_ARGS=()
+if [[ "${XBRIDGE_NO_LISTEN:-0}" != "1" && -n "${XBRIDGE_LISTEN-127.0.0.1:14501}" ]]; then
+    LISTEN_ARGS=(
+        --listen "${XBRIDGE_LISTEN-127.0.0.1:14501}"
+        --auto-tls
+        --password-auth "${XBRIDGE_PASSWORD_AUTH:-auto}"
+        --pam-service xbridge
+    )
+fi
+
+RUN_BASE="/tmp/xbridge-run-${uid}"
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
     RUN_BASE="${XDG_RUNTIME_DIR}"
-else
-    RUN_BASE="/tmp/xbridge-run-${uid}"
+fi
+
+if [[ "${1:-}" == --systemd || "${1:-}" == --check ]]; then
+    if [[ -S "/run/xbridge-${uid}/service.sock" ]]; then
+        echo "System service already running. Use xb-server list and save work before switching modes." >&2
+        exit 78
+    fi
+    if [[ "$(loginctl show-user "$uid" -p Linger 2>/dev/null || true)" != Linger=yes ]]; then
+        echo 'Personal desktops would stop on logout. Ask an administrator to approve sudo loginctl enable-linger "$USER" or use the system gateway.' >&2
+        exit 78
+    fi
+    if [[ "${1:-}" == --check ]]; then
+        read -r -a extra <<<"${XBRIDGE_EXTRA_ARGS:-}"
+        startup=()
+        for ((i=0; i<${#extra[@]}; i++)); do
+            case "${extra[i]}" in
+                --xstartup) startup=(--xstartup "${extra[i+1]:-}") ;;
+                --xstartup=*) startup=("${extra[i]}") ;;
+            esac
+        done
+        /opt/xbridge/xb-server check-desktop --real-home --desktop "${XBRIDGE_DESKTOP:-auto}" \
+            --profiles "${XBRIDGE_PROFILES_DIR:-/var/tmp/xbridge-$uid}" "${startup[@]}"
+        echo "Personal socket: $RUN_BASE/xbridge/service.sock"
+        if (( ${#LISTEN_ARGS[@]} )); then
+            echo "TLS: ${LISTEN_ARGS[1]} (loopback requires a tunnel). SSH: use the host name."
+        else
+            echo "TLS disabled. Use SSH with the host name."
+        fi
+        exit 0
+    fi
+fi
+
+if [[ "$RUN_BASE" == "/tmp/xbridge-run-${uid}" ]]; then
     if [[ -L "$RUN_BASE" || ( -e "$RUN_BASE" && ! -O "$RUN_BASE" ) ]]; then
         echo "xbridge: unsafe runtime directory $RUN_BASE" >&2
         exit 1
@@ -63,22 +105,12 @@ if [[ -x /usr/bin/fcitx5 && -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; the
     PINYIN_ARGS=(--pinyin)
 fi
 
-LISTEN_ARGS=()
-if [[ "${XBRIDGE_NO_LISTEN:-0}" != "1" && -n "${XBRIDGE_LISTEN-127.0.0.1:14501}" ]]; then
-    LISTEN_ARGS=(
-        --listen "${XBRIDGE_LISTEN-127.0.0.1:14501}"
-        --auto-tls
-        --password-auth "${XBRIDGE_PASSWORD_AUTH:-auto}"
-        --pam-service xbridge
-    )
-fi
-
 EXTRA=()
 if [[ -n "${XBRIDGE_EXTRA_ARGS:-}" ]]; then
     read -r -a EXTRA <<<"$XBRIDGE_EXTRA_ARGS"
 fi
 
-exec /opt/xbridge/xb-server serve \
+exec /opt/xbridge/xb-server serve --managed \
     --socket "$RUN_DIR/service.sock" \
     --profiles "$PROFILES_DIR" \
     --xvfb /opt/xbridge/Xvfb \

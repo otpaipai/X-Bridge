@@ -30,12 +30,16 @@ pub const FEAT_DEVICE_MGMT: u32 = 65536;
 /// v0.9: multi-round PAM / 2FA challenge-response (`AuthChallenge` /
 /// `AuthRespond`) and data-loss-prevention policy (`QueryPolicy` / `Policy`).
 pub const FEAT_MFA_DLP: u32 = 131072;
+/// Optional owner-only session details. Existing Info and Catalog remain unchanged.
+pub const FEAT_DESKTOP_INFO: u32 = 1 << 18;
+pub const TAG_QUERY_DESKTOP: u16 = 104;
 pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
     | FEAT_CLUSTER_SHADOW
     | FEAT_LAUNCH_CATALOG
     | FEAT_V07_INPUT_CLIP
     | FEAT_DEVICE_MGMT
-    | FEAT_MFA_DLP;
+    | FEAT_MFA_DLP
+    | FEAT_DESKTOP_INFO;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +249,73 @@ pub struct DesktopProfile {
 pub struct LaunchCatalog {
     pub profiles: Vec<DesktopProfile>,
     pub nodes: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct CanvasLimits {
+    pub initial: Size,
+    pub capacity: Size,
+    pub fixed: bool,
+}
+
+impl CanvasLimits {
+    pub fn for_size(self, size: Size) -> std::result::Result<Size, Denial> {
+        if self.fixed && (size.w > self.capacity.w || size.h > self.capacity.h) {
+            return Err(Denial::Geometry);
+        }
+        session_capacity(self.capacity, size)
+    }
+}
+
+pub fn session_capacity(default_cap: Size, requested: Size) -> std::result::Result<Size, Denial> {
+    desktop_size(requested).map_err(|_| Denial::Geometry)?;
+    // Super-ultrawide requests (e.g. 5120x1440) keep their native height instead of
+    // inflating Xvfb backing height to 2160, avoiding ~50% unnecessary RAM usage.
+    // Standard displays (<= default_cap) retain full resize headroom up to MAX_PIXELS.
+    if requested.w > default_cap.w && requested.h <= default_cap.h {
+        return Ok(requested);
+    }
+    let expanded = Size {
+        w: default_cap.w.max(requested.w),
+        h: default_cap.h.max(requested.h),
+    };
+    if expanded.w <= MAX_SIDE
+        && expanded.h <= MAX_SIDE
+        && expanded.pixels().is_ok_and(|p| p <= MAX_PIXELS)
+    {
+        return Ok(expanded);
+    }
+    let max_w = ((MAX_PIXELS / requested.h as usize) as u32)
+        .min(MAX_SIDE)
+        .max(requested.w);
+    let w = default_cap.w.min(max_w).max(requested.w);
+    let max_h = ((MAX_PIXELS / w as usize) as u32)
+        .min(MAX_SIDE)
+        .max(requested.h);
+    let h = default_cap.h.min(max_h).max(requested.h);
+    Ok(Size { w, h })
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct DesktopInfo {
+    pub id: Id,
+    pub node: String,
+    pub display: u32,
+    pub capacity: Size,
+    pub exchange: String,
+    /// Path only. Never include X11 cookie contents.
+    pub authority: String,
+}
+
+impl DesktopInfo {
+    pub fn valid(&self) -> bool {
+        [&self.exchange, &self.authority]
+            .iter()
+            .all(|s| s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control))
+            && !self.node.is_empty()
+            && self.node.len() <= 64
+            && !self.node.chars().any(char::is_control)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -622,6 +693,9 @@ pub enum Control {
         token: String,
         response: String,
     },
+    QueryDesktop(Option<Id>),
+    Canvas(CanvasLimits),
+    DesktopDetails(DesktopInfo),
     QueryPolicy,
     Policy(DlpPolicy),
 }
@@ -718,6 +792,9 @@ impl fmt::Debug for Control {
                 .debug_struct("AuthRespond")
                 .field("token", token)
                 .finish_non_exhaustive(),
+            QueryDesktop(id) => t!("QueryDesktop", id),
+            Canvas(c) => t!("Canvas", c),
+            DesktopDetails(d) => t!("DesktopDetails", &d.id),
             QueryPolicy => f.write_str("QueryPolicy"),
             Policy(p) => t!("Policy", p),
         }
@@ -1226,6 +1303,32 @@ impl Control {
                 v.extend(response.as_bytes());
                 101
             }
+            QueryDesktop(id) => {
+                if let Some(id) = id {
+                    v.extend(id.0);
+                }
+                TAG_QUERY_DESKTOP
+            }
+            Canvas(c) => {
+                put_size(&mut v, c.initial)?;
+                put_size(&mut v, c.capacity)?;
+                v.push(c.fixed as u8);
+                105
+            }
+            DesktopDetails(d) => {
+                if !d.valid() {
+                    return Err(Error::Length);
+                }
+                v.extend(d.id.0);
+                string(&mut v, &d.node)?;
+                v.extend(d.display.to_le_bytes());
+                put_size(&mut v, d.capacity)?;
+                for field in [&d.exchange, &d.authority] {
+                    v.extend((field.len() as u16).to_le_bytes());
+                    v.extend(field.as_bytes());
+                }
+                106
+            }
             QueryPolicy => 102,
             Policy(p) => {
                 v.push(p.clipboard as u8);
@@ -1514,6 +1617,42 @@ impl Control {
                 }
                 AuthRespond { token, response }
             }
+            TAG_QUERY_DESKTOP => QueryDesktop(if p.body.is_empty() {
+                None
+            } else {
+                Some(read_id(&mut r)?)
+            }),
+            105 => {
+                let initial = desktop_size(r.size()?)?;
+                let capacity = desktop_size(r.size()?)?;
+                let fixed = match r.take(1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::Unsupported),
+                };
+                if initial.w > capacity.w || initial.h > capacity.h {
+                    return Err(Error::Bounds);
+                }
+                Canvas(CanvasLimits {
+                    initial,
+                    capacity,
+                    fixed,
+                })
+            }
+            106 => {
+                let d = DesktopInfo {
+                    id: read_id(&mut r)?,
+                    node: read_string(&mut r)?,
+                    display: r.u32()?,
+                    capacity: desktop_size(r.size()?)?,
+                    exchange: read_text16(&mut r, 4096)?,
+                    authority: read_text16(&mut r, 4096)?,
+                };
+                if !d.valid() {
+                    return Err(Error::Length);
+                }
+                DesktopDetails(d)
+            }
             102 => QueryPolicy,
             103 => {
                 let raw = r.take(2)?;
@@ -1560,6 +1699,48 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_query_roundtrips_and_bounds_metadata() {
+        let id = Id([7; 16]);
+        let initial = Size { w: 1280, h: 800 };
+        let capacity = Size { w: 4096, h: 2160 };
+        let mut limits = CanvasLimits {
+            initial,
+            capacity,
+            fixed: true,
+        };
+        let tall = Size { w: 1440, h: 2560 };
+        assert_eq!(limits.for_size(tall), Err(Denial::Geometry));
+        limits.fixed = false;
+        assert_eq!(limits.for_size(tall).unwrap().h, 2560);
+        let mut d = DesktopInfo {
+            id,
+            node: "cad01".into(),
+            display: 21,
+            capacity,
+            exchange: "/home/用户 A/X-Bridge".into(),
+            authority: "/var/tmp/xb/.run/Xauthority".into(),
+        };
+        for c in [
+            Control::QueryDesktop(None),
+            Control::QueryDesktop(Some(id)),
+            Control::Canvas(limits),
+            Control::DesktopDetails(d.clone()),
+        ] {
+            let mut p = c.encode().unwrap();
+            assert_eq!(Control::decode(&p).unwrap(), c);
+            p.body.push(0);
+            assert!(Control::decode(&p).is_err());
+        }
+        let mut p = Control::DesktopDetails(d.clone()).encode().unwrap();
+        *p.body.last_mut().unwrap() = b'\n';
+        assert!(Control::decode(&p).is_err());
+        d.authority = "relative".into();
+        assert!(Control::DesktopDetails(d.clone()).encode().is_err());
+        d.authority = "/".repeat(4097);
+        assert!(Control::DesktopDetails(d).encode().is_err());
+    }
 
     #[test]
     fn catalog_and_create_desktop_roundtrip_and_validate() {
@@ -2160,43 +2341,51 @@ mod tests {
             max_body: 72 * 1024 * 1024,
             version: "0.7.0".into(),
         };
-        let v08 = Requirements::local();
-        assert_eq!(v08.features, 0x3ffff);
+        let current = Requirements::local();
+        assert_eq!(current.features, 0x7ffff);
+        let v092 = Requirements {
+            features: 0x3ffff,
+            version: "0.9.2".into(),
+            ..current.clone()
+        };
+        assert!(!current.negotiate(&v092).unwrap().has(FEAT_DESKTOP_INFO));
+        assert!(!v092.negotiate(&current).unwrap().has(FEAT_DESKTOP_INFO));
+        assert!(current.negotiate(&current).unwrap().has(FEAT_DESKTOP_INFO));
         assert_eq!(
-            v08.negotiate(&v06),
+            current.negotiate(&v06),
             Some(Negotiated {
                 features: 0x7fff,
                 max_body: 36 * 1024 * 1024
             })
         );
         assert_eq!(
-            v06.negotiate(&v08),
+            v06.negotiate(&current),
             Some(Negotiated {
                 features: 0x7fff,
                 max_body: 36 * 1024 * 1024
             })
         );
         assert_eq!(
-            v08.negotiate(&v07),
+            current.negotiate(&v07),
             Some(Negotiated {
                 features: 0xffff,
                 max_body: 72 * 1024 * 1024
             })
         );
-        let neg = v08.negotiate(&v08).unwrap();
+        let neg = current.negotiate(&current).unwrap();
         assert!(neg.has(FEAT_DEVICE_MGMT));
-        assert!(!v08.negotiate(&v07).unwrap().has(FEAT_DEVICE_MGMT));
+        assert!(!current.negotiate(&v07).unwrap().has(FEAT_DEVICE_MGMT));
 
         let missing_base = Requirements {
             features: MIN_COMPAT_FEATURES ^ 128,
-            ..v08.clone()
+            ..current.clone()
         };
-        assert_eq!(v08.negotiate(&missing_base), None);
+        assert_eq!(current.negotiate(&missing_base), None);
 
         let tiny_body = Requirements {
             max_body: 4 * 1024 * 1024 - 1,
-            ..v08.clone()
+            ..current.clone()
         };
-        assert_eq!(v08.negotiate(&tiny_body), None);
+        assert_eq!(current.negotiate(&tiny_body), None);
     }
 }

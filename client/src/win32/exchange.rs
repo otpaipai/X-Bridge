@@ -271,7 +271,10 @@ pub fn install(hwnd: HWND, actions: &Actions) -> Result<()> {
 
     let menu = Menu::popup(labels)?;
     menu.item(WINDOWED, tr("Windowed", "窗口模式"))?;
-    menu.item(FULLSCREEN, tr("Full screen", "全屏显示"))?;
+    menu.item(
+        FULLSCREEN,
+        tr("Full screen (F8 opens the menu)", "全屏显示（F8 打开菜单）"),
+    )?;
     menu.item(SPAN, tr("All monitors", "跨所有显示器"))?;
     menu.separator()?;
     populate_display_scale_items(&menu)?;
@@ -420,7 +423,8 @@ enum Reply {
 enum FileActivity {
     Idle,
     Listing,
-    Transferring,
+    Uploading,
+    Downloading,
 }
 
 #[derive(Default)]
@@ -437,6 +441,7 @@ pub struct Actions {
     rate: Cell<Option<u16>>,
     ticket: RefCell<Option<Ticket>>,
     title: String,
+    pub(super) desktop_info: Option<xb_protocol::control::DesktopInfo>,
     assist_banner: RefCell<String>,
     reconnect_banner: RefCell<String>,
     pub combined_banner: RefCell<String>,
@@ -473,6 +478,7 @@ impl Actions {
         ticket: Option<Ticket>,
         dlp: DlpPolicy,
         title: String,
+        desktop_info: Option<xb_protocol::control::DesktopInfo>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         // Keep inheritance distinct from explicitly overriding a process cap.
@@ -493,6 +499,7 @@ impl Actions {
             rate: Cell::new(rate),
             ticket: RefCell::new(ticket),
             title,
+            desktop_info,
             assist_banner: RefCell::default(),
             reconnect_banner: RefCell::default(),
             combined_banner: RefCell::default(),
@@ -796,7 +803,10 @@ impl Actions {
         }
     }
     pub fn percent(&self) -> Option<u8> {
-        if self.activity.get() != FileActivity::Transferring {
+        if !matches!(
+            self.activity.get(),
+            FileActivity::Uploading | FileActivity::Downloading
+        ) {
             return None;
         }
         self.cancel.borrow().as_ref()?;
@@ -952,7 +962,8 @@ impl Actions {
         }
         self.activity.set(match req {
             files::Request::List => FileActivity::Listing,
-            _ => FileActivity::Transferring,
+            files::Request::Send(_) => FileActivity::Uploading,
+            files::Request::Receive { .. } => FileActivity::Downloading,
         });
         let (cancel, mut stop) = oneshot::channel();
         self.cancel.replace(Some(cancel));
@@ -1042,7 +1053,7 @@ impl Actions {
                 }
                 Reply::File(result) => {
                     self.cancel.take();
-                    self.activity.set(FileActivity::Idle);
+                    let activity = self.activity.replace(FileActivity::Idle);
                     // SAFETY: stop progress messages on our own window.
                     unsafe {
                         KillTimer(hwnd, PROGRESS);
@@ -1070,7 +1081,13 @@ impl Actions {
                             ),
                         ),
                         Some(Ok(files::Outcome::Complete(n))) => {
-                            self.status(hwnd, &format!("{}  {n} B", tr("Transferred", "已传输")))
+                            let mut text = format!("{}  {n} B", tr("Transferred", "已传输"));
+                            if activity == FileActivity::Uploading
+                                && let Some(d) = &self.desktop_info
+                            {
+                                text.push_str(&format!("  ·  {}/Inbox", d.exchange));
+                            }
+                            self.status(hwnd, &text)
                         }
                         Some(Ok(files::Outcome::Names(names))) if names.is_empty() => self.status(
                             hwnd,

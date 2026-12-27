@@ -6,8 +6,9 @@ use std::{sync::Arc, time::Duration};
 use xb_protocol::{
     Size,
     control::{
-        AuthState, Channel, ClusterInfo, Control, Denial, DlpPolicy, FEAT_MFA_DLP, Info,
-        LaunchCatalog, LoginRequest, MAX_CHALLENGE_RESPONSE, MAX_CONTROL, Ticket,
+        AuthState, CanvasLimits, Channel, ClusterInfo, Control, Denial, DesktopInfo, DlpPolicy,
+        FEAT_DESKTOP_INFO, FEAT_MFA_DLP, Id, Info, LaunchCatalog, LoginRequest,
+        MAX_CHALLENGE_RESPONSE, MAX_CONTROL, Ticket,
     },
 };
 use xb_transport::{
@@ -201,7 +202,14 @@ impl Connection {
                         pair,
                         self.mfa_prompter.as_ref(),
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| {
+                        if pair.is_some() {
+                            crate::pairing::pairing_error(e)
+                        } else {
+                            e
+                        }
+                    })?;
                     if let Some(device) = pair {
                         ensure!(
                             identity.paired_fingerprint.as_deref() == Some(device.fingerprint()),
@@ -399,6 +407,34 @@ async fn optional(wire: &mut Wire, request: Control) -> Result<Option<Control>> 
     }
 }
 
+async fn query_desktop(wire: &mut Wire, id: Option<Id>) -> Result<Option<Control>> {
+    if !wire.negotiated().has(FEAT_DESKTOP_INFO) {
+        return Ok(None);
+    }
+    wire.control(Control::QueryDesktop(id)).await?;
+    match Control::decode(&wire.read(MAX_CONTROL).await?)? {
+        Control::Denied(Denial::Protocol | Denial::Unavailable | Denial::Forbidden) => Ok(None),
+        Control::Denied(reason) => Err(anyhow::Error::new(ProtocolFailure::Denied(reason))),
+        reply => Ok(Some(reply)),
+    }
+}
+
+pub async fn canvas_limits(wire: &mut Wire) -> Result<Option<CanvasLimits>> {
+    match query_desktop(wire, None).await? {
+        None => Ok(None),
+        Some(Control::Canvas(limits)) => Ok(Some(limits)),
+        _ => bail!("unexpected launch limits"),
+    }
+}
+
+pub async fn desktop_info(wire: &mut Wire, id: Id) -> Result<Option<DesktopInfo>> {
+    match query_desktop(wire, Some(id)).await? {
+        None => Ok(None),
+        Some(Control::DesktopDetails(d)) if d.id == id => Ok(Some(d)),
+        _ => bail!("unexpected desktop details"),
+    }
+}
+
 pub async fn whoami(wire: &mut Wire) -> Result<Option<AuthState>> {
     match optional(wire, Control::WhoAmI).await? {
         None => Ok(None),
@@ -452,7 +488,11 @@ pub async fn create_desktop(
         (None, Some(sz)) => Control::CreateSized(name, sz),
         (None, None) => Control::Create(name),
     };
-    let Control::Details(s) = wire.request(request).await? else {
+    let Control::Details(s) = wire.request(request).await.map_err(|e| {
+        if xb_transport::as_denial(&e) == Some(Denial::Unavailable) {
+            e.context("desktop did not start. Check the selected X11 desktop, xstartup foreground command (exec xterm), and xbridge service journal")
+        } else {e}
+    })? else {
         bail!("expected new session");
     };
     Ok(s)
@@ -705,6 +745,8 @@ mod tests {
             server.control(Control::Welcome(v08.clone())).await
         })?;
         assert!(!client.negotiated().has(FEAT_MFA_DLP));
+        assert!(canvas_limits(&mut client).await?.is_none());
+        assert!(desktop_info(&mut client, Id([1; 16])).await?.is_none());
         assert_eq!(query_policy(&mut client).await?, DlpPolicy::default());
         Ok(())
     }

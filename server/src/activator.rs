@@ -64,6 +64,10 @@ pub fn resolve_local_socket_with(
     if systemd_sock.exists() {
         return systemd_sock;
     }
+    let personal = PathBuf::from(format!("/run/user/{my_uid}/xbridge/service.sock"));
+    if personal.exists() {
+        return personal;
+    }
     if let Some(xdg) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
         let candidate = xdg.join("xbridge/service.sock");
         if candidate.exists() {
@@ -143,44 +147,113 @@ pub async fn connect_local_socket(path: &Path) -> Result<Wire> {
     .await
 }
 
-pub async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {
-    let has_explicit =
-        explicit.is_some() || std::env::var_os("XBRIDGE_SOCKET").is_some_and(|v| !v.is_empty());
+/// Installed services share a node-local lock even when PAM does not
+/// supply XDG_RUNTIME_DIR. The open directory stays private and close-on-exec.
+pub fn managed_lock(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(path)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
+    let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    ensure!(
+        meta.uid() == uid() && meta.mode() & 0o077 == 0,
+        "{} must be private and owned by this user",
+        path.display()
+    );
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .context("another X-Bridge service already owns this account. Use xb-server list and save work before switching between personal and system services")?;
+    Ok(dir)
+}
+
+pub fn notify_ready() -> Result<()> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    };
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
+        let addr = if let Some(abstract_name) = path.as_bytes().strip_prefix(b"@") {
+            SocketAddr::from_abstract_name(abstract_name)?
+        } else {
+            SocketAddr::from_pathname(path)?
+        };
+        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &addr)?;
+    }
+    Ok(())
+}
+
+pub fn explicit_socket(explicit: &Option<PathBuf>) -> bool {
+    explicit.is_some() || std::env::var_os("XBRIDGE_SOCKET").is_some_and(|v| !v.is_empty())
+}
+
+pub async fn local_wire(explicit: Option<PathBuf>, activate: bool, json: bool) -> Result<Wire> {
+    let selected = explicit_socket(&explicit);
     let path = resolve_local_socket(explicit);
-    match connect_local_socket(&path).await {
-        Ok(wire) => Ok(wire),
-        Err(first_err) => {
-            if is_incompatible(&first_err) {
-                return Err(first_err);
-            }
-            let activate_path = Path::new(DEFAULT_ACTIVATE_SOCKET);
-            if has_explicit
-                || !is_cold_start_connect_error(&first_err)
-                || fs::symlink_metadata(activate_path).is_err()
-            {
-                return Err(first_err);
-            }
-            try_activate_local_service(activate_path, uid()).await?;
+    let system = PathBuf::from(format!("/run/xbridge-{}/service.sock", uid()));
+    let personal = PathBuf::from(format!("/run/user/{}/xbridge/service.sock", uid()));
+    if !selected && system.exists() && personal.exists() {
+        anyhow::bail!(
+            "two X-Bridge services found. Select --socket {} (system) or --socket {} (personal)",
+            system.display(),
+            personal.display()
+        );
+    }
+    let wire = match connect_local_socket(&path).await {
+        Ok(wire) => wire,
+        Err(first)
+            if activate
+                && !selected
+                && path == system
+                && is_cold_start_connect_error(&first)
+                && Path::new(DEFAULT_ACTIVATE_SOCKET).exists() =>
+        {
+            let hint = || {
+                format!(
+                    "system desktop service failed. Run /opt/xbridge/check-runtime.sh --desktop auto and journalctl -u xbridge-session@{} -n 30",
+                    uid()
+                )
+            };
+            try_activate_local_service(Path::new(DEFAULT_ACTIVATE_SOCKET), uid())
+                .await
+                .with_context(hint)?;
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
-                let candidate = resolve_local_socket(None);
-                match connect_local_socket(&candidate).await {
-                    Ok(wire) => return Ok(wire),
-                    Err(err) => {
-                        if is_incompatible(&err) {
-                            return Err(err);
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(
-                                err.context("activated local user service did not become ready")
-                            );
-                        }
+                match connect_local_socket(&path).await {
+                    Ok(wire) => break wire,
+                    Err(e) if is_cold_start_connect_error(&e) && Instant::now() < deadline => {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
+                    Err(e) => return Err(e.context(hint())),
                 }
             }
         }
+        Err(e) => {
+            return Err(e.context(format!(
+                "local service {} (select another with --socket)",
+                path.display()
+            )));
+        }
+    };
+    if !json {
+        let mode = if path == system {
+            "system"
+        } else if path == personal {
+            "personal"
+        } else {
+            "local"
+        };
+        eprintln!("X-Bridge {mode} · uid={} · {}", uid(), path.display());
     }
+    Ok(wire)
 }
 
 #[cfg(test)]
@@ -190,6 +263,17 @@ mod tests {
     use tokio::net::UnixListener;
     use xb_protocol::control::Requirements;
     use xb_transport::ProtocolFailure;
+
+    #[test]
+    fn managed_backend_lock_is_exclusive_and_released_on_close() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("xb-managed-{}", getrandom::u64().unwrap()));
+        let first = managed_lock(&path)?;
+        assert!(managed_lock(&path).is_err());
+        drop(first);
+        drop(managed_lock(&path)?);
+        fs::remove_dir(path)?;
+        Ok(())
+    }
 
     #[test]
     fn incompatible_error_is_never_treated_as_cold_start() {

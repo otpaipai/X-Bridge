@@ -14,8 +14,8 @@ use crate::{
         AccountDirectory, AuthLimiter, AuthorizedCertCache, CertIndex, NssAccount, PamStep,
         PasswordAuthMode, PendingMfa, SecretAuthStart, check_admin_shadow_policy,
         default_user_config_dir, ensure_auto_tls, fingerprint_matches, generate_challenge_token,
-        list_paired_device_entries, log_auth_attempt, revoke_paired_device, save_paired_cert,
-        save_paired_cert_shared, start_secret_auth,
+        list_paired_device_entries, log_auth_attempt, revoke_paired_device, save_device,
+        start_secret_auth,
     },
     cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions_async},
     dlp::{self, DlpAuditContext},
@@ -536,23 +536,16 @@ pub async fn run(args: Options) -> Result<()> {
         },
     )?;
 
+    let listener = TcpListener::bind(args.listen).await?;
+    let local_addr = listener.local_addr()?;
     if let Some(pub_out) = &args.public_cert_out {
         if let Some(parent) = pub_out.parent() {
             fs::create_dir_all(parent)?;
         }
         let pem = encode_pem_cert(gate.server_cert_der())?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(pub_out)?;
-        f.write_all(pem.as_bytes())?;
-        f.sync_all()?;
+        crate::authn::write_atomic(pub_out, pem.as_bytes(), 0o644)?;
     }
 
-    let listener = TcpListener::bind(args.listen).await?;
-    let local_addr = listener.local_addr()?;
     let node_name = args.node_name.unwrap_or_else(default_node_name);
     let dlp_policy = DlpPolicy {
         clipboard: args.clipboard_policy,
@@ -779,11 +772,6 @@ impl NodeGateway {
     }
 
     async fn persist_device_pair(&self, acct: &NssAccount, pair: &DevicePair) -> Result<String> {
-        let store = self.pairing_store.clone();
-        let user_name = acct.user.clone();
-        let pair_for_store = pair.clone();
-        let fp = tokio::task::spawn_blocking(move || store.record(&user_name, &pair_for_store))
-            .await??;
         let auth_dir = acct.authorized_clients_dir();
         let shared_dir = self
             .shared_authorized_root
@@ -792,55 +780,43 @@ impl NodeGateway {
         let pair_for_fs = pair.clone();
         let auth_dir_fs = auth_dir.clone();
         let shared_dir_fs = shared_dir.clone();
-        let wrote_directly = tokio::task::spawn_blocking(move || -> Result<()> {
-            save_paired_cert(&auth_dir_fs, &pair_for_fs)?;
-            if let Some(sd) = &shared_dir_fs {
-                save_paired_cert_shared(sd, &pair_for_fs)?;
-            }
-            Ok(())
+        let direct = tokio::task::spawn_blocking(move || {
+            save_device(&auth_dir_fs, shared_dir_fs.as_deref(), &pair_for_fs)
         })
         .await?;
-        let persisted_auth = match wrote_directly {
-            Ok(()) => {
-                self.cert_cache.invalidate(&auth_dir);
-                if let Some(sd) = &shared_dir {
-                    self.cert_cache.invalidate(sd);
-                }
-                true
-            }
-            Err(direct_err) => match self.connect_or_activate_own_backend(acct).await {
-                Ok(mut backend) => {
-                    let resp = backend.request(Control::PairDevice(pair.clone())).await;
-                    let _ = backend.finish().await;
-                    self.cert_cache.invalidate(&auth_dir);
-                    if let Some(sd) = &shared_dir {
-                        self.cert_cache.invalidate(sd);
-                    }
-                    match resp {
-                        Ok(Control::Paired(_)) => true,
-                        Ok(Control::Denied(d)) => {
-                            return Err(anyhow::Error::new(ProtocolFailure::Denied(d)));
-                        }
-                        Err(e) => {
-                            return Err(e.context("backend PairDevice failed"));
-                        }
-                        _ => false,
-                    }
-                }
-                Err(e) => {
-                    return Err(direct_err.context(format!(
-                        "could not save paired cert directly or via backend: {e}"
-                    )));
-                }
-            },
-        };
-        if persisted_auth {
-            self.cert_index.write().unwrap().insert(
-                pair.cert_der.clone(),
-                fp.clone(),
-                TlsPeerIdentity::User(acct.clone()),
+        if let Err(direct_err) = direct {
+            let mut backend = self
+                .connect_or_activate_own_backend(acct)
+                .await
+                .with_context(|| format!("device store unavailable ({direct_err:#})"))?;
+            let resp = backend.request(Control::PairDevice(pair.clone())).await;
+            let _ = backend.finish().await;
+            ensure!(
+                matches!(
+                    resp.context("backend PairDevice failed")?,
+                    Control::Paired(_)
+                ),
+                "backend did not confirm pairing"
             );
         }
+        // The authorized directories are authoritative. A failure to update the
+        // optional lookup hint must not turn a committed pairing into a failure.
+        self.cert_cache.invalidate(&auth_dir);
+        if let Some(sd) = &shared_dir {
+            self.cert_cache.invalidate(sd);
+        }
+        let fp = fingerprint_sha256(&pair.cert_der);
+        let store = self.pairing_store.clone();
+        let user = acct.user.clone();
+        let device = pair.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || store.record(&user, &device)).await? {
+            eprintln!("paired device index update failed: {e:#}");
+        }
+        self.cert_index.write().unwrap().insert(
+            pair.cert_der.clone(),
+            fp.clone(),
+            TlsPeerIdentity::User(acct.clone()),
+        );
         Ok(fp)
     }
 
@@ -1002,7 +978,20 @@ impl NodeGateway {
                                     log_auth_attempt(&acct.user, Some(peer_ip), "ok");
                                     let fp = match &req.pair {
                                         Some(pair) => {
-                                            let f = self.persist_device_pair(&acct, pair).await?;
+                                            let f = match self
+                                                .persist_device_pair(&acct, pair)
+                                                .await
+                                            {
+                                                Ok(fp) => fp,
+                                                Err(e) => {
+                                                    eprintln!("device pairing unavailable: {e:#}");
+                                                    wire.control(Control::Denied(
+                                                        Denial::Unavailable,
+                                                    ))
+                                                    .await?;
+                                                    continue;
+                                                }
+                                            };
                                             self.audit.emit(
                                                 "device_pair",
                                                 Some(&acct.user),
@@ -1226,7 +1215,20 @@ impl NodeGateway {
                                     log_auth_attempt(&acct.user, Some(peer_ip), "ok");
                                     let fp = match &mfa.pair {
                                         Some(pair) => {
-                                            let f = self.persist_device_pair(&acct, pair).await?;
+                                            let f = match self
+                                                .persist_device_pair(&acct, pair)
+                                                .await
+                                            {
+                                                Ok(fp) => fp,
+                                                Err(e) => {
+                                                    eprintln!("device pairing unavailable: {e:#}");
+                                                    wire.control(Control::Denied(
+                                                        Denial::Unavailable,
+                                                    ))
+                                                    .await?;
+                                                    continue;
+                                                }
+                                            };
                                             self.audit.emit(
                                                 "device_pair",
                                                 Some(&acct.user),
@@ -1357,7 +1359,14 @@ impl NodeGateway {
                     wire.control(Control::Policy(effective)).await?;
                 }
                 Control::PairDevice(pair) => {
-                    let fp = self.persist_device_pair(&caller, &pair).await?;
+                    let fp = match self.persist_device_pair(&caller, &pair).await {
+                        Ok(fp) => fp,
+                        Err(e) => {
+                            eprintln!("device pairing unavailable: {e:#}");
+                            wire.control(Control::Denied(Denial::Unavailable)).await?;
+                            continue;
+                        }
+                    };
                     self.audit.emit(
                         "device_pair",
                         Some(&caller.user),
@@ -1660,7 +1669,17 @@ impl NodeGateway {
                     }
                     let backend = own_backend.as_mut().unwrap();
                     match other {
-                        Control::List | Control::ListCatalog | Control::Get(_) => {
+                        Control::QueryDesktop(_)
+                            if !backend
+                                .negotiated()
+                                .has(xb_protocol::control::FEAT_DESKTOP_INFO) =>
+                        {
+                            wire.control(Control::Denied(Denial::Protocol)).await?;
+                        }
+                        Control::List
+                        | Control::ListCatalog
+                        | Control::Get(_)
+                        | Control::QueryDesktop(_) => {
                             backend.control(other).await?;
                             let reply = backend.read(MAX_BODY).await?;
                             wire.send(&reply).await?;
@@ -2355,14 +2374,14 @@ mod tests {
         assert!(!idx_map.contains_key(&dev.cert_der));
 
         // Present in shared authorized dir (02750/0640) -> ALLOWED!
-        save_paired_cert_shared(&shared_root.join(my_uid.to_string()), &pair)?;
+        crate::authn::store::save_paired_cert_shared(&shared_root.join(my_uid.to_string()), &pair)?;
         cache.invalidate(&shared_root.join(my_uid.to_string()));
         let idx_map = build_cert_index(&accounts, &cache, &store, Some(&shared_root));
         assert!(idx_map.contains_key(&dev.cert_der));
 
         // Present in user's private authorized_clients/ even without paired_clients.json -> ALLOWED!
         let dev2 = generate_client_identity("workstation-direct", 30)?;
-        save_paired_cert(
+        crate::authn::store::save_paired_cert(
             &auth_dir,
             &DevicePair {
                 label: "workstation-direct".into(),
