@@ -54,13 +54,21 @@ Choose one service per account. Check as that user before creating a desktop:
   /opt/xbridge/check-runtime.sh --desktop auto --real-home
   No X11 desktop? Install xterm or your desktop environment first.
 
-  System gateway (recommended for remote connections):
+Install footprints (on headless nodes):
+  - Minimal (reuse existing desktop): core runtime only (Xvfb, dbus-run-session,
+    xkbcomp, xkeyboard-config, Mesa llvmpipe, openssh-clients, python3).
+  - Full Chinese desktop: enable EPEL and install XFCE (xfce4-session, xfwm4,
+    xfce4-panel, xfce4-terminal, xterm), fcitx5 and CJK fonts.
+
+  System gateway (recommended for remote / multi-user connections):
     sudo systemctl enable --now xbridge-node
     Connect to HOST:14500. SSH uses HOST when the subsystem is configured.
 
   Personal service (local TLS 127.0.0.1:14501, SSH or a tunnel for remote use):
     Requires approval to keep services running after logout.
     sudo loginctl enable-linger "$USER"
+    On shared nodes with port 14501 in use, set XBRIDGE_NO_LISTEN=1 (SSH-only)
+    or another XBRIDGE_LISTEN port in ~/.config/xbridge/user.env.
     /opt/xbridge/check-runtime.sh --personal && systemctl --user enable --now xbridge
 
   xb-server list shows the current service without starting a second one.

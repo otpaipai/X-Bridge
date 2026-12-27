@@ -21,7 +21,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
-DEFAULT_VERSION = '0.9.3'
+DEFAULT_VERSION = '0.9.4'
 DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
 
 # Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).
@@ -179,7 +179,6 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
     configs = [
         (f'pam.d/xbridge{pam_suffix}', 'etc/pam.d/xbridge'),
         (f'pam.d/xbridge-session{pam_suffix}', 'etc/pam.d/xbridge-session'),
-        ('sshd_config.d/xbridge.conf', 'etc/ssh/sshd_config.d/xbridge.conf'),
         ('xbridge/user.env', 'etc/xbridge/user.env'),
         ('xbridge/node.env', 'etc/xbridge/node.env'),
         ('xbridge/xstartup.example', 'etc/xbridge/xstartup.example'),
@@ -187,7 +186,13 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
         ('xbridge/pre-session.d/00-site-env.sh.example', 'etc/xbridge/pre-session.d/00-site-env.sh.example'),
     ]
     if flavor == 'deb':
+        # Install the sshd drop-in via postinst so apt remove cleans up the
+        # unmodified default without leaving a dangling Subsystem entry, while
+        # preserving customized files and allowing clean reinstall.
+        configs.insert(2, ('sshd_config.d/xbridge.conf', 'usr/share/xbridge/sshd_config.d/xbridge.conf'))
         configs.insert(3, ('ufw/xbridge', 'etc/ufw/applications.d/xbridge'))
+    else:
+        configs.insert(2, ('sshd_config.d/xbridge.conf', 'etc/ssh/sshd_config.d/xbridge.conf'))
     for src_rel, dst_rel in configs:
         copy_asset(ASSETS / 'config' / src_rel, stage / dst_rel, 0o644)
 
