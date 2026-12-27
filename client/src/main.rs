@@ -84,21 +84,30 @@ enum Action {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Send one regular file to the session's X-Bridge/Inbox without overwriting.
+    /// Send one or more files or directories to Inbox. Never overwrite.
     Send {
         id: Id,
-        source: PathBuf,
+        #[arg(required=true,num_args=1..)]
+        source: Vec<PathBuf>,
     },
-    /// List Outbox files. JSON complete is true, false (scan limit) or null (legacy).
+    /// List Outbox files. Use --directory . for files and folders.
     Files {
         id: Id,
+        #[arg(long)]
+        directory: Option<String>,
     },
-    /// Fetch one Outbox file into a new local file.
+    /// Save one file with --out or copy selected files and folders under --into.
     Receive {
         id: Id,
-        name: String,
+        #[arg(required=true,num_args=1..)]
+        name: Vec<String>,
+        #[arg(long, required_unless_present = "into", conflicts_with = "into")]
+        out: Option<PathBuf>,
         #[arg(long)]
-        out: PathBuf,
+        into: Option<PathBuf>,
+        /// Parent folder relative to Outbox. Use / between components.
+        #[arg(long, requires = "into", name = "from")]
+        from: Option<String>,
     },
     List,
     Create {
@@ -470,23 +479,44 @@ async fn main() -> Result<()> {
         Action::ClipboardGet { id, out } => {
             clipboard::command(&connection, &mut wire, id, clipboard::Action::Get(out)).await?
         }
-        Action::Send { id, source } => {
-            files::command(&connection, &mut wire, id, files::Request::Send(source)).await?
+        Action::Send { id, mut source } => {
+            let request = if source.len() == 1 && std::fs::symlink_metadata(&source[0])?.is_file() {
+                files::Request::Send(source.remove(0))
+            } else {
+                files::Request::SendMany(source)
+            };
+            files::command(&connection, &mut wire, id, request).await?
         }
-        Action::Files { id } => {
-            files::command(&connection, &mut wire, id, files::Request::List).await?
+        Action::Files { id, directory } => {
+            let request = if let Some(folder) = directory {
+                files::Request::Browse(files::folder_components(&folder)?)
+            } else {
+                files::Request::List
+            };
+            files::command(&connection, &mut wire, id, request).await?
         }
-        Action::Receive { id, name, out } => {
-            files::command(
-                &connection,
-                &mut wire,
-                id,
+        Action::Receive {
+            id,
+            mut name,
+            out,
+            into,
+            from,
+        } => {
+            let request = if let Some(destination) = out {
+                ensure!(name.len() == 1, "use --into DIRECTORY for multiple items");
                 files::Request::Receive {
-                    name,
-                    destination: out,
-                },
-            )
-            .await?
+                    name: name.remove(0),
+                    destination,
+                }
+            } else {
+                let folder = files::folder_components(from.as_deref().unwrap_or("."))?;
+                files::Request::Fetch(files::Selection {
+                    folder,
+                    names: name,
+                    destination: into.context("missing destination directory")?,
+                })
+            };
+            files::command(&connection, &mut wire, id, request).await?
         }
         Action::List => {
             let Control::Sessions(items) = wire.request(Control::List).await? else {

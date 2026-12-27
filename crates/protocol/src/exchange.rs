@@ -9,6 +9,23 @@ pub const ENTRIES: usize = 128;
 /// Bound total memory and work for one directory snapshot, independently
 /// of the wire packet size. The user is told when the scan stops early.
 pub const MAX_LISTING: usize = 16_384;
+pub const MAX_DEPTH: usize = 32;
+
+/// A tree stream cannot switch directions. Only normal file messages may
+/// carry payload. Enter and Leave always operate on one checked component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Upload,
+    Download,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    /// A directory has no size. Empty files carry Some(0).
+    pub size: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PageEnd {
@@ -83,6 +100,10 @@ fn put_names(buf: &mut Vec<u8>, names: Vec<String>, end: Option<PageEnd>) -> Res
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum FileMessage {
+    Batch(Direction),
+    Enter(String),
+    Leave,
+    Children(Vec<Entry>, PageEnd),
     List,
     ListPages,
     Page(Vec<String>, PageEnd),
@@ -101,6 +122,10 @@ impl fmt::Debug for FileMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use FileMessage::*;
         f.write_str(match self {
+            Batch(_) => "Batch",
+            Enter(_) => "Enter",
+            Leave => "Leave",
+            Children(..) => "Children",
             List => "List",
             ListPages => "ListPages",
             Page(..) => "Page",
@@ -124,6 +149,26 @@ impl FileMessage {
         }
         let mut body = Vec::new();
         let (kind, frame) = match self {
+            Batch(direction) => (12, u64::from(direction == Direction::Download)),
+            Enter(name) => {
+                put_name(&mut body, &name)?;
+                (13, 0)
+            }
+            Leave => (14, 0),
+            Children(entries, end) => {
+                if entries.len() > ENTRIES || (end == PageEnd::More && entries.len() != ENTRIES) {
+                    return Err(Error::Limit);
+                }
+                body.push(entries.len() as u8);
+                for entry in entries {
+                    put_name(&mut body, &entry.name)?;
+                    if entry.size.is_some_and(|n| n > FILE_LIMIT) {
+                        return Err(Error::Limit);
+                    }
+                    body.extend_from_slice(&entry.size.unwrap_or(u64::MAX).to_le_bytes());
+                }
+                (15, end as u64)
+            }
             List => (0, 0),
             ListPages => (10, 0),
             Page(names, end) => {
@@ -186,6 +231,34 @@ impl FileMessage {
         }
         let mut r = Reader::new(&p.body);
         let message = match kind {
+            12 if n == 0 => Batch(Direction::Upload),
+            12 if n == 1 => Batch(Direction::Download),
+            13 if n == 0 => Enter(read_name(&mut r)?),
+            14 if n == 0 => Leave,
+            15 if n <= 2 => {
+                let count = usize::from(r.take(1)?[0]);
+                if count > ENTRIES || (n == 0 && count != ENTRIES) {
+                    return Err(Error::Limit);
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let name = read_name(&mut r)?;
+                    let size = match u64::from_le_bytes(r.take(8)?.try_into().unwrap()) {
+                        u64::MAX => None,
+                        n if n <= FILE_LIMIT => Some(n),
+                        _ => return Err(Error::Limit),
+                    };
+                    entries.push(Entry { name, size });
+                }
+                Children(
+                    entries,
+                    match n {
+                        0 => PageEnd::More,
+                        1 => PageEnd::Complete,
+                        _ => PageEnd::Truncated,
+                    },
+                )
+            }
             0 if n == 0 => List,
             10 if n == 0 => ListPages,
             1 | 11 if (kind == 1 && n == 0) || (kind == 11 && n <= 2) => {
@@ -302,6 +375,43 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_messages_are_bounded_components() {
+        use FileMessage::*;
+        let page = vec![
+            Entry {
+                name: "库".into(),
+                size: None,
+            },
+            Entry {
+                name: "empty".into(),
+                size: Some(0),
+            },
+            Entry {
+                name: "large".into(),
+                size: Some(FILE_LIMIT),
+            },
+        ];
+        for m in [
+            Batch(Direction::Upload),
+            Batch(Direction::Download),
+            Enter("目录".into()),
+            Leave,
+            Children(page.clone(), PageEnd::Complete),
+        ] {
+            let p = m.clone().encode(1).unwrap();
+            assert!((60..=63).contains(&p.tag));
+            assert_eq!(FileMessage::decode(p, 1).unwrap(), m);
+        }
+        for name in ["", ".", "..", "a/b", "a\\b", "NUL", "x:"] {
+            assert!(Enter(name.into()).encode(1).is_err());
+        }
+        assert!(Children(page, PageEnd::More).encode(1).is_err());
+        let mut bad = Batch(Direction::Upload).encode(1).unwrap();
+        bad.stamp.frame = 2;
+        assert!(FileMessage::decode(bad, 1).is_err());
+    }
 
     #[test]
     fn file_pages_bound_the_count_names_and_terminal_marker() {

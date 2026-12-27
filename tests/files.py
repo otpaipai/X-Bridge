@@ -6,6 +6,7 @@ import filecmp
 import os
 from pathlib import Path
 import random
+import shutil
 import subprocess as sp
 import tempfile
 import time
@@ -102,6 +103,54 @@ def basic(work,home,sid,native,secure):
     require(not list(work.glob('*.part')) and not list(inbox.glob('*.part')),'leftover partial file')
 
 
+def batches(work,home,sid,native,secure,jump):
+    inbox=home/'X-Bridge/Inbox'
+    outbox=home/'X-Bridge/Outbox'
+    source=work/'目录 Ω'
+    (source/'sub'/'empty').mkdir(parents=True)
+    (source/'sub'/'a.txt').write_bytes(b'folder data')
+    (source/'zero').touch()
+    extra=work/'report.bin'
+    extra.write_bytes(bytes(range(256))*400)
+    expected=(extra.stat().st_size+11,3,3)
+    def counts(r):
+        require((r['bytes'],r['files'],r['directories'])==expected,r)
+    counts(cli(secure,'send',sid,source,extra))
+    require((inbox/source.name/'sub'/'empty').is_dir(),'lost empty directory')
+    rejected(native,'send',sid,source)
+    wait_detach(native,sid)
+    for p in (source,extra):
+        (inbox/p.name).rename(outbox/p.name)
+    top=cli(jump,'files',sid,'--directory','.')
+    require(any(e['directory'] and e['name']==source.name for e in top['entries']),'directory not listed')
+    sub=source.name+'/sub'
+    listing=cli(native,'files',sid,'--directory',sub)
+    require([e['name'] for e in listing['entries']]==['a.txt','empty'] and listing['complete'],listing)
+    out=work/'batch-copy'
+    out.mkdir()
+    counts(cli(jump,'receive',sid,source.name,extra.name,'--into',out))
+    require((out/extra.name).read_bytes()==extra.read_bytes() and (out/source.name/'zero').stat().st_size==0 and
+            (out/source.name/'sub'/'empty').is_dir(),'batch mismatch')
+    cli(secure,'receive',sid,'--from',sub,'a.txt','--into',out)
+    require((out/'a.txt').read_bytes()==b'folder data','nested download')
+    rejected(native,'receive',sid,source.name,'--into',out)
+    wait_detach(native,sid)
+    partial=work/'bad-folder'
+    partial.mkdir()
+    (partial/'copy').symlink_to(extra)
+    rejected(native,'send',sid,partial)
+    wait_detach(native,sid)
+    require(not (inbox/partial.name).exists() and not list(inbox.glob('*.part')),'published partial folder')
+    partial.rename(outbox/partial.name)
+    rejected(native,'receive',sid,partial.name,'--into',out)
+    wait_detach(native,sid)
+    require(not (out/partial.name).exists() and not list(out.glob('*.part')),'incomplete download exposed')
+    for d in [source.name,partial.name]:
+        shutil.rmtree(outbox/d)
+    (outbox/extra.name).unlink()
+    print('Batch folders: TLS, SSH and jump, unicode, empty, partial, collision and nested copy passed',flush=True)
+
+
 def listing(work,home,sid,native,secure):
     outbox=home/'X-Bridge/Outbox'
     expected=['芯片 A ③.txt']
@@ -155,6 +204,7 @@ def main():
             sid=cli(native,'create','Transfers')['id']
             home=profiles/sid
             desktop_ready(home)
+            batches(work,home,sid,native,ssh(work),portable(work,True))
             basic(work,home,sid,native,ssh(work))
             listing(work,home,sid,native,ssh(work))
             paced(work,home,sid,native)

@@ -1,6 +1,7 @@
 //! File operations are relative to directory descriptors opened on creation
 //! of this private session. A transfer never evaluates a peer-supplied path.
 use crate::dlp::DlpAuditContext;
+mod tree;
 use anyhow::{Result, bail, ensure};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use sha2::{Digest, Sha256};
@@ -266,6 +267,23 @@ pub async fn serve_with_policy(
                 }
             }
         }
+        Batch(direction) => tree::serve(stream, folders, active, audit, direction).await,
+        _ => transfer(stream, folders, active, audit, msg, None).await,
+    }
+}
+
+type UploadReceipts = Vec<(String, u64, String)>;
+
+async fn transfer(
+    stream: &mut Stream<'_>,
+    folders: Folders,
+    active: &watch::Receiver<bool>,
+    audit: &DlpAuditContext,
+    msg: FileMessage,
+    staged: Option<&mut UploadReceipts>,
+) -> Result<()> {
+    use FileMessage::*;
+    match msg {
         Upload(name, size) => {
             let create_name = name.clone();
             let create_folders = folders.clone();
@@ -280,7 +298,11 @@ pub async fn serve_with_policy(
             let commit_name = name.clone();
             let active_rx = active.clone();
             tokio::task::spawn_blocking(move || pending.commit(&commit_name, &active_rx)).await??;
-            audit.log_file_transfer("file_upload", &name, size, &sha256_hex);
+            if let Some(logs) = staged {
+                logs.push((name, size, sha256_hex));
+            } else {
+                audit.log_file_transfer("file_upload", &name, size, &sha256_hex);
+            }
             stream.send(Stored(size)).await
         }
         Download(name, mbps) => {

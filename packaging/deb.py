@@ -21,7 +21,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
-DEFAULT_VERSION = '0.9.4'
+DEFAULT_VERSION = '0.9.5'
 DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
 
 # Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).

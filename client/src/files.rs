@@ -1,8 +1,10 @@
 //! Files are moved only on an explicit user action. Neither peer can
 //! unilaterally select a path on the other computer.
+mod batch;
 use crate::connection::Connection;
 use crate::live::View;
 use anyhow::{Context, Result, bail, ensure};
+pub use batch::{Directory, Selection, folder_components};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -15,12 +17,21 @@ use xb_transport::{Wire, transfer::Stream};
 
 pub enum Request {
     List,
+    Browse(Vec<String>),
+    SendMany(Vec<PathBuf>),
+    Fetch(Selection),
     Send(PathBuf),
     Receive { name: String, destination: PathBuf },
 }
 
 pub enum Outcome {
     Names(Listing),
+    Directory(Directory),
+    Batch {
+        files: usize,
+        directories: usize,
+        bytes: u64,
+    },
     Complete(u64),
 }
 
@@ -159,6 +170,18 @@ pub async fn run(
     request: Request,
     progress: impl Fn(u64, u64),
 ) -> Result<Outcome> {
+    run_with_index(endpoint, ticket, request, |_, _, done, total| {
+        progress(done, total)
+    })
+    .await
+}
+
+pub async fn run_with_index(
+    endpoint: &Connection,
+    ticket: &Ticket,
+    request: Request,
+    progress: impl Fn(usize, usize, u64, u64),
+) -> Result<Outcome> {
     use FileMessage::*;
     let mbps = rate(endpoint)?;
     let mut wire = endpoint.bind(ticket, Channel::Files).await?;
@@ -166,7 +189,11 @@ pub async fn run(
         wire: &mut wire,
         epoch: ticket.epoch,
     };
+    let one = |n, size| progress(1, 1, n, size);
     let outcome = match request {
+        Request::Browse(_) | Request::SendMany(_) | Request::Fetch(_) => {
+            batch::run(&mut stream, request, mbps, &progress).await?
+        }
         Request::List => {
             let paged = stream.wire.negotiated().has(FEAT_FILE_PAGES);
             stream.send(if paged { ListPages } else { List }).await?;
@@ -193,7 +220,7 @@ pub async fn run(
                 stream.receive().await? == Ready(size),
                 "invalid upload receipt"
             );
-            stream.transmit(&mut file, size, mbps, progress).await?;
+            stream.transmit(&mut file, size, mbps, one).await?;
             Outcome::Complete(size)
         }
         Request::Receive { name, destination } => {
@@ -203,7 +230,7 @@ pub async fn run(
             let Ready(size) = stream.receive().await? else {
                 bail!("expected download header");
             };
-            stream.collect(&mut out, size, progress).await?;
+            stream.collect(&mut out, size, one).await?;
             out.sync_all().await?;
             drop(out);
             stage.publish(&destination)?;
@@ -241,6 +268,16 @@ pub async fn command(
     let message = match outcome? {
         Outcome::Complete(bytes) => {
             serde_json::json!({"epoch":epoch,"bytes":bytes,"elapsed_us":started.elapsed().as_micros() as u64})
+        }
+        Outcome::Batch {
+            files,
+            directories,
+            bytes,
+        } => {
+            serde_json::json!({"epoch":epoch,"files":files,"directories":directories,"bytes":bytes,"elapsed_us":started.elapsed().as_micros() as u64})
+        }
+        Outcome::Directory(d) => {
+            serde_json::json!({"epoch":epoch,"folder":d.folder,"complete":d.complete,"entries":d.entries.iter().map(|e|serde_json::json!({"name":e.name,"directory":e.size.is_none(),"bytes":e.size})).collect::<Vec<_>>()})
         }
         Outcome::Names(listing) => {
             let warning = match listing.complete {

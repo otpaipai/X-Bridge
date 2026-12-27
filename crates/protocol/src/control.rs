@@ -34,6 +34,8 @@ pub const FEAT_MFA_DLP: u32 = 131072;
 pub const FEAT_DESKTOP_INFO: u32 = 1 << 18;
 /// One bounded, sorted Outbox listing over multiple authenticated packets.
 pub const FEAT_FILE_PAGES: u32 = 1 << 19;
+/// Single-direction batches and typed, component-by-component folder traversal.
+pub const FEAT_FILE_TREE: u32 = 1 << 20;
 pub const TAG_QUERY_DESKTOP: u16 = 104;
 pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
     | FEAT_CLUSTER_SHADOW
@@ -42,7 +44,8 @@ pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
     | FEAT_DEVICE_MGMT
     | FEAT_MFA_DLP
     | FEAT_DESKTOP_INFO
-    | FEAT_FILE_PAGES;
+    | FEAT_FILE_PAGES
+    | FEAT_FILE_TREE;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2345,7 +2348,14 @@ mod tests {
             version: "0.7.0".into(),
         };
         let current = Requirements::local();
-        assert_eq!(current.features, 0xfffff);
+        assert_eq!(current.features, 0x1fffff);
+        let v094 = Requirements {
+            features: 0xfffff,
+            version: "0.9.4".into(),
+            ..current.clone()
+        };
+        assert!(!current.negotiate(&v094).unwrap().has(FEAT_FILE_TREE));
+        assert!(current.negotiate(&current).unwrap().has(FEAT_FILE_TREE));
         let v093 = Requirements {
             features: 0x7ffff,
             version: "0.9.3".into(),

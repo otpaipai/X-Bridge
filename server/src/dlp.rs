@@ -15,7 +15,7 @@ use serde_json::json;
 use xb_protocol::{
     MAX_BODY, Packet,
     control::{Channel, ClipboardPolicy, Control, DlpPolicy, FEAT_V07_INPUT_CLIP, FilePolicy},
-    exchange::{CHUNK, Clipboard, FileMessage, TEXT_LIMIT},
+    exchange::{CHUNK, Clipboard, Direction, FileMessage, TEXT_LIMIT},
 };
 use xb_transport::Wire;
 
@@ -135,6 +135,14 @@ impl DlpAuditContext {
         req: &FileMessage,
     ) -> std::result::Result<(), &'static str> {
         match req {
+            FileMessage::Batch(Direction::Upload) if !policy.allows_file_upload() => {
+                self.log_dlp_blocked("files", "upload", &policy.files.to_string(), None);
+                Err("file upload disabled by server DLP policy")
+            }
+            FileMessage::Batch(Direction::Download) if !policy.allows_file_download() => {
+                self.log_dlp_blocked("files", "download", &policy.files.to_string(), None);
+                Err("file download disabled by server DLP policy")
+            }
             FileMessage::Upload(name, _) if !policy.allows_file_upload() => {
                 self.log_dlp_blocked(
                     "files",
@@ -215,6 +223,17 @@ pub async fn proxy_bound_channel(
             }
             // The node may be newer than a retained desktop or a routed peer.
             // Keep the old reply intact so the client can mark it unverified.
+            if matches!(req, FileMessage::Batch(_))
+                && (!backend
+                    .negotiated()
+                    .has(xb_protocol::control::FEAT_FILE_TREE)
+                    || !client
+                        .negotiated()
+                        .has(xb_protocol::control::FEAT_FILE_TREE))
+            {
+                client.send(&FileMessage::Rejected.encode(epoch)?).await?;
+                return Ok(());
+            }
             if req == FileMessage::ListPages
                 && !backend
                     .negotiated()
@@ -352,6 +371,14 @@ mod tests {
         assert!(ctx.allow_file(c2s, &FileMessage::List).is_err());
         assert!(ctx.allow_file(c2s, &FileMessage::ListPages).is_err());
         assert!(
+            ctx.allow_file(c2s, &FileMessage::Batch(Direction::Download))
+                .is_err()
+        );
+        assert!(
+            ctx.allow_file(c2s, &FileMessage::Batch(Direction::Upload))
+                .is_ok()
+        );
+        assert!(
             ctx.allow_file(c2s, &FileMessage::Download("a.txt".into(), 0))
                 .is_err()
         );
@@ -370,6 +397,14 @@ mod tests {
                 .is_err()
         );
         assert!(ctx.allow_file(s2c, &FileMessage::List).is_ok());
+        assert!(
+            ctx.allow_file(s2c, &FileMessage::Batch(Direction::Upload))
+                .is_err()
+        );
+        assert!(
+            ctx.allow_file(s2c, &FileMessage::Batch(Direction::Download))
+                .is_ok()
+        );
         assert!(
             ctx.allow_file(s2c, &FileMessage::Download("a.txt".into(), 0))
                 .is_ok()
