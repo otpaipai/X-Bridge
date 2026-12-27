@@ -386,6 +386,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_downgrades_paging_for_retained_desktop() -> Result<()> {
+        use xb_protocol::control::{FEAT_FILE_PAGES, Requirements};
+        let (c, gateway_in) = tokio::io::duplex(4096);
+        let (gateway_out, b) = tokio::io::duplex(4096);
+        let (mut client, mut backend) = (Wire::new(c), Wire::new(b));
+        let mut upstream = Wire::new(gateway_out);
+        let mut legacy = Requirements::local();
+        legacy.features &= !FEAT_FILE_PAGES;
+        let (_, _) = tokio::try_join!(
+            upstream.accept_hello(),
+            backend.request(Control::Hello(legacy))
+        )?;
+        let epoch = 4;
+        let audit = DlpAuditContext::noop();
+        let relay = proxy_bound_channel(
+            Wire::new(gateway_in),
+            upstream,
+            epoch,
+            Channel::Files,
+            DlpPolicy::default(),
+            &audit,
+        );
+        let exchange = async move {
+            client.send(&FileMessage::ListPages.encode(epoch)?).await?;
+            assert_eq!(
+                FileMessage::decode(backend.read(CHUNK).await?, epoch)?,
+                FileMessage::List
+            );
+            let names = FileMessage::Names(vec!["old.log".into()]);
+            backend.send(&names.clone().encode(epoch)?).await?;
+            assert_eq!(
+                FileMessage::decode(client.read(CHUNK).await?, epoch)?,
+                names
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::try_join!(relay, exchange)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn gateway_proxy_bound_channel_blocks_looser_backend_and_audits() -> Result<()> {
         let (audit, buf) = AuditLogger::memory(Some("gw01"));
         let ctx = DlpAuditContext {
