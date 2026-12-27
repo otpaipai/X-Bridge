@@ -1,5 +1,6 @@
 //! Keep system dialogs when the message font can display the chosen language.
 //! Otherwise request the launcher's verified face in a standard dialog template.
+pub(super) mod transfers;
 use super::*;
 use windows_sys::Win32::UI::{Controls::EM_LIMITTEXT, Input::KeyboardAndMouse::SetFocus};
 use xb_client::connection::MfaChallenge;

@@ -122,13 +122,13 @@ fn local_children(parent: &Path, left: usize) -> Result<Vec<Entry>> {
 }
 
 fn create_private(path: &Path) -> std::io::Result<()> {
-    let mut opts = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        opts.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
-    opts.create(path)
+    #[cfg(not(unix))]
+    fs::create_dir(path)
 }
 
 struct FolderStage {

@@ -89,7 +89,7 @@ def files(env,work,home,name):
     data='版图数据 Ω'.encode()*7000
     src.write_bytes(data)
     hot(env,'u')
-    wait_for(lambda:'Send one file to' in tree(env))
+    wait_for(lambda:'Send files to' in tree(env))
     save_dialog(env,src)
     inbox=home/'X-Bridge/Inbox'/src.name
     wait_for(lambda:inbox.exists())

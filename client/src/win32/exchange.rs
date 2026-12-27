@@ -44,6 +44,8 @@ const COPY: usize = 310;
 const SEND: usize = 311;
 const UPLOAD: usize = 312;
 const DOWNLOAD: usize = 313;
+const SEND_FOLDER: usize = 320;
+const GET_MANY: usize = 321;
 pub const CANCEL: usize = 314;
 pub const FIT: usize = 315;
 pub const READ_ONLY: usize = 316;
@@ -192,8 +194,19 @@ fn populate_transfer_items(menu: &Menu<'_>, actions: &Actions) -> Result<()> {
         tr("Send local text to remote clipboard", "发送本机剪贴板文本"),
     )?;
     menu.separator()?;
-    menu.item(UPLOAD, tr("Send to Inbox…", "发送到远端 Inbox…"))?;
+    menu.item(
+        UPLOAD,
+        tr("Send files to Inbox…", "发送文件到远端 Inbox（可多选）…"),
+    )?;
     menu.item(DOWNLOAD, tr("Save from Outbox…", "从远端 Outbox 保存…"))?;
+    menu.item(
+        SEND_FOLDER,
+        tr("Send folder to Inbox…", "发送整个文件夹到 Inbox…"),
+    )?;
+    menu.item(
+        GET_MANY,
+        tr("Browse Outbox / save multiple…", "浏览 Outbox / 批量保存…"),
+    )?;
     menu.item(CANCEL, tr("Cancel transfer", "取消传输"))?;
     menu.separator()?;
     let limits = Menu::popup(menu.1)?;
@@ -370,8 +383,8 @@ pub(super) fn build_f8_menu<'a>(actions: &'a Actions, is_fullscreen: bool) -> Re
     Ok(popup)
 }
 
-fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<PathBuf>> {
-    let mut file = vec![0u16; 32768];
+fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<Vec<PathBuf>>> {
+    let mut file = vec![0u16; 65535];
     let save = suggested.is_some();
     let title = wide(if let Some(name) = suggested {
         check_name(name)?;
@@ -383,8 +396,8 @@ fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<PathBuf>> {
         )
     } else {
         tr(
-            "Send one file to X-Bridge / Inbox",
-            "选择要发送到 X-Bridge / Inbox 的文件",
+            "Send files to X-Bridge / Inbox",
+            "选择要发送到 X-Bridge / Inbox 的文件（可多选）",
         )
     });
     let filter = wide(tr("All files\0*.*\0", "所有文件\0*.*\0"));
@@ -406,7 +419,7 @@ fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<PathBuf>> {
             | if save {
                 OFN_NOTESTFILECREATE
             } else {
-                OFN_FILEMUSTEXIST
+                OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT
             };
         let ok = if save {
             GetSaveFileNameW(&mut req)
@@ -431,7 +444,20 @@ fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<PathBuf>> {
         )?;
         ensure!(!path.try_exists()?, "destination already exists");
     }
-    Ok(Some(path))
+    if save || file.get(n + 1).copied().unwrap_or(0) == 0 {
+        return Ok(Some(vec![path]));
+    }
+    let mut sources = Vec::new();
+    for raw in file[n + 1..]
+        .split(|&c| c == 0)
+        .take_while(|s| !s.is_empty())
+    {
+        let name = String::from_utf16(raw)?;
+        check_name(&name)?;
+        sources.push(path.join(name));
+    }
+    ensure!(!sources.is_empty(), "empty file selection");
+    Ok(Some(sources))
 }
 
 fn choose(hwnd: HWND, listing: &files::Listing, labels: &menu::Labels) -> Result<Option<String>> {
@@ -532,7 +558,7 @@ fn choose(hwnd: HWND, listing: &files::Listing, labels: &menu::Labels) -> Result
 enum Reply {
     Text(u32, Result<Clipboard>),
     RemoteWatchText(String),
-    File(Option<Result<files::Outcome>>),
+    File(Ticket, Option<Result<files::Outcome>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -545,6 +571,8 @@ enum FileActivity {
 
 #[derive(Default)]
 struct Progress {
+    current: AtomicU64,
+    items: AtomicU64,
     done: AtomicU64,
     total: AtomicU64,
 }
@@ -810,6 +838,8 @@ impl Actions {
                     SEND,
                     UPLOAD,
                     DOWNLOAD,
+                    SEND_FOLDER,
+                    GET_MANY,
                     CANCEL,
                 ]
                 .into_iter()
@@ -858,6 +888,8 @@ impl Actions {
                 (SEND, gate.menu_send),
                 (CANCEL, cancellable),
                 (UPLOAD, gate.menu_upload),
+                (SEND_FOLDER, gate.menu_upload),
+                (GET_MANY, gate.menu_download),
                 (DOWNLOAD, gate.menu_download),
             ] {
                 EnableMenuItem(
@@ -932,13 +964,23 @@ impl Actions {
     pub fn progress(&self, hwnd: HWND) {
         let total = self.progress.total.load(Ordering::Relaxed);
         let done = self.progress.done.load(Ordering::Relaxed);
-        if total > 0 && self.cancel.borrow().is_some() {
+        let items = self.progress.items.load(Ordering::Relaxed);
+        if (total > 0 || items > 1) && self.cancel.borrow().is_some() {
+            let index = if items > 1 {
+                format!(
+                    " {}/{}",
+                    self.progress.current.load(Ordering::Relaxed),
+                    items
+                )
+            } else {
+                String::new()
+            };
             self.status(
                 hwnd,
                 &format!(
-                    "{} {}%   {:.1} / {:.1} MiB",
+                    "{}{index} {}%   {:.1} / {:.1} MiB",
                     tr("Transferring", "正在传输"),
-                    100 * done / total,
+                    (100 * done / total.max(1)).min(100),
                     done as f64 / 1048576.,
                     total as f64 / 1048576.
                 ),
@@ -1020,8 +1062,8 @@ impl Actions {
                     notify(window, tx, Reply::Text(rev, result));
                 });
             }
-            UPLOAD | DOWNLOAD => {
-                if action == UPLOAD && !dlp.allows_file_upload() {
+            UPLOAD | DOWNLOAD | SEND_FOLDER | GET_MANY => {
+                if matches!(action, UPLOAD | SEND_FOLDER) && !dlp.allows_file_upload() {
                     self.status(
                         hwnd,
                         tr(
@@ -1031,7 +1073,7 @@ impl Actions {
                     );
                     return Ok(());
                 }
-                if action == DOWNLOAD && !dlp.allows_file_download() {
+                if matches!(action, DOWNLOAD | GET_MANY) && !dlp.allows_file_download() {
                     self.status(
                         hwnd,
                         tr(
@@ -1048,8 +1090,27 @@ impl Actions {
                     );
                 } else if action == DOWNLOAD {
                     self.file(hwnd, files::Request::List);
-                } else if let Some(source) = self.with_modal(|| dialog(hwnd, None))? {
-                    self.file(hwnd, files::Request::Send(source));
+                } else if action == GET_MANY {
+                    self.file(hwnd, files::Request::Browse(vec![]));
+                } else {
+                    let original = self.ticket.borrow().clone();
+                    let request = if action == SEND_FOLDER {
+                        self.with_modal(|| dialog::transfers::local_folder(hwnd, true))
+                            .map(|p| files::Request::SendMany(vec![p]))
+                    } else {
+                        self.with_modal(|| dialog(hwnd, None))?.map(|mut paths| {
+                            if paths.len() == 1 {
+                                files::Request::Send(paths.remove(0))
+                            } else {
+                                files::Request::SendMany(paths)
+                            }
+                        })
+                    };
+                    if let Some(req) = request
+                        && *self.ticket.borrow() == original
+                    {
+                        self.file(hwnd, req)
+                    }
                 }
             }
             CANCEL => {
@@ -1076,12 +1137,14 @@ impl Actions {
             return;
         }
         self.activity.set(match req {
-            files::Request::List => FileActivity::Listing,
-            files::Request::Send(_) => FileActivity::Uploading,
-            files::Request::Receive { .. } => FileActivity::Downloading,
+            files::Request::List | files::Request::Browse(_) => FileActivity::Listing,
+            files::Request::Send(_) | files::Request::SendMany(_) => FileActivity::Uploading,
+            files::Request::Receive { .. } | files::Request::Fetch(_) => FileActivity::Downloading,
         });
         let (cancel, mut stop) = oneshot::channel();
         self.cancel.replace(Some(cancel));
+        self.progress.current.store(0, Ordering::Relaxed);
+        self.progress.items.store(0, Ordering::Relaxed);
         self.progress.done.store(0, Ordering::Relaxed);
         self.progress.total.store(0, Ordering::Relaxed);
         let progress = self.progress.clone();
@@ -1097,7 +1160,9 @@ impl Actions {
             SetTimer(hwnd, PROGRESS, 150, None);
         }
         self.handle.spawn(async move {
-            let task = files::run(&ep, &ticket, req, |done, total| {
+            let task = files::run_with_index(&ep, &ticket, req, |current, items, done, total| {
+                progress.current.store(current as u64, Ordering::Relaxed);
+                progress.items.store(items as u64, Ordering::Relaxed);
                 progress.total.store(total, Ordering::Relaxed);
                 progress.done.store(done, Ordering::Relaxed);
             });
@@ -1106,7 +1171,7 @@ impl Actions {
                 result=task=>Some(result),
                 _=&mut stop=>None,
             };
-            notify(window, tx, Reply::File(result));
+            notify(window, tx, Reply::File(ticket, result));
         });
     }
     pub fn finish(&self, hwnd: HWND) {
@@ -1166,12 +1231,15 @@ impl Actions {
                         },
                     );
                 }
-                Reply::File(result) => {
+                Reply::File(ticket, result) => {
                     self.cancel.take();
                     let activity = self.activity.replace(FileActivity::Idle);
                     // SAFETY: stop progress messages on our own window.
                     unsafe {
                         KillTimer(hwnd, PROGRESS);
+                    }
+                    if self.ticket.borrow().as_ref() != Some(&ticket) {
+                        continue;
                     }
                     match result {
                         None => self.status(
@@ -1181,6 +1249,31 @@ impl Actions {
                                 "已请求取消，请核对目标文件",
                             ),
                         ),
+                        Some(Err(_)) if self.progress.items.load(Ordering::Relaxed) > 1 => {
+                            let item = self.progress.current.load(Ordering::Relaxed);
+                            let total = self.progress.items.load(Ordering::Relaxed);
+                            let message = if launcher::zh() {
+                                format!(
+                                    "第 {item}/{total} 项未完成。已完成的项目保留，请检查同名文件及权限。"
+                                )
+                            } else {
+                                format!(
+                                    "Stopped at {item}/{total}. Completed items were kept. Check names and permissions."
+                                )
+                            };
+                            self.status(hwnd, &message);
+                        }
+                        Some(Err(ref err))
+                            if err.to_string().contains("batch transfers require") =>
+                        {
+                            self.status(
+                                hwnd,
+                                tr(
+                                    "Folders require an updated server and gateway (0.9.5+)",
+                                    "批量与目录操作需要 0.9.5 或更新的服务端和网关",
+                                ),
+                            )
+                        }
                         Some(Err(ref err)) if files::is_rejected(err) => self.status(
                             hwnd,
                             tr(
@@ -1195,6 +1288,47 @@ impl Actions {
                                 "传输失败，请检查文件名及目标位置",
                             ),
                         ),
+                        Some(Ok(files::Outcome::Batch {
+                            files,
+                            directories,
+                            bytes,
+                        })) => {
+                            let message = if launcher::zh() {
+                                format!(
+                                    "已传输 {files} 个文件、{directories} 个文件夹  ·  {bytes} B"
+                                )
+                            } else {
+                                format!(
+                                    "Transferred {files} files, {directories} folders  ·  {bytes} B"
+                                )
+                            };
+                            self.status(hwnd, &message);
+                        }
+                        Some(Ok(files::Outcome::Directory(directory))) => {
+                            use dialog::transfers::{Choice, choose_many, local_folder};
+                            self.status(hwnd, "");
+                            let choice = self.with_modal(|| choose_many(hwnd, &directory));
+                            let request = match choice {
+                                Some(Choice::Navigate(folder)) => {
+                                    Some(files::Request::Browse(folder))
+                                }
+                                Some(Choice::Save(names)) => self
+                                    .with_modal(|| local_folder(hwnd, false))
+                                    .map(|destination| {
+                                        files::Request::Fetch(files::Selection {
+                                            folder: directory.folder,
+                                            names,
+                                            destination,
+                                        })
+                                    }),
+                                None => None,
+                            };
+                            if let Some(req) = request
+                                && self.ticket.borrow().as_ref() == Some(&ticket)
+                            {
+                                self.file(hwnd, req);
+                            }
+                        }
                         Some(Ok(files::Outcome::Complete(n))) => {
                             let mut text = format!("{}  {n} B", tr("Transferred", "已传输"));
                             if activity == FileActivity::Uploading
@@ -1227,10 +1361,18 @@ impl Actions {
         }
     }
     fn save(&self, hwnd: HWND, listing: &files::Listing) -> Result<()> {
+        let original = self.ticket.borrow().clone();
         if let Some(name) = self.with_modal(|| choose(hwnd, listing, &self.labels))?
-            && let Some(destination) = self.with_modal(|| dialog(hwnd, Some(&name)))?
+            && let Some(mut paths) = self.with_modal(|| dialog(hwnd, Some(&name)))?
+            && *self.ticket.borrow() == original
         {
-            self.file(hwnd, files::Request::Receive { name, destination });
+            self.file(
+                hwnd,
+                files::Request::Receive {
+                    name,
+                    destination: paths.remove(0),
+                },
+            );
         }
         Ok(())
     }
