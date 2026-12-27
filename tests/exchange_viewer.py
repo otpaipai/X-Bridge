@@ -136,6 +136,29 @@ def files(env,work,home,name):
     return len(data)
 
 
+def multi_upload(env,work,home):
+    src=work/'picked'
+    src.mkdir()
+    inputs={'first item.txt':b'hello first','second Ω.bin':bytes(range(256))*32}
+    for name,data in inputs.items():
+        (src/name).write_bytes(data)
+    hot(env,'u')
+    wait_for(lambda:'Send files to' in tree(env))
+    save_dialog(env,src)
+    time.sleep(.45)
+    # The native multi-select dialog accepts quoted names from the same directory.
+    with provide(env,(' '.join('"'+n+'"' for n in inputs)).encode()):
+        time.sleep(.32)
+        chord(env,37,'a')
+        chord(env,37,'v')
+        time.sleep(.25)
+        chord(env,36)
+    wait_for(lambda:'Transferred 2 files' in tree(env))
+    inbox=home/'X-Bridge/Inbox'
+    require(all((inbox/n).read_bytes()==data for n,data in inputs.items()),'multi-upload differs')
+    print('Win32 multi-file picker, spaces and Unicode passed',flush=True)
+
+
 def folders(env,work,home):
     folder=work/'batch'
     (folder/'nested'/'empty').mkdir(parents=True)
@@ -187,6 +210,7 @@ def check(env,work,home,name):
         require(read_x(env).replace(b'\r\n',b'\n')==other,'local text')
     received=files(env,work,home,name)
     if name=='tls':
+        multi_upload(env,work,home)
         folders(env,work,home)
         # Unscaled placement on a large monitor and both fullscreen modes.
         hot(env,'1')
