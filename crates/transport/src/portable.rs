@@ -495,16 +495,21 @@ async fn tcp(host: &str, port: u16) -> Result<TcpStream> {
 
 async fn open_xbridge_channel(hops: Vec<Connection>) -> Result<Wire> {
     let last = hops.last().context("missing SSH session")?;
-    let mut session = last.channel_open_session().await?;
-    session.request_subsystem(true, "xbridge").await?;
-    loop {
-        match session.wait().await {
-            Some(ChannelMsg::Success) => break,
-            Some(ChannelMsg::WindowAdjusted { .. }) => continue,
-            _ => bail!("SSH target rejected xbridge subsystem"),
+    // A strict legacy responder closes its subsystem after Incompatible.
+    // Keep the authenticated SSH connection, including any jump, for the retry.
+    let mut wire = Wire::connect_compatible(|| async {
+        let mut session = last.channel_open_session().await?;
+        session.request_subsystem(true, "xbridge").await?;
+        loop {
+            match session.wait().await {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+                _ => bail!("SSH target rejected xbridge subsystem"),
+            }
         }
-    }
-    let mut wire = Wire::new(session.into_stream());
+        Ok(Wire::new(session.into_stream()))
+    })
+    .await?;
     wire.hops = hops;
     Ok(wire)
 }
@@ -553,8 +558,7 @@ pub async fn open_direct(
             }
         };
         authenticate_handle(&mut handle, user, &credential).await?;
-        let mut wire = open_xbridge_channel(vec![handle]).await?;
-        wire.hello().await?;
+        let wire = open_xbridge_channel(vec![handle]).await?;
         let (fp, key) = observed.lock().unwrap().take().unwrap_or_default();
         Ok((wire, fp, key))
     };

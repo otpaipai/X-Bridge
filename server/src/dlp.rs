@@ -14,7 +14,7 @@ use anyhow::Result;
 use serde_json::json;
 use xb_protocol::{
     MAX_BODY, Packet,
-    control::{Channel, ClipboardPolicy, Control, DlpPolicy, FilePolicy},
+    control::{Channel, ClipboardPolicy, Control, DlpPolicy, FEAT_V07_INPUT_CLIP, FilePolicy},
     exchange::{CHUNK, Clipboard, FileMessage, TEXT_LIMIT},
 };
 use xb_transport::Wire;
@@ -190,6 +190,12 @@ pub async fn proxy_bound_channel(
                 }
                 let _ = client.finish().await;
                 let _ = backend.finish().await;
+                return Ok(());
+            }
+            if req == Clipboard::Watch && !backend.negotiated().has(FEAT_V07_INPUT_CLIP) {
+                // A gateway can negotiate Watch even when its 0.6 backend cannot.
+                // Stop the subscription without prompting the viewer to reconnect.
+                client.send(&Clipboard::Unsupported.encode(epoch)?).await?;
                 return Ok(());
             }
             backend.send(&first).await?;

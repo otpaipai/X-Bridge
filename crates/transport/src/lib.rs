@@ -17,7 +17,10 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use xb_protocol::{
     HEADER, MAX_BODY, Packet,
-    control::{Control, Denial, MAX_CONTROL, NEGOTIATE, Negotiated, Requirements},
+    control::{
+        Control, Denial, FEAT_V07_INPUT_CLIP, MAX_CONTROL, NEGOTIATE, Negotiated, Requirements,
+    },
+    live::{INPUT, LegacyInput, POLL},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -68,19 +71,35 @@ pub struct Wire {
 /// covers a complete packet, including flush. Cancelling a write is fatal:
 /// callers must discard the whole connection, never retry a partial packet.
 #[derive(Clone)]
-pub struct Writer(Arc<Mutex<WriteHalf<Box<dyn ByteStream>>>>);
+pub struct Writer(Arc<Mutex<Outbound>>);
+
+struct Outbound {
+    stream: WriteHalf<Box<dyn ByteStream>>,
+    legacy_input: Option<LegacyInput>,
+}
 
 impl Writer {
     pub async fn send(&self, p: &Packet) -> Result<()> {
-        let head = p.header()?;
         timeout(TRANSFER, async {
-            let mut stream = self.0.lock().await;
-            stream.write_all(&head).await?;
-            stream.write_all(&p.body).await?;
-            stream.flush().await
+            let mut lane = self.0.lock().await;
+            let translated;
+            let p = if matches!(p.tag, POLL | INPUT)
+                && let Some(legacy) = &mut lane.legacy_input
+            {
+                let Some(packet) = legacy.translate(p)? else {
+                    return Ok(());
+                };
+                translated = packet;
+                &translated
+            } else {
+                p
+            };
+            lane.stream.write_all(&p.header()?).await?;
+            lane.stream.write_all(&p.body).await?;
+            lane.stream.flush().await?;
+            Ok(())
         })
-        .await??;
-        Ok(())
+        .await?
     }
 }
 
@@ -90,7 +109,10 @@ impl Wire {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             reader,
-            writer: Writer(Arc::new(Mutex::new(writer))),
+            writer: Writer(Arc::new(Mutex::new(Outbound {
+                stream: writer,
+                legacy_input: None,
+            }))),
             child: None,
             negotiated: None,
             #[cfg(feature = "portable-ssh")]
@@ -135,18 +157,76 @@ impl Wire {
         self.recv().await
     }
     pub async fn hello(&mut self) -> Result<()> {
+        self.negotiate(Requirements::local(), false).await?;
+        Ok(())
+    }
+
+    /// The original 0.6 and 0.7 responders require an exact Hello and close
+    /// the stream on mismatch. Retry only those published contracts, on a
+    /// fresh verified transport, before any X-Bridge application request.
+    pub async fn connect_compatible<F: Future<Output = Result<Self>>>(
+        mut open: impl FnMut() -> F,
+    ) -> Result<Self> {
+        let (wire, ()) = Self::connect_verified(|| {
+            let connection = open();
+            async move { Ok((connection.await?, ())) }
+        })
+        .await?;
+        Ok(wire)
+    }
+
+    async fn connect_verified<T: PartialEq, F: Future<Output = Result<(Self, T)>>>(
+        mut open: impl FnMut() -> F,
+    ) -> Result<(Self, T)> {
+        let (mut wire, identity) = open().await?;
+        if let Some(legacy) = wire.negotiate(Requirements::local(), true).await? {
+            drop(wire);
+            let (mut fresh, verified) = open().await?;
+            ensure!(
+                identity == verified,
+                "server identity changed during negotiation"
+            );
+            fresh.negotiate(legacy, false).await?;
+            wire = fresh;
+        }
+        Ok((wire, identity))
+    }
+
+    async fn negotiate(
+        &mut self,
+        offer: Requirements,
+        retry: bool,
+    ) -> Result<Option<Requirements>> {
+        const V06_LIMIT: u32 = 36 * 1024 * 1024;
+        const V07_LIMIT: u32 = 72 * 1024 * 1024;
+        let response = timeout(HANDSHAKE, self.request(Control::Hello(offer.clone()))).await??;
         let local = Requirements::local();
-        let response = timeout(HANDSHAKE, self.request(Control::Hello(local.clone()))).await??;
         match response {
             Control::Welcome(peer) => {
-                let Some(neg) = local.negotiate(&peer) else {
+                let Some(neg) = local
+                    .negotiate(&peer)
+                    .filter(|_| offer == local || offer == peer)
+                else {
                     return Err(anyhow::Error::new(ProtocolFailure::Incompatible {
                         local,
                         peer,
                     }));
                 };
+                if !neg.has(FEAT_V07_INPUT_CLIP) {
+                    self.writer.0.lock().await.legacy_input = Some(LegacyInput::default());
+                }
                 self.negotiated = Some(neg);
-                Ok(())
+                Ok(None)
+            }
+            Control::Incompatible(peer)
+                if retry
+                    && matches!(
+                        (peer.version.as_str(), peer.features, peer.max_body),
+                        ("0.6.0", 0x7fff, V06_LIMIT) | ("0.7.0", 0xffff, V07_LIMIT)
+                    )
+                    && local.negotiate(&peer).is_some() =>
+            {
+                Ok(Some(peer))
             }
             Control::Incompatible(peer) => Err(anyhow::Error::new(ProtocolFailure::Incompatible {
                 local,
@@ -188,7 +268,7 @@ impl Wire {
     }
     pub async fn finish(mut self) -> Result<()> {
         timeout(HANDSHAKE, async {
-            self.writer.0.lock().await.shutdown().await
+            self.writer.0.lock().await.stream.shutdown().await
         })
         .await??;
         drop(self.writer);
@@ -359,6 +439,156 @@ mod tests {
                 assert!(message.contains(&local.to_string()));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strict_responders_retry_once_on_a_fresh_verified_stream() -> Result<()> {
+        let local = Requirements::local();
+        for (version, features, mib) in [("0.6.0", 0x7fff, 36), ("0.7.0", 0xffff, 72)] {
+            let legacy = Requirements {
+                version: version.into(),
+                features,
+                max_body: mib * 1024 * 1024,
+            };
+            for second in [
+                Control::Welcome(legacy.clone()),
+                Control::Incompatible(legacy.clone()),
+                Control::Welcome(local.clone()),
+            ] {
+                let (first, mut a) = pair();
+                let (retry, mut b) = pair();
+                let mut connections = [first, retry].into_iter();
+                let (result, server) = tokio::join!(
+                    Wire::connect_compatible(|| std::future::ready(Ok(connections
+                        .next()
+                        .unwrap()))),
+                    async {
+                        assert_eq!(a.recv().await?, Control::Hello(local.clone()));
+                        a.control(Control::Incompatible(legacy.clone())).await?;
+                        drop(a);
+                        assert_eq!(b.recv().await?, Control::Hello(legacy.clone()));
+                        b.control(second.clone()).await
+                    }
+                );
+                server?;
+                assert_eq!(connections.len(), 0);
+                if second == Control::Welcome(legacy.clone()) {
+                    assert_eq!(result?.negotiated(), local.negotiate(&legacy).unwrap());
+                } else {
+                    assert!(is_incompatible(&result.err().unwrap()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v06_auto_lock_sync_preserves_polls_input_serials_and_geometry() -> Result<()> {
+        use xb_protocol::{
+            Size,
+            live::{Input, InputStream, poll},
+        };
+        let (mut client, mut server) = pair();
+        let writer = client.writer();
+        let legacy = Requirements {
+            version: "0.6.0".into(),
+            features: 0x7fff,
+            max_body: 36 * 1024 * 1024,
+        };
+        tokio::try_join!(client.hello(), async {
+            assert_eq!(server.recv().await?, Control::Hello(Requirements::local()));
+            server.control(Control::Welcome(legacy)).await
+        })?;
+        let stamp = Stamp { epoch: 3, frame: 7 };
+        let sync = Input::SyncLocks {
+            caps: true,
+            num: false,
+        };
+        let motion = Input::Motion { x: 12, y: 19 };
+        let key = Input::Key {
+            code: 45,
+            down: false,
+        };
+        let (mut tx, mut rx) = (InputStream::new(3), InputStream::new(3));
+        let size = Size { w: 640, h: 480 };
+        tokio::try_join!(
+            async {
+                client.send(&poll(stamp, &[sync])?).await?;
+                writer.send(&tx.encode(&[sync])?).await?;
+                writer.send(&tx.encode(&[sync, motion, key])?).await?;
+                tx.resized()?;
+                client.send(&tx.encode(&[sync, sync])?).await?;
+                writer.send(&tx.encode(&[motion])?).await
+            },
+            async {
+                assert_eq!(server.read(256).await?, poll(stamp, &[])?);
+                assert_eq!(rx.decode(&server.read(256).await?, size)?, [motion, key]);
+                rx.resized()?;
+                assert_eq!(rx.decode(&server.read(256).await?, size)?, [motion]);
+                Ok(())
+            }
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unrelated_failures_and_identity_changes_never_replay_hello() -> Result<()> {
+        let legacy = Requirements {
+            version: "0.6.0".into(),
+            features: 0x7fff,
+            max_body: 36 * 1024 * 1024,
+        };
+        for response in [
+            Control::Incompatible(Requirements {
+                version: "0.6.1".into(),
+                ..legacy.clone()
+            }),
+            Control::Incompatible(Requirements {
+                features: 0xffff,
+                ..legacy.clone()
+            }),
+            Control::Incompatible(Requirements {
+                max_body: 72 * 1024 * 1024,
+                ..legacy.clone()
+            }),
+            Control::Welcome(Requirements {
+                features: 0,
+                ..legacy.clone()
+            }),
+            Control::Denied(Denial::Forbidden),
+        ] {
+            let (first, mut a) = pair();
+            let mut only = Some(first);
+            let (result, server) = tokio::join!(
+                Wire::connect_compatible(|| std::future::ready(Ok(only.take().unwrap()))),
+                async {
+                    assert_eq!(a.recv().await?, Control::Hello(Requirements::local()));
+                    a.control(response).await
+                }
+            );
+            server?;
+            assert!(result.is_err());
+        }
+        let (first, mut a) = pair();
+        let (retry, mut b) = pair();
+        let mut connections = [(first, 1), (retry, 2)].into_iter();
+        let (result, server) = tokio::join!(
+            Wire::connect_verified(|| std::future::ready(Ok(connections.next().unwrap()))),
+            async {
+                assert_eq!(a.recv().await?, Control::Hello(Requirements::local()));
+                a.control(Control::Incompatible(legacy)).await
+            }
+        );
+        server?;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("identity changed")
+        );
+        assert!(b.recv().await.is_err());
         Ok(())
     }
 

@@ -205,6 +205,50 @@ impl InputStream {
     }
 }
 
+/// A 0.6 desktop cannot decode the automatic Caps/Num lock sync sent by
+/// newer viewers. Polls still need their reply. A standalone sync on the
+/// asynchronous lane has no reply and must not leave a gap in its serials.
+#[derive(Default)]
+pub struct LegacyInput {
+    skipped: u64,
+}
+
+impl LegacyInput {
+    pub fn translate(&mut self, p: &Packet) -> Result<Option<Packet>> {
+        if p.stamp.epoch == 0 || p.flags != 0 {
+            return Err(Error::Sequence);
+        }
+        let prefix = match p.tag {
+            POLL => 0,
+            INPUT if p.body.len() > 8 => 8,
+            _ => return Err(Error::Length),
+        };
+        // The destination still verifies coordinates against its current
+        // desktop. A relay only knows the protocol-wide dimensions.
+        let mut events = parse_events(
+            &p.body[prefix..],
+            Size {
+                w: MAX_SIDE,
+                h: MAX_SIDE,
+            },
+        )?;
+        events.retain(|event| !matches!(event, Input::SyncLocks { .. }));
+        let mut stamp = p.stamp;
+        if p.tag == INPUT {
+            stamp.frame = stamp
+                .frame
+                .checked_sub(self.skipped)
+                .filter(|n| *n > 0)
+                .ok_or(Error::Sequence)?;
+            if events.is_empty() {
+                self.skipped = self.skipped.checked_add(1).ok_or(Error::Sequence)?;
+                return Ok(None);
+            }
+        }
+        packet(p.tag, stamp, &p.body[..prefix], &events).map(Some)
+    }
+}
+
 fn parse_events(mut bytes: &[u8], size: Size) -> Result<Vec<Input>> {
     let mut out = Vec::new();
     while !bytes.is_empty() {

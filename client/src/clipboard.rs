@@ -8,7 +8,7 @@ use tokio::{
     sync::watch,
 };
 use xb_protocol::{
-    control::{Channel, Id, Ticket},
+    control::{Channel, FEAT_V07_INPUT_CLIP, Id, Ticket},
     exchange::{Clipboard, TEXT_LIMIT, text},
 };
 use xb_transport::Wire;
@@ -67,6 +67,9 @@ pub async fn watch(
     while !*stop.borrow() {
         let run_once = async {
             let mut channel = endpoint.bind(ticket, Channel::Clipboard).await?;
+            if !channel.negotiated().has(FEAT_V07_INPUT_CLIP) {
+                return Ok(false);
+            }
             channel
                 .send(&Clipboard::Watch.encode(ticket.epoch)?)
                 .await?;

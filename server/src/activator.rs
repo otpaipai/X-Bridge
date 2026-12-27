@@ -132,14 +132,15 @@ pub async fn try_activate_local_service(activate_sock: &Path, my_uid: u32) -> Re
 }
 
 pub async fn connect_local_socket(path: &Path) -> Result<Wire> {
-    private_dir(path)?;
-    let socket = UnixStream::connect(path)
-        .await
-        .with_context(|| format!("connecting to local service socket {}", path.display()))?;
-    ensure!(socket.peer_cred()?.uid() == uid(), "wrong service owner");
-    let mut wire = Wire::new(socket);
-    wire.hello().await?;
-    Ok(wire)
+    Wire::connect_compatible(|| async {
+        private_dir(path)?;
+        let socket = UnixStream::connect(path)
+            .await
+            .with_context(|| format!("connecting to local service socket {}", path.display()))?;
+        ensure!(socket.peer_cred()?.uid() == uid(), "wrong service owner");
+        Ok(Wire::new(socket))
+    })
+    .await
 }
 
 pub async fn local_wire(explicit: Option<PathBuf>) -> Result<Wire> {

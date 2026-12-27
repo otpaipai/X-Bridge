@@ -571,14 +571,12 @@ impl ClientEndpoint {
 
     /// Connect and also return `(Option<(server_fingerprint, server_cert_der)>)` for TLS links.
     pub async fn connect_with_server_info(&self) -> Result<(Wire, Option<(String, Vec<u8>)>)> {
-        let (mut wire, tls_info) = match (&self.tls, &self.ssh) {
-            (Some(endpoint), None) => timeout(HANDSHAKE, self.native(endpoint))
-                .await
-                .context("TLS connection timeout")??,
+        match (&self.tls, &self.ssh) {
+            (Some(endpoint), None) => self.native(endpoint).await,
             #[cfg(feature = "portable-ssh")]
             (None, Some(host)) if self.ssh_profile.is_some() => {
                 ensure!(self.ssh_config.is_none(), "choose only one SSH backend");
-                let w = timeout(
+                let wire = timeout(
                     HANDSHAKE * 2,
                     portable::open(
                         self.ssh_profile.as_deref().unwrap(),
@@ -588,18 +586,23 @@ impl ClientEndpoint {
                 )
                 .await
                 .context("portable SSH connection timeout")??;
-                (w, None)
+                Ok((wire, None))
             }
-            (None, Some(host)) => (self.subsystem(host).await?, None),
+            (None, Some(host)) => {
+                let wire = Wire::connect_compatible(|| self.subsystem(host))
+                    .await
+                    .with_context(Self::negotiation_error)?;
+                Ok((wire, None))
+            }
             _ => bail!("choose one connection method"),
-        };
-        wire.hello().await.with_context(|| {
-            format!(
-                "X-Bridge negotiation failed (client {}). Check access and use matching packages",
-                env!("CARGO_PKG_VERSION")
-            )
-        })?;
-        Ok((wire, tls_info))
+        }
+    }
+
+    fn negotiation_error() -> String {
+        format!(
+            "X-Bridge negotiation failed (client {}). Check access and use matching packages",
+            env!("CARGO_PKG_VERSION")
+        )
     }
 
     /// Programmatic TLS connection helper for GUI/CLI TOFU, password login, and P2P node hops.
@@ -608,16 +611,17 @@ impl ClientEndpoint {
         trust: ClientServerTrust,
         client_identity: Option<(&Path, &Path)>,
     ) -> Result<(Wire, String, Vec<u8>)> {
-        let (mut wire, fp, der) =
-            timeout(HANDSHAKE, Self::dial_tls(endpoint, trust, client_identity))
-                .await
-                .context("TLS connection timeout")??;
-        wire.hello().await.with_context(|| {
-            format!(
-                "X-Bridge negotiation failed (client {}). Check access and use matching packages",
-                env!("CARGO_PKG_VERSION")
+        let (wire, (fp, der)) = Wire::connect_verified(|| async {
+            let (wire, fp, der) = timeout(
+                HANDSHAKE,
+                Self::dial_tls(endpoint, trust.clone(), client_identity),
             )
-        })?;
+            .await
+            .context("TLS connection timeout")??;
+            Ok((wire, (fp, der)))
+        })
+        .await
+        .with_context(Self::negotiation_error)?;
         Ok((wire, fp, der))
     }
 
@@ -737,7 +741,7 @@ impl ClientEndpoint {
             (None, None) => None,
             _ => bail!("both --cert and --key must be supplied together"),
         };
-        let (wire, fp, der) = Self::dial_tls(endpoint, trust, client_id).await?;
+        let (wire, fp, der) = Self::connect_tls_custom(endpoint, trust, client_id).await?;
         Ok((wire, Some((fp, der))))
     }
 
