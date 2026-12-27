@@ -162,7 +162,7 @@ pub struct Serve {
     pub width: u32,
     #[arg(long, default_value_t = 1080)]
     pub height: u32,
-    /// Xvfb backing capacity per session, e.g. 5120x1440 for two QHD monitors.
+    /// Hard width and height limits for creation and resize, e.g. 5120x1440.
     #[arg(long, requires = "xvfb", value_parser = xb_protocol::control::parse_size)]
     pub max_size: Option<Size>,
     /// Desktop environment to launch: 'auto' (<profiles>/xstartup or XFCE), 'xfce', 'mate', 'gnome', 'openbox', 'xterm', or 'xstartup'.

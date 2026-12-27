@@ -36,10 +36,15 @@ def main():
         profiles=work/'profiles'
         profiles.mkdir(mode=0o700)
         certificates(work)
-        with service(work,source=source(profiles)+flags) as (path,port),ssh_pair(work,path):
+        with service(work,source=source(profiles)+['--max-size','4096x2160']+flags) as (path,port),ssh_pair(work,path):
             native=tls(work,port)
             cli(native,'create','Over','--size','5120x1440',error='desktop size unavailable')
+            cli(native,'create','Tall','--size','1440x2560','--desktop-profile','xterm',
+                error='desktop size unavailable')
             require(not cli(native,'list'),'created rejected session')
+            exact=cli(native,'create','Exact','--size','4096x2160','--desktop-profile','xterm')
+            require((exact['width'],exact['height'])==(4096,2160),exact)
+            cli(native,'terminate',exact['id'],'--epoch',str(exact['epoch']))
             created=cli(native,'create','Resize','--size','1440x900')
             sid=created['id']
             home=profiles/sid
@@ -71,7 +76,9 @@ def main():
                     rows.append(row)
                     print(row,flush=True)
                 cli(native,'resize',sid,'5120x1440',error='desktop size unavailable')
+                cli(native,'resize',sid,'1440x2560',error='desktop size unavailable')
                 check_geometry(home,'1280x800')
+                require(terminal(windows(home))[0]==xid,'lost terminal after rejected resize')
                 last=observe(work,ssh(work),sid,15)
                 cli(native,'terminate',sid,'--epoch',str(last['epoch']))
             except BaseException:

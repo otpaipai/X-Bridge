@@ -102,6 +102,15 @@ fn session_capacity(default_cap: Size, requested: Size) -> std::result::Result<S
     Ok(Size { w, h })
 }
 
+fn configure_size(launch: &mut Launch, size: Size) -> std::result::Result<(), Denial> {
+    if launch.fixed_capacity && (size.w > launch.capacity.w || size.h > launch.capacity.h) {
+        return Err(Denial::Geometry);
+    }
+    launch.capacity = session_capacity(launch.capacity, size)?;
+    launch.size = size;
+    Ok(())
+}
+
 #[derive(Clone)]
 struct TlsBootstrapInfo {
     fingerprint: String,
@@ -776,10 +785,7 @@ impl Service {
                         let target_size = size.unwrap_or(self.size);
                         let mut config = self.live.clone();
                         let cap_res = match &mut config {
-                            Some(c) => session_capacity(c.capacity, target_size).map(|cap| {
-                                c.size = target_size;
-                                c.capacity = cap;
-                            }),
+                            Some(c) => configure_size(c, target_size),
                             None => xb_protocol::control::desktop_size(target_size)
                                 .map(|_| ())
                                 .map_err(|_| Denial::Geometry),
@@ -836,10 +842,7 @@ impl Service {
                     };
                     let mut config = self.live.clone();
                     let cap_res = match &mut config {
-                        Some(c) => session_capacity(c.capacity, size).map(|cap| {
-                            c.size = size;
-                            c.capacity = cap;
-                        }),
+                        Some(c) => configure_size(c, size),
                         None => Ok(()),
                     };
                     match cap_res {
@@ -1283,6 +1286,7 @@ async fn serve(mut args: Serve) -> Result<()> {
             real_home: real_home_user,
             size,
             capacity,
+            fixed_capacity: args.max_size.is_some(),
             desktop,
             pinyin: args.pinyin,
             pixels: args.pixels,

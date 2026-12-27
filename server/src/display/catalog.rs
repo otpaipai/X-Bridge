@@ -1058,6 +1058,8 @@ pub struct Launch {
     pub real_home: Option<RealUser>,
     pub size: Size,
     pub capacity: Size,
+    /// True if the administrator supplied an explicit --max-size.
+    pub fixed_capacity: bool,
     pub desktop: DesktopSession,
     pub pinyin: bool,
     pub pixels: bool,
@@ -1426,6 +1428,7 @@ Exec=FOO=1 /bin/sh -c true\n";
             real_home: None,
             size: Size { w: 1280, h: 800 },
             capacity: Size { w: 1920, h: 1080 },
+            fixed_capacity: true,
             desktop: DesktopSession::Auto {
                 profiles: profiles_root,
                 user_home: None,
