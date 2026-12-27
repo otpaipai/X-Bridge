@@ -1,9 +1,10 @@
 X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 
-本目录可作为 /opt/xbridge 的内容，也可以从其他路径启动。没有自动安装或开机启动。
-先核对发行包 SHA256SUMS，再在解压目录执行 sha256sum -c SHA256SUMS 和 ./check-runtime.sh。
+便携包可解压到 /opt/xbridge 或其他目录。使用 DEB 或 RPM 安装时，程序位于 /opt/xbridge。
+先核对发行包 SHA256SUMS，再在解压目录或 /opt/xbridge 执行 sha256sum -c SHA256SUMS 和 ./check-runtime.sh。
 启动命令、入口配置、操作和卸载见 docs/deployment.md。核对配套 Windows 包 BUILD.txt 的源码摘要。
-运行环境需要 D-Bus、xterm、X11 和软件渲染库；XFCE 为推荐桌面（.deb/.rpm 仅作 Recommends，可改用 --desktop xstartup 或 light-eda 轻量桌面）。
+预检检查 D-Bus、xkbcomp 和程序运行库。XFCE 为推荐桌面，可选组件缺失只提示。
+--desktop xterm 需要 xterm，light-eda 需要 xfwm4 和一种终端（xfce4-terminal 或 xterm）。使用 xstartup 时请检查脚本所需的命令。
 首次配置原生直连推荐用 --auto-tls（配合 xb-server passwd 或系统 PAM 口令认证，支持临时登录与多客户端热配对），
 也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 3），详见 docs/deployment.md 第 1 节与第 4 节。
 多用户/HPC 集群节点可使用 ./xb-server node 对接 NIS/LDAP 用户组与模式 1 管理员协同同屏（自动隔离其他管理员桌面）。
@@ -13,11 +14,11 @@ X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 或在 /etc/xbridge/profiles.d/*.conf 发布多种桌面环境（配合 /etc/xbridge/pre-session.d/*.sh 全局环境钩子）供客户端按会话选择。
 系统级每用户服务通过 /etc/pam.d/xbridge-session 继承 PAM 会话栈（pam_nologin、limits.conf、用户 umask 与 logind 会话）。
 多用户网关 xbridge-node.service 不持有 shadow 组权限，通过独立 xbridge-pam.service（/run/xbridge-pam/pam.sock）执行 PAM 校验。
-.deb 包升级时仅平滑重启无状态网关 xbridge-node 与 PAM 服务 xbridge-pam，保留运行中的 xbridge-session@<UID> 用户桌面进程不断线。
+.deb 包升级时仅平滑重启无状态网关 xbridge-node 与 PAM 服务 xbridge-pam，保留运行中的 xbridge-session@<UID> 用户桌面进程。经网关连接的客户端可能短暂断开，可重新连接。
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.9.1 客户端和服务端（已实测 0.6.0–0.9.0 与 0.9.1 双向列表及新网关接回旧桌面通过，见 docs/deployment.md 第 5 节）。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.9.2 客户端和服务端（历史版本连接与网关接回检查见 docs/deployment.md 第 5 节）。
 客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 
@@ -27,8 +28,8 @@ X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 
 Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3，SHA-1 使用静态链接的 libmd（见 notices/libmd.txt）。修改见 xserver/。
 全部 Linux 程序按 glibc 2.28 构建（packaging/build_compat.sh），目标 Ubuntu 20.04+、Debian 10+、RHEL/Rocky/AlmaLinux 8/9 与 SLES 15。
-安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_0.9.1.preview-1_amd64.deb；
-RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-0.9.1.preview-1.el8.x86_64.rpm（SLES 用 zypper install）。
+安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_0.9.2.preview-1_amd64.deb；
+RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-0.9.2.preview-1.el8.x86_64.rpm（SLES 用 zypper install）。
 发布文件名使用 .preview 与 GitHub 下载名一致（包内 Debian/RPM 元数据保留 ~preview）。按需激活脚本兼容 Python 3.6+。
 数据出口（洁净室 DLP）策略：--clipboard-policy bidirectional|c2s-only|s2c-only|off，--file-policy bidirectional|upload-only|download-only|off（均默认 bidirectional）。
 审计日志：--audit-log stderr|off|PATH 输出 JSON 行 SIEM 日志（含 SHA-256 文件摘要）。以上参数同时用于 xb-server serve 与 xb-server node。

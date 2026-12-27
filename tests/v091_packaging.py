@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Unit tests for v0.9.1 packaging fixes (#02, #03, #05, #06).
+"""Fast regression tests for preview packaging and runtime preflight.
 
 Runs quickly with zero network, root, systemd, or pre-existing dist/ inputs.
 """
 import ast
 import importlib.machinery
 import importlib.util
+import io
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess as sp
 import sys
+import tarfile
+import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,6 +86,7 @@ def test_node_env_examples_parse_safely() -> None:
     expected_session = ['--clipboard-policy', 'c2s-only', '--file-policy', 'upload-only']
 
     node_env = (ROOT / 'packaging/assets/config/xbridge/node.env').read_text(encoding='utf-8')
+    assert 'never passed through a shell' not in node_env
     node_examples = [
         ln.lstrip('#').strip()
         for ln in node_env.splitlines()
@@ -124,11 +131,91 @@ def test_github_safe_preview_filenames_and_defaults() -> None:
     assert 'os.replace(stage / name, out_dir / name)' in release_sh
 
 
+def test_runtime_on_minimal_desktops() -> None:
+    """Simulate desktop choices without depending on the builder's installed desktop."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tool_dir = root / 'tools'
+        tool_dir.mkdir()
+        script = root / 'check-runtime.sh'
+        shutil.copy(ROOT / 'packaging/check-runtime.sh', script)
+        for tool in ('bash', 'dirname', 'grep', 'df', 'awk'):
+            (tool_dir / tool).symlink_to(shutil.which(tool))
+        for name in ('xb-server', 'xb-client', 'xb-pam-auth', 'xb-replay', 'Xvfb'):
+            (root / name).symlink_to('/bin/true')
+        for name in ('ldd', 'dbus-run-session', 'xkbcomp', 'xterm'):
+            (tool_dir / name).symlink_to('/bin/true')
+
+        def check(expected: int) -> str:
+            run = sp.run([script], env={'PATH': str(tool_dir)}, text=True, capture_output=True, timeout=10)
+            assert run.returncode == expected, (run.returncode, run.stdout, run.stderr)
+            return run.stdout + run.stderr
+
+        terminal = check(0)
+        assert 'optional XFCE' in terminal and 'optional --desktop xterm' not in terminal
+        (tool_dir / 'xfwm4').symlink_to('/bin/true')
+        assert 'optional light-eda' not in check(0)
+        (tool_dir / 'xterm').unlink()
+        assert 'optional light-eda' in check(0)  # Custom xstartup remains possible.
+        (tool_dir / 'xfce4-terminal').symlink_to('/bin/true')
+        assert 'optional light-eda' not in check(0)
+        for program in ('dbus-run-session', 'xkbcomp'):
+            (tool_dir / program).unlink()
+            assert f'missing {program}' in check(1)
+            (tool_dir / program).symlink_to('/bin/true')
+        (tool_dir / 'ldd').unlink()
+        (tool_dir / 'ldd').symlink_to('/bin/false')
+        assert 'Xvfb' in check(1)
+
+
+def test_installed_manifest_and_epoch() -> None:
+    deb = load_module('xbridge_install_test', ROOT / 'packaging/deb.py')
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, SOURCE_DATE_EPOCH=''):
+        root = Path(tmp)
+        deb.ROOT = root  # A source archive must not use its parent repository's timestamp.
+        assert deb.source_date_epoch() == 0
+        assert deb.source_date_epoch(recorded='123') == 123
+        for invalid in ('-1', '4294967296', 'abc', '2.5'):
+            with patch.dict(os.environ, SOURCE_DATE_EPOCH=invalid):
+                try:
+                    deb.source_date_epoch()
+                except ValueError:
+                    continue
+                raise AssertionError(f'accepted invalid epoch {invalid!r}')
+        tar = root / 'tiny.tar.gz'
+        with tarfile.open(tar, 'w:gz') as archive:
+            entries = {
+                'BUILD.txt': b'SOURCE_DATE_EPOCH=123\nsource sha256 ' + b'0' * 64 + b'\n',
+                'SHA256SUMS': b'stale\n',
+                'notices/cargo.txt': b'notice',
+                'systemd/xbridge-ingress.service': b'example',
+            }
+            for name, data in entries.items():
+                member = tarfile.TarInfo('tiny/' + name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        for flavor, expected, env in (('deb', 123, ''), ('rpm', 456, '456')):
+            stage = root / flavor
+            with patch.dict(os.environ, SOURCE_DATE_EPOCH=env):
+                assert deb.populate_stage(stage, tar, flavor) == expected
+            opt = stage / 'opt/xbridge'
+            assert (opt / 'BUILD.txt').read_text().splitlines() == [
+                f'SOURCE_DATE_EPOCH={expected}', 'source sha256 ' + '0' * 64]
+            assert (opt / 'systemd/xbridge-ingress.service').read_bytes() == b'example'
+            assert not (stage / 'usr/lib/systemd/system/xbridge-ingress.service').exists()
+            names = [line.split('  ', 1)[1] for line in (opt / 'SHA256SUMS').read_text().splitlines()]
+            assert sorted(names) == sorted(p.relative_to(opt).as_posix() for p in opt.rglob('*')
+                                           if p.is_file() and p.name != 'SHA256SUMS')
+            sp.run(['sha256sum', '--quiet', '-c', 'SHA256SUMS'], cwd=opt, check=True)
+
+
 def main() -> int:
     test_python36_activator_compat()
     test_node_env_examples_parse_safely()
     test_github_safe_preview_filenames_and_defaults()
-    print('v091 packaging tests passed (#02 python 3.6, #03 node.env quoting, #05 .preview names, #06 clean compat defaults)')
+    test_runtime_on_minimal_desktops()
+    test_installed_manifest_and_epoch()
+    print('Packaging tests passed (Python 3.6, node.env, filenames, staging, minimal desktops, manifests, epoch)')
     return 0
 
 

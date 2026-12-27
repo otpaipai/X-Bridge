@@ -21,7 +21,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
-DEFAULT_VERSION = '0.9.1'
+DEFAULT_VERSION = '0.9.2'
 DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
 
 # Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).
@@ -79,17 +79,19 @@ def asset_filename_for(deb_version: str) -> str:
     return f"xbridge_{deb_version.replace('~', '.')}_amd64.deb"
 
 
-def _resolve_source_date_epoch() -> int:
-    env = os.environ.get('SOURCE_DATE_EPOCH', '').strip()
-    if env:
-        return int(env)
-    try:
-        out = sp.check_output(['git', 'log', '-1', '--format=%ct'], cwd=ROOT, text=True).strip()
-        if out:
-            return int(out)
-    except Exception:
-        pass
-    return 0
+def source_date_epoch(override: int | None = None, recorded: str | None = None) -> int:
+    """A standalone repack inherits its tarball's epoch unless explicitly overridden."""
+    value = str(override) if override is not None else os.environ.get('SOURCE_DATE_EPOCH', '').strip()
+    if not value:
+        value = recorded
+    if value is None:
+        # An extracted source tree may itself be inside an unrelated checkout.
+        value = (sp.check_output(['git', 'log', '-1', '--format=%ct'], cwd=ROOT, text=True).strip()
+                 if (ROOT / '.git').exists() else '0')
+    # Both the RPM build time and the newc payload use unsigned 32-bit seconds.
+    if not value.isascii() or not value.isdecimal() or int(value) > 0xffffffff:
+        raise ValueError(f'invalid SOURCE_DATE_EPOCH: {value!r}')
+    return int(value)
 
 
 VERSION = _resolve_version()
@@ -117,8 +119,8 @@ def _clamp_timestamps(root: Path, epoch: int) -> None:
     os.utime(root, (epoch, epoch), follow_symlinks=False)
 
 
-def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb') -> None:
-    """Lay out the installed tree (/opt, /usr, /etc) shared by the .deb and .rpm builders."""
+def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int | None = None) -> int:
+    """Lay out the shared installed tree and return the effective package epoch."""
     tar_stem = tar_path.name.removesuffix('.tar.gz')
     prefix = f'{tar_stem}/'
     opt = stage / 'opt/xbridge'
@@ -129,7 +131,9 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb') -> None:
             if not member.name.startswith(prefix):
                 continue
             rel = member.name[len(prefix):]
-            if not rel or rel.startswith('systemd/'):
+            # Keep the portable templates as documentation under /opt. Only
+            # the explicit units below are installed in systemd's search path.
+            if not rel or rel == 'SHA256SUMS':
                 continue
             dest = opt / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +146,27 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb') -> None:
     for script_name in ('xb-gateway', 'xb-user-serve', 'xb-session-serve', 'xb-node-serve'):
         copy_asset(ASSETS / 'bin' / script_name, opt / script_name, 0o755)
     copy_asset(ASSETS / 'bin/xb-activate-daemon.py', opt / 'xb-activate-daemon', 0o755)
+
+    # Keep the source digest on the final line for older readers. Standalone
+    # builds may override the epoch or consume a pre-0.9.2 Linux archive.
+    info = opt / 'BUILD.txt'
+    lines = info.read_text().splitlines()
+    epochs = [line.removeprefix('SOURCE_DATE_EPOCH=') for line in lines
+              if line.startswith('SOURCE_DATE_EPOCH=')]
+    if len(epochs) > 1 or not lines or not lines[-1].startswith('source sha256 '):
+        raise ValueError('invalid Linux archive BUILD.txt')
+    epoch = source_date_epoch(epoch, epochs[0] if epochs else None)
+    if epochs != [str(epoch)]:
+        lines = [line for line in lines if not line.startswith('SOURCE_DATE_EPOCH=')]
+        lines.insert(-1, f'SOURCE_DATE_EPOCH={epoch}')
+        write_text(info, '\n'.join(lines) + '\n')
+
+    # The portable manifest cannot cover the extra installed helpers.
+    manifest = ''.join(
+        f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(opt).as_posix()}\n'
+        for p in sorted(opt.rglob('*')) if p.is_file()
+    )
+    write_text(opt / 'SHA256SUMS', manifest)
 
     usr_bin = stage / 'usr/bin'
     usr_bin.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -181,6 +206,7 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb') -> None:
     doc_dir = stage / 'usr/share/doc/xbridge'
     doc_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
     copy_asset(opt / 'notices/cargo.txt', doc_dir / 'copyright', 0o644)
+    return epoch
 
 
 def ensure_linux_tar(tar_path: Path, rebuild: bool, compat: bool, bin_dir: Path | None) -> None:
@@ -208,7 +234,6 @@ def build_deb(
     tar_path = linux_tar or (COMPAT_TAR if compat else LINUX_TAR)
     target_out = out_dir or OUT
     pkg_version = deb_version or DEB_VERSION
-    epoch = _resolve_source_date_epoch() if source_date_epoch is None else int(source_date_epoch)
     pkg_name = asset_filename_for(pkg_version)
     if linux_tar is None:
         ensure_linux_tar(tar_path, rebuild_tar, compat, bin_dir)
@@ -218,7 +243,7 @@ def build_deb(
     with tempfile.TemporaryDirectory(prefix='xbridge-deb-') as tmp:
         stage = Path(tmp) / 'pkg'
         stage.mkdir(mode=0o755)
-        populate_stage(stage, tar_path, 'deb')
+        epoch = populate_stage(stage, tar_path, 'deb', source_date_epoch)
         depends = depends_for(stage / 'opt/xbridge/Xvfb')
 
         # Compute Installed-Size in KiB and md5sums

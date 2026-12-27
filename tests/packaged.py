@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the two locally built archives, without using target/ executables."""
+"""Verify the current release's archives and installed trees. Use versions.py for older releases."""
 from pathlib import Path
 import argparse
 import hashlib
@@ -29,6 +29,49 @@ def load_deb_module():
     return load_module('xbridge_deb',ROOT/'packaging/deb.py')
 
 
+def verify_tree(target):
+    """Check the exact manifest and local documentation links for each delivered tree."""
+    listed=verify(target)
+    actual={p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file()}
+    require(actual==listed|{'SHA256SUMS'} and 'SHA256SUMS' not in listed,
+            ('manifest membership',target,actual^(listed|{'SHA256SUMS'})))
+    require(not any(n.endswith(('.key','.pem','.bgra','.cap','.xbr')) for n in actual),'unexpected data')
+    for doc in (target/'docs').glob('*.md'):
+        for link in re.findall(r'\[[^\]\n]+\]\(([^)\n]+)\)',doc.read_text()):
+            if not link.startswith(('#','https://')):
+                file=(doc.parent/link.split('#')[0]).resolve()
+                require(file.is_relative_to(target) and file.is_file(),(doc,link))
+    lines=(target/'BUILD.txt').read_text().splitlines()
+    require(re.fullmatch(r'source sha256 [0-9a-f]{64}',lines[-1]),'build identifier')
+    epochs=[s for s in lines if s.startswith('SOURCE_DATE_EPOCH=')]
+    require(len(epochs)==1 and re.fullmatch(r'SOURCE_DATE_EPOCH=[0-9]+',epochs[0]),('epoch',epochs))
+    return (lines[-1],int(epochs[0].split('=')[1])),listed
+
+
+def verify_installation(root,linux):
+    opt=root/'opt/xbridge'
+    (_,epoch),installed=verify_tree(opt)
+    helpers={'xb-gateway','xb-user-serve','xb-session-serve','xb-node-serve','xb-activate-daemon'}
+    portable={p.relative_to(linux).as_posix() for p in linux.rglob('*') if p.is_file()}-{'SHA256SUMS'}
+    require(installed==portable|helpers,('installed files',root,installed^(portable|helpers)))
+    for name in portable:
+        require((opt/name).read_bytes()==(linux/name).read_bytes(),('differs from Linux archive',root,name))
+    for name in helpers:
+        source=ROOT/'packaging/assets/bin'/(name+'.py' if name=='xb-activate-daemon' else name)
+        require((opt/name).read_bytes()==source.read_bytes() and os.access(opt/name,os.X_OK),
+                ('installed helper',root,name))
+    for name in ('xb-server','xb-client','xb-replay'):
+        require(os.readlink(root/'usr/bin'/name)==f'/opt/xbridge/{name}',('command symlink',root,name))
+    units=root/'usr/lib/systemd/system'
+    require(not (units/'xbridge-ingress.service').exists(),'static ingress example installed as a unit')
+    require((units/'xbridge-session@.service').read_bytes()==(opt/'systemd/xbridge-session@.service').read_bytes(),
+            'installed session template differs from the example')
+    require((opt/'xb-server').stat().st_mtime==epoch,('installed timestamp',root,epoch))
+    sp.run(['sha256sum','--quiet','-c','SHA256SUMS'],cwd=opt,check=True,timeout=15)
+    print(f'{root.name}: verified {len(portable)+len(helpers)} installed files, links and epoch {epoch}',flush=True)
+    return epoch
+
+
 def verify_deb_package(dist,work,linux_archive,extracted_linux):
     # Bundled systemd template must not isolate /tmp (breaks multi-user /tmp/.X11-unix & SSH DISPLAY=:N)
     bundled_session=(extracted_linux/'systemd/xbridge-session@.service').read_text()
@@ -56,9 +99,7 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     sp.run(['dpkg-deb','-x',str(candidate_deb),str(deb_root)],check=True,timeout=30)
     sp.run(['dpkg-deb','-e',str(candidate_deb),str(deb_ctrl)],check=True,timeout=15)
 
-    for name in ('xb-server','xb-client','xb-replay','xb-pam-auth','Xvfb','BUILD.txt'):
-        require((deb_root/'opt/xbridge'/name).read_bytes()==(extracted_linux/name).read_bytes(),
-                ('deb differs from the matching Linux archive',name))
+    verify_installation(deb_root,extracted_linux)
 
     # P0-4: No PrivateTmp=yes on xbridge-session@.service or user xbridge.service; kept on xbridge-node.service
     deb_session=(deb_root/'usr/lib/systemd/system/xbridge-session@.service').read_text()
@@ -175,7 +216,7 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
         require(not any(n.startswith(('libmd.so','libcrypto.so')) for n in xvfb_needed),
                 f'compat Xvfb must not need libmd/libcrypto: {xvfb_needed}')
 
-    verify_rpm_package(dist,work,linux_archive)
+    verify_rpm_package(dist,work,linux_archive,extracted_linux)
 
     # P1-15 & P1-16: PAM pam_nologin.so and non-colliding user.env default port
     for pam_file in ('xbridge','xbridge-session'):
@@ -185,12 +226,14 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     require('XBRIDGE_LISTEN=127.0.0.1:14501' in user_env,'user.env should default to 127.0.0.1:14501')
 
 
-def verify_rpm_package(dist,work,linux_archive):
+def verify_rpm_package(dist,work,linux_archive,extracted_linux):
     """Validate the dist/ .rpm and verify deterministic rebuild (never silently reuse stale output)."""
     rpm_mod=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
     candidate=dist/rpm_mod.RPM_NAME
     require(candidate.is_file(),f'missing {candidate} in {dist} (refusing to reuse stale package)')
-    epoch=rpm_mod.verify_rpm(candidate)
+    root=work/'rpm-root'
+    epoch=rpm_mod.verify_rpm(candidate,extract_to=root)
+    require(verify_installation(root,extracted_linux)==epoch,'RPM build time differs from BUILD.txt')
     rebuilt=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm',epoch=epoch)
     require(candidate.read_bytes()==rebuilt.read_bytes(),'.rpm differs from its deterministic rebuild')
     require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el8.x86_64.rpm','unexpected .rpm name')
@@ -261,38 +304,25 @@ def main():
                 sp.run([target/'check-runtime.sh'],check=True,timeout=12,cwd=work)
             else:
                 raise ValueError(name)
-            listed=verify(target)
-            actual={str(p.relative_to(target)) for p in target.rglob('*') if p.is_file()}
-            require(actual==listed|{'SHA256SUMS'},'unexpected archive member')
-            require(not any(n.endswith(('.key','.pem','.bgra','.cap','.xbr')) for n in actual),'unexpected data')
-            last=(target/'BUILD.txt').read_text().splitlines()[-1]
-            require(re.fullmatch(r'source sha256 [0-9a-f]{64}',last),'build identifier')
-            builds.add(last)
-            for doc in (target/'docs').glob('*.md'):
-                for link in re.findall(r'\[[^]\n]+\]\(([^)\n]+)\)',doc.read_text()):
-                    if not link.startswith(('#','https://')):
-                        file=(doc.parent/link.split('#')[0]).resolve()
-                        require(file.is_relative_to(target) and file.is_file(),(doc,link))
+            build,_=verify_tree(target)
+            builds.add(build)
         require(len(builds)==1,'different source builds')
         require(all(x in env for x in ['XBRIDGE_TEST_LINUX','XBRIDGE_TEST_WINDOWS']),'missing package')
         if args.native:
             # A native build is a development pair. Build both system test
             # fixtures from that exact tarball, never from existing dist/ files.
             dist=work/'native-packages'
-            deb.build_deb(linux_tar=linux_archive,out_dir=dist,compat=False)
-            rpm.build_rpm(linux_tar=linux_archive,out_dir=dist,compat=False)
+            _,epoch=next(iter(builds))
+            deb.build_deb(linux_tar=linux_archive,out_dir=dist,compat=False,source_date_epoch=epoch)
+            rpm.build_rpm(linux_tar=linux_archive,out_dir=dist,compat=False,epoch=epoch)
         verify_deb_package(dist,work,linux_archive,linux_target)
         cases=[('launcher.py',180)]
         if args.full:
             cases.extend([('auxiliary.py',100),('duplex.py',100),('exchange_viewer.py',280),
-                          ('slow_link.py',350)])
-            if any(name.startswith(('X-Bridge-0.3.','X-Bridge-0.4.','X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.','X-Bridge-0.9.')) for name in names):
-                cases.extend([('provision.py',100),('window.py',130),('paint_viewer.py',160),
-                              ('launcher_profiles.py',140),('wake.py',150),
-                              ('files.py',180),('scroll.py',200),('navigation.py',180),
-                              ('drag_visible.py',200)])
-            if any(name.startswith(('X-Bridge-0.5.','X-Bridge-0.6.','X-Bridge-0.7.','X-Bridge-0.8.','X-Bridge-0.9.')) for name in names):
-                cases.extend([('cluster_auth_shadow.py',150),('launcher_auth.py',200)])
+                          ('slow_link.py',350),('provision.py',100),('window.py',130),
+                          ('paint_viewer.py',160),('launcher_profiles.py',140),('wake.py',150),
+                          ('files.py',180),('scroll.py',200),('navigation.py',180),
+                          ('drag_visible.py',200),('cluster_auth_shadow.py',150),('launcher_auth.py',200)])
         for name,deadline in cases:
             test=[sys.executable, ROOT/'tests'/name]
             if name=='slow_link.py':

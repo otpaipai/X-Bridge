@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **中文**
 
-> **v0.9.1-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面
+> **v0.9.2-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面
 
 ## 核心价值
 
@@ -11,7 +11,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
 - 统一的 **TLS 1.3** 原生端口与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
-- **不兼容 RFB（VNC）或 Xpra 协议**，两端请优先配套使用同一批 0.9.1 构建（已实测 `0.6.0–0.9.0` 与 `0.9.1` 客户端/服务端双向列表及新网关接回旧在运行桌面均通过，详见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
+- **不兼容 RFB（VNC）或 Xpra 协议**，两端请优先配套使用同一批 0.9.2 构建（历史版本的双向连接和网关接回验证见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
@@ -19,10 +19,10 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-0.9.1.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.1.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.1.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.1.preview-1_amd64.deb` |
-| 其他 Linux（便携） | `X-Bridge-0.9.1-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| Windows x64 | `X-Bridge-0.9.1-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-0.9.2.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.2.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.2.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.2.preview-1_amd64.deb` |
+| 其他 Linux（便携） | `X-Bridge-0.9.2-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| Windows x64 | `X-Bridge-0.9.2-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
 
 SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.preview`（与 GitHub Release 下载名完全一致，可直接 `sha256sum -c SHA256SUMS` 校验），包内 Debian/RPM 元数据保留 `~preview` 以保证正确排序。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
 
@@ -69,6 +69,8 @@ make release-packages-full                  # 同上，并执行完整 tests/pac
 ~~~
 
 `release-packages`（`packaging/release.sh`）绝不复用旧包，且仅精准替换当前版本的五个文件（保留 `dist/` 中的其他历史版本）。
+
+复现发布包时，使用同一提交和工具链，并把包内 `BUILD.txt` 记录的 `SOURCE_DATE_EPOCH` 传给构建命令。0.9.1 的历史构建参数见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)。
 
 发布验收测试：
 

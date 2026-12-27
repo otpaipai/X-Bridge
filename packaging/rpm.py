@@ -8,7 +8,7 @@ reproducible from SOURCE_DATE_EPOCH, so dist/xbridge-<ver>.el8.x86_64.rpm only
 changes when its inputs change.
 
     python3 packaging/rpm.py                       # build from build/compat/bin (default)
-    python3 packaging/rpm.py --verify dist/xbridge-0.9.1.preview-1.el8.x86_64.rpm
+    python3 packaging/rpm.py --verify dist/xbridge-0.9.2.preview-1.el8.x86_64.rpm
 """
 from pathlib import Path
 import argparse
@@ -94,6 +94,7 @@ REQUIRES = [
     ('/bin/sh', SENSE_INTERP | SENSE_POST | SENSE_PREUN | SENSE_POSTUN, ''),
     ('/bin/bash', 0, ''),
     ('/usr/bin/python3', 0, ''),
+    ('/usr/bin/dbus-run-session', 0, ''),
     ('glibc', SENSE_GE, '2.28'),
     ('pam', 0, ''),
     ('shadow-utils', SENSE_PRE | SENSE_POST, ''),
@@ -311,7 +312,6 @@ def build_rpm_bytes(stage: Path, epoch: int) -> bytes:
 def build_rpm(linux_tar=None, out_dir=None, compat=True, bin_dir=None, epoch=None) -> Path:
     compat = compat or bin_dir is not None
     tar_path = linux_tar or (deb.COMPAT_TAR if compat else deb.LINUX_TAR)
-    epoch = deb._resolve_source_date_epoch() if epoch is None else int(epoch)
     if linux_tar is None:
         deb.ensure_linux_tar(tar_path, False, compat, bin_dir)
     elif not tar_path.is_file():
@@ -319,7 +319,7 @@ def build_rpm(linux_tar=None, out_dir=None, compat=True, bin_dir=None, epoch=Non
     with tempfile.TemporaryDirectory(prefix='xbridge-rpm-') as tmp:
         stage = Path(tmp) / 'pkg'
         stage.mkdir(mode=0o755)
-        deb.populate_stage(stage, tar_path, 'rpm')
+        epoch = deb.populate_stage(stage, tar_path, 'rpm', epoch)
         data = build_rpm_bytes(stage, epoch)
     target = Path(out_dir or OUT)
     target.mkdir(parents=True, exist_ok=True)
@@ -382,8 +382,8 @@ def parse_header(buf: bytes, pos: int, region_tag: int):
     return tags, buf[pos:end], end
 
 
-def verify_rpm(path: Path) -> int:
-    """Validate the package and return its build epoch for reproduction."""
+def verify_rpm(path: Path, *, extract_to: Path | None = None) -> int:
+    """Return the build epoch. Optionally retain the extracted payload for package tests."""
     buf = Path(path).read_bytes()
     check(len(buf) > 96 and struct.unpack_from('>I', buf)[0] == LEAD_MAGIC, 'bad RPM magic')
     major, minor, rtype, arch = struct.unpack_from('>BBhh', buf, 4)
@@ -472,7 +472,7 @@ def verify_rpm(path: Path) -> int:
         listing = sp.run(['cpio', '-t', '--quiet'], input=cpio, check=True, capture_output=True).stdout
         names_in_cpio = [ln for ln in listing.decode().splitlines()]
         check(names_in_cpio == ['.' + p for p in paths], 'cpio file order differs from the header')
-        out = tmp / 'root'
+        out = tmp / 'root' if extract_to is None else extract_to
         out.mkdir()
         sp.run(['cpio', '-idm', '--quiet', '--no-absolute-filenames'], cwd=out, input=cpio,
                check=True, capture_output=True)

@@ -15,12 +15,33 @@ for name in xb-server xb-pam-auth xb-client xb-replay Xvfb; do
         missing=1
     fi
 done
-for program in dbus-run-session xfce4-session xfwm4 xfsettingsd xfce4-panel xfdesktop Thunar xterm xkbcomp; do
+for program in dbus-run-session xkbcomp; do
     if ! command -v "$program" >/dev/null; then
         echo "missing $program" >&2
         missing=1
     fi
 done
+
+# Desktop selection is per session. An administrator may supply an arbitrary
+# xstartup script or an Xsession, so only shared dependencies are mandatory.
+xfce_missing=()
+if ! command -v xfce4-session >/dev/null && ! command -v startxfce4 >/dev/null; then
+    xfce_missing+=(xfce4-session)
+fi
+for program in xfwm4 xfsettingsd xfce4-panel xfdesktop Thunar; do
+    if ! command -v "$program" >/dev/null; then
+        xfce_missing+=("$program")
+    fi
+done
+if (( ${#xfce_missing[@]} )); then
+    echo "optional XFCE components missing: ${xfce_missing[*]}"
+fi
+if ! command -v xterm >/dev/null; then
+    echo "optional --desktop xterm requires xterm"
+fi
+if ! command -v xfwm4 >/dev/null || { ! command -v xfce4-terminal >/dev/null && ! command -v xterm >/dev/null; }; then
+    echo "optional light-eda requires xfwm4 and either xfce4-terminal or xterm"
+fi
 if [[ ! -r /usr/share/X11/xkb/rules/evdev ]]; then
     echo "check keyboard data (xkb-data) or the local XKB root"
 fi
@@ -49,6 +70,6 @@ if [[ -r /sys/devices/system/node/online ]] && grep -qE '[-,]' /sys/devices/syst
 fi
 if [[ $missing == 0 ]]; then
     ./xb-server --version
-    echo "basic runtime check passed. No services or sessions were started."
+    echo "basic runtime check passed. Check the selected desktop separately. No services or sessions were started."
 fi
 exit "$missing"

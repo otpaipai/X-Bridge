@@ -39,11 +39,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
-if [[ -z "$VERSION" ]]; then
-    echo "could not resolve version from Cargo.toml" >&2
-    exit 1
-fi
+# Freeze one timestamp before compiling either target, including archive-only
+# builds with no Git metadata. Both BUILD.txt files record it for reproduction.
+metadata="$(cd packaging && python3 -B -c 'import deb; print(deb.VERSION, deb.source_date_epoch())')"
+read -r VERSION SOURCE_DATE_EPOCH <<< "$metadata"
+export SOURCE_DATE_EPOCH
+echo "X-Bridge $VERSION SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
 
 COMPAT_BIN="$PWD/build/compat/bin"
 WIN_TARGET_DIR="$PWD/build/package-target"

@@ -19,7 +19,7 @@ OUT=ROOT/'dist'
 TARGET=ROOT/'build/package-target'
 WIN='x86_64-pc-windows-gnu'
 LINUX='x86_64-unknown-linux-gnu'
-DEFAULT_VERSION='0.9.1'
+DEFAULT_VERSION='0.9.2'
 COMPAT_BIN=ROOT/'build/compat/bin'
 LINUX_COMPAT_SUFFIX='-linux-glibc2.28-x64'
 LINUX_LEGACY_SUFFIX='-ubuntu-26.04-x64'
@@ -107,7 +107,7 @@ def notices(platform):
     return ('\n'.join(output)+'\n').encode()
 
 
-def files(platform,bin_dir=None,win_dir=None):
+def files(platform,bin_dir=None,win_dir=None,*,epoch):
     """bin_dir selects the glibc 2.28 compat binaries from packaging/build_compat.sh."""
     windows=platform==WIN
     suffix='.exe' if windows else ''
@@ -154,7 +154,7 @@ def files(platform,bin_dir=None,win_dir=None):
                             for p in sorted(sources)).encode())
     target=platform+(' glibc-2.28-compat' if compat else '')
     entries['BUILD.txt']=(f'X-Bridge {VERSION} preview\n{target}\n'+command('rustc','--version')+
-                          '\n'+command('cargo','--version')+'\nsource sha256 '+fingerprint+'\n').encode()
+                          '\n'+command('cargo','--version')+f'\nSOURCE_DATE_EPOCH={epoch}\nsource sha256 '+fingerprint+'\n').encode()
     entries['SHA256SUMS']=''.join(f'{sha(entries[n])}  {n}\n' for n in sorted(entries)).encode()
     for name,data in entries.items():
         if name.endswith(('.key','.pem','.p12','.bgra','.cap','.xbr')) or 'Xauthority' in name:
@@ -168,13 +168,13 @@ def linux_suffix(compat):
     return LINUX_COMPAT_SUFFIX if compat else LINUX_LEGACY_SUFFIX
 
 
-def bundle(platform,bin_dir=None,out_dir=None,win_dir=None):
+def bundle(platform,bin_dir=None,out_dir=None,win_dir=None,*,epoch):
     windows=platform==WIN
     target_out=Path(out_dir) if out_dir is not None else OUT
     target_out.mkdir(parents=True,exist_ok=True)
     folder=PREFIX+('-windows-x64' if windows else linux_suffix(bin_dir is not None))
     path=target_out/(folder+('.zip' if windows else '.tar.gz'))
-    content={folder+'/'+name:data for name,data in files(platform,bin_dir,win_dir).items()}
+    content={folder+'/'+name:data for name,data in files(platform,bin_dir,win_dir,epoch=epoch).items()}
     if windows:
         with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=8) as z:
             for name,data in sorted(content.items()):
@@ -200,6 +200,8 @@ def bundle(platform,bin_dir=None,out_dir=None,win_dir=None):
 
 
 if __name__=='__main__':
+    from deb import source_date_epoch
+
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compat',action='store_true',
                         help='pack the glibc 2.28 binaries from build/compat/bin (packaging/build_compat.sh)')
@@ -212,9 +214,10 @@ if __name__=='__main__':
     target_out=args.out_dir or OUT
     os.umask(0o022)
     target_out.mkdir(parents=True,exist_ok=True)
+    epoch=source_date_epoch()
     paths=[]
     if not args.linux_only:
-        paths.append(bundle(WIN,out_dir=target_out,win_dir=args.win_dir))
-    paths.append(bundle(LINUX,bin_dir,out_dir=target_out))
+        paths.append(bundle(WIN,out_dir=target_out,win_dir=args.win_dir,epoch=epoch))
+    paths.append(bundle(LINUX,bin_dir,out_dir=target_out,epoch=epoch))
     # A Linux-only run must not replace the paired-release checksum list.
     (target_out/('SHA256SUMS.linux' if args.linux_only else 'SHA256SUMS')).write_text(''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in paths))

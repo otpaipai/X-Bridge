@@ -171,13 +171,19 @@ def test_item1_packaging(work: Path) -> None:
             sp.run(['sh', '-n'], input=body, text=True, check=True, timeout=10)
             scripts += 1
     require(scripts >= 3, ('expected POSTIN/PREUN/POSTUN scriptlets', scripts))
-    out1, out2 = work / 'rpm-a', work / 'rpm-b'
-    env = dict(os.environ, SOURCE_DATE_EPOCH='1798761600')
-    for out in (out1, out2):
-        sp.run(['python3', str(ROOT / 'packaging/rpm.py'), '--linux-tar', str(TARBALL), '--out-dir', str(out)],
-               check=True, timeout=300, env=env, capture_output=True)
-    require((out1 / RPM.name).read_bytes() == (out2 / RPM.name).read_bytes(), '.rpm rebuild is not deterministic')
-    log(f'  .rpm: --verify OK, cpio payload extracted, {scripts} scriptlets pass sh -n, deterministic rebuild')
+    log(f'  .rpm: --verify OK, cpio payload extracted, {scripts} scriptlets pass sh -n')
+    # Repack from just the shipped Linux archive. A different checkout time
+    # or an unrelated caller environment must not supply the original epoch.
+    env = os.environ.copy()
+    env.pop('SOURCE_DATE_EPOCH', None)
+    out = work / 'rebuilt'
+    for package in (DEB, RPM):
+        script = ROOT / 'packaging' / (package.suffix[1:] + '.py')
+        sp.run(['python3', str(script), '--linux-tar', str(TARBALL), '--out-dir', str(out)],
+               check=True, timeout=300, env=env)
+        require((out / package.name).read_bytes() == package.read_bytes(),
+                f'{package.name} differs from its deterministic rebuild')
+        log(f'  {package.name}: byte-identical rebuild from Linux archive')
 
     # 4-entry release checksum list
     lines = (DIST / 'SHA256SUMS').read_text().splitlines()
