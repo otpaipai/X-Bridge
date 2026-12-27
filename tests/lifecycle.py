@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from capture import BUILD
-from desktop import xenv, desktop_ready, observe, source
+from desktop import display_cleanup, xenv, desktop_ready, observe, source
 from links import SERVER, certificates, cli, require, service, ssh_pair, ssh, tls
 
 
@@ -76,17 +76,18 @@ def lose(endpoint, profiles, sid, action):
     marker = home/'Documents/retained'
     marker.write_text('keep profile')
     started = time.monotonic()
-    action(home)
-    while time.monotonic()-started < 18:
-        listed = {item['id'] for item in cli(endpoint, 'list')}
-        if sid not in listed and not (home/'.run/status').exists():
-            break
-        time.sleep(.2)
+    with display_cleanup(display):
+        action(home)
+        while time.monotonic()-started < 18:
+            listed = {item['id'] for item in cli(endpoint, 'list')}
+            if sid not in listed and not (home/'.run/status').exists():
+                break
+            time.sleep(.2)
     elapsed = round(time.monotonic()-started, 3)
     require(sid not in listed, (action.__name__, 'stale session'))
     cli(endpoint, 'info', sid, error='session unavailable')
     require(marker.read_text() == 'keep profile', 'lost documents')
-    for path in [home/'.run/status',home/'.run/Xauthority', Path(f'/tmp/.X11-unix/X{display}'),
+    for path in [home/'.run/status',home/'.run/Xauthority',
                  Path('/proc',str(server)), Path('/proc',str(manager))]:
         require(not path.exists(), ('not cleaned',path))
     print(action.__name__, elapsed, 's', flush=True)

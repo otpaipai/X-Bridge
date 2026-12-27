@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from capture import BUILD,on_termination,sha
-from desktop import source,xenv,desktop_ready
+from desktop import display_cleanup,source,xenv,desktop_ready
 from lifecycle import child_home,status,logout,stop_display
 from links import CLIENT,SERVER,certificates,cli,require,service,tls
 
@@ -40,25 +40,25 @@ def trial(ep,profiles,action,historical=False):
         require(select.select([p.stdout],[],[],5)[0] and p.stdout.readline()==b'ready\n','helper')
         require(os.getpgid(p.pid)==leader,'wrong group')
         start=time.monotonic()
-        if action=='terminate':
-            cli(ep,'terminate',sid,'--epoch','0')
-        elif action=='logout':
-            logout(home)
-        else:
-            stop_display(home)
-        while time.monotonic()-start<(5 if historical else 20):
-            if not cli(ep,'list') and not (home/'.run/status').exists():
-                break
-            time.sleep(.1)
-        retained=bool(cli(ep,'list'))
-        if retained and historical:
-            # The older fixture could not automatically retire a desktop
-            # that stopped itself. Explicitly retire our own test session.
-            cli(ep,'terminate',sid,'--epoch','0')
-        require(not cli(ep,'list') and not (home/'.run/status').exists(),'entry retained')
-        require(not Path('/proc',str(leader)).exists() and not Path('/proc',str(xserver)).exists(),
-                'leader retained')
-        require(not Path(f'/tmp/.X11-unix/X{display}').exists(),'display not removed')
+        with display_cleanup(display):
+            if action=='terminate':
+                cli(ep,'terminate',sid,'--epoch','0')
+            elif action=='logout':
+                logout(home)
+            else:
+                stop_display(home)
+            while time.monotonic()-start<(5 if historical else 20):
+                if not cli(ep,'list') and not (home/'.run/status').exists():
+                    break
+                time.sleep(.1)
+            retained=bool(cli(ep,'list'))
+            if retained and historical:
+                # The older fixture could not automatically retire a desktop
+                # that stopped itself. Explicitly retire our own test session.
+                cli(ep,'terminate',sid,'--epoch','0')
+            require(not cli(ep,'list') and not (home/'.run/status').exists(),'entry retained')
+            require(not Path('/proc',str(leader)).exists() and not Path('/proc',str(xserver)).exists(),
+                    'leader retained')
         try:
             status_code=p.wait(timeout=.8)
         except sp.TimeoutExpired:

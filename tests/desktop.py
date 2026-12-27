@@ -6,6 +6,7 @@ import json
 import os
 import re
 import select
+import stat
 import subprocess as sp
 import tempfile
 import time
@@ -15,6 +16,19 @@ from links import CLIENT, certificates, cli, service, ssh, ssh_pair, tls, requir
 
 WIDTH, HEIGHT = 1280, 800
 TRAJECTORY = [(20,0),(43,12),(92,39),(133,23),(133,56),(96,108),(54,108),(0,0)]
+
+
+@contextmanager
+def display_cleanup(number):
+    # Display numbers can be reused immediately by another X server. Pin
+    # this socket inode and require its link to be gone at teardown.
+    fd=os.open(f'/tmp/.X11-unix/X{number}',os.O_PATH|os.O_NOFOLLOW)
+    try:
+        require(stat.S_ISSOCK(os.fstat(fd).st_mode),'expected display socket')
+        yield
+        require(os.fstat(fd).st_nlink==0,('original X socket not removed',number))
+    finally:
+        os.close(fd)
 
 
 def xenv(home):
@@ -196,12 +210,12 @@ def execute(work,profiles,pixels,options=()):
             require(terminal(windows(home))[0]==original,'terminal not preserved')
             require([r['epoch'] for r in results]==[1,2,4,5,6],'reattach epochs')
             require(not (home/'.run/gvfs').is_mount(),'unexpected FUSE mount in session')
-            cli(jump,'terminate',sid,'--epoch','6')
-            require(cli(native,'list')==[],'session still listed')
-            require(not (home/'.run/status').exists(),'stale session metadata')
-            for pid in [server,manager]:
-                require(not Path('/proc',pid).exists(),('child still active',pid))
-            require(not Path('/tmp/.X11-unix/X'+number).exists(),'X socket not closed')
+            with display_cleanup(number):
+                cli(jump,'terminate',sid,'--epoch','6')
+                require(cli(native,'list')==[],'session still listed')
+                require(not (home/'.run/status').exists(),'stale session metadata')
+                for pid in [server,manager]:
+                    require(not Path('/proc',pid).exists(),('child still active',pid))
     return results
 
 

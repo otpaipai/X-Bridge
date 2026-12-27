@@ -35,7 +35,8 @@ def run(work,env):
     env.pop('XBRIDGE_FILE_MBPS',None)
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
-    with service(work,source=source(profiles)) as (path,port),ssh_pair(work,path):
+    flags=['--cluster-dir',work/'nodes']
+    with service(work,source=source(profiles)+flags) as (path,port),ssh_pair(work,path):
         host=f'localhost:{port}'
         config.write_text(json.dumps({'ssh':False,'native':{'host':host},
             'openssh':{'host':'target','config':winpath(work/'portable-none.json'),'jump':'jump'},

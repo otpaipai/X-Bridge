@@ -50,7 +50,9 @@ def run(work,env):
     for name in ['ca.pem','client.pem','client.key']:
         shutil.copyfile(work/name,identity/name)
     env['XBRIDGE_LANG']='zh'
-    with service(work,source=source(profiles)) as (_,port):
+    # A parallel user service must not add unrelated sessions to this list.
+    flags=['--cluster-dir',work/'nodes','--node-name','cad01','--owner-user','demo']
+    with service(work,source=source(profiles)+flags) as (_,port):
         endpoint=tls(work,port)
         config.write_text(json.dumps({'ssh':False,'native':{'host':f'localhost:{port}'}}))
         with process([WINE,winpath(BIN/'xb-viewer.exe')],env=env) as window:
