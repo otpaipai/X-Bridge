@@ -3,7 +3,7 @@ X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 便携包可解压到 /opt/xbridge 或其他目录。使用 DEB 或 RPM 安装时，程序位于 /opt/xbridge。
 先核对发行包 SHA256SUMS，再在解压目录或 /opt/xbridge 执行 sha256sum -c SHA256SUMS 和 ./check-runtime.sh。
 启动命令、入口配置、操作和卸载见 docs/deployment.md。核对配套 Windows 包 BUILD.txt 的源码摘要。
-预检检查 D-Bus、xkbcomp 和程序运行库。XFCE 为推荐桌面，可选组件缺失只提示。
+预检要求 D-Bus、xkbcomp、XKB 键盘规则和程序运行库。XFCE 为推荐桌面，可选组件缺失只提示。
 --desktop xterm 需要 xterm，light-eda 需要 xfwm4 和一种终端（xfce4-terminal 或 xterm）。使用 xstartup 时请检查脚本所需的命令。
 首次配置原生直连推荐用 --auto-tls（配合 xb-server passwd 或系统 PAM 口令认证，支持临时登录与多客户端热配对），
 也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 3），详见 docs/deployment.md 第 1 节与第 4 节。

@@ -138,7 +138,13 @@ def test_runtime_on_minimal_desktops() -> None:
         tool_dir = root / 'tools'
         tool_dir.mkdir()
         script = root / 'check-runtime.sh'
-        shutil.copy(ROOT / 'packaging/check-runtime.sh', script)
+        # Map Xvfb's absolute rules path into the fixture, including on hosts
+        # that have no XKB data installed. PATH isolates the program checks.
+        rules = root / 'evdev'
+        rules.touch()
+        preflight = (ROOT / 'packaging/check-runtime.sh').read_text()
+        script.write_text(preflight.replace('/usr/share/X11/xkb/rules/evdev', './evdev'))
+        script.chmod(0o755)
         for tool in ('bash', 'dirname', 'grep', 'df', 'awk'):
             (tool_dir / tool).symlink_to(shutil.which(tool))
         for name in ('xb-server', 'xb-client', 'xb-pam-auth', 'xb-replay', 'Xvfb'):
@@ -163,6 +169,9 @@ def test_runtime_on_minimal_desktops() -> None:
             (tool_dir / program).unlink()
             assert f'missing {program}' in check(1)
             (tool_dir / program).symlink_to('/bin/true')
+        rules.unlink()
+        assert 'missing XKB keyboard data' in check(1)
+        rules.touch()
         (tool_dir / 'ldd').unlink()
         (tool_dir / 'ldd').symlink_to('/bin/false')
         assert 'Xvfb' in check(1)

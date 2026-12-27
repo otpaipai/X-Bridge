@@ -419,7 +419,7 @@ def verify_rpm(path: Path, *, extract_to: Path | None = None) -> int:
     for needed in ('glibc', 'pam', 'shadow-utils', 'systemd', 'openssh-clients', 'xorg-x11-xauth',
                    'xorg-x11-xkb-utils', 'xorg-x11-server-utils', 'xkeyboard-config', 'libXfont2',
                    'mesa-libGL', 'mesa-dri-drivers', 'pixman', 'libXau', 'libXdmcp', 'freetype',
-                   'libfontenc', 'libzstd', 'bzip2-libs', 'libpng', '/bin/sh'):
+                   'libfontenc', 'libzstd', 'bzip2-libs', 'libpng', '/bin/sh', '/usr/bin/dbus-run-session'):
         check(needed in names, f'missing Requires: {needed}')
     glibc = names.index('glibc')
     check(tags[TAG['REQUIREFLAGS']][glibc] == SENSE_GE and tags[TAG['REQUIREVERSION']][glibc] == '2.28',

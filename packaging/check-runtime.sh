@@ -21,6 +21,11 @@ for program in dbus-run-session xkbcomp; do
         missing=1
     fi
 done
+# Both shipped Xvfb builds use these rules before starting any desktop.
+if [[ ! -r /usr/share/X11/xkb/rules/evdev ]]; then
+    echo "missing XKB keyboard data: install xkb-data or xkeyboard-config" >&2
+    missing=1
+fi
 
 # Desktop selection is per session. An administrator may supply an arbitrary
 # xstartup script or an Xsession, so only shared dependencies are mandatory.
@@ -41,9 +46,6 @@ if ! command -v xterm >/dev/null; then
 fi
 if ! command -v xfwm4 >/dev/null || { ! command -v xfce4-terminal >/dev/null && ! command -v xterm >/dev/null; }; then
     echo "optional light-eda requires xfwm4 and either xfce4-terminal or xterm"
-fi
-if [[ ! -r /usr/share/X11/xkb/rules/evdev ]]; then
-    echo "check keyboard data (xkb-data) or the local XKB root"
 fi
 if [[ ! -r /usr/share/fonts/X11/misc/6x13.pcf.gz ]]; then
     echo "check that X11 fixed fonts are available (xfonts-base)"
