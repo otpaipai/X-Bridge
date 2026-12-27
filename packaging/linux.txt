@@ -29,5 +29,8 @@ Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3，SHA-1 使用静态�
 全部 Linux 程序按 glibc 2.28 构建（packaging/build_compat.sh），目标 Ubuntu 20.04+、Debian 10+、RHEL/Rocky/AlmaLinux 8/9 与 SLES 15。
 安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_0.9.0~preview-1_amd64.deb；
 RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-0.9.0~preview-1.el8.x86_64.rpm（SLES 用 zypper install）。
-数据出口策略 --clipboard-policy、--file-policy 与审计日志 --audit-log、PAM 双因素（2FA）配置见 /etc/xbridge/node.env 与 docs/deployment.md 第 6 节。
+数据出口（洁净室 DLP）策略：--clipboard-policy bidirectional|c2s-only|s2c-only|off，--file-policy bidirectional|upload-only|download-only|off（均默认 bidirectional）。
+审计日志：--audit-log stderr|off|PATH 输出 JSON 行 SIEM 日志（含 SHA-256 文件摘要）。以上参数同时用于 xb-server serve 与 xb-server node。
+PAM 口令登录支持交互式多轮双因素（2FA / OTP / Duo MFA），Windows 查看器与 xb-client 会弹出验证码输入；配置见 /etc/xbridge/node.env、/etc/pam.d/xbridge 与 docs/deployment.md 第 6 节。
+已配对设备管理：xb-client devices 列出本人已配对设备，xb-client revoke-device <SHA-256 指纹> 远程吊销设备证书（需先经 TLS 或 SSH 连接目标服务端）。
 systemd/ 是可选模板，请按部署文档配置账户和路径。各发行版的实测范围见 docs/deployment.md，其他版本请先运行 check-runtime.sh 自行核对。

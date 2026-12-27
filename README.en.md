@@ -1,0 +1,98 @@
+# X-Bridge
+
+**English** · [中文](README.md)
+
+> **v0.9.0-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads
+
+*Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
+
+## Core value
+
+X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC applications using **ThinX X11 semantics** and **XEDA tile** encoding:
+
+- The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
+- Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
+- A unified **TLS 1.3** native port and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
+- **Not compatible with RFB (VNC) or Xpra.** Use matching 0.9.0 builds on both ends (running 0.6.0–0.9.0 session daemons negotiate backward-compatible capabilities).
+
+## One-command installation
+
+All Linux binaries are built against **glibc 2.28+**, so one set of binaries covers mainstream enterprise distributions:
+
+| Target | Package | Install |
+|---|---|---|
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-0.9.0~preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.0~preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.0~preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.0~preview-1_amd64.deb` |
+| Other Linux (portable) | `X-Bridge-0.9.0-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-0.9.0-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+
+SLES 15 can install the `.rpm` with `zypper install`. See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
+
+## Enterprise and cluster features
+
+- **Multi-user gateway** `xbridge-node`: one entry point serves many accounts. Password checks go through a separate, privilege-separated `xbridge-pam.service` broker, so `xbridge-node` does not hold the `shadow` group.
+- **Zero-config TLS**: `--auto-tls` generates certificates; NIS / LDAP / PAM password login with interactive multi-round **2FA / OTP / Duo MFA**.
+- **1-click mTLS device pairing**: tick "remember and pair this PC" at login for password-less reconnects; list and revoke devices remotely with `xb-client devices` and `xb-client revoke-device <fingerprint>`.
+- **Per-session Desktop Profiles**: `/etc/xbridge/profiles.d/*.conf` publishes desktop environments (for example lightweight `light-eda`); `/etc/xbridge/pre-session.d/*.sh` adds global environment hooks.
+- **Cluster and collaboration**: multi-node session routing; Mode-1 Admin Assist / Shadow co-viewing (other admins' desktops stay isolated).
+- **Seamless X11 projection**: user sessions share `/tmp/.X11-unix`; SSH, LSF and Slurm interactive jobs can set `DISPLAY=:<N>` to show GUI/EDA programs on an existing desktop.
+- **Cleanroom DLP and audit**: `--clipboard-policy bidirectional|c2s-only|s2c-only|off`, `--file-policy bidirectional|upload-only|download-only|off`; `--audit-log stderr|off|PATH` emits JSON SIEM audit logs with SHA-256 digests. See [deployment guide section 6](docs/deployment.md#6-数据出口策略审计日志与-pam-双因素).
+- **Zero-downtime upgrades**: `.deb` / `.rpm` upgrades only gracefully restart the stateless gateway and PAM services and never interrupt running `xbridge-session@<UID>` desktops; `0.6.0–0.9.0` capability negotiation lets old and new components coexist.
+
+## Viewer experience
+
+- **Scaling**: HiDPI, viewport-clipped `Lanczos-2` / `Catmull-Rom` scaling; up to `7680×2160` ultrawide or dual-4K.
+- **One host shortcut, `F8`**: opens the viewer menu (full screen / all monitors, send keys, display and zoom, transfer and clipboard, connection status, disconnect). There are no `Ctrl+Alt+*` combinations, so nothing conflicts with Linux desktops, EDA tools, Emacs or nested VNC.
+- **Fullscreen system-key passthrough**: `Alt+Tab`, `Win` and `Alt+F4` go straight to the remote Linux desktop in fullscreen; windowed mode keeps normal Windows behaviour.
+- **Top `Capsule`**: horizontally draggable and auto-slimming when a notice appears.
+- **Seamless reconnect**: transient network drops reconnect automatically; the same owner can take over the primary seat; a desktop logout exits the viewer cleanly.
+- **Clipboard**: bidirectional UTF-8 clipboard and X11 `PRIMARY` selection (select to copy, middle-click to paste) are ON by default, governed by server DLP policy; prohibited directions are grayed out.
+
+See [viewer operation](docs/deployment.md#查看器操作) and [`packaging/windows.txt`](packaging/windows.txt) for details.
+
+## Build and test quickstart
+
+Verified on Ubuntu 26.04 x86_64. Run as a normal user; no X server is installed and the current `DISPLAY` is not used. See the [deployment guide](docs/deployment.md) for full dependencies and per-target tests.
+
+~~~bash
+tests/preflight.sh --all   # check build tools and source digests
+make test                  # fmt, workspace tests, Linux + Windows clippy --all-targets -D warnings, packaging syntax
+make check                 # test + build Xvfb and run frame-by-frame and fault regressions
+make windows               # cross-build Windows x64 (xb-viewer.exe etc.)
+~~~
+
+Packaging (universal glibc 2.28 build; needs Zig 0.13.0 and `cargo-zigbuild`):
+
+~~~bash
+packaging/build_compat.sh                   # outputs build/compat/bin
+python3 packaging/bundle.py --compat        # Linux .tar.gz and Windows .zip
+python3 packaging/deb.py --compat           # .deb
+python3 packaging/rpm.py                    # .rpm
+~~~
+
+Release acceptance tests:
+
+~~~bash
+python3 tests/v09_commercial_readiness.py   # glibc 2.28 / .deb / .rpm, DLP + audit, multi-round 2FA
+python3 tests/v08_architecture_security.py
+python3 tests/v07_vnc_standards.py
+python3 tests/packaged.py
+~~~
+
+## Documentation
+
+- [Plan and progress](PLAN.md#12-首轮开发任务) · [Retrospective and next steps](PLAN.md#13-阶段复盘与下一步)
+- [Deployment and operation](docs/deployment.md) · [Architecture](docs/architecture.md) · [Protocol](docs/protocol.md)
+
+**Benchmarks and measurement reports**
+
+- Capture and transport: [capture](docs/benchmarks/p0.md) · [transport](docs/benchmarks/p1.md) · [live desktop](docs/benchmarks/p2.md)
+- Window drag and canvas: [drag and background recovery](docs/benchmarks/p3.md) · [visible canvas](docs/benchmarks/p4.md) · [1440p and 4K drag](docs/benchmarks/p3-screens.md)
+- EDA scenarios: [Virtuoso layout](docs/benchmarks/virtuoso.md) · [layout pan and zoom](docs/benchmarks/virtuoso-motion.md) · [selection and highlight](docs/benchmarks/virtuoso-selection.md) · [application exit](docs/benchmarks/virtuoso-exit.md)
+- Encoding: [lines and raster](docs/benchmarks/p5.md) · [text and patterns](docs/benchmarks/p6.md) · [lossless codec comparison](docs/benchmarks/p7.md)
+- Interaction and recovery: [interaction and recovery](docs/benchmarks/p8.md) · [key release under blocked frames](docs/benchmarks/p8-input.md) · [preview package and stability](docs/benchmarks/p9.md)
+- Transport tuning: [pipelined send and partial repaint](docs/benchmarks/p7-window.md) · [measured drag position and latency](docs/benchmarks/p7-drag.md) · [4K window copy merge](docs/benchmarks/p7-merge.md) · [wake, cursor and click](docs/benchmarks/p7-wake.md) · [bandwidth changes and frame latency](docs/benchmarks/p7-adaptive.md) · [rise4 comparison](docs/benchmarks/p7-rise4.md) · [TCP jitter and loss](docs/benchmarks/p7-netem.md) · [Chromium scrolling and same-host comparison](docs/benchmarks/p7-translation.md)
+
+## Security notice
+
+This preview binary does not yet carry an Authenticode digital signature. For production deployments, validate it together with server TLS fingerprint pinning, DLP policy and your organisation's security requirements.
