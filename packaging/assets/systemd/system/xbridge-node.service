@@ -4,7 +4,8 @@ After=network-online.target xbridge-activate.socket xbridge-pam.service
 Wants=network-online.target xbridge-activate.socket xbridge-pam.service
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=30s
 User=xbridge-node
 Group=xbridge-node
 UMask=0077

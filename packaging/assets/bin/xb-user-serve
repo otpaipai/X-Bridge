@@ -30,6 +30,228 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIM
     RUN_BASE="${XDG_RUNTIME_DIR}"
 fi
 
+check_personal_listen_port() {
+    local mode="${1:-}" listen_addr="${2:-}" service_sock="${3:-}"
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    python3 - "$mode" "$listen_addr" "$service_sock" <<'PY'
+import errno
+import ipaddress
+import os
+import pwd
+import socket
+import stat
+import sys
+
+EX_CONFIG = 78
+ALREADY_RUNNING_OWN = 20
+
+
+def parse_listen(addr):
+    if not addr or any(ord(ch) <= 32 or ord(ch) == 127 for ch in addr):
+        return None
+    if addr.startswith('['):
+        end = addr.find(']')
+        if end <= 1 or end + 1 >= len(addr) or addr[end + 1] != ':':
+            return None
+        host = addr[1:end]
+        port_s = addr[end + 2:]
+    else:
+        if addr.count(':') != 1:
+            return None
+        host, port_s = addr.rsplit(':', 1)
+    if not host or not port_s or not all('0' <= ch <= '9' for ch in port_s):
+        return None
+    port = int(port_s)
+    if port < 1 or port > 65535:
+        return None
+    return host, port
+
+
+def parse_proc_ip(hex_ip, is_v6):
+    raw = bytes.fromhex(hex_ip)
+    if not is_v6:
+        return ipaddress.IPv4Address(raw[::-1])
+    words = [raw[i:i + 4][::-1] for i in range(0, 16, 4)]
+    addr = ipaddress.IPv6Address(b''.join(words))
+    return addr.ipv4_mapped or addr
+
+
+def ips_conflict(a, b):
+    if a == b:
+        return True
+    if isinstance(a, ipaddress.IPv4Address) and isinstance(b, ipaddress.IPv4Address):
+        return a.is_unspecified or b.is_unspecified
+    if isinstance(a, ipaddress.IPv6Address) and isinstance(b, ipaddress.IPv6Address):
+        return a.is_unspecified or b.is_unspecified
+    return a.is_unspecified or b.is_unspecified
+
+
+def conflicting_tcp_listeners(target_ip_str, target_port):
+    target_ip = None
+    if target_ip_str is not None:
+        try:
+            target_ip = ipaddress.ip_address(target_ip_str)
+            if isinstance(target_ip, ipaddress.IPv6Address) and target_ip.ipv4_mapped:
+                target_ip = target_ip.ipv4_mapped
+        except ValueError:
+            target_ip = None
+    found = []
+    for path, is_v6 in (('/proc/net/tcp', False), ('/proc/net/tcp6', True)):
+        try:
+            with open(path, 'r') as fh:
+                lines = fh.readlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != '0A':
+                continue
+            hex_ip, hex_port = parts[1].split(':', 1)
+            if int(hex_port, 16) != target_port:
+                continue
+            try:
+                lip = parse_proc_ip(hex_ip, is_v6)
+            except ValueError:
+                continue
+            if target_ip is None or ips_conflict(target_ip, lip):
+                found.append((int(parts[7]), parts[9]))
+    return found
+
+
+def unix_listener_inodes(sock_path):
+    try:
+        st = os.lstat(sock_path)
+    except OSError:
+        return set()
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+        return set()
+    candidates = {sock_path, os.path.realpath(sock_path)}
+    inodes = set()
+    try:
+        with open('/proc/net/unix', 'r') as fh:
+            lines = fh.readlines()[1:]
+    except OSError:
+        return set()
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 8 and parts[5] == '01' and parts[7] in candidates:
+            inodes.add(parts[6])
+    return inodes
+
+
+def own_service_owns_listeners(sock_path, listeners):
+    my_uid = os.getuid()
+    if not listeners or any(uid != my_uid for uid, _ in listeners):
+        return False
+    sock_inodes = unix_listener_inodes(sock_path)
+    if not sock_inodes:
+        return False
+    tcp_inodes = {ino for _, ino in listeners}
+    sock_targets = {'socket:[%s]' % ino for ino in sock_inodes}
+    tcp_targets = {'socket:[%s]' % ino for ino in tcp_inodes}
+    matched_tcp = set()
+    try:
+        pids = [name for name in os.listdir('/proc') if all('0' <= c <= '9' for c in name)]
+    except OSError:
+        return False
+    for pid in pids:
+        proc_dir = '/proc/' + pid
+        try:
+            if os.stat(proc_dir).st_uid != my_uid:
+                continue
+            fd_dir = proc_dir + '/fd'
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        targets = set()
+        for fd in fds:
+            try:
+                targets.add(os.readlink(fd_dir + '/' + fd))
+            except OSError:
+                continue
+        if targets & sock_targets:
+            matched_tcp |= (targets & tcp_targets)
+    return matched_tcp == tcp_targets
+
+
+def format_owner(uids):
+    my_uid = os.getuid()
+    others = sorted(u for u in uids if u != my_uid)
+    if not others:
+        return 'another local process'
+    labels = []
+    for u in others:
+        try:
+            labels.append('%s (uid=%d)' % (pwd.getpwuid(u).pw_name, u))
+        except KeyError:
+            labels.append('uid=%d' % u)
+    return 'another user (' + ', '.join(labels) + ')'
+
+
+def print_config_hint(addr, reason):
+    alt_port = 14502
+    parsed = parse_listen(addr)
+    if parsed is not None and parsed[1] == 14502:
+        alt_port = 14503
+    sys.stderr.write(
+        'X-Bridge personal service configuration error: %s\n'
+        'On shared multi-user nodes, prefer the system gateway (xbridge-node.service, port 14500).\n'
+        'Otherwise edit ~/.config/xbridge/user.env:\n'
+        '  - SSH-only (disable personal TLS listener): XBRIDGE_NO_LISTEN=1\n'
+        '  - Use a different loopback port:            XBRIDGE_LISTEN=127.0.0.1:%d\n'
+        % (reason, alt_port)
+    )
+
+
+def main():
+    mode, addr, service_sock = sys.argv[1], sys.argv[2], sys.argv[3]
+    parsed = parse_listen(addr)
+    if parsed is None:
+        print_config_hint(addr, 'invalid XBRIDGE_LISTEN value %r (expected HOST:PORT or [IPv6]:PORT, port 1-65535).' % (addr,))
+        return EX_CONFIG
+    host, port = parsed
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        print_config_hint(addr, 'cannot resolve XBRIDGE_LISTEN %s (%s).' % (addr, exc))
+        return EX_CONFIG
+    seen = set()
+    for family, socktype, proto, _, sockaddr in infos:
+        key = (family, socktype, proto, sockaddr)
+        if key in seen:
+            continue
+        seen.add(key)
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                listeners = conflicting_tcp_listeners(sockaddr[0], port)
+                if own_service_owns_listeners(service_sock, listeners):
+                    sys.stdout.write(
+                        'Personal X-Bridge service is already running on %s (socket: %s).\n'
+                        % (addr, service_sock)
+                    )
+                    return ALREADY_RUNNING_OWN
+                owner = format_owner({u for u, _ in listeners})
+                print_config_hint(addr, 'port %s is already in use by %s.' % (addr, owner))
+                return EX_CONFIG
+            print_config_hint(addr, 'cannot bind %s (%s).' % (addr, exc.strerror or exc))
+            return EX_CONFIG
+        finally:
+            if sock is not None:
+                sock.close()
+    return 0
+
+
+raise SystemExit(main())
+PY
+}
+
 if [[ "${1:-}" == --systemd || "${1:-}" == --check ]]; then
     if [[ -S "/run/xbridge-${uid}/service.sock" ]]; then
         echo "System service already running. Use xb-server list and save work before switching modes." >&2
@@ -39,17 +261,29 @@ if [[ "${1:-}" == --systemd || "${1:-}" == --check ]]; then
         echo 'Personal desktops would stop on logout. Ask an administrator to approve sudo loginctl enable-linger "$USER" or use the system gateway.' >&2
         exit 78
     fi
+    already_running_own=0
+    if (( ${#LISTEN_ARGS[@]} )); then
+        port_rc=0
+        check_personal_listen_port "${1:-}" "${LISTEN_ARGS[1]}" "$RUN_BASE/xbridge/service.sock" || port_rc=$?
+        if [[ "$port_rc" -eq 20 ]]; then
+            already_running_own=1
+        elif [[ "$port_rc" -ne 0 ]]; then
+            exit "$port_rc"
+        fi
+    fi
     if [[ "${1:-}" == --check ]]; then
-        read -r -a extra <<<"${XBRIDGE_EXTRA_ARGS:-}"
-        startup=()
-        for ((i=0; i<${#extra[@]}; i++)); do
-            case "${extra[i]}" in
-                --xstartup) startup=(--xstartup "${extra[i+1]:-}") ;;
-                --xstartup=*) startup=("${extra[i]}") ;;
-            esac
-        done
-        /opt/xbridge/xb-server check-desktop --real-home --desktop "${XBRIDGE_DESKTOP:-auto}" \
-            --profiles "${XBRIDGE_PROFILES_DIR:-/var/tmp/xbridge-$uid}" "${startup[@]}"
+        if [[ "$already_running_own" -eq 0 ]]; then
+            read -r -a extra <<<"${XBRIDGE_EXTRA_ARGS:-}"
+            startup=()
+            for ((i=0; i<${#extra[@]}; i++)); do
+                case "${extra[i]}" in
+                    --xstartup) startup=(--xstartup "${extra[i+1]:-}") ;;
+                    --xstartup=*) startup=("${extra[i]}") ;;
+                esac
+            done
+            /opt/xbridge/xb-server check-desktop --real-home --desktop "${XBRIDGE_DESKTOP:-auto}" \
+                --profiles "${XBRIDGE_PROFILES_DIR:-/var/tmp/xbridge-$uid}" "${startup[@]}"
+        fi
         echo "Personal socket: $RUN_BASE/xbridge/service.sock"
         if (( ${#LISTEN_ARGS[@]} )); then
             echo "TLS: ${LISTEN_ARGS[1]} (loopback requires a tunnel). SSH: use the host name."
@@ -57,6 +291,15 @@ if [[ "${1:-}" == --systemd || "${1:-}" == --check ]]; then
             echo "TLS disabled. Use SSH with the host name."
         fi
         exit 0
+    fi
+    if [[ "$already_running_own" -eq 1 ]]; then
+        exit 78
+    fi
+elif (( ${#LISTEN_ARGS[@]} )); then
+    port_rc=0
+    check_personal_listen_port "" "${LISTEN_ARGS[1]}" "$RUN_BASE/xbridge/service.sock" || port_rc=$?
+    if [[ "$port_rc" -ne 0 ]]; then
+        exit 78
     fi
 fi
 

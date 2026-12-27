@@ -12,6 +12,16 @@ if [ "$1" = "configure" ]; then
     install -d -m 0700 -o xbridge-node -g xbridge-node /var/lib/xbridge-node
     install -d -m 0751 -o root -g xbridge-node /var/lib/xbridge-auth
 
+    # Manage default sshd drop-in outside DEBIAN/conffiles so apt remove cleans
+    # up the unmodified default without leaving a dangling Subsystem entry, while
+    # preserving any custom admin edits and cleanly restoring on reinstall.
+    if [ -f /usr/share/xbridge/sshd_config.d/xbridge.conf ] && \
+       [ ! -e /etc/ssh/sshd_config.d/xbridge.conf ] && \
+       [ ! -L /etc/ssh/sshd_config.d/xbridge.conf ]; then
+        install -d -m 0755 /etc/ssh/sshd_config.d
+        install -m 0644 /usr/share/xbridge/sshd_config.d/xbridge.conf /etc/ssh/sshd_config.d/xbridge.conf
+    fi
+
     # Ensure shared auth directory exists for any already-active xbridge-session@<uid>
     for d in /run/xbridge-*; do
         u=${d#/run/xbridge-}
@@ -61,17 +71,27 @@ if [ "$1" = "configure" ]; then
 ----------------------------------------------------------------------
 X-Bridge installed to /opt/xbridge (/usr/bin/xb-server).
 
+Install footprints (choose before deploying on headless nodes):
+  - Minimal (--no-install-recommends, reuse an existing site desktop):
+    core runtime only (Xvfb, dbus-run-session, xkbcomp, xkb-data, Mesa
+    llvmpipe, openssh-client, python3); install xterm or a desktop separately.
+  - Full Chinese desktop (default apt install with Recommends):
+    adds xfce4-session, xfwm4, xfce4-panel, xfce4-terminal, thunar,
+    xfdesktop4, xterm, fcitx5, fcitx5-chinese-addons, fonts-noto-cjk.
+
 Choose one service per account. Check as that user before creating a desktop:
   /opt/xbridge/check-runtime.sh --desktop auto --real-home
   No X11 desktop? Install xterm or your desktop environment first.
 
-  System gateway (recommended for remote connections):
+  System gateway (recommended for remote / multi-user connections):
     sudo systemctl enable --now xbridge-node
     Connect to HOST:14500. SSH uses HOST when the subsystem is configured.
 
   Personal service (local TLS 127.0.0.1:14501, SSH or a tunnel for remote use):
     Requires approval to keep services running after logout.
     sudo loginctl enable-linger "$USER"
+    On shared nodes with port 14501 in use, set XBRIDGE_NO_LISTEN=1 (SSH-only)
+    or another XBRIDGE_LISTEN port in ~/.config/xbridge/user.env.
     /opt/xbridge/check-runtime.sh --personal && systemctl --user enable --now xbridge
 
   xb-server list shows the current service without starting a second one.

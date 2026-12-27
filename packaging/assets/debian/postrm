@@ -1,9 +1,60 @@
 #!/bin/sh
 set -e
+
+SSHD_DROPIN="/etc/ssh/sshd_config.d/xbridge.conf"
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -f "$SSHD_DROPIN" ] && [ ! -L "$SSHD_DROPIN" ]; then
+        default_tmp=$(mktemp)
+        cat >"$default_tmp" <<'EOF'
+# X-Bridge binary transport subsystem for SSH connection & 1-click TLS pairing
+Subsystem xbridge /opt/xbridge/xb-gateway
+EOF
+        if cmp -s "$SSHD_DROPIN" "$default_tmp"; then
+            rm -f "$SSHD_DROPIN"
+        else
+            echo "xbridge: preserved customized $SSHD_DROPIN (review or remove its Subsystem xbridge entry manually)." >&2
+        fi
+        rm -f "$default_tmp"
+    elif [ -L "$SSHD_DROPIN" ]; then
+        echo "xbridge: preserved custom symlink $SSHD_DROPIN (review or remove manually if no longer needed)." >&2
+    fi
+fi
+
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if systemctl is-active --quiet ssh.service 2>/dev/null; then
-        systemctl reload ssh.service >/dev/null 2>&1 || true
+    if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+        if systemctl is-active --quiet ssh.service 2>/dev/null; then
+            if [ -x /usr/sbin/sshd ] && /usr/sbin/sshd -t >/dev/null 2>&1; then
+                systemctl reload ssh.service >/dev/null 2>&1 || true
+            fi
+        elif systemctl is-active --quiet sshd.service 2>/dev/null; then
+            if [ -x /usr/sbin/sshd ] && /usr/sbin/sshd -t >/dev/null 2>&1; then
+                systemctl reload sshd.service >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+fi
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -x /usr/sbin/sshd ] && /usr/sbin/sshd -T 2>/dev/null | grep -Eiq '^subsystem[[:space:]]+xbridge([[:space:]]|$)'; then
+        echo "xbridge: sshd still advertises Subsystem xbridge (likely a manual edit in /etc/ssh/sshd_config or a custom sshd_config.d/*.conf). Remove it if unused, then run sudo sshd -t && sudo systemctl reload ssh." >&2
+    fi
+    if [ "$1" = "remove" ]; then
+        cat >&2 <<'EOF'
+xbridge: removed binaries (/opt/xbridge), stopped services, and cleaned the unmodified default SSH drop-in.
+  - Package configs (/etc/xbridge/*, /etc/pam.d/xbridge*, /etc/ufw/applications.d/xbridge) remain until: sudo apt purge xbridge
+  - Manual /etc/ssh/sshd_config edits and customized sshd_config.d/xbridge.conf are never deleted automatically.
+  - User data (~/.config/xbridge, /var/lib/xbridge-<uid>, /var/tmp/xbridge-<uid>) is preserved.
+  - User linger (if enabled) is preserved; disable manually if no longer needed: sudo loginctl disable-linger <user>
+EOF
+    else
+        cat >&2 <<'EOF'
+xbridge: purged package configuration files.
+  - Manual /etc/ssh/sshd_config edits and customized sshd_config.d/xbridge.conf are never deleted automatically.
+  - User data (~/.config/xbridge, /var/lib/xbridge-<uid>, /var/tmp/xbridge-<uid>) is preserved.
+  - User linger (if enabled) is preserved; disable manually if no longer needed: sudo loginctl disable-linger <user>
+EOF
     fi
 fi
 exit 0
