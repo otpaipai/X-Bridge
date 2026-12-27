@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **中文**
 
-> **v0.9.0-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面
+> **v0.9.1-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面
 
 ## 核心价值
 
@@ -11,7 +11,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
 - 统一的 **TLS 1.3** 原生端口与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
-- **不兼容 RFB（VNC）或 Xpra 协议**，两端需配套使用同一批 0.9.0 构建（运行中的 0.6.0–0.9.0 会话守护进程可向后兼容协商）。
+- **不兼容 RFB（VNC）或 Xpra 协议**，两端请配套使用同一批 0.9.1 构建（以兼容矩阵为准，详见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
@@ -19,12 +19,12 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-0.9.0~preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.0~preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.0~preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.0~preview-1_amd64.deb` |
-| 其他 Linux（便携） | `X-Bridge-0.9.0-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| Windows x64 | `X-Bridge-0.9.0-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-0.9.1.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.1.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.1.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.1.preview-1_amd64.deb` |
+| 其他 Linux（便携） | `X-Bridge-0.9.1-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| Windows x64 | `X-Bridge-0.9.1-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
 
-SLES 15 可用 `zypper install` 安装 `.rpm`。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
+SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.preview`（与 GitHub Release 下载名完全一致，可直接 `sha256sum -c SHA256SUMS` 校验），包内 Debian/RPM 元数据保留 `~preview` 以保证正确排序。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
 
 ## 企业与集群功能
 
@@ -35,7 +35,7 @@ SLES 15 可用 `zypper install` 安装 `.rpm`。安装、升级、移除与各�
 - **集群与协同**：多节点会话路由；模式 1 管理员协助 / Shadow 同屏（自动隔离其他管理员桌面）。
 - **无缝 X11 投屏**：用户会话共享 `/tmp/.X11-unix`，SSH、LSF、Slurm 交互作业设置 `DISPLAY=:<N>` 即可把图形程序显示到既有桌面。
 - **洁净室 DLP 与审计**：`--clipboard-policy bidirectional|c2s-only|s2c-only|off`、`--file-policy bidirectional|upload-only|download-only|off`；`--audit-log stderr|off|PATH` 输出含 SHA-256 摘要的 JSON SIEM 审计日志。配置见[部署说明第 6 节](docs/deployment.md#6-数据出口策略审计日志与-pam-双因素)。
-- **零停机升级**：`.deb` / `.rpm` 升级只平滑重启无状态的网关与 PAM 服务，不中断运行中的 `xbridge-session@<UID>` 用户桌面；`0.6.0–0.9.0` 能力协商保证新旧组件共存。
+- **零停机升级**：`.deb` / `.rpm` 升级只平滑重启无状态的网关与 PAM 服务，不中断运行中的 `xbridge-session@<UID>` 用户桌面；跨版本能力协商允许新旧组件共存（升级前请核对[部署说明](docs/deployment.md#5-预览包的安装升级和移除)中的方向兼容矩阵）。
 
 ## 查看器体验
 
@@ -62,11 +62,16 @@ make windows               # 交叉构建 Windows x64（xb-viewer.exe 等）
 打包（通用 glibc 2.28 构建，需 Zig 0.13.0 与 `cargo-zigbuild`）：
 
 ~~~bash
-packaging/build_compat.sh                   # 产出 build/compat/bin
-python3 packaging/bundle.py --compat        # Linux .tar.gz 与 Windows .zip
-python3 packaging/deb.py --compat           # .deb
-python3 packaging/rpm.py                    # .rpm
+make release-packages                       # 在全新临时目录一键编译四件套、生成统一 SHA256SUMS 并验收
+# 或分步执行（Windows 目标输出须位于 build/package-target）：
+#   bash packaging/build_compat.sh
+#   CARGO_TARGET_DIR=build/package-target cargo build --locked --release --target x86_64-pc-windows-gnu -p xb-client -p xb-replay
+#   python3 packaging/bundle.py --compat
+#   python3 packaging/deb.py
+#   python3 packaging/rpm.py
 ~~~
+
+`deb.py` 与 `rpm.py` 默认均使用 `build/compat/bin` 的 glibc 2.28 二进制（传入 `--native` 才使用宿主机原生构建）。`make release-packages-full` 在干净暂存目录跑完整 `tests/packaged.py --full` 验收。
 
 发布验收测试：
 

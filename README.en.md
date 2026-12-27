@@ -2,7 +2,7 @@
 
 **English** · [中文](README.md)
 
-> **v0.9.0-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads
+> **v0.9.1-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads
 
 *Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
 
@@ -13,7 +13,7 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
 - A unified **TLS 1.3** native port and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
-- **Not compatible with RFB (VNC) or Xpra.** Use matching 0.9.0 builds on both ends (running 0.6.0–0.9.0 session daemons negotiate backward-compatible capabilities).
+- **Not compatible with RFB (VNC) or Xpra.** Use matching 0.9.1 builds on both ends (see the compatibility matrix in [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除)).
 
 ## One-command installation
 
@@ -21,12 +21,12 @@ All Linux binaries are built against **glibc 2.28+**, so one set of binaries cov
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-0.9.0~preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.0~preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.0~preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.0~preview-1_amd64.deb` |
-| Other Linux (portable) | `X-Bridge-0.9.0-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| Windows x64 | `X-Bridge-0.9.0-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-0.9.1.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.1.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.1.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.1.preview-1_amd64.deb` |
+| Other Linux (portable) | `X-Bridge-0.9.1-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-0.9.1-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
 
-SLES 15 can install the `.rpm` with `zypper install`. See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
+SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.preview` to match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), while `.deb`/`.rpm` internal metadata retains `~preview` for proper package sorting. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
 
 ## Enterprise and cluster features
 
@@ -37,7 +37,7 @@ SLES 15 can install the `.rpm` with `zypper install`. See the [deployment guide]
 - **Cluster and collaboration**: multi-node session routing; Mode-1 Admin Assist / Shadow co-viewing (other admins' desktops stay isolated).
 - **Seamless X11 projection**: user sessions share `/tmp/.X11-unix`; SSH, LSF and Slurm interactive jobs can set `DISPLAY=:<N>` to show GUI/EDA programs on an existing desktop.
 - **Cleanroom DLP and audit**: `--clipboard-policy bidirectional|c2s-only|s2c-only|off`, `--file-policy bidirectional|upload-only|download-only|off`; `--audit-log stderr|off|PATH` emits JSON SIEM audit logs with SHA-256 digests. See [deployment guide section 6](docs/deployment.md#6-数据出口策略审计日志与-pam-双因素).
-- **Zero-downtime upgrades**: `.deb` / `.rpm` upgrades only gracefully restart the stateless gateway and PAM services and never interrupt running `xbridge-session@<UID>` desktops; `0.6.0–0.9.0` capability negotiation lets old and new components coexist.
+- **Zero-downtime upgrades**: `.deb` / `.rpm` upgrades only gracefully restart the stateless gateway and PAM services and never interrupt running `xbridge-session@<UID>` desktops (check the directional compatibility matrix in [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除) before upgrading live nodes).
 
 ## Viewer experience
 
@@ -64,11 +64,16 @@ make windows               # cross-build Windows x64 (xb-viewer.exe etc.)
 Packaging (universal glibc 2.28 build; needs Zig 0.13.0 and `cargo-zigbuild`):
 
 ~~~bash
-packaging/build_compat.sh                   # outputs build/compat/bin
-python3 packaging/bundle.py --compat        # Linux .tar.gz and Windows .zip
-python3 packaging/deb.py --compat           # .deb
-python3 packaging/rpm.py                    # .rpm
+make release-packages                       # clean-stage build of all 4 deliverables, unified SHA256SUMS, and verification
+# Or step by step (Windows release target must live under build/package-target):
+#   bash packaging/build_compat.sh
+#   CARGO_TARGET_DIR=build/package-target cargo build --locked --release --target x86_64-pc-windows-gnu -p xb-client -p xb-replay
+#   python3 packaging/bundle.py --compat
+#   python3 packaging/deb.py
+#   python3 packaging/rpm.py
 ~~~
+
+Both `deb.py` and `rpm.py` default to the glibc 2.28 binaries under `build/compat/bin` (pass `--native` to opt into a host-glibc build). Run `make release-packages-full` to execute the full `tests/packaged.py --full` suite against the clean staging directory.
 
 Release acceptance tests:
 

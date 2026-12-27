@@ -35,21 +35,19 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     require('PrivateTmp=yes' not in bundled_session,'bundled xbridge-session@.service must not set PrivateTmp=yes')
 
     deb_mod=load_deb_module()
-    require(deb_mod.DEFAULT_DEB_VERSION=='0.9.0~preview-1','expected 0.9.0~preview-1 default deb version')
-    require(deb_mod.VERSION.startswith('0.9.'),f'expected a 0.9.x package version, got {deb_mod.VERSION}')
+    expected_version=deb_mod.VERSION
+    require(deb_mod.DEB_VERSION==f'{expected_version}~preview-1',
+            f'expected {expected_version}~preview-1 deb version, got {deb_mod.DEB_VERSION}')
+    require(deb_mod.DEB_NAME==f'xbridge_{expected_version}.preview-1_amd64.deb',
+            f'expected GitHub-safe .preview deb filename, got {deb_mod.DEB_NAME}')
 
     tar_version=linux_archive.name.removeprefix('X-Bridge-')
     for suffix in ('-preview-linux-glibc2.28-x64.tar.gz','-preview-ubuntu-26.04-x64.tar.gz'):
         tar_version=tar_version.removesuffix(suffix)
-    require(tar_version.startswith('0.9.'),f'expected 0.9.x Linux archive, got {linux_archive.name}')
-    candidate_deb=dist/f'xbridge_{tar_version}~preview-1_amd64.deb'
-    if not candidate_deb.is_file():
-        candidate_deb=deb_mod.build_deb(
-            rebuild_tar=False,
-            linux_tar=linux_archive,
-            out_dir=work/'built-deb',
-            deb_version=f'{tar_version}~preview-1',
-        )
+    require(tar_version==expected_version,
+            f'expected {expected_version} Linux archive matching Cargo.toml, got {linux_archive.name}')
+    candidate_deb=dist/deb_mod.asset_filename_for(f'{tar_version}~preview-1')
+    require(candidate_deb.is_file(),f'missing {candidate_deb} in {dist} (refusing to reuse stale package)')
 
     deb_root=work/'deb-root'
     deb_ctrl=work/'deb-control'
@@ -101,7 +99,7 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
         sp.run(['bash','-n',str(deb_root/'opt/xbridge'/helper)],check=True,timeout=5)
     sp.run([sys.executable,'-B','-m','py_compile',str(deb_root/'opt/xbridge/xb-activate-daemon')],check=True,timeout=5)
 
-    # P0-1, P1-2 & P0-4: xb-gateway mismatch guard & xb-activate-daemon enterprise UIDs + setgid 02750
+    # P0-1, P1-2, P0-4 & #02: xb-gateway mismatch guard & Python 3.6-compatible xb-activate-daemon
     gateway_txt=(deb_root/'opt/xbridge/xb-gateway').read_text()
     require('version mismatch' in gateway_txt and 'refusing to spawn a duplicate daemon' in gateway_txt,
             'xb-gateway must abort instead of spawning duplicate daemon on version mismatch')
@@ -111,13 +109,40 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     require('ThreadPoolExecutor(max_workers=8)' in activate_txt,
             'xb-activate-daemon must use ThreadPoolExecutor(max_workers=8)')
     require('0o2750' in activate_txt,'xb-activate-daemon must chmod 0o2750 user auth dir')
+    require('from typing import Optional, Tuple' in activate_txt and 'isascii()' not in activate_txt,
+            'xb-activate-daemon must remain Python 3.6 compatible')
+    require('capture_output=' not in activate_txt and 'text=True' not in activate_txt,
+            'xb-activate-daemon must not use Python 3.7+ subprocess kwargs')
     activate_mod=load_module('xb_activate_daemon',activate_path)
     uid_ok,err_ok=activate_mod.validate_target_uid('100005')
     require(uid_ok==100005 and err_ok==b'','xb-activate-daemon must allow enterprise UID 100005')
-    for bad_uid in ('0','999','65534','4294967295','²','abc',''):
+    for bad_uid in ('0','999','65534','4294967295','²','١٠٠٠','abc',''):
         bad_res,_=activate_mod.validate_target_uid(bad_uid)
         require(bad_res is None,f'xb-activate-daemon must reject UID {bad_uid!r}')
 
+    # #03: Verify node.env DLP examples source cleanly under bash strict mode
+    node_env_txt=(deb_root/'etc/xbridge/node.env').read_text()
+    env_examples=[
+        ln.lstrip('#').strip()
+        for ln in node_env_txt.splitlines()
+        if re.match(r'^#\s+XBRIDGE_(NODE|SESSION)_EXTRA_ARGS=',ln)
+    ]
+    require(len(env_examples)==2,f'expected 2 DLP examples in node.env, got {env_examples!r}')
+    for snippet,var_name,expected in (
+        (env_examples[0],'XBRIDGE_NODE_EXTRA_ARGS',
+         ['--clipboard-policy','c2s-only','--file-policy','upload-only','--audit-log','/var/lib/xbridge-node/audit.jsonl']),
+        (env_examples[1],'XBRIDGE_SESSION_EXTRA_ARGS',
+         ['--clipboard-policy','c2s-only','--file-policy','upload-only']),
+    ):
+        probe=(f'set -euo pipefail\n{snippet}\nEXTRA=()\n'
+               f'read -r -a EXTRA <<<"${{{var_name}}}"\nprintf "%s\\n" "${{EXTRA[@]}}"\n')
+        got=sp.run(['bash','-c',probe],stdout=sp.PIPE,stderr=sp.PIPE,universal_newlines=True,check=True).stdout.splitlines()
+        require(got==expected,(var_name,got,expected))
+
+    # Verify internal DEBIAN/control Version keeps ~preview while filename uses .preview (#05).
+    deb_meta_ver=sp.check_output(['dpkg-deb','-f',str(candidate_deb),'Version'],text=True,timeout=15).strip()
+    require(deb_meta_ver==f'{tar_version}~preview-1',
+            f'expected control Version {tar_version}~preview-1, got {deb_meta_ver}')
     # P0-6 & P1-14: Complete headless Xvfb & Mesa llvmpipe runtime dependencies
     control_txt=(deb_ctrl/'control').read_text()
     depends_line=next((ln for ln in control_txt.splitlines() if ln.startswith('Depends:')),'')
@@ -157,16 +182,16 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
 
 
 def verify_rpm_package(dist,work,linux_archive):
-    """Build (or reuse) the pure-Python .rpm, validate it, and check it is reproducible."""
+    """Validate the dist/ .rpm and verify deterministic rebuild (never silently reuse stale output)."""
     rpm_mod=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
     candidate=dist/rpm_mod.RPM_NAME
-    if not candidate.is_file():
-        candidate=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'built-rpm')
+    require(candidate.is_file(),f'missing {candidate} in {dist} (refusing to reuse stale package)')
     rpm_mod.verify_rpm(candidate)
     first=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm')
     second=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm2')
     require(first.read_bytes()==second.read_bytes(),'.rpm build is not deterministic')
-    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'~preview-1.el8.x86_64.rpm','unexpected .rpm name')
+    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el8.x86_64.rpm','unexpected .rpm name')
+    require(rpm_mod.VERSION==rpm_mod.deb.VERSION+'~preview','unexpected internal .rpm VERSION')
     data=candidate.read_bytes()
     require(data[:4]==bytes.fromhex('edabeedb'),'.rpm lead magic')
     system_rpm=shutil.which('rpm')
@@ -195,13 +220,14 @@ def main():
     args=parser.parse_args()
     dist=args.dist.resolve()
     names=verify(dist)
-    # A release lists the paired Windows/Linux archives and, from 0.9 on,
-    # the .deb and .rpm system packages in the same SHA256SUMS.
+    # Every release must list all four deliverables in the same SHA256SUMS (#05).
     packages={n for n in names if n.endswith(('.deb','.rpm'))}
     names-=packages
     require(len(names)==2,'expected paired release')
-    require(not packages or sorted(p.rsplit('.',1)[1] for p in packages)==['deb','rpm'],
-            ('expected one .deb and one .rpm',packages))
+    require(sorted(p.rsplit('.',1)[1] for p in packages)==['deb','rpm'],
+            ('expected one .deb and one .rpm in SHA256SUMS',packages))
+    for pkg in packages:
+        require('~' not in pkg,('package filename in SHA256SUMS must use .preview, not ~preview',pkg))
     with tempfile.TemporaryDirectory(dir=BUILD,prefix='archives-') as folder:
         work=Path(folder)
         env=os.environ.copy()

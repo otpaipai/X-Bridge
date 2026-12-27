@@ -7,8 +7,8 @@ immutable region. The installed tree is shared with packaging/deb.py. Output is
 reproducible from SOURCE_DATE_EPOCH, so dist/xbridge-<ver>.el8.x86_64.rpm only
 changes when its inputs change.
 
-    python3 packaging/rpm.py --compat              # build from build/compat/bin
-    python3 packaging/rpm.py --verify dist/xbridge-0.9.0~preview-1.el8.x86_64.rpm
+    python3 packaging/rpm.py                       # build from build/compat/bin (default)
+    python3 packaging/rpm.py --verify dist/xbridge-0.9.1.preview-1.el8.x86_64.rpm
 """
 from pathlib import Path
 import argparse
@@ -36,7 +36,9 @@ VERSION = f'{deb.VERSION}~preview'
 RELEASE = '1.el8'
 EVR = f'{VERSION}-{RELEASE}'
 ARCH = 'x86_64'
-RPM_NAME = f'{NAME}-{EVR}.{ARCH}.rpm'
+# Keep `~preview` inside RPM header VERSION/EVR for proper sorting while using
+# `.preview` in the filename so GitHub Release downloads match SHA256SUMS verbatim.
+RPM_NAME = f"{NAME}-{EVR.replace('~', '.')}.{ARCH}.rpm"
 SUMMARY = 'Lossless X11 remote desktop server and client for EDA and HPC'
 DESCRIPTION = (
     'X-Bridge provides a persistent, lossless X11 remote desktop optimized for CAD/EDA and\n'
@@ -306,7 +308,7 @@ def build_rpm_bytes(stage: Path, epoch: int) -> bytes:
     return lead + sigblob + header + payload
 
 
-def build_rpm(linux_tar=None, out_dir=None, compat=False, bin_dir=None, epoch=None) -> Path:
+def build_rpm(linux_tar=None, out_dir=None, compat=True, bin_dir=None, epoch=None) -> Path:
     compat = compat or bin_dir is not None
     tar_path = linux_tar or (deb.COMPAT_TAR if compat else deb.LINUX_TAR)
     epoch = deb._resolve_source_date_epoch() if epoch is None else int(epoch)
@@ -492,7 +494,8 @@ def verify_rpm(path: Path) -> None:
 def main() -> None:
     os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--compat', action='store_true', help='package build/compat/bin (glibc 2.28)')
+    parser.add_argument('--compat', action='store_true', help='package build/compat/bin glibc 2.28 (default)')
+    parser.add_argument('--native', action='store_true', help='package the native host-glibc Linux bundle')
     parser.add_argument('--bin-dir', type=Path, help='package binaries from this directory (implies --compat)')
     parser.add_argument('--linux-tar', type=Path, help='use an existing Linux bundle archive')
     parser.add_argument('--out-dir', type=Path, help='output directory (default dist/)')
@@ -504,7 +507,10 @@ def main() -> None:
         except VerifyError as exc:
             sys.exit(f'{args.verify}: INVALID: {exc}')
         return
-    out = build_rpm(args.linux_tar, args.out_dir, args.compat, args.bin_dir)
+    if args.native and (args.compat or args.bin_dir is not None):
+        parser.error('--native cannot be combined with --compat or --bin-dir')
+    use_compat = not args.native
+    out = build_rpm(args.linux_tar, args.out_dir, use_compat, args.bin_dir)
     verify_rpm(out)
 
 

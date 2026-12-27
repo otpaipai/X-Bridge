@@ -65,13 +65,14 @@ rust:
 test:
 	$(PYTHON) -B tests/eda_observer.py
 	$(PYTHON) -B tests/netem_checks.py
+	$(PYTHON) -B tests/v091_packaging.py
 	$(CARGO) fmt --all --check
 	$(CARGO) test --workspace --locked
 	$(CARGO) clippy --workspace --locked --all-targets -- -D warnings
 	$(CARGO) clippy --locked --target x86_64-pc-windows-gnu -p xb-client --all-targets -- -D warnings
-	bash -n packaging/assets/bin/xb-gateway packaging/assets/bin/xb-user-serve packaging/assets/bin/xb-session-serve packaging/assets/bin/xb-node-serve
-	sh -n packaging/assets/debian/postinst packaging/assets/debian/prerm packaging/assets/debian/postrm
-	$(PYTHON) -B -m py_compile packaging/assets/bin/xb-activate-daemon.py packaging/deb.py packaging/bundle.py
+	for f in packaging/build_compat.sh packaging/cc-compat.sh packaging/build.sh packaging/check-runtime.sh packaging/release.sh packaging/assets/bin/xb-gateway packaging/assets/bin/xb-user-serve packaging/assets/bin/xb-session-serve packaging/assets/bin/xb-node-serve; do bash -n "$$f" || exit 1; done
+	for f in packaging/assets/debian/postinst packaging/assets/debian/prerm packaging/assets/debian/postrm packaging/assets/rpm/postin.sh packaging/assets/rpm/preun.sh packaging/assets/rpm/postun.sh; do sh -n "$$f" || exit 1; done
+	for f in packaging/assets/bin/xb-activate-daemon.py packaging/deb.py packaging/rpm.py packaging/bundle.py tests/packaged.py tests/v091_packaging.py; do $(PYTHON) -B -m py_compile "$$f" || exit 1; done
 
 check: test suite
 
@@ -290,7 +291,7 @@ desktop-codec: all build/inspect_x11
 .NOTPARALLEL: integration
 integration: test links provision cluster codec-cases budget-cases desktop desktop-pixels desktop-raster desktop-masks desktop-codec lifecycle cursor files clipboard ime resize grab duplex flow wake ingress wine profiles paint-cases drag-check drag-merge pan-check capture-stats scroll-check navigation
 
-.PHONY: package package-test package-test-full
+.PHONY: package package-test package-test-full release-packages release-packages-full
 package: xserver
 	packaging/build.sh
 
@@ -299,3 +300,9 @@ package-test: package build/wine_input build/inspect_x11
 
 package-test-full: package build/scene build/drag_probe build/wine_input build/inspect_x11 build/ticker build/paint_cases build/view_control.exe build/scroll build/eda_probe
 	$(PYTHON) tests/packaged.py --full
+
+release-packages: build/wine_input build/inspect_x11
+	bash packaging/release.sh
+
+release-packages-full: build/scene build/drag_probe build/wine_input build/inspect_x11 build/ticker build/paint_cases build/view_control.exe build/scroll build/eda_probe
+	FULL=1 bash packaging/release.sh

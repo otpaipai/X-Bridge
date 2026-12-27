@@ -38,6 +38,7 @@ import subprocess as sp
 import tempfile
 import threading
 import time
+import tomllib
 
 from capture import BUILD, ROOT, process
 from desktop import desktop_ready, source
@@ -65,9 +66,9 @@ CLIP = {'bidirectional': 0, 'c2s-only': 1, 's2c-only': 2, 'off': 3}
 FILES = {'bidirectional': 0, 'upload-only': 1, 'download-only': 2, 'off': 3}
 COMPAT_BIN = ROOT / 'build' / 'compat' / 'bin'
 DIST = ROOT / 'dist'
-VERSION = '0.9.0'
-DEB = DIST / f'xbridge_{VERSION}~preview-1_amd64.deb'
-RPM = DIST / f'xbridge-{VERSION}~preview-1.el8.x86_64.rpm'
+VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+DEB = DIST / f'xbridge_{VERSION}.preview-1_amd64.deb'
+RPM = DIST / f'xbridge-{VERSION}.preview-1.el8.x86_64.rpm'
 TARBALL = DIST / f'X-Bridge-{VERSION}-preview-linux-glibc2.28-x64.tar.gz'
 WINZIP = DIST / f'X-Bridge-{VERSION}-preview-windows-x64.zip'
 
@@ -124,8 +125,10 @@ def test_item1_packaging(work: Path) -> None:
     version = sp.check_output([str(COMPAT_BIN / 'xb-server'), '--version'], text=True, timeout=5).split()
     require(version[-1] == VERSION, ('compat xb-server version', version))
 
-    # .deb control metadata
+    # .deb control metadata: filename uses .preview (#05), control Version keeps ~preview
     require(DEB.is_file(), f'missing {DEB}')
+    deb_version = sp.check_output(['dpkg-deb', '-f', str(DEB), 'Version'], text=True, timeout=30).strip()
+    require(deb_version == f'{VERSION}~preview-1', ('.deb control Version', deb_version))
     depends = sp.check_output(['dpkg-deb', '-f', str(DEB), 'Depends'], text=True, timeout=30).strip()
     recommends = sp.check_output(['dpkg-deb', '-f', str(DEB), 'Recommends'], text=True, timeout=30).strip()
     require('libc6 (>= 2.28)' in depends, ('.deb Depends lacks libc6 (>= 2.28)', depends))
@@ -153,7 +156,14 @@ def test_item1_packaging(work: Path) -> None:
                 'etc/xbridge/node.env']:
         require((root / rel).is_file(), f'.rpm payload lacks {rel}')
     node_env = (root / 'etc/xbridge/node.env').read_text()
-    require('--clipboard-policy c2s-only --file-policy upload-only' in node_env, 'node.env DLP example')
+    require("XBRIDGE_NODE_EXTRA_ARGS='--clipboard-policy c2s-only --file-policy upload-only --audit-log /var/lib/xbridge-node/audit.jsonl'" in node_env,
+            'node.env DLP example must be single-quoted for bash source')
+    require("XBRIDGE_SESSION_EXTRA_ARGS='--clipboard-policy c2s-only --file-policy upload-only'" in node_env,
+            'node.env session DLP example must be single-quoted for bash source')
+    # Verify extracted activator script obeys Python 3.6 constraints (#02).
+    act_txt = (root / 'opt/xbridge/xb-activate-daemon').read_text()
+    require('from typing import Optional, Tuple' in act_txt and 'isascii()' not in act_txt
+            and 'capture_output=' not in act_txt, 'activator must stay Python 3.6 compatible')
     scripts = 0
     for tag in (1023, 1024, 1025, 1026):  # PREIN, POSTIN, PREUN, POSTUN
         body = rpm_string(main, store, tag)
