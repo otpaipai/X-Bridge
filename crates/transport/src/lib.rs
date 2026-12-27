@@ -150,6 +150,11 @@ impl Wire {
         if let Control::Denied(reason) = m {
             return Err(anyhow::Error::new(ProtocolFailure::Denied(reason)));
         }
+        if matches!(m, Control::Attached(_)) && !self.negotiated().has(FEAT_V07_INPUT_CLIP) {
+            // Input serials belong to an attachment, not the transport. Even
+            // two different desktops can both start at epoch 1 on one wire.
+            self.writer.0.lock().await.legacy_input = Some(LegacyInput::default());
+        }
         Ok(m)
     }
     pub async fn request(&mut self, m: Control) -> Result<Control> {
@@ -526,6 +531,30 @@ mod tests {
                 assert_eq!(rx.decode(&server.read(256).await?, size)?, [motion, key]);
                 rx.resized()?;
                 assert_eq!(rx.decode(&server.read(256).await?, size)?, [motion]);
+                Ok(())
+            }
+        )?;
+        // A later attachment can have the same numeric epoch and a
+        // freshly initialized input lane, including a cloned Writer.
+        let attached = Control::Attached(xb_protocol::control::Info {
+            id: xb_protocol::control::Id([7; 16]),
+            name: "second".into(),
+            size,
+            epoch: 3,
+            busy: true,
+            live: true,
+        });
+        tokio::try_join!(
+            async {
+                assert_eq!(client.recv().await?, attached);
+                writer.send(&InputStream::new(3).encode(&[motion])?).await
+            },
+            async {
+                server.control(attached.clone()).await?;
+                assert_eq!(
+                    InputStream::new(3).decode(&server.read(256).await?, size)?,
+                    [motion]
+                );
                 Ok(())
             }
         )?;
