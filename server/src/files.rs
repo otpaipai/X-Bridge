@@ -18,10 +18,10 @@ use tokio::{
     sync::watch,
 };
 use xb_protocol::{
-    control::{DlpPolicy, FEAT_FILE_PAGES},
+    control::{DlpPolicy, FEAT_FILE_PAGES, FEAT_FILE_RESUME},
     exchange::{ENTRIES, FILE_LIMIT, FileMessage, MAX_LISTING, PageEnd, check_name},
 };
-use xb_transport::transfer::Stream;
+use xb_transport::transfer::{Stream, partial_name};
 
 #[derive(Clone)]
 pub struct Folders {
@@ -74,25 +74,54 @@ impl Folders {
         names.dedup();
         Ok((names, truncated))
     }
-    fn create(&self, name: &str) -> Result<(Pending, File)> {
+    fn create(&self, name: &str, cache: Option<(Arc<File>, String)>) -> Result<(Pending, File)> {
         check_name(name)?;
         // Early refusal is a convenience. NOREPLACE at commit handles races.
         match rustix::fs::statat(&*self.inbox, name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => {}
             _ => bail!("destination already exists or is unavailable"),
         }
-        let key = getrandom::u64().map_err(|_| anyhow::anyhow!("random source unavailable"))?;
-        let stage = format!(".xb-{key:016x}.part");
-        let file = File::from(openat(
-            &*self.inbox,
-            stage.as_str(),
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
-        )?);
+        let (dir, stage, persistent) = if let Some((root, key)) = cache {
+            (root, partial_name(key.as_bytes()), true)
+        } else {
+            let key = getrandom::u64().map_err(|_| anyhow::anyhow!("random source unavailable"))?;
+            (self.inbox.clone(), format!(".xb-{key:016x}.part"), false)
+        };
+        let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let file = File::from(
+            match openat(
+                &*dir,
+                stage.as_str(),
+                flags | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Err(rustix::io::Errno::EXIST) if persistent => {
+                    openat(&*dir, stage.as_str(), flags, Mode::empty())?
+                }
+                result => result?,
+            },
+        );
+        let lock = if persistent {
+            file.try_lock()?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file()
+                    && meta.nlink() == 1
+                    && meta.uid() == rustix::process::getuid().as_raw()
+                    && meta.mode() & 0o7777 == 0o600
+                    && meta.len() <= FILE_LIMIT,
+                "invalid upload checkpoint"
+            );
+            Some(file.try_clone()?)
+        } else {
+            None
+        };
         Ok((
             Pending {
-                dir: self.inbox.clone(),
+                dir,
+                destination: self.inbox.clone(),
                 stage: Some(stage),
+                lock,
             },
             file,
         ))
@@ -101,16 +130,29 @@ impl Folders {
 
 struct Pending {
     dir: Arc<File>,
+    destination: Arc<File>,
     stage: Option<String>,
+    // Keep the lock through publication. A nested file is cached outside
+    // the transient folder so cancelling the folder can still remove it.
+    lock: Option<File>,
 }
 impl Pending {
     fn commit(mut self, name: &str, active: &watch::Receiver<bool>) -> Result<()> {
         let active = active.borrow();
         ensure!(*active, "controller disconnected");
+        let stage = self.stage.as_deref().unwrap();
+        if let Some(file) = &self.lock {
+            let current = rustix::fs::statat(&*self.dir, stage, AtFlags::SYMLINK_NOFOLLOW)?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.nlink() == 1 && current.st_ino == meta.ino() && current.st_dev == meta.dev(),
+                "upload checkpoint changed"
+            );
+        }
         renameat_with(
             &*self.dir,
-            self.stage.as_deref().unwrap(),
-            &*self.dir,
+            stage,
+            &*self.destination,
             name,
             RenameFlags::NOREPLACE,
         )?;
@@ -121,6 +163,11 @@ impl Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         if let Some(name) = self.stage.take() {
+            if let Some(lock) = &self.lock
+                && !lock.metadata().is_ok_and(|m| m.len() == 0)
+            {
+                return;
+            }
             let _ = unlinkat(&*self.dir, name.as_str(), AtFlags::empty());
         }
     }
@@ -132,11 +179,8 @@ struct HashingWriter<W> {
 }
 
 impl<W> HashingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-        }
+    fn new(inner: W, hasher: Sha256) -> Self {
+        Self { inner, hasher }
     }
 
     fn into_parts(self) -> (W, String) {
@@ -178,10 +222,10 @@ struct HashingReader<R> {
 }
 
 impl<R> HashingReader<R> {
-    fn new(inner: R, expected_size: u64) -> Self {
+    fn new(inner: R, expected_size: u64, hasher: Sha256) -> Self {
         Self {
             inner,
-            hasher: Sha256::new(),
+            hasher,
             remaining: expected_size,
         }
     }
@@ -232,7 +276,14 @@ pub async fn serve_with_policy(
     audit: &DlpAuditContext,
 ) -> Result<()> {
     use FileMessage::*;
-    let msg = stream.receive().await?;
+    let (msg, resume) = FileMessage::decode_open(
+        stream.wire.read(xb_protocol::exchange::CHUNK).await?,
+        stream.epoch,
+    )?;
+    ensure!(
+        !resume || stream.wire.negotiated().has(FEAT_FILE_RESUME),
+        "resume not negotiated"
+    );
     if let Err(reason) = audit.allow_file(policy, &msg) {
         bail!("{reason}");
     }
@@ -267,12 +318,32 @@ pub async fn serve_with_policy(
                 }
             }
         }
-        Batch(direction) => tree::serve(stream, folders, active, audit, direction).await,
-        _ => transfer(stream, folders, active, audit, msg, &[], None).await,
+        Batch(direction) => tree::serve(stream, folders, active, audit, direction, resume).await,
+        _ => {
+            transfer(
+                stream,
+                folders,
+                active,
+                audit,
+                msg,
+                FileContext {
+                    path: &[],
+                    resume,
+                    staged: None,
+                },
+            )
+            .await
+        }
     }
 }
 
 type UploadReceipts = Vec<(String, u64, String)>;
+
+struct FileContext<'a> {
+    path: &'a [String],
+    resume: bool,
+    staged: Option<(&'a Arc<File>, &'a mut UploadReceipts)>,
+}
 
 async fn transfer(
     stream: &mut Stream<'_>,
@@ -280,8 +351,11 @@ async fn transfer(
     active: &watch::Receiver<bool>,
     audit: &DlpAuditContext,
     msg: FileMessage,
-    path: &[String],
-    staged: Option<&mut UploadReceipts>,
+    FileContext {
+        path,
+        resume,
+        staged,
+    }: FileContext<'_>,
 ) -> Result<()> {
     use FileMessage::*;
     // Only audit the portable path relative to the exchange root.
@@ -297,18 +371,37 @@ async fn transfer(
         Upload(name, size) => {
             let create_name = name.clone();
             let create_folders = folders.clone();
+            let cache = resume.then(|| {
+                (
+                    staged
+                        .as_ref()
+                        .map_or(&folders.inbox, |(root, _)| *root)
+                        .clone(),
+                    relative(&name),
+                )
+            });
             let (pending, file) =
-                tokio::task::spawn_blocking(move || create_folders.create(&create_name)).await??;
-            let mut output = HashingWriter::new(tokio::fs::File::from_std(file));
-            stream.send(Ready(size)).await?;
-            stream.collect(&mut output, size, |_, _| {}).await?;
+                tokio::task::spawn_blocking(move || create_folders.create(&create_name, cache))
+                    .await??;
+            let mut file = tokio::fs::File::from_std(file);
+            let prefix = if resume {
+                stream.send(ResumeReady(size)).await?;
+                stream.receiver_prefix(&mut file, size, None).await?
+            } else {
+                stream.send(Ready(size)).await?;
+                Default::default()
+            };
+            let mut output = HashingWriter::new(file, prefix.hash);
+            stream
+                .collect_from(&mut output, size, prefix.offset, |_, _| {})
+                .await?;
             let (raw_output, sha256_hex) = output.into_parts();
             raw_output.sync_all().await?;
             drop(raw_output);
             let commit_name = name.clone();
             let active_rx = active.clone();
             tokio::task::spawn_blocking(move || pending.commit(&commit_name, &active_rx)).await??;
-            if let Some(logs) = staged {
+            if let Some((_, logs)) = staged {
                 logs.push((relative(&name), size, sha256_hex));
             } else {
                 audit.log_file_transfer("file_upload", &relative(&name), size, &sha256_hex);
@@ -320,9 +413,18 @@ async fn transfer(
             let open_folders = folders.clone();
             let (file, size) =
                 tokio::task::spawn_blocking(move || open_folders.open(&open_name)).await??;
-            let mut input = HashingReader::new(tokio::fs::File::from_std(file), size);
-            stream.send(Ready(size)).await?;
-            stream.transmit(&mut input, size, mbps, |_, _| {}).await?;
+            let mut file = tokio::fs::File::from_std(file);
+            let prefix = if resume {
+                stream.send(ResumeReady(size)).await?;
+                stream.sender_prefix(&mut file, size).await?
+            } else {
+                stream.send(Ready(size)).await?;
+                Default::default()
+            };
+            let mut input = HashingReader::new(file, size - prefix.offset, prefix.hash);
+            stream
+                .transmit_from(&mut input, size, prefix.offset, mbps, |_, _| {})
+                .await?;
             let sha256_hex = input.finalize_hex();
             audit.log_file_transfer("file_download", &relative(&name), size, &sha256_hex);
             // A portable SSH client can tear down the channel immediately

@@ -64,6 +64,8 @@ def hot(env,key):
         pick(5+base,4)
     elif key=='folder':
         pick(5+base,5)
+    elif key=='cancel':
+        pick(5+base,7)
     elif key=='browse':
         pick(5+base,6)
     elif key=='q':
@@ -134,6 +136,41 @@ def files(env,work,home,name):
         for i in range(130):
             (outbox.parent/f'report-{i:03}.log').unlink()
     return len(data)
+
+
+def resume(env,work,home):
+    src=work/'resume.bin'
+    data=bytes(range(256))*8192
+    src.write_bytes(data)
+    inbox=home/'X-Bridge/Inbox'
+    outbox=home/'X-Bridge/Outbox'
+    dest=work/'resumed.bin'
+    def start_upload():
+        hot(env,'u')
+        wait_for(lambda:'Send files to' in tree(env))
+        save_dialog(env,src)
+    def start_download():
+        hot(env,'d')
+        wait_for(lambda:'"Viewer Exchange  ·  X-Bridge"' in tree(env))
+        time.sleep(.3)
+        chord(env,116)
+        chord(env,36)
+        wait_for(lambda:'Save Outbox file' in tree(env))
+        save_dialog(env,dest)
+    for start,parent,path in [(start_upload,inbox,inbox/src.name),(start_download,work,dest)]:
+        start()
+        wait_for(lambda:any(f.stat().st_size>96_000 for f in parent.glob('.xbridge-*.resume')))
+        hot(env,'cancel')
+        wait_for(lambda:'Check destination' in tree(env))
+        part,=parent.glob('.xbridge-*.resume')
+        require(0<part.stat().st_size<len(data) and not path.exists(),'cancellation exposed the file')
+        start()
+        wait_for(lambda:'Reused' in tree(env))
+        require(path.read_bytes()==data and not part.exists(),'incorrect resumed contents')
+        if parent==inbox:
+            path.rename(outbox/src.name)
+    (outbox/src.name).unlink()
+    print('Win32 cancel, reselect and resume upload and download passed',flush=True)
 
 
 def multi_upload(env,work,home):
@@ -208,6 +245,8 @@ def check(env,work,home,name):
         hot(env,'c')
         wait_for(lambda:'Remote text copied' in tree(env))
         require(read_x(env).replace(b'\r\n',b'\n')==other,'local text')
+    if name=='tls':
+        resume(env,work,home)
     received=files(env,work,home,name)
     if name=='tls':
         multi_upload(env,work,home)
@@ -286,6 +325,10 @@ def main():
             desktop_ready(home)
             for name,ep in [('tls',direct),('ssh',portable(work)),('jump',portable(work,True))]:
                 args=[BIN/'xb-viewer.exe',*ep,'--open',sid]
+                if name=='tls':
+                    env['XBRIDGE_FILE_MBPS']='4'
+                else:
+                    env.pop('XBRIDGE_FILE_MBPS',None)
                 cmd=[WINE]+[winpath(p) if isinstance(p,Path) else p for p in args]
                 with process(cmd,env=env,stdout=sp.DEVNULL) as p:
                     wait_for(lambda:cli(direct,'info',sid)['busy'])

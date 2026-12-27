@@ -1,6 +1,7 @@
 //! Files are moved only on an explicit user action. Neither peer can
 //! unilaterally select a path on the other computer.
 mod batch;
+mod checkpoint;
 use crate::connection::Connection;
 use crate::live::View;
 use anyhow::{Context, Result, bail, ensure};
@@ -31,8 +32,12 @@ pub enum Outcome {
         files: usize,
         directories: usize,
         bytes: u64,
+        resumed: u64,
     },
-    Complete(u64),
+    Complete {
+        bytes: u64,
+        resumed: u64,
+    },
 }
 
 #[derive(Default)]
@@ -81,36 +86,7 @@ pub fn is_rejected(err: &anyhow::Error) -> bool {
         || format!("{err:#}").contains("transfer refused")
 }
 
-/// Keep partial data on the destination filesystem and publish with an
-/// atomic, non-replacing link. Never truncate a file selected in a dialog.
-pub(crate) struct Pending(PathBuf);
-impl Pending {
-    pub fn new(destination: &Path) -> Result<(Self, tokio::fs::File)> {
-        batch::vacant(destination)?;
-        let dir = destination.parent().context("invalid destination")?;
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".xbridge-{}-{serial}.part", std::process::id()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let f = options.open(&path)?;
-        Ok((Self(path), tokio::fs::File::from_std(f)))
-    }
-    pub fn publish(self, destination: &Path) -> Result<()> {
-        match std::fs::hard_link(&self.0, destination) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(err).context("destination already exists")
-            }
-            Err(_) => publish_exclusive_copy(&self.0, destination),
-        }
-    }
-}
+pub(crate) use checkpoint::Pending;
 
 /// Safe fallback for FAT32, exFAT, and SMB shares that do not support hard links.
 /// Kernel `create_new(true)` (`O_CREAT | O_EXCL` / `CREATE_NEW`) guarantees an
@@ -138,12 +114,6 @@ fn publish_exclusive_copy(staged: &Path, destination: &Path) -> Result<()> {
     }
     Ok(())
 }
-impl Drop for Pending {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn rate(endpoint: &Connection) -> Result<u16> {
     if let Some(value) = endpoint.endpoint.file_mbps {
         return Ok(value);
@@ -192,7 +162,7 @@ pub async fn run_with_index(
     let one = |n, size| progress(1, 1, n, size);
     let outcome = match request {
         Request::Browse(_) | Request::SendMany(_) | Request::Fetch(_) => {
-            batch::run(&mut stream, request, mbps, &progress).await?
+            batch::run(&mut stream, ticket.id, request, mbps, &progress).await?
         }
         Request::List => {
             let paged = stream.wire.negotiated().has(FEAT_FILE_PAGES);
@@ -208,36 +178,83 @@ pub async fn run_with_index(
                 .context("invalid file name")?;
             check_name(name)?;
             let size = tokio::fs::symlink_metadata(&path).await?.len();
-            let mut file = batch::open_source(&path, size)?;
-            stream.send(Upload(name.into(), size)).await?;
-            ensure!(
-                stream.receive().await? == Ready(size),
-                "invalid upload receipt"
-            );
-            stream.transmit(&mut file, size, mbps, one).await?;
-            Outcome::Complete(size)
+            let resumed =
+                send_file(&mut stream, &path, name.to_owned(), size, mbps, true, one).await?;
+            Outcome::Complete {
+                bytes: size,
+                resumed,
+            }
         }
         Request::Receive { name, destination } => {
-            check_name(&name)?;
-            let (stage, mut out) = Pending::new(&destination)?;
-            stream.send(Download(name, mbps)).await?;
-            let Ready(size) = stream.receive().await? else {
-                bail!("expected download header");
-            };
-            stream.collect(&mut out, size, one).await?;
-            out.sync_all().await?;
-            drop(out);
-            stage.publish(&destination)?;
-            stream.send(Stored(size)).await?;
-            ensure!(
-                stream.receive().await? == Stored(size),
-                "saved locally but remote completion receipt is missing"
-            );
-            Outcome::Complete(size)
+            let cache = checkpoint::location(ticket.id, &destination, Path::new(""), &name)?;
+            let (bytes, resumed) =
+                receive_file(&mut stream, &destination, cache, name, None, mbps, one).await?;
+            Outcome::Complete { bytes, resumed }
         }
     };
     wire.finish().await?;
     Ok(outcome)
+}
+
+async fn send_file(
+    stream: &mut Stream<'_>,
+    path: &Path,
+    name: String,
+    size: u64,
+    mbps: u16,
+    opening: bool,
+    progress: impl Fn(u64, u64),
+) -> Result<u64> {
+    let mut input = batch::open_source(path, size)?;
+    let (ready, resume) = stream
+        .start_file(FileMessage::Upload(name, size), opening)
+        .await?;
+    ensure!(ready == size, "invalid upload receipt");
+    let offset = if resume {
+        stream.sender_prefix(&mut input, size).await?.offset
+    } else {
+        0
+    };
+    stream
+        .transmit_from(&mut input, size, offset, mbps, progress)
+        .await?;
+    Ok(offset)
+}
+
+async fn receive_file(
+    stream: &mut Stream<'_>,
+    destination: &Path,
+    cache: PathBuf,
+    name: String,
+    expected: Option<u64>,
+    mbps: u16,
+    progress: impl Fn(u64, u64),
+) -> Result<(u64, u64)> {
+    use FileMessage::*;
+    check_name(&name)?;
+    batch::vacant(destination)?;
+    let (size, resume) = stream
+        .start_file(Download(name, mbps), expected.is_none())
+        .await?;
+    ensure!(expected.is_none_or(|n| n == size), "remote file changed");
+    let (stage, mut out, offset) = if resume {
+        Pending::resume(stream, cache, size).await?
+    } else {
+        let (stage, out) = Pending::new(destination)?;
+        (stage, out, 0)
+    };
+    stream
+        .collect_from(&mut out, size, offset, progress)
+        .await?;
+    out.sync_all().await?;
+    drop(out);
+    stage.publish(destination)?;
+    stream.send(Stored(size)).await?;
+    ensure!(
+        stream.receive().await? == Stored(size),
+        "saved locally but remote completion receipt is missing"
+    );
+    Ok((size, offset))
 }
 
 pub async fn command(
@@ -260,15 +277,16 @@ pub async fn command(
     let epoch = view.session.epoch;
     view.detach(wire).await?;
     let message = match outcome? {
-        Outcome::Complete(bytes) => {
-            serde_json::json!({"epoch":epoch,"bytes":bytes,"elapsed_us":started.elapsed().as_micros() as u64})
+        Outcome::Complete { bytes, resumed } => {
+            serde_json::json!({"epoch":epoch,"bytes":bytes,"resumed_bytes":resumed,"transferred_bytes":bytes-resumed,"elapsed_us":started.elapsed().as_micros() as u64})
         }
         Outcome::Batch {
             files,
             directories,
             bytes,
+            resumed,
         } => {
-            serde_json::json!({"epoch":epoch,"files":files,"directories":directories,"bytes":bytes,"elapsed_us":started.elapsed().as_micros() as u64})
+            serde_json::json!({"epoch":epoch,"files":files,"directories":directories,"bytes":bytes,"resumed_bytes":resumed,"transferred_bytes":bytes-resumed,"elapsed_us":started.elapsed().as_micros() as u64})
         }
         Outcome::Directory(d) => {
             serde_json::json!({"epoch":epoch,"folder":d.folder,"complete":d.complete,"entries":d.entries.iter().map(|e|serde_json::json!({"name":e.name,"directory":e.size.is_none(),"bytes":e.size})).collect::<Vec<_>>()})
@@ -334,7 +352,7 @@ mod tests {
         // Normal publish via Pending
         let dst1 = dir.join("out1.bin");
         let (stage1, mut f1) = Pending::new(&dst1)?;
-        let stage1_path = stage1.0.clone();
+        let stage1_path = stage1.path.clone();
         tokio::io::AsyncWriteExt::write_all(&mut f1, b"hello-world").await?;
         f1.sync_all().await?;
         drop(f1);

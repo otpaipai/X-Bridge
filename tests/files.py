@@ -3,6 +3,8 @@
 import argparse
 import csv
 import filecmp
+import hashlib
+import json
 import os
 from pathlib import Path
 import random
@@ -103,6 +105,92 @@ def basic(work,home,sid,native,secure):
     require(not list(work.glob('*.part')) and not list(inbox.glob('*.part')),'leftover partial file')
 
 
+def checkpoints(parent):
+    return list(parent.glob('.xbridge-*.resume'))
+
+
+def interrupt(native,sid,parent,*args,minimum=96_000,staged=None):
+    """Drop a real paced connection with a non-empty checkpoint on disk."""
+    with sp.Popen([CLIENT,*native,'--file-mbps','4',*args],
+                  stdout=sp.DEVNULL,stderr=sp.PIPE,text=True) as proc:
+        try:
+            until=time.monotonic()+12
+            while time.monotonic()<until:
+                if proc.poll() is not None:
+                    raise RuntimeError(('transfer exited before interruption',proc.stderr.read()))
+                found=checkpoints(parent)
+                if len(found)==1 and found[0].stat().st_size>=minimum:
+                    if staged:
+                        require(bool(list(parent.glob(staged))),"first file was not staged")
+                    break
+                time.sleep(.025)
+            else:
+                raise RuntimeError('checkpoint did not advance')
+        finally:
+            proc.terminate()
+            proc.wait(timeout=8)
+    wait_detach(native,sid)
+    checkpoint,=checkpoints(parent)
+    return checkpoint
+
+
+def resume_files(work,home,sid,native,secure,jump):
+    inbox=home/'X-Bridge/Inbox'
+    outbox=home/'X-Bridge/Outbox'
+    audit=work/'transfers.jsonl'
+    src=work/'resume 版图.bin'
+    data=random.Random(45).randbytes(2*1024*1024+71)
+    src.write_bytes(data)
+    received=work/'resumed.bin'
+    def verify(result,n,expected):
+        require(result['bytes']==len(expected) and result['resumed_bytes']==n and
+                result['transferred_bytes']==len(expected)-n,result)
+    def check_audit(event):
+        records=[json.loads(row) for row in audit.read_text().splitlines()]
+        matching=[r['details'] for r in records if r['event']==event and
+                  r['details']['filename']==src.name]
+        require(len(matching)==1 and matching[0]['sha256']=='sha256:'+hashlib.sha256(data).hexdigest()
+                and matching[0]['bytes']==len(data),('prefix missing in audit',matching))
+    part=interrupt(native,sid,inbox,'send',sid,src)
+    require(not (inbox/src.name).exists() and 0<part.stat().st_size<len(data),'partial upload leaked')
+    n=part.stat().st_size
+    verify(cli(secure,'send',sid,src),n,data)
+    check_audit('file_upload')
+    require(not part.exists() and (inbox/src.name).read_bytes()==data,'bad upload')
+    (inbox/src.name).rename(outbox/src.name)
+    download=('receive',sid,src.name,'--out',received)
+    part=interrupt(native,sid,work,*download)
+    n=part.stat().st_size
+    require(n<len(data) and not received.exists(),'partial download leaked')
+    # A second interruption must extend, not lose, the first checkpoint.
+    part=interrupt(native,sid,work,*download,minimum=n+96_000)
+    require(part.stat().st_size>n,'no additional progress')
+    n=part.stat().st_size
+    verify(cli(jump,*download),n,data)
+    check_audit('file_download')
+    require(not part.exists() and received.read_bytes()==data,'bad download')
+    print('Resume: TLS interruption, SSH upload, twice interrupted jump download, full audit passed',flush=True)
+
+    changed=b'X'+data[1:] if data[0]!=88 else b'Y'+data[1:]
+    part=interrupt(native,sid,inbox,'send',sid,src)
+    src.write_bytes(changed)
+    verify(cli(native,'send',sid,src),0,changed)
+    require((inbox/src.name).read_bytes()==changed and not part.exists(),'stale upload prefix')
+    received.unlink()
+    part=interrupt(native,sid,work,*download)
+    with part.open('r+b') as f:
+        f.write(changed[:1])
+    verify(cli(native,*download),0,data)
+    require(received.read_bytes()==data and not part.exists(),'corrupt local prefix')
+    received.unlink()
+    part=interrupt(native,sid,work,*download)
+    (outbox/src.name).write_bytes(b'shorter')
+    verify(cli(native,*download),0,b'shorter')
+    require(received.read_bytes()==b'shorter' and not part.exists(),'leftover download suffix')
+    (outbox/src.name).unlink()
+    print('Resume: same-length source change, corrupt prefix and shortened source restarted cleanly',flush=True)
+
+
 def batches(work,home,sid,native,secure,jump):
     inbox=home/'X-Bridge/Inbox'
     outbox=home/'X-Bridge/Outbox'
@@ -171,19 +259,23 @@ def batches(work,home,sid,native,secure,jump):
     interrupted.mkdir()
     (interrupted/'a').write_bytes(b'already received')
     (interrupted/'b').write_bytes(b'0'*(2*1024*1024))
-    with sp.Popen([CLIENT,*native,'--file-mbps','1','send',sid,interrupted],
-                  stdout=sp.DEVNULL,stderr=sp.DEVNULL) as proc:
-        try:
-            until=time.monotonic()+8
-            while not list(inbox.glob('.xb-*.part/a')) and proc.poll() is None and time.monotonic()<until:
-                time.sleep(.02)
-            require(bool(list(inbox.glob('.xb-*.part/a'))),'first item was not staged')
-        finally:
-            proc.terminate()
-            proc.wait(timeout=8)
-    wait_detach(native,sid)
+    part=interrupt(native,sid,inbox,'send',sid,interrupted,staged='.xb-*.part/a')
     cleaned()
     require(not (inbox/interrupted.name).exists(),'partial tree committed after disconnect')
+    n=part.stat().st_size
+    result=cli(secure,'send',sid,interrupted)
+    require(result['resumed_bytes']==n and not part.exists(),'folder upload not resumed')
+    (inbox/interrupted.name).rename(outbox/interrupted.name)
+    fetch=('receive',sid,interrupted.name,'--into',out)
+    part=interrupt(native,sid,out,*fetch)
+    n=part.stat().st_size
+    require(not (out/interrupted.name).exists(),'partial folder exposed')
+    result=cli(jump,*fetch)
+    require(result['resumed_bytes']==n and not part.exists(),'folder download not resumed')
+    for item in ('a','b'):
+        require((out/interrupted.name/item).read_bytes()==(interrupted/item).read_bytes(),'bad resumed tree')
+    shutil.rmtree(outbox/interrupted.name)
+    print('Resume: staged folders upload/download across reconnects passed',flush=True)
     for d in [source.name,partial.name]:
         shutil.rmtree(outbox/d)
     (outbox/extra.name).unlink()
@@ -238,12 +330,13 @@ def main():
         profiles=work/'profiles'
         profiles.mkdir(mode=0o700)
         certificates(work)
-        with service(work,source=source(profiles)) as (sock,port), ssh_pair(work,sock):
+        with service(work,source=source(profiles)+['--audit-log',work/'transfers.jsonl']) as (sock,port), ssh_pair(work,sock):
             native=tls(work,port)
             sid=cli(native,'create','Transfers')['id']
             home=profiles/sid
             desktop_ready(home)
             batches(work,home,sid,native,ssh(work),portable(work,True))
+            resume_files(work,home,sid,native,ssh(work),portable(work,True))
             basic(work,home,sid,native,ssh(work))
             listing(work,home,sid,native,ssh(work))
             paced(work,home,sid,native)

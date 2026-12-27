@@ -1,9 +1,10 @@
 //! A bounded file stream on a separately authenticated connection. No
 //! application path or clipboard content is included in a transport error.
 use super::*;
-use tokio::time::Instant;
+use sha2::{Digest, Sha256};
+use tokio::{fs::File, io::AsyncSeekExt, time::Instant};
 use xb_protocol::{
-    control::{Channel, Ticket},
+    control::{Channel, FEAT_FILE_RESUME, Ticket},
     exchange::{CHUNK, FILE_LIMIT, FileMessage, check_chunk},
 };
 
@@ -51,6 +52,49 @@ impl Pacer {
     }
 }
 
+/// A component safe for either filesystem, independent of connection epochs.
+/// No temporary pathname is ever chosen by the other endpoint.
+pub fn partial_name(key: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut name = String::from(".xbridge-");
+    for byte in &Sha256::digest(key)[..16] {
+        write!(name, "{byte:02x}").unwrap();
+    }
+    name.push_str(".resume");
+    name
+}
+
+// Bound a single verification step so slow disks need not finish an 8 GiB
+// scan within the per-packet timeout. Neither side transmits cached bytes.
+const VERIFY_STEP: u64 = 16 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct Verified {
+    pub offset: u64,
+    pub hash: Sha256,
+}
+
+impl Verified {
+    async fn advance(
+        &mut self,
+        file: &mut File,
+        end: u64,
+        buf: &mut [u8],
+        mut copy: Option<&mut File>,
+    ) -> Result<[u8; 32]> {
+        while self.offset < end {
+            let len = (end - self.offset).min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..len]).await?;
+            if let Some(out) = copy.as_mut() {
+                out.write_all(&buf[..len]).await?;
+            }
+            self.hash.update(&buf[..len]);
+            self.offset += len as u64;
+        }
+        Ok(self.hash.clone().finalize().into())
+    }
+}
+
 pub struct Stream<'a> {
     pub wire: &'a mut Wire,
     pub epoch: u64,
@@ -69,6 +113,93 @@ impl Stream<'_> {
             _ => Ok(msg),
         }
     }
+    /// Only the first request on a bound channel is extended. A new gateway
+    /// may translate it to an ordinary request for an older backend.
+    pub async fn start_file(&mut self, msg: FileMessage, opening: bool) -> Result<(u64, bool)> {
+        let supported = self.wire.negotiated().has(FEAT_FILE_RESUME);
+        self.wire
+            .send(&msg.encode_open(self.epoch, opening && supported)?)
+            .await?;
+        match self.receive().await? {
+            FileMessage::ResumeReady(n) if supported => Ok((n, true)),
+            FileMessage::Ready(n) => Ok((n, false)),
+            _ => bail!("missing file header"),
+        }
+    }
+
+    /// The sender proves that the source still has the proposed prefix. The
+    /// receiver can only accept the exact checkpoint or request byte zero.
+    pub async fn sender_prefix(&mut self, source: &mut File, size: u64) -> Result<Verified> {
+        use FileMessage::*;
+        let Offset(length) = self.receive().await? else {
+            bail!("missing resume offset")
+        };
+        ensure!(
+            length <= size && size <= FILE_LIMIT,
+            "invalid resume offset"
+        );
+        let mut state = Verified::default();
+        if length != 0 {
+            let mut buf = vec![0; 256 * 1024];
+            while state.offset < length {
+                let end = (state.offset + VERIFY_STEP).min(length);
+                let digest = state.advance(source, end, &mut buf, None).await?;
+                self.send(Prefix(end, digest)).await?;
+                match self.receive().await? {
+                    Offset(0) => {
+                        source.rewind().await?;
+                        return Ok(Verified::default());
+                    }
+                    Offset(n) if n == end => (),
+                    _ => bail!("invalid resume confirmation"),
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    /// Set copy for a read-only checkpoint. Only the new file is ever
+    /// modified in this mode, even if another application linked the old one.
+    pub async fn receiver_prefix(
+        &mut self,
+        dest: &mut File,
+        size: u64,
+        mut copy: Option<&mut File>,
+    ) -> Result<Verified> {
+        use FileMessage::*;
+        ensure!(size <= FILE_LIMIT, "file too large");
+        let length = dest.metadata().await?.len();
+        if length > size {
+            copy.unwrap_or(dest).set_len(0).await?;
+            self.send(Offset(0)).await?;
+            return Ok(Verified::default());
+        }
+        self.send(Offset(length)).await?;
+        let mut state = Verified::default();
+        if length != 0 {
+            let mut buf = vec![0; 256 * 1024];
+            while state.offset < length {
+                let end = (state.offset + VERIFY_STEP).min(length);
+                let local = state
+                    .advance(dest, end, &mut buf, copy.as_deref_mut())
+                    .await?;
+                let Prefix(pos, digest) = self.receive().await? else {
+                    bail!("missing resume checksum")
+                };
+                ensure!(pos == end, "wrong resume checkpoint");
+                if digest != local {
+                    let dest = copy.unwrap_or(dest);
+                    dest.rewind().await?;
+                    dest.set_len(0).await?;
+                    self.send(Offset(0)).await?;
+                    return Ok(Verified::default());
+                }
+                self.send(Offset(end)).await?;
+            }
+        }
+        Ok(state)
+    }
+
     pub async fn transmit(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
@@ -76,9 +207,21 @@ impl Stream<'_> {
         mbps: u16,
         progress: impl Fn(u64, u64),
     ) -> Result<()> {
-        ensure!(size <= FILE_LIMIT, "file too large");
+        self.transmit_from(reader, size, 0, mbps, progress).await
+    }
+    pub async fn transmit_from(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        size: u64,
+        mut offset: u64,
+        mbps: u16,
+        progress: impl Fn(u64, u64),
+    ) -> Result<()> {
+        ensure!(offset <= size && size <= FILE_LIMIT, "invalid file extent");
+        if offset > 0 {
+            progress(offset, size);
+        }
         let mut pacer = Pacer::new(mbps, Instant::now());
-        let mut offset = 0;
         while offset < size {
             let len = (size - offset).min(pacer.chunk as u64) as usize;
             let mut bytes = vec![0; len];
@@ -111,8 +254,22 @@ impl Stream<'_> {
         size: u64,
         progress: impl Fn(u64, u64),
     ) -> Result<()> {
-        ensure!(size <= FILE_LIMIT, "file too large");
-        let mut received = 0;
+        self.collect_from(writer, size, 0, progress).await
+    }
+    pub async fn collect_from(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        size: u64,
+        mut received: u64,
+        progress: impl Fn(u64, u64),
+    ) -> Result<()> {
+        ensure!(
+            received <= size && size <= FILE_LIMIT,
+            "invalid file extent"
+        );
+        if received > 0 {
+            progress(received, size);
+        }
         while received < size {
             let FileMessage::Data(offset, bytes) = self.receive().await? else {
                 bail!("unexpected file message");

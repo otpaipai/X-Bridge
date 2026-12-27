@@ -662,7 +662,7 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
                 current.store(n, Ordering::Relaxed);
             })
             .await?;
-            let crate::files::Outcome::Complete(bytes) = outcome else {
+            let crate::files::Outcome::Complete { bytes, .. } = outcome else {
                 bail!("unexpected file response");
             };
             Ok::<_, anyhow::Error>((bytes, start.elapsed().as_micros() as u64))

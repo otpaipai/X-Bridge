@@ -112,6 +112,9 @@ pub enum FileMessage {
     /// Single file and maximum payload Mbit/s. Zero is unrestricted.
     Download(String, u16),
     Ready(u64),
+    ResumeReady(u64),
+    Offset(u64),
+    Prefix(u64, [u8; 32]),
     Data(u64, Vec<u8>),
     End(u64),
     Stored(u64),
@@ -133,6 +136,9 @@ impl fmt::Debug for FileMessage {
             Upload(..) => "Upload",
             Download(..) => "Download",
             Ready(_) => "Ready",
+            ResumeReady(_) => "ResumeReady",
+            Offset(_) => "Offset",
+            Prefix(..) => "Prefix",
             Data(..) => "Data",
             End(_) => "End",
             Stored(_) => "Stored",
@@ -142,6 +148,33 @@ impl fmt::Debug for FileMessage {
     }
 }
 impl FileMessage {
+    // Only an opening request can opt into the extended handshake. Normalise
+    // it before enforcing gateway policy, including on a retained desktop.
+    pub fn encode_open(self, epoch: u64, resume: bool) -> Result<Packet> {
+        let mut packet = self.encode(epoch)?;
+        if resume {
+            packet.tag = match packet.tag {
+                50 => 66,
+                51 => 67,
+                60 => 68,
+                _ => return Err(Error::Unsupported),
+            };
+        }
+        Ok(packet)
+    }
+
+    pub fn decode_open(mut packet: Packet, epoch: u64) -> Result<(Self, bool)> {
+        let original = packet.tag;
+        packet.tag = match original {
+            66 => 50,
+            67 => 51,
+            68 => 60,
+            tag => tag,
+        };
+        let resume = packet.tag != original;
+        Ok((Self::decode(packet, epoch)?, resume))
+    }
+
     pub fn encode(self, epoch: u64) -> Result<Packet> {
         use FileMessage::*;
         if epoch == 0 {
@@ -188,6 +221,12 @@ impl FileMessage {
                 (3, u64::from(mbps))
             }
             Ready(size) => (4, size),
+            ResumeReady(size) => (21, size),
+            Offset(pos) => (22, pos),
+            Prefix(pos, digest) => {
+                body.extend_from_slice(&digest);
+                (23, pos)
+            }
             Data(offset, data) => {
                 if data.is_empty() || data.len() > CHUNK || offset > FILE_LIMIT - data.len() as u64
                 {
@@ -282,6 +321,9 @@ impl FileMessage {
                 u16::try_from(n).map_err(|_| Error::Limit)?,
             ),
             4 => Ready(n),
+            21 => ResumeReady(n),
+            22 => Offset(n),
+            23 => Prefix(n, r.take(32)?.try_into().unwrap()),
             6 => End(n),
             7 => Stored(n),
             8 if n == 0 => Cancel,
@@ -375,6 +417,36 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_openers_preserve_direction_and_validate_lengths() {
+        use FileMessage::*;
+        for msg in [
+            Upload("f".into(), FILE_LIMIT),
+            Download("f".into(), 3),
+            Batch(Direction::Upload),
+            Batch(Direction::Download),
+        ] {
+            for extended in [false, true] {
+                let p = msg.clone().encode_open(2, extended).unwrap();
+                assert_eq!(
+                    FileMessage::decode_open(p, 2).unwrap(),
+                    (msg.clone(), extended)
+                );
+            }
+        }
+        assert!(List.encode_open(2, true).is_err());
+        for msg in [ResumeReady(0), Offset(FILE_LIMIT), Prefix(10, [0x54; 32])] {
+            let mut p = msg.clone().encode(1).unwrap();
+            assert_eq!(FileMessage::decode(p.clone(), 1).unwrap(), msg);
+            p.body.push(0);
+            assert!(FileMessage::decode(p, 1).is_err());
+        }
+        let mut short = Prefix(4, [0; 32]).encode(1).unwrap();
+        short.body.pop();
+        assert!(FileMessage::decode(short, 1).is_err());
+        assert!(Offset(FILE_LIMIT + 1).encode(1).is_err());
+    }
 
     #[test]
     fn directory_messages_are_bounded_components() {

@@ -72,7 +72,7 @@ async fn list(stream: &mut Stream<'_>, folder: Vec<String>) -> Result<Directory>
     }
 }
 
-fn check_local(meta: &fs::Metadata) -> Result<()> {
+pub(super) fn check_local(meta: &fs::Metadata) -> Result<()> {
     ensure!(
         meta.is_file() || meta.is_dir(),
         "expected a regular file or directory"
@@ -184,6 +184,7 @@ struct Totals {
     files: usize,
     directories: usize,
     bytes: u64,
+    resumed: u64,
 }
 
 pub(super) fn open_source(path: &Path, size: u64) -> Result<tokio::fs::File> {
@@ -219,48 +220,10 @@ pub(super) fn vacant(path: &Path) -> Result<()> {
     }
 }
 
-async fn file(
-    stream: &mut Stream<'_>,
-    path: &Path,
-    item: Entry,
-    size: u64,
-    sending: bool,
-    mbps: u16,
-    progress: impl Fn(u64, u64),
-) -> Result<()> {
-    use FileMessage::*;
-    if sending {
-        ensure!(inspect(path)? == item, "local file changed");
-        let mut input = open_source(path, size)?;
-        stream.send(Upload(item.name, size)).await?;
-        ensure!(
-            stream.receive().await? == Ready(size),
-            "missing upload receipt"
-        );
-        stream.transmit(&mut input, size, mbps, progress).await?;
-    } else {
-        let (stage, mut output) = Pending::new(path)?;
-        stream.send(Download(item.name, mbps)).await?;
-        ensure!(
-            stream.receive().await? == Ready(size),
-            "remote file changed"
-        );
-        stream.collect(&mut output, size, progress).await?;
-        output.sync_all().await?;
-        drop(output);
-        stage.publish(path)?;
-        stream.send(Stored(size)).await?;
-        ensure!(
-            stream.receive().await? == Stored(size),
-            "missing download receipt"
-        );
-    }
-    Ok(())
-}
-
 // Iterative DFS keeps the file stream state and local folder depth in sync.
 // Only children from a validated typed list can extend the current path.
 struct Batch<'a, F> {
+    session: Id,
     sending: bool,
     depth: usize,
     mbps: u16,
@@ -278,9 +241,10 @@ impl<F: Fn(usize, usize, u64, u64)> Batch<'_, F> {
         index: usize,
         count: usize,
     ) -> Result<()> {
+        let root = path.clone();
         let mut stack = vec![(path, Some(entry))];
         let mut level = 0;
-        let mut stage = None;
+        let mut stage: Option<FolderStage> = None;
         let update = |done, total| (self.progress)(index, count, done, total);
         update(0, 0);
         while let Some((mut path, item)) = stack.pop() {
@@ -291,7 +255,27 @@ impl<F: Fn(usize, usize, u64, u64)> Batch<'_, F> {
             };
             if let Some(size) = entry.size {
                 update(0, size);
-                file(stream, &path, entry, size, self.sending, self.mbps, update).await?;
+                self.totals.resumed += if self.sending {
+                    ensure!(inspect(&path)? == entry, "local file changed");
+                    send_file(stream, &path, entry.name, size, self.mbps, false, update).await?
+                } else {
+                    let relative = match &stage {
+                        None => Path::new(""),
+                        Some(s) => path.strip_prefix(&s.path)?,
+                    };
+                    let cache = checkpoint::location(self.session, &root, relative, &entry.name)?;
+                    receive_file(
+                        stream,
+                        &path,
+                        cache,
+                        entry.name,
+                        Some(size),
+                        self.mbps,
+                        update,
+                    )
+                    .await?
+                    .1
+                };
                 self.totals.files += 1;
                 self.totals.bytes += size;
                 continue;
@@ -356,6 +340,7 @@ fn validate_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
 
 pub(super) async fn run(
     stream: &mut Stream<'_>,
+    session: Id,
     request: Request,
     mbps: u16,
     progress: &impl Fn(usize, usize, u64, u64),
@@ -372,15 +357,14 @@ pub(super) async fn run(
         _ => vec![],
     };
     ensure!(folder.len() <= MAX_DEPTH, "directory depth limit");
-    ready(
-        stream,
-        Batch(if sending {
-            Direction::Upload
-        } else {
-            Direction::Download
-        }),
-    )
-    .await.context("remote desktop or gateway rejected batch transfers or does not support them (requires 0.9.5+)")?;
+    let direction = if sending {
+        Direction::Upload
+    } else {
+        Direction::Download
+    };
+    let (ack,_) = stream.start_file(Batch(direction),true)
+        .await.context("remote desktop or gateway rejected batch transfers or does not support them (requires 0.9.5+)")?;
+    ensure!(ack == 0, "invalid batch header");
     for part in &folder {
         ready(stream, Enter(part.clone())).await?;
     }
@@ -417,6 +401,7 @@ pub(super) async fn run(
         validate_names(roots.iter().map(|(entry, _)| entry.name.as_str()))?;
         let count = roots.len();
         let mut job = self::Batch {
+            session,
             sending,
             depth: folder.len(),
             mbps,
@@ -436,6 +421,7 @@ pub(super) async fn run(
             files: job.totals.files,
             directories: job.totals.directories,
             bytes: job.totals.bytes,
+            resumed: job.totals.resumed,
         }
     };
     for _ in folder {

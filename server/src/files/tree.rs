@@ -192,6 +192,7 @@ pub(super) async fn serve(
     active: &watch::Receiver<bool>,
     audit: &DlpAuditContext,
     direction: Direction,
+    resume: bool,
 ) -> Result<()> {
     use FileMessage::*;
     ensure!(
@@ -205,7 +206,9 @@ pub(super) async fn serve(
     // One containing directory and one complete selection, including empty directories.
     let mut scans = 2 * MAX_LISTING;
     let mut entries = 0;
-    stream.send(Ready(0)).await?;
+    stream
+        .send(if resume { ResumeReady(0) } else { Ready(0) })
+        .await?;
     for _ in 0..(4 * MAX_LISTING + 2 * MAX_DEPTH + 2) {
         let msg = stream.receive().await?;
         ensure!(*active.borrow(), "controller disconnected");
@@ -264,13 +267,28 @@ pub(super) async fn serve(
                     active,
                     audit,
                     msg,
-                    &path,
-                    staged.as_mut().map(|s| &mut s.receipts),
+                    FileContext {
+                        path: &path,
+                        resume,
+                        staged: staged.as_mut().map(|s| (&s.parent, &mut s.receipts)),
+                    },
                 )
                 .await?
             }
             Download(..) if !sending => {
-                transfer(stream, folders.clone(), active, audit, msg, &path, None).await?
+                transfer(
+                    stream,
+                    folders.clone(),
+                    active,
+                    audit,
+                    msg,
+                    FileContext {
+                        path: &path,
+                        resume,
+                        staged: None,
+                    },
+                )
+                .await?
             }
             End(0) if parents.is_empty() => return stream.send(Stored(0)).await,
             _ => bail!("invalid batch direction or folder state"),

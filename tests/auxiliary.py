@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drop the owner mid-upload, cancel and reject stale transfers on a private session."""
 from pathlib import Path
+import hashlib
 import socket
 import struct
 import tempfile
@@ -12,7 +13,7 @@ from desktop import source
 from links import CLIENT, service, certificates, require, cli, tls
 from v09_commercial_readiness import FEATURES_V09, MAX_BODY, pack_hello
 
-FEATURES=FEATURES_V09 | (1 << 18) | (1 << 19) | (1 << 20)  # DesktopInfo, pages, folder batches
+FEATURES=FEATURES_V09 | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21)  # DesktopInfo, pages, folder batches, resume
 HEADER = struct.Struct('<4sHHIIQQ')
 VERSION=sp.check_output([CLIENT,'--version'],timeout=5).split()[1]
 HELLO=pack_hello(FEATURES,MAX_BODY,VERSION.decode("ascii"))
@@ -123,6 +124,40 @@ def run(path,ep,sid,inbox):
         else:
             require(not (inbox/mode).exists(),mode)
         print('verified',mode,'epoch',epoch,flush=True)
+    # Only the negotiated opener retains a prefix. The next session must
+    # prove it matches and cannot skip an unverified gap. Exercise the last
+    # packet case with no payload remaining as well.
+    data=b'a'*65536
+    name=b'restart.bin'
+    target=inbox/name.decode()
+    for step,offset in enumerate([0,len(data),len(data),len(data)+1]):
+        owner,epoch,ticket=primary(path,sid)
+        with owner, bind(path,epoch,ticket) as stream:
+            send(stream,66,epoch,len(data)+1,bytes([len(name)])+name)
+            require(reply(stream,69)==(epoch,len(data)+1,b''),'resume header')
+            require(reply(stream,70)==(epoch,offset,b''),'wrong initial offset')
+            if offset:
+                send(stream,71,epoch,offset,hashlib.sha256((data+b'b')[:offset]).digest())
+                require(reply(stream,70)==(epoch,offset,b''),'resume not confirmed')
+            if step==0:
+                send(stream,53,epoch,0,data)
+                send(stream,56,epoch)
+                reply(stream,57)
+            elif step==1:
+                send(stream,53,epoch,offset-1,b'b')
+                reply(stream,57)
+            elif step==2:
+                send(stream,53,epoch,offset,b'b')
+                send(stream,56,epoch)
+                reply(stream,57)
+            else:
+                send(stream,54,epoch,offset)
+                require(reply(stream,55)==(epoch,offset,b''),'expected final receipt')
+        wait(lambda:not cli(ep,'info',sid)['busy'],'resume owner not released')
+        if step!=3:
+            require(not target.exists(),'partial upload published early')
+    require(target.read_bytes()==data+b'b' and not list(inbox.glob('*.resume')),'bad final file')
+    print('Verified resume offset, cancellation and final confirmation without retransmission',flush=True)
     cli(ep,'terminate',sid,'--epoch',str(epoch))
 
 

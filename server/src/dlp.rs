@@ -14,7 +14,10 @@ use anyhow::Result;
 use serde_json::json;
 use xb_protocol::{
     MAX_BODY, Packet,
-    control::{Channel, ClipboardPolicy, Control, DlpPolicy, FEAT_V07_INPUT_CLIP, FilePolicy},
+    control::{
+        Channel, ClipboardPolicy, Control, DlpPolicy, FEAT_FILE_RESUME, FEAT_V07_INPUT_CLIP,
+        FilePolicy,
+    },
     exchange::{CHUNK, Clipboard, Direction, FileMessage, TEXT_LIMIT},
 };
 use xb_transport::Wire;
@@ -214,7 +217,11 @@ pub async fn proxy_bound_channel(
                 Ok(p) => p,
                 Err(_) => return Ok(()),
             };
-            let req = FileMessage::decode(first.clone(), epoch)?;
+            let (req, resume) = FileMessage::decode_open(first.clone(), epoch)?;
+            if resume && !client.negotiated().has(FEAT_FILE_RESUME) {
+                client.send(&FileMessage::Rejected.encode(epoch)?).await?;
+                return Ok(());
+            }
             if audit.allow_file(node_policy, &req).is_err() {
                 client.send(&FileMessage::Rejected.encode(epoch)?).await?;
                 let _ = client.finish().await;
@@ -234,7 +241,11 @@ pub async fn proxy_bound_channel(
                 client.send(&FileMessage::Rejected.encode(epoch)?).await?;
                 return Ok(());
             }
-            if req == FileMessage::ListPages
+            if resume && !backend.negotiated().has(FEAT_FILE_RESUME) {
+                // The first Ready (instead of ResumeReady) is an explicit
+                // downgrade. Never replay an operation after an error.
+                backend.send(&req.encode(epoch)?).await?;
+            } else if req == FileMessage::ListPages
                 && !backend
                     .negotiated()
                     .has(xb_protocol::control::FEAT_FILE_PAGES)
@@ -418,6 +429,50 @@ mod tests {
                 files: FilePolicy::Disabled,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_downgrades_resume_for_retained_desktop() -> Result<()> {
+        use xb_protocol::control::Requirements;
+        use xb_protocol::exchange::FileMessage::{Batch, Download, Ready, Upload};
+        for req in [
+            Upload("chip.gds".into(), 12),
+            Download("chip.gds".into(), 4),
+            Batch(Direction::Upload),
+            Batch(Direction::Download),
+        ] {
+            let (c, gateway_in) = tokio::io::duplex(4096);
+            let (gateway_out, b) = tokio::io::duplex(4096);
+            let (mut client, mut backend) = (Wire::new(c), Wire::new(b));
+            let mut upstream = Wire::new(gateway_out);
+            let mut legacy = Requirements::local();
+            legacy.features &= !FEAT_FILE_RESUME;
+            tokio::try_join!(
+                upstream.accept_hello(),
+                backend.request(Control::Hello(legacy))
+            )?;
+            let audit = DlpAuditContext::noop();
+            let relay = proxy_bound_channel(
+                Wire::new(gateway_in),
+                upstream,
+                4,
+                Channel::Files,
+                DlpPolicy::default(),
+                &audit,
+            );
+            let test = async move {
+                client.send(&req.clone().encode_open(4, true)?).await?;
+                assert_eq!(FileMessage::decode(backend.read(CHUNK).await?, 4)?, req);
+                backend.send(&Ready(0).encode(4)?).await?;
+                assert_eq!(FileMessage::decode(client.read(CHUNK).await?, 4)?, Ready(0));
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::try_join!(relay, test)
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     #[tokio::test]

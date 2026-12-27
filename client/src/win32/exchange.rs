@@ -551,6 +551,13 @@ fn dialog(hwnd: HWND, suggested: Option<&str>) -> Result<Option<Vec<PathBuf>>> {
     Ok(Some(sources))
 }
 
+fn resume_status(text: &mut String, resumed: u64) {
+    if resumed != 0 {
+        let label = tr("Reused", "续传已复用");
+        text.push_str(&format!("  ·  {label} {resumed} B"));
+    }
+}
+
 fn choose(hwnd: HWND, listing: &files::Listing, labels: &menu::Labels) -> Result<Option<String>> {
     const ROWS: usize = 16;
     const PREV: usize = ROWS + 1;
@@ -1336,8 +1343,8 @@ impl Actions {
                         None => self.status(
                             hwnd,
                             tr(
-                                "Cancellation requested. Check destination",
-                                "已请求取消，请核对目标文件",
+                                "Cancelled. Check destination, then reselect unfinished files to resume",
+                                "已请求取消，请核对目标，再选未完成的文件可续传",
                             ),
                         ),
                         Some(Err(_)) if self.progress.items.load(Ordering::Relaxed) > 1 => {
@@ -1345,11 +1352,11 @@ impl Actions {
                             let total = self.progress.items.load(Ordering::Relaxed);
                             let message = if launcher::zh() {
                                 format!(
-                                    "第 {item}/{total} 项未完成。已完成的项目保留，请检查同名文件及权限。"
+                                    "第 {item}/{total} 项未完成。已完成的项目保留，请核对目标并重选未完成项。"
                                 )
                             } else {
                                 format!(
-                                    "Stopped at {item}/{total}. Completed items were kept. Check names and permissions."
+                                    "Stopped at {item}/{total}. Completed items kept. Check destination and reselect unfinished items."
                                 )
                             };
                             self.status(hwnd, &message);
@@ -1375,16 +1382,17 @@ impl Actions {
                         Some(Err(_)) => self.status(
                             hwnd,
                             tr(
-                                "Transfer failed. Check name and destination",
-                                "传输失败，请检查文件名及目标位置",
+                                "Transfer interrupted. Check destination and reselect to resume",
+                                "传输中断，请检查目标位置，重新选择同一文件可续传",
                             ),
                         ),
                         Some(Ok(files::Outcome::Batch {
                             files,
                             directories,
                             bytes,
+                            resumed,
                         })) => {
-                            let message = if launcher::zh() {
+                            let mut message = if launcher::zh() {
                                 format!(
                                     "已传输 {files} 个文件、{directories} 个文件夹  ·  {bytes} B"
                                 )
@@ -1393,6 +1401,7 @@ impl Actions {
                                     "Transferred {files} files, {directories} folders  ·  {bytes} B"
                                 )
                             };
+                            resume_status(&mut message,resumed);
                             self.status(hwnd, &message);
                         }
                         Some(Ok(files::Outcome::Directory(directory))) => {
@@ -1420,8 +1429,9 @@ impl Actions {
                                 self.file(hwnd, req);
                             }
                         }
-                        Some(Ok(files::Outcome::Complete(n))) => {
+                        Some(Ok(files::Outcome::Complete{bytes:n,resumed})) => {
                             let mut text = format!("{}  {n} B", tr("Transferred", "已传输"));
+                            resume_status(&mut text,resumed);
                             if activity == FileActivity::Uploading
                                 && let Some(d) = &self.desktop_info
                             {
