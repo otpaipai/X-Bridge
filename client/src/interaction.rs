@@ -202,6 +202,238 @@ impl InputQueue {
     }
 }
 
+/// Maximum number of displays exposed as individually checkable menu commands.
+pub const MAX_MONITORS: usize = 16;
+
+/// Physical desktop coordinates; secondary monitors may have negative origins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl MonitorRect {
+    pub fn width(self) -> i32 {
+        self.right.saturating_sub(self.left)
+    }
+    pub fn height(self) -> i32 {
+        self.bottom.saturating_sub(self.top)
+    }
+    pub fn is_valid(self) -> bool {
+        self.right > self.left && self.bottom > self.top
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorInfo {
+    /// Stable display identifier (e.g. `\\.\DISPLAY1`), or fallback rect key.
+    pub key: String,
+    pub rect: MonitorRect,
+    pub primary: bool,
+}
+
+/// Resolved window geometry and clipping mask for a selected monitor subset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorSelection {
+    pub bounds: MonitorRect,
+    /// Window-local monitor rectangles when the subset leaves gaps or dead corners
+    /// inside `bounds`. `None` means the selected monitors tile `bounds` seamlessly.
+    pub region_rects: Option<Vec<MonitorRect>>,
+    pub effective_keys: Vec<String>,
+    /// 1-based indices into the currently enumerated (spatially sorted) monitor list.
+    pub effective_indices: Vec<usize>,
+    /// Selected monitor used when showing non-pointer notices/capsules.
+    pub anchor_rect: MonitorRect,
+    /// True when one or more previously selected monitors vanished and were pruned/replaced.
+    pub fell_back: bool,
+    /// True when none of the previously selected monitors survived and a fallback was chosen.
+    pub replaced_all: bool,
+}
+
+/// Sort monitors left-to-right, top-to-bottom (handling negative origins naturally)
+/// and ensure every monitor key is unique even if a driver omits `szDevice`.
+pub fn sort_monitors(mut monitors: Vec<MonitorInfo>) -> Vec<MonitorInfo> {
+    monitors.retain(|m| m.rect.is_valid());
+    monitors.sort_by(|a, b| {
+        (a.rect.left, a.rect.top, !a.primary, &a.key).cmp(&(
+            b.rect.left,
+            b.rect.top,
+            !b.primary,
+            &b.key,
+        ))
+    });
+    monitors.truncate(MAX_MONITORS);
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for m in &mut monitors {
+        if m.key.is_empty() {
+            m.key = format!(
+                "rect:{},{},{},{}",
+                m.rect.left, m.rect.top, m.rect.right, m.rect.bottom
+            );
+        }
+        let count = seen.entry(m.key.clone()).or_insert(0);
+        if *count > 0 {
+            m.key = format!("{}#{count}", m.key);
+        }
+        *count += 1;
+    }
+    monitors
+}
+
+/// Format a monitor menu entry showing its 1-based index, dimensions, primary tag, and origin.
+pub fn format_monitor_label(index: usize, monitor: &MonitorInfo, zh: bool) -> String {
+    let tag = if monitor.primary {
+        if zh { "（主屏）" } else { " (Primary)" }
+    } else {
+        ""
+    };
+    let title = if zh {
+        format!("显示器 {index}{tag}")
+    } else {
+        format!("Monitor {index}{tag}")
+    };
+    format!(
+        "{title}  ·  {} × {}  ({}, {})",
+        monitor.rect.width(),
+        monitor.rect.height(),
+        monitor.rect.left,
+        monitor.rect.top
+    )
+}
+
+/// Toggle one monitor in the currently active selection (starting from the current
+/// single monitor, all monitors, or the active subset). Returns `None` when the user
+/// unchecks the last remaining monitor (meaning: exit to windowed mode).
+pub fn toggle_monitor_selection(
+    monitors: &[MonitorInfo],
+    current_keys: &[String],
+    clicked_key: &str,
+) -> Option<Vec<String>> {
+    if !monitors.iter().any(|m| m.key == clicked_key) {
+        return (!current_keys.is_empty()).then(|| current_keys.to_vec());
+    }
+    let mut next: Vec<String> = monitors
+        .iter()
+        .filter(|m| current_keys.iter().any(|k| k == &m.key))
+        .map(|m| m.key.clone())
+        .collect();
+    if let Some(pos) = next.iter().position(|k| k == clicked_key) {
+        next.remove(pos);
+    } else {
+        next.push(clicked_key.to_owned());
+    }
+    if next.is_empty() {
+        return None;
+    }
+    // Keep canonical spatial order matching `monitors`.
+    let ordered = monitors
+        .iter()
+        .filter(|m| next.iter().any(|k| k == &m.key))
+        .map(|m| m.key.clone())
+        .collect();
+    Some(ordered)
+}
+
+fn covers_bounds(bounds: MonitorRect, local_rects: &[MonitorRect]) -> bool {
+    let w = bounds.width();
+    let h = bounds.height();
+    if w <= 0 || h <= 0 || local_rects.is_empty() {
+        return false;
+    }
+    let mut xs = vec![0, w];
+    let mut ys = vec![0, h];
+    for r in local_rects {
+        xs.push(r.left.clamp(0, w));
+        xs.push(r.right.clamp(0, w));
+        ys.push(r.top.clamp(0, h));
+        ys.push(r.bottom.clamp(0, h));
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    for xw in xs.windows(2) {
+        for yw in ys.windows(2) {
+            if !local_rects
+                .iter()
+                .any(|r| r.left <= xw[0] && r.right >= xw[1] && r.top <= yw[0] && r.bottom >= yw[1])
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Resolve selected monitor keys against the live topology, falling back cleanly
+/// when monitors are disconnected or rearranged.
+pub fn resolve_monitor_selection(
+    monitors: &[MonitorInfo],
+    selected_keys: &[String],
+    fallback_key: Option<&str>,
+) -> Option<MonitorSelection> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let mut chosen: Vec<(usize, &MonitorInfo)> = monitors
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| selected_keys.iter().any(|k| k == &m.key))
+        .map(|(i, m)| (i + 1, m))
+        .collect();
+    let replaced_all = chosen.is_empty();
+    let fell_back = replaced_all
+        || selected_keys
+            .iter()
+            .any(|k| !chosen.iter().any(|(_, m)| &m.key == k));
+    if replaced_all {
+        let fb = fallback_key
+            .and_then(|k| monitors.iter().enumerate().find(|(_, m)| m.key == k))
+            .or_else(|| monitors.iter().enumerate().find(|(_, m)| m.primary))
+            .unwrap_or((0, &monitors[0]));
+        chosen.push((fb.0 + 1, fb.1));
+    }
+
+    let left = chosen.iter().map(|(_, m)| m.rect.left).min()?;
+    let top = chosen.iter().map(|(_, m)| m.rect.top).min()?;
+    let right = chosen.iter().map(|(_, m)| m.rect.right).max()?;
+    let bottom = chosen.iter().map(|(_, m)| m.rect.bottom).max()?;
+    let bounds = MonitorRect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let local_rects: Vec<MonitorRect> = chosen
+        .iter()
+        .map(|(_, m)| MonitorRect {
+            left: m.rect.left - left,
+            top: m.rect.top - top,
+            right: m.rect.right - left,
+            bottom: m.rect.bottom - top,
+        })
+        .collect();
+    let region_rects = (!covers_bounds(bounds, &local_rects)).then_some(local_rects);
+    let anchor_rect = chosen
+        .iter()
+        .find(|(_, m)| m.primary)
+        .map_or(chosen[0].1.rect, |(_, m)| m.rect);
+    let effective_keys = chosen.iter().map(|(_, m)| m.key.clone()).collect();
+    let effective_indices = chosen.iter().map(|(idx, _)| *idx).collect();
+
+    Some(MonitorSelection {
+        bounds,
+        region_rects,
+        effective_keys,
+        effective_indices,
+        anchor_rect,
+        fell_back,
+        replaced_all,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +612,146 @@ mod tests {
         assert_eq!(keycode(0x3e, false), Some(x11_key::F4));
         assert_eq!(keycode(0x37, true), Some(x11_key::SYSRQ));
         assert_eq!(keycode(0x53, true), Some(x11_key::DELETE));
+    }
+
+    fn mon(key: &str, left: i32, top: i32, right: i32, bottom: i32, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            key: key.into(),
+            rect: MonitorRect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            primary,
+        }
+    }
+
+    #[test]
+    fn monitor_sort_handles_negative_origins_and_empty_or_duplicate_keys() {
+        let sorted = sort_monitors(vec![
+            mon("\\\\.\\DISPLAY3", 1920, 0, 3840, 1080, false),
+            mon("\\\\.\\DISPLAY1", 0, 0, 1920, 1080, true),
+            mon("\\\\.\\DISPLAY2", -1920, 0, 0, 1080, false),
+            mon("", 0, -1080, 1920, 0, false),
+            mon("\\\\.\\DISPLAY1", 0, 1080, 1920, 2160, false),
+            mon("bad", 10, 10, 10, 100, false),
+        ]);
+        assert_eq!(sorted.len(), 5);
+        assert_eq!(sorted[0].rect.left, -1920);
+        assert_eq!(sorted[1].rect.top, -1080);
+        assert_eq!(sorted[1].key, "rect:0,-1080,1920,0");
+        assert_eq!(sorted[2].key, "\\\\.\\DISPLAY1");
+        assert!(sorted[2].primary);
+        assert_eq!(sorted[3].key, "\\\\.\\DISPLAY1#1");
+        assert_eq!(sorted[4].rect.left, 1920);
+        assert!(format_monitor_label(1, &sorted[0], false).contains("(-1920, 0)"));
+        assert!(format_monitor_label(3, &sorted[2], true).contains("（主屏）"));
+    }
+
+    #[test]
+    fn monitor_selection_masks_unselected_gaps_and_staggered_corners() {
+        let monitors = sort_monitors(vec![
+            mon("L", -1920, 0, 0, 1080, false),
+            mon("M", 0, 0, 1920, 1080, true),
+            mon("R", 1920, 0, 3840, 1080, false),
+        ]);
+        // Contiguous {L, M} fills bounds completely -> no window region mask needed.
+        let lm = resolve_monitor_selection(&monitors, &["L".into(), "M".into()], None).unwrap();
+        assert_eq!(
+            lm.bounds,
+            MonitorRect {
+                left: -1920,
+                top: 0,
+                right: 1920,
+                bottom: 1080
+            }
+        );
+        assert_eq!(lm.region_rects, None);
+        assert_eq!(lm.effective_indices, vec![1, 2]);
+        assert_eq!(lm.anchor_rect, monitors[1].rect); // prefers primary
+        assert!(!lm.fell_back);
+
+        // Non-contiguous {L, R} leaves M uncovered via window-local region rects.
+        let lr = resolve_monitor_selection(&monitors, &["L".into(), "R".into()], None).unwrap();
+        assert_eq!(
+            lr.bounds,
+            MonitorRect {
+                left: -1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080
+            }
+        );
+        assert_eq!(
+            lr.region_rects,
+            Some(vec![
+                MonitorRect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080
+                },
+                MonitorRect {
+                    left: 3840,
+                    top: 0,
+                    right: 5760,
+                    bottom: 1080
+                },
+            ])
+        );
+        assert_eq!(lr.effective_indices, vec![1, 3]);
+        assert_eq!(lr.anchor_rect, monitors[0].rect); // never picks unselected M!
+
+        // Staggered heights also apply a region mask so dead corners stay unclipped.
+        let staggered = sort_monitors(vec![
+            mon("A", 0, -300, 1920, 780, false),
+            mon("B", 1920, 0, 3840, 1080, true),
+        ]);
+        let ab = resolve_monitor_selection(&staggered, &["A".into(), "B".into()], None).unwrap();
+        assert_eq!(
+            ab.bounds,
+            MonitorRect {
+                left: 0,
+                top: -300,
+                right: 3840,
+                bottom: 1080
+            }
+        );
+        assert!(ab.region_rects.is_some());
+        assert_eq!(ab.anchor_rect, staggered[1].rect);
+    }
+
+    #[test]
+    fn monitor_toggle_and_hotplug_fallback() {
+        let monitors = sort_monitors(vec![
+            mon("L", -1920, 0, 0, 1080, false),
+            mon("M", 0, 0, 1920, 1080, true),
+            mon("R", 1920, 0, 3840, 1080, false),
+        ]);
+        // Start from windowed -> pick L -> add R -> remove L -> remove R (exit to windowed).
+        let s1 = toggle_monitor_selection(&monitors, &[], "L").unwrap();
+        assert_eq!(s1, vec!["L"]);
+        let s2 = toggle_monitor_selection(&monitors, &s1, "R").unwrap();
+        assert_eq!(s2, vec!["L", "R"]);
+        let s3 = toggle_monitor_selection(&monitors, &s2, "L").unwrap();
+        assert_eq!(s3, vec!["R"]);
+        assert_eq!(toggle_monitor_selection(&monitors, &s3, "R"), None);
+
+        // Unplugging R from {L, R} keeps surviving L and flags fell_back=true.
+        let without_r = &monitors[..2];
+        let partial = resolve_monitor_selection(without_r, &s2, Some("M")).unwrap();
+        assert_eq!(partial.effective_keys, vec!["L"]);
+        assert!(partial.fell_back && !partial.replaced_all);
+        assert_eq!(partial.region_rects, None);
+
+        // Unplugging both L and R falls back to fallback/primary M.
+        let only_m = &monitors[1..2];
+        let replaced = resolve_monitor_selection(only_m, &s2, Some("M")).unwrap();
+        assert_eq!(replaced.effective_keys, vec!["M"]);
+        assert!(replaced.fell_back && replaced.replaced_all);
+
+        // Empty transient topology returns None without panicking.
+        assert_eq!(resolve_monitor_selection(&[], &s2, None), None);
     }
 }

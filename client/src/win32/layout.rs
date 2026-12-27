@@ -1,16 +1,26 @@
 //! Local layout is independent of the remote desktop's pixel dimensions.
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::UI::Controls::{SetScrollInfo, ShowScrollBar};
-use xb_client::interaction::Viewport;
+use xb_client::interaction::{
+    MonitorInfo, MonitorRect, Viewport, resolve_monitor_selection, sort_monitors,
+    toggle_monitor_selection,
+};
 use xb_protocol::Size;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FullscreenMode {
+    Single,
+    Span,
+    Selected,
+}
 
 #[derive(Clone, Copy)]
 struct Restore {
     placement: WINDOWPLACEMENT,
     menu: HMENU,
     style: isize,
-    span: bool,
+    mode: FullscreenMode,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -26,7 +36,118 @@ pub struct Layout {
     scale: Cell<Scale>,
     updating: Cell<bool>,
     restore: Cell<Option<Restore>>,
+    selected_monitors: RefCell<Vec<String>>,
+    anchor_rect: Cell<Option<RECT>>,
 }
+
+/// Enumerate physical monitors in deterministic spatial order (left-to-right, top-to-bottom).
+pub(super) fn enumerate_monitors() -> Vec<MonitorInfo> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` points to a Vec<MonitorInfo> alive for the synchronous EnumDisplayMonitors call.
+        unsafe {
+            let list = &mut *(data as *mut Vec<MonitorInfo>);
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, (&mut info as *mut MONITORINFOEXW).cast()) != 0 {
+                let r = info.monitorInfo.rcMonitor;
+                let len = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let key = String::from_utf16_lossy(&info.szDevice[..len]);
+                list.push(MonitorInfo {
+                    key,
+                    rect: MonitorRect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                    primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                });
+            }
+        }
+        1
+    }
+    let mut monitors = Vec::new();
+    // SAFETY: EnumDisplayMonitors invokes `collect` synchronously on this thread.
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect),
+            (&mut monitors as *mut Vec<MonitorInfo>) as LPARAM,
+        );
+    }
+    sort_monitors(monitors)
+}
+
+fn current_monitor_key(hwnd: HWND, monitors: &[MonitorInfo]) -> Option<String> {
+    // SAFETY: queries the monitor currently containing most of `hwnd`.
+    let handle = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(handle, (&mut info as *mut MONITORINFOEXW).cast()) } == 0 {
+        return None;
+    }
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let key = String::from_utf16_lossy(&info.szDevice[..len]);
+    let r = info.monitorInfo.rcMonitor;
+    monitors
+        .iter()
+        .find(|m| !key.is_empty() && m.key == key)
+        .or_else(|| {
+            monitors.iter().find(|m| {
+                m.rect.left == r.left
+                    && m.rect.top == r.top
+                    && m.rect.right == r.right
+                    && m.rect.bottom == r.bottom
+            })
+        })
+        .map(|m| m.key.clone())
+}
+
+fn clear_window_region(hwnd: HWND) {
+    // SAFETY: passing NULL clears any custom region and restores the full window rectangle.
+    unsafe {
+        SetWindowRgn(hwnd, null_mut(), 1);
+    }
+}
+
+fn apply_window_region(hwnd: HWND, local_rects: Option<&[MonitorRect]>) {
+    let Some(rects) = local_rects else {
+        clear_window_region(hwnd);
+        return;
+    };
+    // SAFETY: SetWindowRgn takes ownership of `combined` only when it returns non-zero.
+    unsafe {
+        let combined = CreateRectRgn(0, 0, 0, 0);
+        if combined.is_null() {
+            return;
+        }
+        for r in rects {
+            let part = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+            if !part.is_null() {
+                CombineRgn(combined, combined, part, RGN_OR);
+                DeleteObject(part);
+            }
+        }
+        if SetWindowRgn(hwnd, combined, 1) == 0 {
+            DeleteObject(combined);
+        }
+    }
+}
+
 fn scroll_info(mask: u32) -> SCROLLINFO {
     SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -50,13 +171,19 @@ impl Layout {
     pub fn fullscreen(&self) -> bool {
         self.restore.get().is_some()
     }
+    pub fn anchor_rect(&self) -> Option<RECT> {
+        self.anchor_rect.get()
+    }
     pub fn top_edge(&self, hwnd: HWND, lp: LPARAM) -> Option<POINT> {
         let mut p = POINT {
             x: lp as i16 as i32,
             y: (lp >> 16) as i16 as i32,
         };
-        // A spanned desktop can have monitor tops at different heights.
-        if !self.fullscreen() || (p.y > 3 && self.window_mode() != exchange::SPAN) {
+        // A spanned or selected multi-monitor desktop can have monitor tops at different heights.
+        let mode = self.window_mode();
+        if !self.fullscreen()
+            || (p.y > 3 && mode != exchange::SPAN && mode != exchange::MONITORS_MODE)
+        {
             return None;
         }
         // SAFETY: this is a client-coordinate mouse move from the viewer.
@@ -71,13 +198,47 @@ impl Layout {
     pub fn window_mode(&self) -> usize {
         match self.restore.get() {
             None => exchange::WINDOWED,
-            Some(saved) if saved.span => exchange::SPAN,
-            Some(_) => exchange::FULLSCREEN,
+            Some(saved) => match saved.mode {
+                FullscreenMode::Single => exchange::FULLSCREEN,
+                FullscreenMode::Span => exchange::SPAN,
+                FullscreenMode::Selected => exchange::MONITORS_MODE,
+            },
         }
     }
-    pub fn update_menu(&self, root: HMENU) {
+    pub fn selected_monitor_indices(&self) -> Vec<usize> {
+        let selected = self.selected_monitors.borrow();
+        if self.window_mode() != exchange::MONITORS_MODE || selected.is_empty() {
+            return Vec::new();
+        }
+        enumerate_monitors()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, m)| selected.iter().any(|k| k == &m.key))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+    pub fn active_monitor_keys(&self, hwnd: HWND, monitors: &[MonitorInfo]) -> Vec<String> {
+        match self.restore.get().map(|s| s.mode) {
+            Some(FullscreenMode::Span) => monitors.iter().map(|m| m.key.clone()).collect(),
+            Some(FullscreenMode::Single) => {
+                current_monitor_key(hwnd, monitors).into_iter().collect()
+            }
+            Some(FullscreenMode::Selected) => self.selected_monitors.borrow().clone(),
+            None => Vec::new(),
+        }
+    }
+    pub fn update_menu(&self, hwnd: HWND, root: HMENU) {
+        let mode = self.window_mode();
         for id in [exchange::WINDOWED, exchange::FULLSCREEN, exchange::SPAN] {
-            menu::check(root, id, self.window_mode() == id);
+            menu::check(root, id, mode == id);
+        }
+        let monitors = enumerate_monitors();
+        let active = self.active_monitor_keys(hwnd, &monitors);
+        for i in 0..xb_client::interaction::MAX_MONITORS {
+            let checked = monitors
+                .get(i)
+                .is_some_and(|m| active.iter().any(|k| k == &m.key));
+            menu::check(root, exchange::MONITOR_FIRST + i, checked);
         }
         let scale = self.scale.get();
         menu::check(root, exchange::FIT, scale == Scale::Fit);
@@ -188,6 +349,63 @@ impl Layout {
         }
     }
 
+    fn enter_fullscreen(&self, hwnd: HWND, mode: FullscreenMode) -> bool {
+        // SAFETY: preserve placement and the detached menu across fullscreen transitions.
+        unsafe {
+            if let Some(saved) = self.restore.get() {
+                self.restore.set(Some(Restore { mode, ..saved }));
+                true
+            } else {
+                let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+                placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                if GetWindowPlacement(hwnd, &mut placement) == 0 {
+                    return false;
+                }
+                let menu = GetMenu(hwnd);
+                if menu.is_null() || SetMenu(hwnd, null_mut()) == 0 {
+                    return false;
+                }
+                if IsZoomed(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                self.restore.set(Some(Restore {
+                    placement,
+                    menu,
+                    style,
+                    mode,
+                }));
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW as isize));
+                true
+            }
+        }
+    }
+
+    pub fn toggle_monitor(&self, hwnd: HWND, index: usize) -> Option<&'static str> {
+        let monitors = enumerate_monitors();
+        let Some(clicked) = monitors.get(index) else {
+            return Some(launcher::tr(
+                "Monitor list changed; please reopen the menu",
+                "显示器列表已变化，请重新打开菜单选择",
+            ));
+        };
+        let current = self.active_monitor_keys(hwnd, &monitors);
+        match toggle_monitor_selection(&monitors, &current, &clicked.key) {
+            None => {
+                self.set_window_mode(hwnd, exchange::WINDOWED);
+                None
+            }
+            Some(next) => {
+                self.selected_monitors.replace(next);
+                if self.enter_fullscreen(hwnd, FullscreenMode::Selected) {
+                    self.reframe_with_notice(hwnd)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub fn set_window_mode(&self, hwnd: HWND, id: usize) {
         if id == self.window_mode() {
             return;
@@ -196,6 +414,9 @@ impl Layout {
         // modes. Scrollbars belong to the current scale, not the saved one.
         unsafe {
             if id == exchange::WINDOWED {
+                self.anchor_rect.set(None);
+                self.selected_monitors.borrow_mut().clear();
+                clear_window_region(hwnd);
                 if let Some(original) = self.restore.take() {
                     let bars = (WS_HSCROLL | WS_VSCROLL) as isize;
                     let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -214,32 +435,15 @@ impl Layout {
                 }
                 return;
             }
-            let span = id == exchange::SPAN;
-            if let Some(saved) = self.restore.get() {
-                self.restore.set(Some(Restore { span, ..saved }));
+            let mode = if id == exchange::SPAN {
+                FullscreenMode::Span
             } else {
-                let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
-                placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                if GetWindowPlacement(hwnd, &mut placement) == 0 {
-                    return;
-                }
-                let menu = GetMenu(hwnd);
-                if menu.is_null() || SetMenu(hwnd, null_mut()) == 0 {
-                    return;
-                }
-                if IsZoomed(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                self.restore.set(Some(Restore {
-                    placement,
-                    menu,
-                    style,
-                    span,
-                }));
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW as isize));
+                FullscreenMode::Single
+            };
+            self.selected_monitors.borrow_mut().clear();
+            if self.enter_fullscreen(hwnd, mode) {
+                self.reframe(hwnd);
             }
-            self.reframe(hwnd);
         }
     }
 
@@ -247,25 +451,90 @@ impl Layout {
         let Some(saved) = self.restore.get() else {
             return false;
         };
+        self.apply_frame(hwnd, saved.mode).0
+    }
+
+    pub fn reframe_with_notice(&self, hwnd: HWND) -> Option<&'static str> {
+        let saved = self.restore.get()?;
+        self.apply_frame(hwnd, saved.mode).1
+    }
+
+    fn apply_frame(&self, hwnd: HWND, mode: FullscreenMode) -> (bool, Option<&'static str>) {
         // SAFETY: use physical coordinates, including negative virtual origins.
         unsafe {
-            let (x, y, w, h) = if saved.span {
-                (
-                    GetSystemMetrics(SM_XVIRTUALSCREEN),
-                    GetSystemMetrics(SM_YVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                )
-            } else {
-                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(monitor, &mut info) == 0 {
-                    return false;
+            let (x, y, w, h, region_rects, anchor, notice) = match mode {
+                FullscreenMode::Span => {
+                    self.anchor_rect.set(None);
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                        None,
+                        None,
+                        None,
+                    )
                 }
-                let r = info.rcMonitor;
-                (r.left, r.top, r.right - r.left, r.bottom - r.top)
+                FullscreenMode::Single => {
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MONITORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(monitor, &mut info) == 0 {
+                        return (false, None);
+                    }
+                    let r = info.rcMonitor;
+                    (
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        None,
+                        Some(r),
+                        None,
+                    )
+                }
+                FullscreenMode::Selected => {
+                    let monitors = enumerate_monitors();
+                    let fallback = current_monitor_key(hwnd, &monitors);
+                    let selected = self.selected_monitors.borrow().clone();
+                    let Some(resolved) =
+                        resolve_monitor_selection(&monitors, &selected, fallback.as_deref())
+                    else {
+                        return (false, None);
+                    };
+                    self.selected_monitors.replace(resolved.effective_keys);
+                    let notice = if resolved.replaced_all {
+                        Some(launcher::tr(
+                            "Selected monitors disconnected; moved to available display",
+                            "所选显示器已断开，已切回可用屏幕",
+                        ))
+                    } else if resolved.fell_back {
+                        Some(launcher::tr(
+                            "Disconnected monitor removed from selection",
+                            "已断开的显示器已从组合中移除",
+                        ))
+                    } else {
+                        None
+                    };
+                    let b = resolved.bounds;
+                    let a = resolved.anchor_rect;
+                    (
+                        b.left,
+                        b.top,
+                        b.right - b.left,
+                        b.bottom - b.top,
+                        resolved.region_rects,
+                        Some(RECT {
+                            left: a.left,
+                            top: a.top,
+                            right: a.right,
+                            bottom: a.bottom,
+                        }),
+                        notice,
+                    )
+                }
             };
+            self.anchor_rect.set(anchor);
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -275,8 +544,9 @@ impl Layout {
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+            apply_window_region(hwnd, region_rects.as_deref());
+            (true, notice)
         }
-        true
     }
 }
 impl Drop for Layout {

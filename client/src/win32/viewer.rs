@@ -330,7 +330,7 @@ impl Window {
             let Ok(popup) = exchange::build_f8_menu(&self.actions, self.layout.fullscreen()) else {
                 return 0;
             };
-            self.layout.update_menu(popup.raw());
+            self.layout.update_menu(hwnd, popup.raw());
             exchange::check_size(popup.raw(), self.size.get());
             menu::check(popup.raw(), exchange::DIRTY, self.dirty.get());
             self.actions
@@ -420,9 +420,23 @@ impl Window {
             Scale::Follow => launcher::tr("Follow window size", "远端尺寸跟随窗口").to_owned(),
         };
         let mode_desc = match self.layout.window_mode() {
-            exchange::FULLSCREEN => launcher::tr("Full screen", "单屏全屏"),
-            exchange::SPAN => launcher::tr("All monitors", "跨所有显示器"),
-            _ => launcher::tr("Windowed", "窗口模式"),
+            exchange::FULLSCREEN => launcher::tr("Full screen", "单屏全屏").to_owned(),
+            exchange::SPAN => launcher::tr("All monitors", "跨所有显示器").to_owned(),
+            exchange::MONITORS_MODE => {
+                let ids = self
+                    .layout
+                    .selected_monitor_indices()
+                    .into_iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if launcher::zh() {
+                    format!("指定显示器（{ids}）")
+                } else {
+                    format!("Selected monitors ({ids})")
+                }
+            }
+            _ => launcher::tr("Windowed", "窗口模式").to_owned(),
         };
         let role_desc = match self.access.get() {
             None => launcher::tr("Primary controller", "主控会话"),
@@ -730,10 +744,32 @@ impl Window {
             }
         }
     }
+    fn show_display_notice(&self, hwnd: HWND, text: &str) {
+        self.actions.status(hwnd, text);
+        if self.layout.fullscreen() && !self.shared.minimized.load(Ordering::Acquire) {
+            let banner = self.actions.combined_banner.borrow();
+            let display = if banner.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{banner}  ·  {text}")
+            };
+            self.bar.progress(
+                hwnd,
+                self.actions.percent(),
+                &display,
+                self.layout.anchor_rect(),
+            );
+        }
+    }
     fn update_bar(&self, hwnd: HWND) {
         if self.layout.fullscreen() && !self.shared.minimized.load(Ordering::Acquire) {
             let banner = self.actions.combined_banner.borrow().clone();
-            self.bar.progress(hwnd, self.actions.percent(), &banner);
+            self.bar.progress(
+                hwnd,
+                self.actions.percent(),
+                &banner,
+                self.layout.anchor_rect(),
+            );
         } else {
             self.bar.hide();
         }
@@ -741,7 +777,7 @@ impl Window {
     fn update_controls(&self, hwnd: HWND) {
         let menu = self.layout.menu(hwnd);
         if !menu.is_null() {
-            self.layout.update_menu(menu);
+            self.layout.update_menu(hwnd, menu);
             exchange::check_size(menu, self.size.get());
             menu::check(menu, exchange::DIRTY, self.dirty.get());
             self.actions.update_menu(menu, self.switching.get(), true);
@@ -791,6 +827,20 @@ impl Window {
                     self.bar.hide();
                     self.layout.set_window_mode(hwnd, id);
                     self.sync_keyboard_hook(hwnd);
+                }
+            }
+            exchange::MONITOR_FIRST..=exchange::MONITOR_LAST => {
+                self.bar.hide();
+                let notice = self
+                    .layout
+                    .toggle_monitor(hwnd, id - exchange::MONITOR_FIRST);
+                self.sync_keyboard_hook(hwnd);
+                if let Some(text) = notice {
+                    let menu = self.layout.menu(hwnd);
+                    if !menu.is_null() {
+                        exchange::refresh_monitors_menu(menu, &self.actions);
+                    }
+                    self.show_display_notice(hwnd, text);
                 }
             }
             exchange::FIT => self.set_scale(hwnd, Scale::Fit),
@@ -1331,8 +1381,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_DISPLAYCHANGE => {
                     w.bar.hide();
-                    w.layout.reframe(hwnd);
-                    w.update_bar(hwnd);
+                    let notice = w.layout.reframe_with_notice(hwnd);
+                    let menu = w.layout.menu(hwnd);
+                    if !menu.is_null() {
+                        exchange::refresh_monitors_menu(menu, &w.actions);
+                    }
+                    w.update_controls(hwnd);
+                    if let Some(text) = notice {
+                        w.show_display_notice(hwnd, text);
+                    } else {
+                        w.update_bar(hwnd);
+                    }
                     0
                 }
                 WM_PAINT => {

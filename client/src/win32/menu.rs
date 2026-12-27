@@ -500,6 +500,10 @@ impl Capsule {
     /// Reveal an idle bar only at the top four rows (centered or at the user's
     /// dragged horizontal position). Do not jump to the pointer mid-transfer.
     pub(super) fn reveal(&self, owner: HWND, pointer: Option<POINT>) {
+        self.reveal_on(owner, pointer, None);
+    }
+
+    pub(super) fn reveal_on(&self, owner: HWND, pointer: Option<POINT>, preferred: Option<RECT>) {
         let h = self.window.get();
         if h.is_null() {
             return;
@@ -513,16 +517,25 @@ impl Capsule {
         // SAFETY: monitor rectangles and the pointer are in desktop
         // coordinates, including negative origins on secondary monitors.
         unsafe {
-            let monitor = match pointer {
-                Some(p) => MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
-                None => MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST),
+            let r = if let Some(p) = pointer {
+                let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONULL);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of_val(&info) as u32;
+                if GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return;
+                }
+                info.rcMonitor
+            } else if let Some(rect) = preferred {
+                rect
+            } else {
+                let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of_val(&info) as u32;
+                if GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return;
+                }
+                info.rcMonitor
             };
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of_val(&info) as u32;
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return;
-            }
-            let r = info.rcMonitor;
             let width = r.right - r.left;
             let center = r.left + width / 2;
             let dpi = (GetDpiForWindow(owner) as i32)
@@ -579,7 +592,13 @@ impl Capsule {
         }
     }
 
-    pub(super) fn progress(&self, owner: HWND, percent: Option<u8>, notice: &str) {
+    pub(super) fn progress(
+        &self,
+        owner: HWND,
+        percent: Option<u8>,
+        notice: &str,
+        preferred: Option<RECT>,
+    ) {
         let was_empty = self.notice.borrow().is_empty();
         let updated = self.notice.borrow().as_str() != notice;
         if updated {
@@ -589,7 +608,7 @@ impl Capsule {
         let h = self.window.get();
         if h.is_null() || self.dpi.get() == 0 {
             if percent.is_some() || !notice.is_empty() {
-                self.reveal(owner, None);
+                self.reveal_on(owner, None, preferred);
             }
             return;
         }

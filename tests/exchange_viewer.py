@@ -44,22 +44,24 @@ def hot(env,key):
         pick(0)
     elif key=='m':
         pick(1+base)
+    elif key=='s':
+        pick(2+base,0)
     elif key=='i':
-        pick(2+base,6)
+        pick(3+base,6)
     elif key=='fit':
-        pick(3+base,0)
+        pick(4+base,0)
     elif key=='1':
-        pick(3+base,1)
-    elif key=='a':
-        pick(3+base,3)
-    elif key=='c':
         pick(4+base,1)
-    elif key=='v':
-        pick(4+base,2)
-    elif key=='u':
+    elif key=='a':
         pick(4+base,3)
+    elif key=='c':
+        pick(5+base,1)
+    elif key=='v':
+        pick(5+base,2)
+    elif key=='u':
+        pick(5+base,3)
     elif key=='d':
-        pick(4+base,4)
+        pick(5+base,4)
     elif key=='q':
         for code in (115,36):
             chord(env,code)
@@ -156,6 +158,11 @@ def check(env,work,home,name):
         require(compare(env,home)==(320,140),'virtual screen placement')
         hot(env,'w')
         require(compare(env,home)==pos,'restore placement')
+        hot(env,'s')
+        wait_for(lambda:'1920x1080+0+0' in tree(env))
+        require(compare(env,home)==(320,140),'selected monitor placement')
+        hot(env,'s')
+        require(compare(env,home)==pos,'selected monitor uncheck restore')
         hot(env,'fit')
     hot(env,'a')
     hot(env,'f')
@@ -175,7 +182,7 @@ def check(env,work,home,name):
                           ((110,116,116),'1280x800')]:
             chord(env,74)
             time.sleep(.2)
-            for code in (110,116,116,116,114,110,116,116,116,116,114,*keys,36):
+            for code in (110,116,116,116,116,114,110,116,116,116,116,114,*keys,36):
                 chord(env,code)
             wait_for(lambda:size.replace('x',' × ') in tree(env))
             check_geometry(home,size)
