@@ -13,7 +13,7 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
 - A unified **TLS 1.3** native port and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
-- **Not compatible with RFB (VNC) or Xpra.** Use matching 0.9.1 builds on both ends (see the compatibility matrix in [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除)).
+- **Not compatible with RFB (VNC) or Xpra.** Prefer matching 0.9.1 builds on both ends (bidirectional listing across TLS, OpenSSH, built-in SSH and jump hosts plus new-gateway reattach to live `0.6.0–0.9.0` desktops are verified; see [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除)).
 
 ## One-command installation
 
@@ -64,16 +64,11 @@ make windows               # cross-build Windows x64 (xb-viewer.exe etc.)
 Packaging (universal glibc 2.28 build; needs Zig 0.13.0 and `cargo-zigbuild`):
 
 ~~~bash
-make release-packages                       # clean-stage build of all 4 deliverables, unified SHA256SUMS, and verification
-# Or step by step (Windows release target must live under build/package-target):
-#   bash packaging/build_compat.sh
-#   CARGO_TARGET_DIR=build/package-target cargo build --locked --release --target x86_64-pc-windows-gnu -p xb-client -p xb-replay
-#   python3 packaging/bundle.py --compat
-#   python3 packaging/deb.py
-#   python3 packaging/rpm.py
+make release-packages                       # fresh build of all 4 deliverables, staged validation, unified SHA256SUMS
+make release-packages-full                  # same, plus full tests/packaged.py --full acceptance
 ~~~
 
-Both `deb.py` and `rpm.py` default to the glibc 2.28 binaries under `build/compat/bin` (pass `--native` to opt into a host-glibc build). Run `make release-packages-full` to execute the full `tests/packaged.py --full` suite against the clean staging directory.
+`release-packages` (`packaging/release.sh`) never reuses stale packages and replaces only this version's five files (preserving any other versions in `dist/`).
 
 Release acceptance tests:
 

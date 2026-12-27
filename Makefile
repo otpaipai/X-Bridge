@@ -288,8 +288,16 @@ xeda-interop:
 desktop-codec: all build/inspect_x11
 	$(PYTHON) tests/desktop.py --masks --xeda --delta
 
+.PHONY: release-regression
+release-regression: all windows build/inspect_x11 build/wine_input
+	$(PYTHON) tests/p0_p1_profiles_integration.py
+	$(PYTHON) tests/v07_vnc_standards.py
+	$(PYTHON) tests/v08_architecture_security.py
+	$(PYTHON) tests/v09_commercial_readiness.py --only 2
+	$(PYTHON) tests/v09_commercial_readiness.py --only 3
+
 .NOTPARALLEL: integration
-integration: test links provision cluster codec-cases budget-cases desktop desktop-pixels desktop-raster desktop-masks desktop-codec lifecycle cursor files clipboard ime resize grab duplex flow wake ingress wine profiles paint-cases drag-check drag-merge pan-check capture-stats scroll-check navigation
+integration: test links provision cluster codec-cases budget-cases desktop desktop-pixels desktop-raster desktop-masks desktop-codec lifecycle cursor files clipboard ime resize grab duplex flow wake ingress wine profiles paint-cases drag-check drag-merge pan-check capture-stats scroll-check navigation release-regression
 
 .PHONY: package package-test package-test-full release-packages release-packages-full
 package: xserver

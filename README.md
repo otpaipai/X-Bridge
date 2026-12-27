@@ -11,7 +11,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
 - 统一的 **TLS 1.3** 原生端口与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
-- **不兼容 RFB（VNC）或 Xpra 协议**，两端请配套使用同一批 0.9.1 构建（以兼容矩阵为准，详见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
+- **不兼容 RFB（VNC）或 Xpra 协议**，两端请优先配套使用同一批 0.9.1 构建（已实测 `0.6.0–0.9.0` 与 `0.9.1` 客户端/服务端双向列表及新网关接回旧在运行桌面均通过，详见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
@@ -62,16 +62,11 @@ make windows               # 交叉构建 Windows x64（xb-viewer.exe 等）
 打包（通用 glibc 2.28 构建，需 Zig 0.13.0 与 `cargo-zigbuild`）：
 
 ~~~bash
-make release-packages                       # 在全新临时目录一键编译四件套、生成统一 SHA256SUMS 并验收
-# 或分步执行（Windows 目标输出须位于 build/package-target）：
-#   bash packaging/build_compat.sh
-#   CARGO_TARGET_DIR=build/package-target cargo build --locked --release --target x86_64-pc-windows-gnu -p xb-client -p xb-replay
-#   python3 packaging/bundle.py --compat
-#   python3 packaging/deb.py
-#   python3 packaging/rpm.py
+make release-packages                       # 全新编译四件套、在输出文件系统暂存目录校验并写入统一 SHA256SUMS
+make release-packages-full                  # 同上，并执行完整 tests/packaged.py --full 验收
 ~~~
 
-`deb.py` 与 `rpm.py` 默认均使用 `build/compat/bin` 的 glibc 2.28 二进制（传入 `--native` 才使用宿主机原生构建）。`make release-packages-full` 在干净暂存目录跑完整 `tests/packaged.py --full` 验收。
+`release-packages`（`packaging/release.sh`）绝不复用旧包，且仅精准替换当前版本的五个文件（保留 `dist/` 中的其他历史版本）。
 
 发布验收测试：
 

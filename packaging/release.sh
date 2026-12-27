@@ -6,9 +6,10 @@
 #   4. xbridge-<ver>.preview-1.el8.x86_64.rpm (RPM EVR: <ver>~preview-1.el8)
 # Plus a unified 4-entry SHA256SUMS matching the exact GitHub Release filenames.
 #
-# Always stages into a brand-new empty directory so stale artifacts in dist/
-# are never reused. Validates every archive, .deb, .rpm, and checksum before
-# replacing dist/.
+# Always builds fresh binaries, stages into a brand-new empty directory on the
+# output filesystem, validates every archive, .deb, .rpm, and checksum, and then
+# replaces only this version's five files (SHA256SUMS last) via os.replace().
+# Previous versions and unrelated files in OUT_DIR are preserved untouched.
 set -euo pipefail
 umask 022
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -16,7 +17,6 @@ cd "$(dirname "$0")/.."
 
 OUT_DIR="$PWD/dist"
 FULL="${FULL:-0}"
-SKIP_BUILD=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -26,10 +26,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --full)
             FULL=1
-            shift
-            ;;
-        --skip-build)
-            SKIP_BUILD=1
             shift
             ;;
         -h|--help)
@@ -53,17 +49,15 @@ COMPAT_BIN="$PWD/build/compat/bin"
 WIN_TARGET_DIR="$PWD/build/package-target"
 WIN_BIN="$WIN_TARGET_DIR/x86_64-pc-windows-gnu/release"
 
-if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    # 1. Fresh universal glibc 2.28 Linux binaries (Xvfb + xb-server/client/pam-auth/replay).
-    bash packaging/build_compat.sh
+# 1. Fresh universal glibc 2.28 Linux binaries (Xvfb + xb-server/client/pam-auth/replay).
+bash packaging/build_compat.sh
 
-    # 2. Fresh stripped Windows x64 binaries with remapped build paths.
-    CARGO_TARGET_DIR="$WIN_TARGET_DIR" \
-    CARGO_PROFILE_RELEASE_STRIP=symbols \
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/src/xbridge --remap-path-prefix=$HOME=/builder" \
-    cargo build --locked --release --target x86_64-pc-windows-gnu -p xb-client -p xb-replay
-fi
+# 2. Fresh stripped Windows x64 binaries with remapped build paths.
+CARGO_TARGET_DIR="$WIN_TARGET_DIR" \
+CARGO_PROFILE_RELEASE_STRIP=symbols \
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/src/xbridge --remap-path-prefix=$HOME=/builder" \
+cargo build --locked --release --target x86_64-pc-windows-gnu -p xb-client -p xb-replay
 
 for bin in Xvfb xb-server xb-client xb-pam-auth xb-replay; do
     [[ -f "$COMPAT_BIN/$bin" ]] || { echo "missing compat binary: $COMPAT_BIN/$bin" >&2; exit 1; }
@@ -72,7 +66,8 @@ for exe in xb-client.exe xb-replay.exe xb-viewer.exe; do
     [[ -f "$WIN_BIN/$exe" ]] || { echo "missing Windows binary: $WIN_BIN/$exe" >&2; exit 1; }
 done
 
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/xbridge-release.XXXXXXXX")"
+mkdir -p "$OUT_DIR"
+STAGE="$(mktemp -d "$OUT_DIR/.xbridge-release.XXXXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
 # 3. Build all four deliverables into the empty staging directory.
@@ -107,17 +102,16 @@ if [[ "$FULL" -eq 1 ]]; then
 fi
 python3 tests/packaged.py "${PACKAGED_ARGS[@]}"
 
-# 6. Publish atomically into OUT_DIR without leaving stale previous preview packages.
-mkdir -p "$OUT_DIR"
-rm -f \
-    "$OUT_DIR"/X-Bridge-*-preview-*.tar.gz \
-    "$OUT_DIR"/X-Bridge-*-preview-*.zip \
-    "$OUT_DIR"/xbridge_*.deb \
-    "$OUT_DIR"/xbridge-*.rpm \
-    "$OUT_DIR"/SHA256SUMS \
-    "$OUT_DIR"/SHA256SUMS.linux
-for f in "$TAR_NAME" "$WIN_NAME" "$DEB_NAME" "$RPM_NAME" SHA256SUMS; do
-    mv "$STAGE/$f" "$OUT_DIR/$f"
-done
+# 6. Replace only this version's five files in OUT_DIR (SHA256SUMS last).
+python3 - "$STAGE" "$OUT_DIR" "$TAR_NAME" "$WIN_NAME" "$DEB_NAME" "$RPM_NAME" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+stage = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+for name in (*sys.argv[3:], 'SHA256SUMS'):
+    os.replace(stage / name, out_dir / name)
+PY
 (cd "$OUT_DIR" && sha256sum -c SHA256SUMS)
 echo "Released clean 4-package set (${VERSION}-preview) into $OUT_DIR"

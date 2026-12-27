@@ -17,7 +17,7 @@ X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.9.1 客户端和服务端（兼容矩阵见 docs/deployment.md 第 5 节）。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.9.1 客户端和服务端（已实测 0.6.0–0.9.0 与 0.9.1 双向列表及新网关接回旧桌面通过，见 docs/deployment.md 第 5 节）。
 客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 
