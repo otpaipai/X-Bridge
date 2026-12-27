@@ -288,21 +288,33 @@ xeda-interop:
 desktop-codec: all build/inspect_x11
 	$(PYTHON) tests/desktop.py --masks --xeda --delta
 
-.NOTPARALLEL: integration
-integration: test links provision cluster codec-cases budget-cases desktop desktop-pixels desktop-raster desktop-masks desktop-codec lifecycle cursor files clipboard ime resize grab duplex flow wake ingress wine profiles paint-cases drag-check drag-merge pan-check capture-stats scroll-check navigation
+.PHONY: release-regression
+release-regression: all windows build/inspect_x11 build/wine_input
+	$(PYTHON) tests/p0_p1_profiles_integration.py
+	$(PYTHON) tests/v07_vnc_standards.py
+	$(PYTHON) tests/v08_architecture_security.py
+	$(PYTHON) tests/v09_commercial_readiness.py --only 2
+	$(PYTHON) tests/v09_commercial_readiness.py --only 3
 
-.PHONY: package package-test package-test-full release-packages release-packages-full
+.NOTPARALLEL: integration
+integration: test links provision cluster codec-cases budget-cases desktop desktop-pixels desktop-raster desktop-masks desktop-codec lifecycle cursor files clipboard ime resize grab duplex flow wake ingress wine profiles paint-cases drag-check drag-merge pan-check capture-stats scroll-check navigation release-regression
+
+.PHONY: package package-test package-test-full package-tools package-tools-full release-packages release-packages-full
 package: xserver
 	packaging/build.sh
 
-package-test: package build/wine_input build/inspect_x11
-	$(PYTHON) tests/packaged.py
+package-tools: build/wine_input build/inspect_x11
 
-package-test-full: package build/scene build/drag_probe build/wine_input build/inspect_x11 build/ticker build/paint_cases build/view_control.exe build/scroll build/eda_probe
-	$(PYTHON) tests/packaged.py --full
+package-tools-full: package-tools build/scene build/drag_probe build/ticker build/paint_cases build/view_control.exe build/scroll build/eda_probe
 
-release-packages: build/wine_input build/inspect_x11
+package-test: package package-tools
+	$(PYTHON) tests/packaged.py --native
+
+package-test-full: package package-tools-full
+	$(PYTHON) tests/packaged.py --native --full
+
+release-packages:
 	bash packaging/release.sh
 
-release-packages-full: build/scene build/drag_probe build/wine_input build/inspect_x11 build/ticker build/paint_cases build/view_control.exe build/scroll build/eda_probe
+release-packages-full:
 	FULL=1 bash packaging/release.sh

@@ -382,7 +382,8 @@ def parse_header(buf: bytes, pos: int, region_tag: int):
     return tags, buf[pos:end], end
 
 
-def verify_rpm(path: Path) -> None:
+def verify_rpm(path: Path) -> int:
+    """Validate the package and return its build epoch for reproduction."""
     buf = Path(path).read_bytes()
     check(len(buf) > 96 and struct.unpack_from('>I', buf)[0] == LEAD_MAGIC, 'bad RPM magic')
     major, minor, rtype, arch = struct.unpack_from('>BBhh', buf, 4)
@@ -410,7 +411,7 @@ def verify_rpm(path: Path) -> None:
               'PAYLOADCOMPRESSOR': 'gzip', 'PAYLOADFLAGS': '9'}
     for key, value in expect.items():
         check(tags.get(TAG[key]) == value, f'{key} should be {value!r}, got {tags.get(TAG[key])!r}')
-    check(tags[TAG['VERSION']].startswith(deb.VERSION), f'VERSION {tags[TAG["VERSION"]]!r}')
+    check(tags[TAG['VERSION']] == VERSION, f'VERSION {tags[TAG["VERSION"]]!r}')
     check(tags[TAG['RELEASE']].endswith('.el8'), 'RELEASE must end with .el8')
     for key in ('SUMMARY', 'DESCRIPTION', 'LICENSE', 'GROUP'):
         check(tags.get(TAG[key]), f'missing {key}')
@@ -489,6 +490,7 @@ def verify_rpm(path: Path) -> None:
                 check(target.is_dir(), f'{p} is not a directory')
     print(f'{Path(path).name}: OK ({n} files, {config_count} config, '
           f'{len(names)} requires, {len(tags[TAG["RECOMMENDNAME"]])} recommends)')
+    return tags[TAG['BUILDTIME']][0]
 
 
 def main() -> None:

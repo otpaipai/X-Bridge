@@ -10,8 +10,7 @@ root="$PWD/build/compat"
 expected=78fdcf9b240ad5d6f52d6ed780885e494f7381a26e13975c394de5f58239433e
 deb=
 for candidate in "${LIBMD_DEB:-}" \
-    "$PWD/build/el8/md/libmd-dev_1.1.0-2build4_amd64.deb" \
-    /home/otao/Projects/X-Bridge/build/el8/md/libmd-dev_1.1.0-2build4_amd64.deb; do
+    "$PWD/build/el8/md/libmd-dev_1.1.0-2build4_amd64.deb"; do
     if [[ -n $candidate && -f $candidate &&
           $(sha256sum "$candidate" | cut -d' ' -f1) == "$expected" ]]; then
         deb=$candidate

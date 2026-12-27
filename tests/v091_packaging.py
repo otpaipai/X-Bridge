@@ -117,7 +117,11 @@ def test_github_safe_preview_filenames_and_defaults() -> None:
     assert 'compat: bool = True' in (ROOT / 'packaging/deb.py').read_text(encoding='utf-8')
     assert 'compat=True' in (ROOT / 'packaging/rpm.py').read_text(encoding='utf-8')
     release_sh = (ROOT / 'packaging/release.sh').read_text(encoding='utf-8')
-    assert 'mktemp -d' in release_sh and 'sha256sum -c SHA256SUMS' in release_sh
+    assert 'mktemp -d "$OUT_DIR/.xbridge-release.' in release_sh
+    assert 'sha256sum -c SHA256SUMS' in release_sh
+    assert '--skip-build' not in release_sh
+    assert 'rm -f' not in release_sh
+    assert 'os.replace(stage / name, out_dir / name)' in release_sh
 
 
 def main() -> int:

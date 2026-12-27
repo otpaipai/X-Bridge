@@ -56,6 +56,10 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
     sp.run(['dpkg-deb','-x',str(candidate_deb),str(deb_root)],check=True,timeout=30)
     sp.run(['dpkg-deb','-e',str(candidate_deb),str(deb_ctrl)],check=True,timeout=15)
 
+    for name in ('xb-server','xb-client','xb-replay','xb-pam-auth','Xvfb','BUILD.txt'):
+        require((deb_root/'opt/xbridge'/name).read_bytes()==(extracted_linux/name).read_bytes(),
+                ('deb differs from the matching Linux archive',name))
+
     # P0-4: No PrivateTmp=yes on xbridge-session@.service or user xbridge.service; kept on xbridge-node.service
     deb_session=(deb_root/'usr/lib/systemd/system/xbridge-session@.service').read_text()
     deb_user=(deb_root/'usr/lib/systemd/user/xbridge.service').read_text()
@@ -186,10 +190,9 @@ def verify_rpm_package(dist,work,linux_archive):
     rpm_mod=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
     candidate=dist/rpm_mod.RPM_NAME
     require(candidate.is_file(),f'missing {candidate} in {dist} (refusing to reuse stale package)')
-    rpm_mod.verify_rpm(candidate)
-    first=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm')
-    second=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm2')
-    require(first.read_bytes()==second.read_bytes(),'.rpm build is not deterministic')
+    epoch=rpm_mod.verify_rpm(candidate)
+    rebuilt=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm',epoch=epoch)
+    require(candidate.read_bytes()==rebuilt.read_bytes(),'.rpm differs from its deterministic rebuild')
     require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el8.x86_64.rpm','unexpected .rpm name')
     require(rpm_mod.VERSION==rpm_mod.deb.VERSION+'~preview','unexpected internal .rpm VERSION')
     data=candidate.read_bytes()
@@ -209,6 +212,7 @@ def verify(directory):
         require(file.is_relative_to(directory) and file.is_file(),filename)
         with file.open('rb') as f:
             require(hashlib.file_digest(f,'sha256').hexdigest()==digest,filename)
+        require(filename not in names,('duplicate checksum entry',filename))
         names.add(filename)
     return names
 
@@ -217,17 +221,18 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--dist',type=Path,default=ROOT/'dist')
     parser.add_argument('--full',action='store_true')
+    parser.add_argument('--native',action='store_true',
+                        help='test the two native development archives with disposable system packages')
     args=parser.parse_args()
     dist=args.dist.resolve()
     names=verify(dist)
-    # Every release must list all four deliverables in the same SHA256SUMS (#05).
-    packages={n for n in names if n.endswith(('.deb','.rpm'))}
-    names-=packages
-    require(len(names)==2,'expected paired release')
-    require(sorted(p.rsplit('.',1)[1] for p in packages)==['deb','rpm'],
-            ('expected one .deb and one .rpm in SHA256SUMS',packages))
-    for pkg in packages:
-        require('~' not in pkg,('package filename in SHA256SUMS must use .preview, not ~preview',pkg))
+    deb=load_deb_module()
+    rpm=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
+    expected={(deb.LINUX_TAR if args.native else deb.COMPAT_TAR).name,
+              f'X-Bridge-{deb.VERSION}-preview-windows-x64.zip'}
+    packages=set() if args.native else {deb.DEB_NAME,rpm.RPM_NAME}
+    require(names==expected|packages,('unexpected release manifest',names,expected|packages))
+    names=expected
     with tempfile.TemporaryDirectory(dir=BUILD,prefix='archives-') as folder:
         work=Path(folder)
         env=os.environ.copy()
@@ -251,7 +256,8 @@ def main():
                 linux_target=target
                 env['XBRIDGE_TEST_LINUX']=str(target)
                 for program in ['xb-server','xb-client']:
-                    sp.run([target/program,'--version'],check=True,timeout=3,cwd=work)
+                    version=sp.check_output([target/program,'--version'],text=True,timeout=3,cwd=work)
+                    require(version.strip()==f'{program} {deb.VERSION}',('binary version mismatch',version))
                 sp.run([target/'check-runtime.sh'],check=True,timeout=12,cwd=work)
             else:
                 raise ValueError(name)
@@ -269,6 +275,12 @@ def main():
                         require(file.is_relative_to(target) and file.is_file(),(doc,link))
         require(len(builds)==1,'different source builds')
         require(all(x in env for x in ['XBRIDGE_TEST_LINUX','XBRIDGE_TEST_WINDOWS']),'missing package')
+        if args.native:
+            # A native build is a development pair. Build both system test
+            # fixtures from that exact tarball, never from existing dist/ files.
+            dist=work/'native-packages'
+            deb.build_deb(linux_tar=linux_archive,out_dir=dist,compat=False)
+            rpm.build_rpm(linux_tar=linux_archive,out_dir=dist,compat=False)
         verify_deb_package(dist,work,linux_archive,linux_target)
         cases=[('launcher.py',180)]
         if args.full:
