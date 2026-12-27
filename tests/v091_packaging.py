@@ -243,11 +243,14 @@ def test_personal_port_conflict_and_own_service() -> None:
         loginctl = root / 'loginctl'
         loginctl.write_text('#!/bin/sh\necho Linger=yes\n')
         loginctl.chmod(0o755)
+        fake_server = root / 'xb-server'
+        fake_server.write_text('#!/bin/sh\necho "check-desktop called: $*"\n')
+        fake_server.chmod(0o755)
         wrapper = root / 'xb-user-serve'
         wrapper.write_text(
             serve_src.replace('/run/xbridge-', str(root / 'xbridge-'))
             .replace('/etc/xbridge/', str(root / 'site') + '/')
-            .replace('/opt/xbridge/xb-server', '/bin/true')
+            .replace('/opt/xbridge/xb-server', str(fake_server))
         )
         wrapper.chmod(0o755)
         base_env = {'PATH': f'{root}:/usr/bin:/bin', 'HOME': tmp, 'XDG_RUNTIME_DIR': tmp}
@@ -274,13 +277,18 @@ def test_personal_port_conflict_and_own_service() -> None:
         finally:
             blocker.close()
 
-        # 2. Malformed XBRIDGE_LISTEN fails with exit 78 and actionable guidance.
-        for bad in ('invalid', '127.0.0.1:0', '127.0.0.1:70000', '127.0.0.1:abc', '[::1'):
+        # 2. Malformed, hostname, or over-long XBRIDGE_LISTEN fails with exit 78 and no DNS.
+        for bad in (
+            'invalid', 'localhost:14501', 'example.com:14501', '[127.0.0.1]:14501',
+            '::1:14501', '127.0.0.1:0', '127.0.0.1:000001', '127.0.0.1:70000',
+            '127.0.0.1:9999999999', '127.0.0.1:abc', '[::1',
+        ):
             res = sp.run([wrapper, '--check'], env={**base_env, 'XBRIDGE_LISTEN': bad},
                          text=True, capture_output=True, timeout=5)
             assert res.returncode == 78 and 'XBRIDGE_NO_LISTEN=1' in res.stderr, (bad, res)
 
-        # 3. Same process holding BOTH service.sock and TCP listener is recognized as own service.
+        # 3. Same process holding BOTH service.sock and TCP listener is recognized as own service,
+        #    and --check still executes check-desktop.
         sock_dir = root / 'xbridge'
         sock_dir.mkdir(mode=0o700)
         sock_path = sock_dir / 'service.sock'
@@ -301,6 +309,7 @@ def test_personal_port_conflict_and_own_service() -> None:
                          text=True, capture_output=True, timeout=5)
             assert chk.returncode == 0, (chk.returncode, chk.stdout, chk.stderr)
             assert 'already running' in chk.stdout and f'127.0.0.1:{own_port}' in chk.stdout, chk.stdout
+            assert 'check-desktop called:' in chk.stdout, chk.stdout
             assert f'Personal socket: {sock_path}' in chk.stdout, chk.stdout
             sd = sp.run([wrapper, '--systemd'], env={**base_env, 'XBRIDGE_LISTEN': f'127.0.0.1:{own_port}'},
                         text=True, capture_output=True, timeout=5)
@@ -349,6 +358,7 @@ def test_deb_sshd_dropin_and_install_hints() -> None:
         # Exercise postinst/postrm drop-in lifecycle in an isolated temp tree.
         dropin = root / 'etc_sshd/xbridge.conf'
         tmpl = root / 'usr_share/xbridge.conf'
+        marker = root / 'state/sshd-dropin.removed'
         tmpl.parent.mkdir(parents=True)
         tmpl.write_text(default_conf, encoding='utf-8')
         fake_sshd = root / 'sshd'
@@ -356,18 +366,22 @@ def test_deb_sshd_dropin_and_install_hints() -> None:
         fake_sshd.chmod(0o755)
         fake_postinst = root / 'postinst'
         fake_postrm = root / 'postrm'
-        # Extract only the drop-in management block + guidance from postinst (avoid touching host accounts/systemd).
-        inst_block = postinst_src.replace('/usr/share/xbridge/sshd_config.d/xbridge.conf', str(tmpl)) \
-            .replace('/etc/ssh/sshd_config.d/xbridge.conf', str(dropin)) \
+        inst_block = (
+            postinst_src
+            .replace('/usr/share/xbridge/sshd_config.d/xbridge.conf', str(tmpl))
             .replace('/etc/ssh/sshd_config.d', str(dropin.parent))
+            .replace('/var/lib/xbridge', str(marker.parent))
+        )
         assert 'Minimal (--no-install-recommends' in inst_block and 'Full Chinese desktop' in inst_block
         assert 'XBRIDGE_NO_LISTEN=1' in inst_block
-        snippet = '#!/bin/sh\nset -e\n' + inst_block[inst_block.index('if [ -f '):inst_block.index('# Ensure shared auth')]
+        snippet = '#!/bin/sh\nset -e\n' + inst_block[inst_block.index('SSHD_DROPIN='):inst_block.index('# Ensure shared auth')]
         fake_postinst.write_text(snippet, encoding='utf-8')
         fake_postinst.chmod(0o755)
 
         fake_postrm.write_text(
-            postrm_src.replace('/etc/ssh/sshd_config.d/xbridge.conf', str(dropin))
+            postrm_src
+            .replace('/etc/ssh/sshd_config.d', str(dropin.parent))
+            .replace('/var/lib/xbridge', str(marker.parent))
             .replace('/usr/sbin/sshd', str(fake_sshd))
             .replace('/run/systemd/system', str(root / 'no-systemd')),
             encoding='utf-8',
@@ -375,19 +389,24 @@ def test_deb_sshd_dropin_and_install_hints() -> None:
         fake_postrm.chmod(0o755)
 
         # Fresh install creates drop-in.
-        sp.run(['sh', str(fake_postinst)], check=True)
-        assert dropin.read_text(encoding='utf-8') == default_conf
-        # Remove with unmodified default deletes it and prints cleanup notes.
+        sp.run(['sh', str(fake_postinst), 'configure', ''], check=True)
+        assert dropin.read_text(encoding='utf-8') == default_conf and not marker.exists()
+        # Upgrade when admin manually deleted drop-in (no marker) must NOT resurrect it.
+        dropin.unlink()
+        sp.run(['sh', str(fake_postinst), 'configure', '0.9.3~preview-1'], check=True)
+        assert not dropin.exists() and not marker.exists()
+        # Remove with unmodified default deletes it, writes marker, and prints cleanup notes.
+        dropin.write_text(default_conf, encoding='utf-8')
         rem = sp.run(['sh', str(fake_postrm), 'remove'], text=True, capture_output=True, check=True)
-        assert not dropin.exists()
-        assert 'apt purge xbridge' in rem.stderr and 'disable-linger' in rem.stderr and 'preserved' in rem.stderr
-        # Reinstall restores it cleanly.
-        sp.run(['sh', str(fake_postinst)], check=True)
-        assert dropin.read_text(encoding='utf-8') == default_conf
+        assert not dropin.exists() and marker.exists()
+        assert 'apt purge xbridge' in rem.stderr and 'disable-linger' in rem.stderr and 'obsolete conffiles' in rem.stderr
+        # Reinstall after remove restores drop-in and clears marker.
+        sp.run(['sh', str(fake_postinst), 'configure', '0.9.4~preview-1'], check=True)
+        assert dropin.read_text(encoding='utf-8') == default_conf and not marker.exists()
         # Custom edit is preserved across remove AND purge with a warning.
         custom = default_conf + '# local override\n'
         dropin.write_text(custom, encoding='utf-8')
-        sp.run(['sh', str(fake_postinst)], check=True)
+        sp.run(['sh', str(fake_postinst), 'configure', '0.9.4~preview-1'], check=True)
         assert dropin.read_text(encoding='utf-8') == custom
         for action in ('remove', 'purge'):
             res = sp.run(['sh', str(fake_postrm), action], text=True, capture_output=True, check=True)
@@ -398,8 +417,114 @@ def test_deb_sshd_dropin_and_install_hints() -> None:
         fake_sshd.write_text('#!/bin/sh\nif [ "$1" = "-t" ]; then exit 0; fi\nif [ "$1" = "-T" ]; then echo "subsystem xbridge /usr/local/bin/xb"; exit 0; fi\nexit 1\n')
         fake_sshd.chmod(0o755)
         warn = sp.run(['sh', str(fake_postrm), 'remove'], text=True, capture_output=True, check=True)
-        assert not dropin.exists()
+        assert not dropin.exists() and marker.exists()
         assert 'sshd still advertises Subsystem xbridge' in warn.stderr, warn.stderr
+        purge = sp.run(['sh', str(fake_postrm), 'purge'], text=True, capture_output=True, check=True)
+        assert not marker.exists() and 'obsolete conffiles from <= 0.9.3' in purge.stderr
+
+        # Isolated real dpkg simulation for 0.9.3 conffile -> 0.9.4 managed drop-in transitions.
+        if shutil.which('dpkg') and shutil.which('dpkg-deb'):
+            _verify_dpkg_obsolete_conffile_transitions(root, default_conf, postinst_src, postrm_src)
+
+
+def _verify_dpkg_obsolete_conffile_transitions(base: Path, default_conf: str, postinst_src: str, postrm_src: str) -> None:
+    """Exercise real dpkg install/upgrade/remove/purge using --instdir/--admindir without root."""
+    def make_pkg(name: str, version: str, with_conffile: bool, instdir: Path) -> Path:
+        stage = base / f'pkg-{name}-{version}'
+        ctrl = stage / 'DEBIAN'
+        ctrl.mkdir(parents=True)
+        (ctrl / 'control').write_text(
+            f'Package: xbridge-dropin-test\nVersion: {version}\nArchitecture: all\n'
+            'Maintainer: test <test@example.invalid>\nDescription: dropin transition test\n',
+            encoding='utf-8',
+        )
+        dropin = instdir / 'etc/ssh/sshd_config.d/xbridge.conf'
+        tmpl = instdir / 'usr/share/xbridge/sshd_config.d/xbridge.conf'
+        marker = instdir / 'var/lib/xbridge/sshd-dropin.removed'
+        if with_conffile:
+            cfg = stage / 'etc/ssh/sshd_config.d/xbridge.conf'
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(default_conf, encoding='utf-8')
+            (ctrl / 'conffiles').write_text('/etc/ssh/sshd_config.d/xbridge.conf\n', encoding='utf-8')
+        else:
+            tfile = stage / 'usr/share/xbridge/sshd_config.d/xbridge.conf'
+            tfile.parent.mkdir(parents=True, exist_ok=True)
+            tfile.write_text(default_conf, encoding='utf-8')
+            inst_body = (
+                postinst_src
+                .replace('/usr/share/xbridge', str(instdir / 'usr/share/xbridge'))
+                .replace('/etc/ssh/sshd_config.d', str(dropin.parent))
+                .replace('/var/lib/xbridge', str(marker.parent))
+            )
+            pi = ctrl / 'postinst'
+            pi.write_text('#!/bin/sh\nset -e\nif [ "$1" = "configure" ]; then\n'
+                          + inst_body[inst_body.index('SSHD_DROPIN='):inst_body.index('# Ensure shared auth')]
+                          + 'fi\nexit 0\n', encoding='utf-8')
+            pi.chmod(0o755)
+            pr = ctrl / 'postrm'
+            pr.write_text(
+                postrm_src
+                .replace('/etc/ssh/sshd_config.d', str(dropin.parent))
+                .replace('/var/lib/xbridge', str(marker.parent))
+                .replace('/usr/sbin/sshd', '/bin/false')
+                .replace('/run/systemd/system', str(instdir / 'no-systemd')),
+                encoding='utf-8',
+            )
+            pr.chmod(0o755)
+        out = base / f'{name}-{version}.deb'
+        sp.run(['dpkg-deb', '--root-owner-group', '--build', str(stage), str(out)], check=True, capture_output=True)
+        return out
+
+    def new_root(label: str) -> tuple[Path, list[str]]:
+        inst = base / f'dpkg-{label}'
+        adm = inst / 'var/lib/dpkg'
+        for sub in ('updates', 'info', 'triggers'):
+            (adm / sub).mkdir(parents=True, exist_ok=True)
+        (adm / 'status').write_text('', encoding='utf-8')
+        flags = ['dpkg', f'--admindir={adm}', f'--instdir={inst}', '--force-not-root',
+                 '--force-architecture', '--force-script-chrootless', '--log=/dev/null']
+        return inst, flags
+
+    # Scenario A: 0.9.3 -> admin deletes conffile -> upgrade 0.9.4 stays deleted.
+    inst_a, dpkg_a = new_root('deleted')
+    old_a = make_pkg('a', '0.9.3~preview-1', True, inst_a)
+    new_a = make_pkg('a', '0.9.4~preview-1', False, inst_a)
+    sp.run([*dpkg_a, '-i', str(old_a)], check=True, capture_output=True)
+    drop_a = inst_a / 'etc/ssh/sshd_config.d/xbridge.conf'
+    assert drop_a.read_text(encoding='utf-8') == default_conf
+    drop_a.unlink()
+    sp.run([*dpkg_a, '-i', str(new_a)], check=True, capture_output=True)
+    assert not drop_a.exists(), '0.9.4 upgrade must not resurrect admin-deleted sshd drop-in'
+
+    # Scenario B: 0.9.3 -> upgrade 0.9.4 -> remove cleans default -> reinstall restores.
+    inst_b, dpkg_b = new_root('reinstall')
+    old_b = make_pkg('b', '0.9.3~preview-1', True, inst_b)
+    new_b = make_pkg('b', '0.9.4~preview-1', False, inst_b)
+    sp.run([*dpkg_b, '-i', str(old_b)], check=True, capture_output=True)
+    sp.run([*dpkg_b, '-i', str(new_b)], check=True, capture_output=True)
+    drop_b = inst_b / 'etc/ssh/sshd_config.d/xbridge.conf'
+    assert drop_b.read_text(encoding='utf-8') == default_conf
+    sp.run([*dpkg_b, '-r', 'xbridge-dropin-test'], check=True, capture_output=True)
+    assert not drop_b.exists(), 'remove must clean unmodified default drop-in'
+    sp.run([*dpkg_b, '-i', str(new_b)], check=True, capture_output=True)
+    assert drop_b.read_text(encoding='utf-8') == default_conf, 'reinstall after remove must restore drop-in'
+
+    # Scenario C: 0.9.3 -> custom edit -> upgrade 0.9.4 -> remove preserves -> purge shows dpkg obsolete-conffile removal.
+    inst_c, dpkg_c = new_root('custom')
+    old_c = make_pkg('c', '0.9.3~preview-1', True, inst_c)
+    new_c = make_pkg('c', '0.9.4~preview-1', False, inst_c)
+    sp.run([*dpkg_c, '-i', str(old_c)], check=True, capture_output=True)
+    drop_c = inst_c / 'etc/ssh/sshd_config.d/xbridge.conf'
+    custom_c = default_conf + '# site custom\n'
+    drop_c.write_text(custom_c, encoding='utf-8')
+    sp.run([*dpkg_c, '-i', str(new_c)], check=True, capture_output=True)
+    assert drop_c.read_text(encoding='utf-8') == custom_c
+    rem_c = sp.run([*dpkg_c, '-r', 'xbridge-dropin-test'], check=True, text=True, capture_output=True)
+    assert drop_c.read_text(encoding='utf-8') == custom_c
+    assert 'preserved customized' in rem_c.stderr and 'obsolete conffile' in rem_c.stderr
+    sp.run([*dpkg_c, '-P', 'xbridge-dropin-test'], check=True, capture_output=True)
+    # Real dpkg removes <= 0.9.3 obsolete conffiles on purge; our warning must match this behavior.
+    assert not drop_c.exists()
 
 
 def test_installed_manifest_and_epoch() -> None:

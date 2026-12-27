@@ -14,12 +14,21 @@ if [ "$1" = "configure" ]; then
 
     # Manage default sshd drop-in outside DEBIAN/conffiles so apt remove cleans
     # up the unmodified default without leaving a dangling Subsystem entry, while
-    # preserving any custom admin edits and cleanly restoring on reinstall.
-    if [ -f /usr/share/xbridge/sshd_config.d/xbridge.conf ] && \
-       [ ! -e /etc/ssh/sshd_config.d/xbridge.conf ] && \
-       [ ! -L /etc/ssh/sshd_config.d/xbridge.conf ]; then
-        install -d -m 0755 /etc/ssh/sshd_config.d
-        install -m 0644 /usr/share/xbridge/sshd_config.d/xbridge.conf /etc/ssh/sshd_config.d/xbridge.conf
+    # preserving custom edits and honoring manual deletion across upgrades.
+    # Restore on configure only on a fresh install or after postrm removed an
+    # unmodified default (tracked by the state marker).
+    SSHD_DROPIN="/etc/ssh/sshd_config.d/xbridge.conf"
+    SSHD_TEMPLATE="/usr/share/xbridge/sshd_config.d/xbridge.conf"
+    SSHD_MARKER="/var/lib/xbridge/sshd-dropin.removed"
+    if [ -f "$SSHD_TEMPLATE" ] && [ ! -e "$SSHD_DROPIN" ] && [ ! -L "$SSHD_DROPIN" ]; then
+        if [ -z "${2:-}" ] || [ -f "$SSHD_MARKER" ]; then
+            install -d -m 0755 /etc/ssh/sshd_config.d
+            install -m 0644 "$SSHD_TEMPLATE" "$SSHD_DROPIN"
+        fi
+    fi
+    if [ -f "$SSHD_MARKER" ]; then
+        rm -f "$SSHD_MARKER"
+        rmdir /var/lib/xbridge 2>/dev/null || true
     fi
 
     # Ensure shared auth directory exists for any already-active xbridge-session@<uid>

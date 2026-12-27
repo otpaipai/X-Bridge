@@ -40,7 +40,7 @@ RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-0.9.4.preview-1.el8.
 - 完整中文桌面（DEB 默认含 Recommends，RPM 需启用 EPEL 后补装）：额外安装 XFCE（xfce4-session、xfwm4、xfce4-panel、xfce4-terminal、thunar、xfdesktop4）、xterm、fcitx5、fcitx5-chinese-addons、fonts-noto-cjk。
 卸载说明：
 - apt remove / dnf remove 会停止服务、删除 /opt/xbridge 及未修改的默认 sshd_config.d/xbridge.conf（避免 sshd 悬空）；自定义 sshd 配置、/etc/ssh/sshd_config 手工项、用户数据（~/.config/xbridge、/var/lib/xbridge-<uid>、/var/tmp/xbridge-<uid>）及已启用的 Linger 均保留。
-- DEB 执行 apt purge xbridge 可清理其余包配置；RPM 被改动的配置保留为 *.rpmsave。如需撤回手工 SSH 配置或关闭 Linger，请管理员分别编辑 sshd_config（sshd -t 后重载）及执行 sudo loginctl disable-linger <user>。
+- DEB 执行 apt purge xbridge 可清理其余包配置（注：由 0.9.3 及更早版本升级后 dpkg 会把旧 sshd_config.d/xbridge.conf 记为 obsolete conffile 并在 purge 时清理，如需保留自定义修改请先备份）；RPM 被改动的配置保留为 *.rpmsave。如需撤回手工 SSH 配置或关闭 Linger，请管理员分别编辑 sshd_config（sshd -t 后重载）及执行 sudo loginctl disable-linger <user>。
 发布文件名使用 .preview 与 GitHub 下载名一致（包内 Debian/RPM 元数据保留 ~preview）。按需激活脚本兼容 Python 3.6+。
 数据出口（洁净室 DLP）策略：--clipboard-policy bidirectional|c2s-only|s2c-only|off，--file-policy bidirectional|upload-only|download-only|off（均默认 bidirectional）。
 审计日志：--audit-log stderr|off|PATH 输出 JSON 行 SIEM 日志（含 SHA-256 文件摘要）。以上参数同时用于 xb-server serve 与 xb-server node。

@@ -57,16 +57,24 @@ def parse_listen(addr):
             return None
         host = addr[1:end]
         port_s = addr[end + 2:]
+        try:
+            ip = ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
     else:
         if addr.count(':') != 1:
             return None
         host, port_s = addr.rsplit(':', 1)
-    if not host or not port_s or not all('0' <= ch <= '9' for ch in port_s):
+        try:
+            ip = ipaddress.IPv4Address(host)
+        except ValueError:
+            return None
+    if not port_s or len(port_s) > 5 or not all('0' <= ch <= '9' for ch in port_s):
         return None
     port = int(port_s)
     if port < 1 or port > 65535:
         return None
-    return host, port
+    return ip, port
 
 
 def parse_proc_ip(hex_ip, is_v6):
@@ -209,42 +217,35 @@ def main():
     mode, addr, service_sock = sys.argv[1], sys.argv[2], sys.argv[3]
     parsed = parse_listen(addr)
     if parsed is None:
-        print_config_hint(addr, 'invalid XBRIDGE_LISTEN value %r (expected HOST:PORT or [IPv6]:PORT, port 1-65535).' % (addr,))
+        print_config_hint(addr, 'invalid XBRIDGE_LISTEN value %r (expected IPv4:PORT or [IPv6]:PORT, port 1-65535; hostnames are not accepted).' % (addr,))
         return EX_CONFIG
-    host, port = parsed
+    ip, port = parsed
+    if isinstance(ip, ipaddress.IPv4Address):
+        family, sockaddr = socket.AF_INET, (str(ip), port)
+    else:
+        family, sockaddr = socket.AF_INET6, (str(ip), port, 0, 0)
+    sock = None
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        print_config_hint(addr, 'cannot resolve XBRIDGE_LISTEN %s (%s).' % (addr, exc))
-        return EX_CONFIG
-    seen = set()
-    for family, socktype, proto, _, sockaddr in infos:
-        key = (family, socktype, proto, sockaddr)
-        if key in seen:
-            continue
-        seen.add(key)
-        sock = None
-        try:
-            sock = socket.socket(family, socktype, proto)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(sockaddr)
-        except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
-                listeners = conflicting_tcp_listeners(sockaddr[0], port)
-                if own_service_owns_listeners(service_sock, listeners):
-                    sys.stdout.write(
-                        'Personal X-Bridge service is already running on %s (socket: %s).\n'
-                        % (addr, service_sock)
-                    )
-                    return ALREADY_RUNNING_OWN
-                owner = format_owner({u for u, _ in listeners})
-                print_config_hint(addr, 'port %s is already in use by %s.' % (addr, owner))
-                return EX_CONFIG
-            print_config_hint(addr, 'cannot bind %s (%s).' % (addr, exc.strerror or exc))
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(sockaddr)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            listeners = conflicting_tcp_listeners(str(ip), port)
+            if own_service_owns_listeners(service_sock, listeners):
+                sys.stdout.write(
+                    'Personal X-Bridge service is already running on %s (socket: %s).\n'
+                    % (addr, service_sock)
+                )
+                return ALREADY_RUNNING_OWN
+            owner = format_owner({u for u, _ in listeners})
+            print_config_hint(addr, 'port %s is already in use by %s.' % (addr, owner))
             return EX_CONFIG
-        finally:
-            if sock is not None:
-                sock.close()
+        print_config_hint(addr, 'cannot bind %s (%s).' % (addr, exc.strerror or exc))
+        return EX_CONFIG
+    finally:
+        if sock is not None:
+            sock.close()
     return 0
 
 
@@ -272,18 +273,16 @@ if [[ "${1:-}" == --systemd || "${1:-}" == --check ]]; then
         fi
     fi
     if [[ "${1:-}" == --check ]]; then
-        if [[ "$already_running_own" -eq 0 ]]; then
-            read -r -a extra <<<"${XBRIDGE_EXTRA_ARGS:-}"
-            startup=()
-            for ((i=0; i<${#extra[@]}; i++)); do
-                case "${extra[i]}" in
-                    --xstartup) startup=(--xstartup "${extra[i+1]:-}") ;;
-                    --xstartup=*) startup=("${extra[i]}") ;;
-                esac
-            done
-            /opt/xbridge/xb-server check-desktop --real-home --desktop "${XBRIDGE_DESKTOP:-auto}" \
-                --profiles "${XBRIDGE_PROFILES_DIR:-/var/tmp/xbridge-$uid}" "${startup[@]}"
-        fi
+        read -r -a extra <<<"${XBRIDGE_EXTRA_ARGS:-}"
+        startup=()
+        for ((i=0; i<${#extra[@]}; i++)); do
+            case "${extra[i]}" in
+                --xstartup) startup=(--xstartup "${extra[i+1]:-}") ;;
+                --xstartup=*) startup=("${extra[i]}") ;;
+            esac
+        done
+        /opt/xbridge/xb-server check-desktop --real-home --desktop "${XBRIDGE_DESKTOP:-auto}" \
+            --profiles "${XBRIDGE_PROFILES_DIR:-/var/tmp/xbridge-$uid}" "${startup[@]}"
         echo "Personal socket: $RUN_BASE/xbridge/service.sock"
         if (( ${#LISTEN_ARGS[@]} )); then
             echo "TLS: ${LISTEN_ARGS[1]} (loopback requires a tunnel). SSH: use the host name."
