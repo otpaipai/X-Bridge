@@ -289,7 +289,7 @@ def run(base, case, mode, repeats, hz=0):
         if proc.wait(timeout=5) or not rows:
             raise RuntimeError(f"scene failed, see {log.name}")
         expected = {'faults':9,'suite':35,'windows':19,'resources':31,'raster':53,
-                    'text':18,'images':18,'budget':6,'perf':7+16*repeats}[case]
+                    'text':18,'images':18,'budget':7,'perf':7+16*repeats}[case]
         if len(rows) != expected:
             raise RuntimeError(f'expected {expected} frames, got {len(rows)}')
     (out / 'frames.json').write_text(json.dumps(rows, indent=1) + '\n')

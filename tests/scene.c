@@ -311,18 +311,18 @@ static void resources(void)
     barrier("free-buffers");
     recycle_id();
 
-    /* Larger than the entire cache. Only touch a tiny region of it. */
+    /* Exceeds the single-surface pixel limit. Only touch a tiny region. */
     Pixmap huge = XCreatePixmap(d, root, 4112, 4096, 24);
     fill(huge, 0, 0, 190, 147, 0xc02831);
     copy(huge, root, 0, 0, 190, 147, X, Y);
     XFreePixmap(d, huge);
     barrier("over-budget");
 
-    /* Three 25 MiB objects in a 64 MiB budget, but little physical memory.
+    /* Three 49 MiB objects in a 128 MiB budget, but little physical memory.
      * A refreshed before C displaces B. B then comes back with a new id. */
     Pixmap large[3];
     for (int i=0; i<3; i++) {
-        large[i] = XCreatePixmap(d, root, 2560, 2560, 24);
+        large[i] = XCreatePixmap(d, root, 3584, 3584, 24);
         fill(large[i], 0, 0, 113, 93, 0x145638 + i * 0x301020);
     }
     copy(large[0], root, 0, 0, 113, 93, X, Y);
@@ -799,15 +799,17 @@ int main(int argc, char **argv)
         barrier("work-overflow");
         copy(root, root, 0, 0, 50, 50, 32, 12);
         barrier("after-overflow");
-        /* Cumulative transaction allocation > 64 MiB, at most 16 MiB
-         * alive at a time. Only the synthetic resource mode sees these. */
-        for (unsigned i = 0; i < 5; ++i) {
-            Pixmap p=XCreatePixmap(d,root,2048,2048,24);
-            fill(p,0,0,12,12,random32() >> 8);
-            XFreePixmap(d,p);
+        /* Hit the 128 MiB transaction allocation limit exactly, then
+         * exceed it. Only one 16 MiB object is alive at any time. */
+        for (unsigned count = 8; count <= 9; ++count) {
+            for (unsigned i = 0; i < count; ++i) {
+                Pixmap p=XCreatePixmap(d,root,2048,2048,24);
+                fill(p,0,0,12,12,random32() >> 8);
+                XFreePixmap(d,p);
+            }
+            fill(root,1,1,10,10,0xcad123 + count);
+            barrier(count == 8 ? "allocation-limit" : "allocation-overflow");
         }
-        fill(root,1,1,10,10,0xcad123);
-        barrier("allocation-overflow");
         fill(root,5,7,20,20,0xedacba);
         barrier("after-allocation");
     }

@@ -225,14 +225,17 @@ def main():
                              stdout=sp.PIPE,text=True) as controller:
                     require(select.select([controller.stdout],[],[],10)[0], 'controller failed')
                     require(json.loads(controller.stdout.readline())['attached']['epoch']==5, 'epoch')
-                    cli(direct,'attach',sid,error='session in use')
-                    cli(via,'terminate',sid,'--epoch','5',error='session in use')
+                    # A second primary takes ownership. The previous epoch cannot end it.
+                    result.append(verified(direct,sid,6))
+                    cli(via,'terminate',sid,'--epoch','5',error='epoch changed')
                 for _ in range(100):
                     if not cli(native,'info',sid)['busy']:
                         break
                     time.sleep(.02)
-                result.append(verified(direct,sid,6))
-                cli(direct,'terminate',sid,'--epoch','6')
+                info=cli(native,'info',sid)
+                require(not info['busy'] and info['epoch']==6,info)
+                result.append(verified(direct,sid,7))
+                cli(direct,'terminate',sid,'--epoch','7')
                 cli(native,'info',sid,error='session unavailable')
                 cli(via,'attach',sid,error='session unavailable')
                 cli(via,'terminate',b['id'],'--epoch','0')

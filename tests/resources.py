@@ -69,7 +69,7 @@ def main():
                         live_bytes=sum(s for _,s in live.values()),
                         different=active['pixels']['different'],uncovered=active['pixels']['uncovered']))
         by_label[name]=output[-1]
-    require(len(output)==31 and not live and peak==50*1024*1024,('resource budget',peak,live))
+    require(len(output)==31 and not live and peak==98*1024*1024,('resource budget',peak,live))
     expected = {
         'offscreen-only':(0,0,0),
         'first-view':(VIEW,VIEW,0),

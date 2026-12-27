@@ -541,8 +541,9 @@ def verify_0700_cluster_discovery_and_idle_nfs_heartbeats(work):
 
 def main():
     BUILD.mkdir(exist_ok=True)
-    tmp_parent = BUILD if len(str(BUILD)) < 60 else None
-    with tempfile.TemporaryDirectory(dir=tmp_parent, prefix='p0p1-v060-') as folder:
+    # Leave room for the desktop's nested per-session Unix socket paths
+    # even when BUILD is inside a long checkout or release staging directory.
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='xpf-') as folder:
         work = Path(folder)
         verify_dynamic_profiles_on_single_daemon(work)
         verify_xstartup_0644_fallback_0775_upg_xfce_xml_and_pgid_cleanup(work)
