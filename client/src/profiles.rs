@@ -167,7 +167,6 @@ pub const ULTRAWIDE: &[(u32, u32)] = &[
     (2560, 1080),
     (3440, 1440),
     (3840, 1080),
-    (3840, 1440),
     (3840, 1600),
     (5120, 1440),
     (5120, 2160),
@@ -348,8 +347,11 @@ mod tests {
                 Some(site.clone())
             );
         }
-        assert!(ULTRAWIDE.contains(&(3840, 1440)));
-        assert!(ULTRAWIDE.contains(&(5120, 1440)));
+        let widths: Vec<_> = ULTRAWIDE
+            .iter()
+            .filter_map(|&(w, h)| (h == 1440).then_some(w))
+            .collect();
+        assert_eq!(widths, [3440, 5120]);
         assert!(PORTRAIT.contains(&(1440, 2560)));
         let mut bad = site.encode();
         bad["desktop_size"] = "invalid".into();

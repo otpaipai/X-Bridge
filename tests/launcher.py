@@ -72,10 +72,10 @@ def run(work,env):
                 time.sleep(.25)
                 click(160,510)
                 wait_for(lambda:'jump' in config.read_text())
-                # End -> Portrait, Up -> Ultrawide, then select 3840 x 1440.
+                # End -> Portrait, Up -> Ultrawide, then select 3440 x 1440.
                 click(670,548)
                 time.sleep(.3)
-                for code in (115,111,114,110,116,116,116):
+                for code in (115,111,114,110,116):
                     send(env,f'k {code} 1\nk {code} 0\n')
                 time.sleep(.3)
                 (BUILD/'launcher-wide.bgra').write_bytes(screen(env))
@@ -83,7 +83,7 @@ def run(work,env):
                 time.sleep(.3)
                 click(835,548)
                 first=wait_for(attached)
-                require((first['width'],first['height'])==(3840,1440),first)
+                require((first['width'],first['height'])==(3440,1440),first)
                 require(first['epoch']==1 and first['live'],first)
                 sid=first['id']
                 print('created with Windows UI',first['name'],flush=True)
@@ -96,7 +96,7 @@ def run(work,env):
                     require(window.poll() is None,'launcher closed with viewer')
                     require(cli(endpoint,'info',sid)['epoch']==epoch,'wrong desktop')
                 detach(1)
-                require(json.loads(config.read_text())['recent'][0]['desktop_size']=='3840x1440',
+                require(json.loads(config.read_text())['recent'][0]['desktop_size']=='3440x1440',
                         'selected preset not persisted')
                 (BUILD/'launcher-list.bgra').write_bytes(screen(env))
                 click(520,180,2)

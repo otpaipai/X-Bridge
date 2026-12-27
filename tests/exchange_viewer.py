@@ -171,7 +171,7 @@ def check(env,work,home,name):
     if name=='tls':
         # F8 > Display > Remote resolution. Select Ultrawide, then
         # restore the original size from the common choices.
-        for keys,size in [((115,111,114,110,116,116,116),'3840x1440'),
+        for keys,size in [((115,111,114,110,116),'3440x1440'),
                           ((110,116,116),'1280x800')]:
             chord(env,74)
             time.sleep(.2)
