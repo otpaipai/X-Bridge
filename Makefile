@@ -25,12 +25,16 @@ build/drag_probe: tests/drag_probe.c
 	mkdir -p build
 	$(CC) -std=c11 $(CFLAGS) $< -o $@ $$(pkg-config --cflags --libs x11 xtst)
 
-.PHONY: drag-visible drag-merge
+.PHONY: drag-visible drag-merge drag-composite
 drag-merge: all windows build/inspect_x11 build/drag_probe
 	$(PYTHON) tests/drag_visible.py --body --graphics split --merge-moves --require-merge --idle-wake --audit --period-ms 8 --seconds 3 --warm 1
 
 drag-visible: all windows build/inspect_x11 build/drag_probe
 	$(PYTHON) tests/drag_visible.py
+
+# Optional real GTK workload, needs xfce4-terminal and xdpyinfo.
+drag-composite: all build/inspect_x11
+	$(PYTHON) tests/drag_composite.py
 
 .PHONY: rtt-tools rtt
 rtt-tools: build/ticker
