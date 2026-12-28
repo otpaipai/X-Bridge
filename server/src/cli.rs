@@ -224,7 +224,7 @@ pub struct Serve {
     /// Compare root patches with the ordered client shadow. Costs an extra desktop.
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     pub delta: bool,
-    /// Detect byte-exact axis-aligned translations within root patches. Implies --delta.
+    /// Reuse byte-exact translations, including diagonal moves, in root patches. Implies --delta.
     #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
     pub scroll: bool,
     /// Encode eligible remaining patches as opaque XEDA tiles before frame compression.
