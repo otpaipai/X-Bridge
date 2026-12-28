@@ -407,7 +407,7 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 - `--clipboard-policy bidirectional|c2s-only|s2c-only|off`（默认 `bidirectional`）：限制剪贴板方向。`c2s-only` 只允许本机 → 远端粘贴（远端 `Clipboard::Read` 返回 `Unsupported`，后台 `Watch` 不下发任何远端文本）；`s2c-only` 只允许远端 → 本机复制；`off` 双向关闭。
 - `--file-policy bidirectional|upload-only|download-only|off`（默认 `bidirectional`）：限制 `~/X-Bridge/Inbox`（上传）与 `~/X-Bridge/Outbox`（列表/下载）文件通道方向，被拒绝的请求返回 `FileMessage::Rejected`。Shadow（协同）连接始终不能访问剪贴板与文件通道。
-- 桌面配置 `/etc/xbridge/profiles.d/*.conf` 可再写 `clipboard_policy=` / `file_policy=`（取值同上）对单个桌面进一步收紧，与命令行策略取交集；取值非法时该配置拒绝加载。
+- 桌面配置 `/etc/xbridge/profiles.d/*.conf` 可再写 `clipboard_policy=` / `file_policy=`（取值同上）对单个桌面进一步收紧，与命令行策略取交集；另支持可选 `composite=on|off`（默认 `on`，兼容 GNOME 与 GTK3/4 CSD 窗口；传统纯 X11 EDA 桌面可设为 `off` 向 `Xvfb` 追加 `-extension COMPOSITE` 以降低窗口拖动 CPU）。取值非法时该配置拒绝加载。
 - `--audit-log stderr|off|<路径>`：结构化 JSON 审计日志（每行一个对象：`{"ts_ms","event","user","peer","node","session","outcome","details"}`）。事件包括 `auth_login`、`auth_mfa_challenge`、`device_pair`、`device_revoke`、`session_create`、`session_attach`、`session_terminate`、`shadow_attach`、`file_upload` / `file_download`（`details` 含 `filename`、`bytes` 与 `sha256:<64 位十六进制>`）、`file_rename` / `file_move` / `file_delete`（交换区、相对路径、目标与递归标记）以及 `dlp_blocked`（`channel`、`operation`、`policy`）。网关默认 `stderr`（进入 `journald`），会话服务默认 `off`。指定路径时以追加方式、`0600` 权限打开（拒绝符号链接），文件须可由服务账户写入（网关为 `xbridge-node`，`/var/lib/xbridge-node/` 已在单元的 `ReadWritePaths` 中）。原有 `AUDIT ...` / `xbridge-auth:` 文本行保持不变。
 
 ~~~text

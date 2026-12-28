@@ -139,6 +139,37 @@ impl Desktop {
         }
         let mut replacements = vec![];
         let mut frame_shifts: Vec<(i32, i32)> = Vec::new();
+        let push_shift = |shifts: &mut Vec<(i32, i32)>, s: (i32, i32)| {
+            if s != (0, 0) && !shifts.contains(&s) && shifts.len() < 4 {
+                shifts.push(s);
+            }
+        };
+        if translate && f.base != 0 {
+            // Seed hints from same-frame root CopyWindow ops (e.g. xfwm4 24-bit
+            // titlebar/border moves preceding a 32-bit Composite client patch).
+            for op in &f.ops {
+                if let Op::Copy {
+                    src: ROOT,
+                    dst: ROOT,
+                    rects,
+                } = op
+                {
+                    for b in rects {
+                        push_shift(&mut frame_shifts, (b.sx - b.to.x, b.sy - b.to.y));
+                        if frame_shifts.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+                if frame_shifts.len() >= 4 {
+                    break;
+                }
+            }
+            if let Some(prev) = self.last_shift {
+                push_shift(&mut frame_shifts, prev);
+            }
+        }
+        let mut verified_shift: Option<(i32, i32)> = None;
         let mut remaining_2d_steps = motion::BUDGET_2D_STEPS;
         let kept_bytes = |bands: &[Band]| -> usize {
             bands
@@ -146,7 +177,7 @@ impl Desktop {
                 .map(|b| (b.bottom - b.top) * (b.right - b.left))
                 .sum()
         };
-        let record_shift = |shifts: &mut Vec<(i32, i32)>, p: &Plan| {
+        let mut record_shift = |shifts: &mut Vec<(i32, i32)>, p: &Plan| {
             let shift = match p {
                 Plan::Areas(blits, _) | Plan::Trimmed(_, blits, _, _) => {
                     blits.first().map(|b| (b.sx - b.to.x, b.sy - b.to.y))
@@ -155,10 +186,11 @@ impl Desktop {
             };
             if let Some(s) = shift
                 && s != (0, 0)
-                && !shifts.contains(&s)
-                && shifts.len() < 4
             {
-                shifts.push(s);
+                verified_shift = Some(s);
+                if !shifts.contains(&s) && shifts.len() < 4 {
+                    shifts.push(s);
+                }
             }
         };
         self.apply_observing(f, |pos, surface, rect, bgra| {
@@ -333,9 +365,243 @@ impl Desktop {
                 }
             }
         }
+        if f.base == 0 {
+            self.last_shift = None;
+        } else if translate && stats.inspected > 0 {
+            self.last_shift = verified_shift;
+        }
         if f.ops.is_empty() {
             self.stamp = previous;
         }
         Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_window_pixels(w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let bar: u8 = if (y / 16) % 2 == 0 { 40 } else { 200 };
+                let tick: u8 = if (x % 19) == 0 || (y % 23) == 0 {
+                    180
+                } else {
+                    0
+                };
+                out[i] = ((x * 3 + y * 5) & 0xff) as u8;
+                out[i + 1] = bar.wrapping_add(tick);
+                out[i + 2] = (((x * 7) ^ (y * 11)) & 0xff) as u8;
+                out[i + 3] = 255;
+            }
+        }
+        out
+    }
+
+    fn blit_patch(buf: &mut [u8], size: Size, rect: Rect, src: &[u8]) {
+        let stride = size.w as usize * 4;
+        let rw = rect.size.w as usize * 4;
+        for y in 0..rect.size.h as usize {
+            let d = (rect.y as usize + y) * stride + rect.x as usize * 4;
+            let s = y * rw;
+            buf[d..d + rw].copy_from_slice(&src[s..s + rw]);
+        }
+    }
+
+    fn fill_bg(buf: &mut [u8], size: Size, rgb: [u8; 4]) {
+        for px in buf.as_chunks_mut::<4>().0 {
+            *px = rgb;
+        }
+        let _ = size;
+    }
+
+    fn crop_rect(buf: &[u8], size: Size, rect: Rect) -> Vec<u8> {
+        let stride = size.w as usize * 4;
+        let rw = rect.size.w as usize * 4;
+        let mut out = Vec::with_capacity(rw * rect.size.h as usize);
+        for y in 0..rect.size.h as usize {
+            let s = (rect.y as usize + y) * stride + rect.x as usize * 4;
+            out.extend_from_slice(&buf[s..s + rw]);
+        }
+        out
+    }
+
+    #[test]
+    fn preceding_root_copy_seeds_composite_patch_shift_without_2d_search() {
+        let size = Size { w: 640, h: 480 };
+        let bg = [18u8, 24, 34, 255];
+        let win = Rect {
+            x: 80,
+            y: 80,
+            size: Size { w: 240, h: 160 },
+        };
+        let win_px = test_window_pixels(win.size.w, win.size.h);
+        let title_old = Rect {
+            x: 80,
+            y: 56,
+            size: Size { w: 240, h: 24 },
+        };
+        let title_px = test_window_pixels(title_old.size.w, title_old.size.h);
+
+        let mut base = vec![0u8; size.pixels().unwrap() * 4];
+        fill_bg(&mut base, size, bg);
+        blit_patch(&mut base, size, title_old, &title_px);
+        blit_patch(&mut base, size, win, &win_px);
+
+        let mut sender = Desktop::new(1).unwrap();
+        let mut receiver = Desktop::new(1).unwrap();
+        let f1 = Frame {
+            size,
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: base.clone(),
+            }],
+        };
+        sender.compact_motion(&mut f1.clone()).unwrap();
+        receiver.apply(&f1).unwrap();
+
+        let (mx, my) = (24, 12);
+        let title_new = Rect {
+            x: title_old.x + mx,
+            y: title_old.y + my,
+            size: title_old.size,
+        };
+        let win_new = Rect {
+            x: win.x + mx,
+            y: win.y + my,
+            size: win.size,
+        };
+        let mut f2 = Frame {
+            size,
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            ops: vec![
+                Op::Copy {
+                    src: ROOT,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: title_old.x,
+                        sy: title_old.y,
+                        to: title_new,
+                    }],
+                },
+                Op::Patch {
+                    dst: ROOT,
+                    rect: win_new,
+                    bgra: win_px.clone(),
+                },
+            ],
+        };
+        let mut oracle = receiver.clone();
+        oracle.apply(&f2).unwrap();
+        let stats = sender.compact_motion(&mut f2).unwrap();
+        receiver.apply(&f2).unwrap();
+        assert_eq!(receiver.image(), oracle.image());
+        assert_eq!(
+            stats.searches, 0,
+            "expected zero 2D search when root CopyWindow seeds shift: {stats:?}"
+        );
+        assert!(stats.translated > 0, "expected reuse from hint: {stats:?}");
+    }
+
+    #[test]
+    fn cross_frame_shift_hint_reuses_steady_csd_drag_without_2d_search() {
+        let size = Size { w: 640, h: 480 };
+        let bg = [20u8, 28, 40, 255];
+        let w = 240u32;
+        let h = 160u32;
+        let win_px = test_window_pixels(w, h);
+        let (dx, dy) = (18i32, 10i32);
+
+        let mut sender = Desktop::new(1).unwrap();
+        let mut receiver = Desktop::new(1).unwrap();
+        let mut img0 = vec![0u8; size.pixels().unwrap() * 4];
+        fill_bg(&mut img0, size, bg);
+        blit_patch(
+            &mut img0,
+            size,
+            Rect {
+                x: 60,
+                y: 60,
+                size: Size { w, h },
+            },
+            &win_px,
+        );
+        let f1 = Frame {
+            size,
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: img0,
+            }],
+        };
+        sender.compact_motion(&mut f1.clone()).unwrap();
+        receiver.apply(&f1).unwrap();
+
+        let make_step = |frame_no: u64, prev_x: i32, prev_y: i32| {
+            let mut next = vec![0u8; size.pixels().unwrap() * 4];
+            fill_bg(&mut next, size, bg);
+            blit_patch(
+                &mut next,
+                size,
+                Rect {
+                    x: prev_x + dx,
+                    y: prev_y + dy,
+                    size: Size { w, h },
+                },
+                &win_px,
+            );
+            let union_rect = Rect {
+                x: prev_x,
+                y: prev_y,
+                size: Size {
+                    w: w + dx as u32,
+                    h: h + dy as u32,
+                },
+            };
+            Frame {
+                size,
+                stamp: Stamp {
+                    epoch: 1,
+                    frame: frame_no,
+                },
+                base: frame_no - 1,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect: union_rect,
+                    bgra: crop_rect(&next, size, union_rect),
+                }],
+            }
+        };
+
+        let mut f2 = make_step(2, 60, 60);
+        let mut oracle2 = receiver.clone();
+        oracle2.apply(&f2).unwrap();
+        let _ = sender.compact_motion(&mut f2).unwrap();
+        receiver.apply(&f2).unwrap();
+        assert_eq!(receiver.image(), oracle2.image());
+
+        let mut f3 = make_step(3, 60 + dx, 60 + dy);
+        let mut oracle3 = receiver.clone();
+        oracle3.apply(&f3).unwrap();
+        let stats3 = sender.compact_motion(&mut f3).unwrap();
+        receiver.apply(&f3).unwrap();
+        assert_eq!(receiver.image(), oracle3.image());
+        assert_eq!(
+            stats3.searches, 0,
+            "expected cross-frame shift hint to eliminate 2D search on steady drag: {stats3:?}"
+        );
+        assert!(
+            stats3.translated > 0,
+            "expected reuse on frame 3: {stats3:?}"
+        );
     }
 }

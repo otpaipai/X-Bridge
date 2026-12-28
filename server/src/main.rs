@@ -1326,6 +1326,7 @@ async fn serve(mut args: Serve) -> Result<()> {
             capture_stats: args.capture_stats.is_some(),
             numa: NumaPolicy::resolve(args.numa)?,
             dlp_policy,
+            composite: true,
         })
     } else {
         None

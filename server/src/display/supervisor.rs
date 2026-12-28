@@ -345,6 +345,9 @@ pub(super) fn launch_xvfb_displayfd(
     if config.split {
         cmd.env("XB_SPLIT_COPIES", "1");
     }
+    if !config.composite {
+        cmd.args(["-extension", "COMPOSITE"]);
+    }
     cmd.args(["-displayfd", &raw_wfd.to_string()])
         .args(["-nolisten", "tcp", "-noreset", "-s", "0", "-dpms", "-auth"])
         .arg(auth)
@@ -397,6 +400,9 @@ pub(super) fn launch_xvfb_fallback(
     )?;
     if config.split {
         cmd.env("XB_SPLIT_COPIES", "1");
+    }
+    if !config.composite {
+        cmd.args(["-extension", "COMPOSITE"]);
     }
     cmd.arg(format!(":{display}"))
         .args(["-nolisten", "tcp", "-noreset", "-s", "0", "-dpms", "-auth"])

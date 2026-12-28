@@ -185,14 +185,28 @@ impl Surface {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Desktop {
     stamp: Stamp,
     max_generation: u32,
     surfaces: BTreeMap<u32, Surface>,
     masks: MaskHistory,
     needs_reset: bool,
+    /// Sender-only displacement hint from recent root moves; excluded from state equality.
+    last_shift: Option<(i32, i32)>,
 }
+
+impl PartialEq for Desktop {
+    fn eq(&self, other: &Self) -> bool {
+        self.stamp == other.stamp
+            && self.max_generation == other.max_generation
+            && self.surfaces == other.surfaces
+            && self.masks == other.masks
+            && self.needs_reset == other.needs_reset
+    }
+}
+
+impl Eq for Desktop {}
 
 struct Prepared<'a> {
     catalog: BTreeMap<u32, Info>,
@@ -223,6 +237,7 @@ impl Desktop {
             surfaces: BTreeMap::new(),
             masks: MaskHistory::default(),
             needs_reset: true,
+            last_shift: None,
         })
     }
     pub fn stamp(&self) -> Stamp {
@@ -267,6 +282,7 @@ impl Desktop {
 
     pub fn invalidate(&mut self) {
         self.needs_reset = true;
+        self.last_shift = None;
     }
 
     // Dry run against metadata only. Check the entire dependency chain, then
@@ -494,6 +510,7 @@ impl Desktop {
             self.surfaces.clear();
             self.surfaces.insert(0, root);
             self.masks = MaskHistory::default();
+            self.last_shift = None;
         } else {
             let mut created = tx.new.into_iter();
             for (position, op) in f.ops.iter().enumerate() {

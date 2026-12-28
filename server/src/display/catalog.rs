@@ -731,6 +731,7 @@ struct AdminProfileConf {
     label: String,
     action: AdminProfileAction,
     dlp: DlpPolicy,
+    composite: bool,
 }
 
 fn strip_matching_quotes(val: &str) -> &str {
@@ -750,6 +751,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
     let mut exec_cmd: Option<String> = None;
     let mut desktop_ref: Option<String> = None;
     let mut dlp = DlpPolicy::default();
+    let mut composite = true;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -775,6 +777,13 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
             "desktop" => desktop_ref = Some(val.to_owned()),
             "clipboard_policy" => dlp.clipboard = val.parse::<ClipboardPolicy>().ok()?,
             "file_policy" => dlp.files = val.parse::<FilePolicy>().ok()?,
+            "composite" => {
+                composite = match val.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    _ => return None,
+                };
+            }
             _ => {}
         }
     }
@@ -802,6 +811,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
         label: resolved_label,
         action,
         dlp,
+        composite,
     })
 }
 
@@ -1093,6 +1103,8 @@ pub struct Launch {
     pub capture_stats: bool,
     pub numa: NumaPolicy,
     pub dlp_policy: DlpPolicy,
+    /// Enable X11 COMPOSITE extension on Xvfb (default `true` for GNOME/GTK CSD).
+    pub composite: bool,
 }
 
 impl Launch {
@@ -1204,6 +1216,7 @@ impl Launch {
         for conf in load_admin_profiles_from_dir(profiles_d, require_root_conf) {
             if conf.id == pid {
                 cloned.dlp_policy = self.dlp_policy.stricter(conf.dlp);
+                cloned.composite = conf.composite;
                 cloned.desktop = match conf.action {
                     AdminProfileAction::Exec(shell_body) => DesktopSession::InlineScript {
                         label: "X-Bridge".to_owned(),
@@ -1420,12 +1433,17 @@ Exec=FOO=1 /bin/sh -c true\n";
 
         fs::write(
             profiles_d.join("01-cad.conf"),
-            "id=cad-env\nlabel=轻量 EDA 环境 (xfwm4 + 终端) — 超长标签测试截断安全边界验证文字文字文字文字\nexec=/bin/sh -c true\nclipboard_policy=c2s-only\nfile_policy=upload-only\n",
+            "id=cad-env\nlabel=轻量 EDA 环境 (xfwm4 + 终端) — 超长标签测试截断安全边界验证文字文字文字文字\nexec=/bin/sh -c true\nclipboard_policy=c2s-only\nfile_policy=upload-only\ncomposite=off\n",
         )
         .unwrap();
         fs::write(
             profiles_d.join("02-bad-dlp.conf"),
             "id=bad-dlp\nlabel=Invalid DLP\nexec=/bin/sh -c true\nclipboard_policy=bogus\n",
+        )
+        .unwrap();
+        fs::write(
+            profiles_d.join("03-bad-comp.conf"),
+            "id=bad-comp\nlabel=Invalid Composite\nexec=/bin/sh -c true\ncomposite=maybe\n",
         )
         .unwrap();
         fs::write(
@@ -1468,6 +1486,7 @@ Exec=FOO=1 /bin/sh -c true\n";
                 clipboard: ClipboardPolicy::ServerToClientOnly,
                 files: FilePolicy::Bidirectional,
             },
+            composite: true,
         };
 
         let host_catalog = launch.available_profiles();
@@ -1481,6 +1500,7 @@ Exec=FOO=1 /bin/sh -c true\n";
         assert!(catalog.iter().any(|p| p.id == "custom-wm"));
         assert!(!catalog.iter().any(|p| p.id.contains("compiz")));
         assert!(!catalog.iter().any(|p| p.id == "bad-dlp"));
+        assert!(!catalog.iter().any(|p| p.id == "bad-comp"));
         assert!(catalog.iter().any(|p| p.id == "xstartup"));
 
         assert!(
@@ -1504,6 +1524,8 @@ Exec=FOO=1 /bin/sh -c true\n";
                 files: FilePolicy::UploadOnly,
             }
         );
+        assert!(!cad_launch.composite);
+        assert!(launch.composite);
         assert!(
             launch
                 .with_profile_in(Some("custom-wm"), &profiles_d, &xsessions_d, false)
