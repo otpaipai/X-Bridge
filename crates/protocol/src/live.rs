@@ -77,6 +77,10 @@ impl RateEstimator {
         }
     }
 
+    pub fn min_rtt_us(&self) -> Option<u64> {
+        (self.min_rtt_us != u64::MAX).then_some(self.min_rtt_us)
+    }
+
     pub fn estimated_bytes_per_sec(&self) -> Option<u64> {
         if self.count == 0 {
             return None;

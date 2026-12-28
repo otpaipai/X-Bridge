@@ -27,6 +27,7 @@ struct Band {
 enum Plan {
     Areas(Vec<Blit>, Vec<Band>),
     Sparse(Scroll),
+    Trimmed(Rect, Vec<Blit>, Vec<u8>, Vec<Band>),
 }
 
 fn plan(surface: &Surface, rect: Rect, pixels: &[u8], budget: usize) -> Option<Vec<Band>> {
@@ -141,7 +142,26 @@ impl Desktop {
             stats.inspected += bgra.len() / 4;
             let budget = available + 1;
             let replacement = if let Some(bands) = plan(surface, rect, bgra, budget) {
-                Plan::Areas(Vec::new(), bands)
+                if translate
+                    && bands.len() == 1
+                    && let Op::Patch {
+                        rect: sub_rect,
+                        bgra: sub_bgra,
+                        ..
+                    } = crop(rect, bgra, bands[0])
+                    && let Some(inner) =
+                        motion::plan(surface, sub_rect, &sub_bgra, budget, &mut stats)
+                {
+                    match inner {
+                        Plan::Areas(copies, sub_bands) => {
+                            Plan::Trimmed(sub_rect, copies, sub_bgra, sub_bands)
+                        }
+                        Plan::Sparse(patch) => Plan::Sparse(patch),
+                        Plan::Trimmed(..) => unreachable!(),
+                    }
+                } else {
+                    Plan::Areas(Vec::new(), bands)
+                }
             } else if translate
                 && let Some(parts) = motion::plan(surface, rect, bgra, budget, &mut stats)
             {
@@ -150,7 +170,7 @@ impl Desktop {
                 return;
             };
             let parts = match &replacement {
-                Plan::Areas(copies, bands) => {
+                Plan::Areas(copies, bands) | Plan::Trimmed(_, copies, _, bands) => {
                     let kept: usize = bands
                         .iter()
                         .map(|b| (b.bottom - b.top) * (b.right - b.left))
@@ -177,15 +197,30 @@ impl Desktop {
             for (index, op) in ops.into_iter().enumerate() {
                 if plans.peek().is_some_and(|(i, ..)| *i == index) {
                     let (_, replacement) = plans.next().unwrap();
-                    let (copies, bands) = match replacement {
+                    let (src_rect, src_bgra, copies, bands) = match replacement {
                         Plan::Sparse(patch) => {
                             f.ops.push(Op::Scroll(patch));
                             continue;
                         }
-                        Plan::Areas(copies, bands) => (copies, bands),
+                        Plan::Trimmed(sub_rect, copies, sub_bgra, bands) => {
+                            (sub_rect, Some(sub_bgra), copies, bands)
+                        }
+                        Plan::Areas(copies, bands) => (
+                            match &op {
+                                Op::Patch { rect, .. } => *rect,
+                                _ => unreachable!(),
+                            },
+                            None,
+                            copies,
+                            bands,
+                        ),
                     };
-                    let Op::Patch { rect, bgra, .. } = op else {
-                        unreachable!()
+                    let pixels = match src_bgra.as_deref() {
+                        Some(p) => p,
+                        None => match &op {
+                            Op::Patch { bgra, .. } => bgra.as_slice(),
+                            _ => unreachable!(),
+                        },
                     };
                     if !copies.is_empty() {
                         f.ops.push(Op::Copy {
@@ -195,7 +230,7 @@ impl Desktop {
                         });
                     }
                     f.ops
-                        .extend(bands.into_iter().map(|band| crop(rect, &bgra, band)));
+                        .extend(bands.into_iter().map(|band| crop(src_rect, pixels, band)));
                 } else {
                     f.ops.push(op);
                 }
