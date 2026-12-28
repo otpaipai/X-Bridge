@@ -20,7 +20,7 @@ use crate::{
     cluster::{cluster_nodes_dir, default_node_name, read_user_cluster_sessions_async},
     dlp::{self, DlpAuditContext},
     ingress,
-    proxy::splice_packets,
+    proxy::{Relay, splice_packets},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -1647,7 +1647,7 @@ impl NodeGateway {
                             caller.user, target_acct.user, peer_ep
                         );
                         if cross_user {
-                            return splice_packets(wire, peer_wire, true).await;
+                            return splice_packets(wire, peer_wire, Relay::Shadow).await;
                         }
                         return dlp::splice_routed_with_dlp(
                             wire,
@@ -1779,8 +1779,12 @@ impl NodeGateway {
                                         "is_admin": false,
                                     }),
                                 );
-                                return splice_packets(wire, own_backend.take().unwrap(), true)
-                                    .await;
+                                return splice_packets(
+                                    wire,
+                                    own_backend.take().unwrap(),
+                                    Relay::Shadow,
+                                )
+                                .await;
                             }
                         }
                         Control::Bind(ticket, channel) => {
@@ -1953,7 +1957,7 @@ async fn serve_admin_shadow_proxy(
                     eprintln!(
                         "AUDIT ATTACH_SHADOW admin={admin_user} target={target_user} session={id} access={access:?}"
                     );
-                    let res = splice_packets(admin_wire, user_backend, true).await;
+                    let res = splice_packets(admin_wire, user_backend, Relay::Shadow).await;
                     eprintln!(
                         "AUDIT DETACH_SHADOW admin={admin_user} target={target_user} session={id}"
                     );

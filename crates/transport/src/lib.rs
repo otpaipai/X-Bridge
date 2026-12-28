@@ -14,7 +14,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::process::Child;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use xb_protocol::{
     HEADER, MAX_BODY, Packet,
     control::{
@@ -60,11 +60,94 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ByteStream for T {}
 
 pub struct Wire {
     reader: ReadHalf<Box<dyn ByteStream>>,
+    incoming: Incoming,
     writer: Writer,
     child: Option<Child>,
     negotiated: Option<Negotiated>,
     #[cfg(feature = "portable-ssh")]
     hops: Vec<portable::Connection>,
+}
+
+/// A gateway may switch directions, or a desktop may check a timer, while
+/// only part of a packet is available. The bytes and their bounds belong
+/// to the connection, not to the temporary future polled by select!.
+#[derive(Default)]
+struct Incoming {
+    header: [u8; HEADER],
+    packet: Option<Packet>,
+    filled: usize,
+    partial: Option<(Instant, usize)>,
+    failed: bool,
+}
+
+impl Incoming {
+    async fn read(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        limit: usize,
+        allow_idle: bool,
+    ) -> Result<Packet> {
+        ensure!(!self.failed, "packet reader already failed");
+        // A subscription may have no data for hours. Only the wait for
+        // the first byte is exempt from the normal packet deadline.
+        if allow_idle && self.partial.is_none() {
+            let n = reader.read(&mut self.header).await?;
+            if n == 0 {
+                return Err(
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "early eof").into(),
+                );
+            }
+            self.filled = n;
+            self.partial = Some((Instant::now() + TRANSFER, limit));
+        }
+        let (deadline, limit) = match &mut self.partial {
+            Some((deadline, cap)) => {
+                ensure!(Instant::now() < *deadline, "packet read timed out");
+                *cap = limit.min(*cap);
+                (*deadline, *cap)
+            }
+            None => (Instant::now() + TRANSFER, limit),
+        };
+        if let Some(pkt) = &self.packet {
+            ensure!(pkt.body.len() <= limit, "partial packet exceeds read limit");
+        }
+        timeout_at(deadline, async {
+            loop {
+                let buf: &mut [u8] = match &mut self.packet {
+                    Some(pkt) => &mut pkt.body,
+                    None => &mut self.header,
+                };
+                if self.filled < buf.len() {
+                    // AsyncReadExt::read is cancellation safe. Commit each
+                    // successful read before the next possible suspension.
+                    let n = reader.read(&mut buf[self.filled..]).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            if self.partial.is_some() {
+                                "truncated packet"
+                            } else {
+                                "early eof"
+                            },
+                        )
+                        .into());
+                    }
+                    self.filled += n;
+                    self.partial = Some((deadline, limit));
+                    if self.filled < buf.len() {
+                        continue;
+                    }
+                }
+                self.filled = 0;
+                if let Some(pkt) = self.packet.take() {
+                    self.partial = None;
+                    return Ok(pkt);
+                }
+                self.packet = Some(Packet::from_header(&self.header, limit)?);
+            }
+        })
+        .await?
+    }
 }
 
 /// A single framed writing lane, independent of any pending read. The lock
@@ -76,12 +159,14 @@ pub struct Writer(Arc<Mutex<Outbound>>);
 struct Outbound {
     stream: WriteHalf<Box<dyn ByteStream>>,
     legacy_input: Option<LegacyInput>,
+    interrupted: bool,
 }
 
 impl Writer {
     pub async fn send(&self, p: &Packet) -> Result<()> {
         timeout(TRANSFER, async {
             let mut lane = self.0.lock().await;
+            ensure!(!lane.interrupted, "previous packet write interrupted");
             let translated;
             let p = if matches!(p.tag, POLL | INPUT)
                 && let Some(legacy) = &mut lane.legacy_input
@@ -94,9 +179,15 @@ impl Writer {
             } else {
                 p
             };
-            lane.stream.write_all(&p.header()?).await?;
+            let header = p.header()?;
+            // Cancellation releases the mutex, but cannot roll back bytes
+            // already sent. All writer clones must reject later packets,
+            // including best-effort Complete / Rejected on error paths.
+            lane.interrupted = true;
+            lane.stream.write_all(&header).await?;
             lane.stream.write_all(&p.body).await?;
             lane.stream.flush().await?;
+            lane.interrupted = false;
             Ok(())
         })
         .await?
@@ -109,9 +200,11 @@ impl Wire {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             reader,
+            incoming: Incoming::default(),
             writer: Writer(Arc::new(Mutex::new(Outbound {
                 stream: writer,
                 legacy_input: None,
+                interrupted: false,
             }))),
             child: None,
             negotiated: None,
@@ -131,16 +224,23 @@ impl Wire {
     pub async fn send(&mut self, p: &Packet) -> Result<()> {
         self.writer.send(p).await
     }
-    /// A timeout or a partial message is fatal to this stream.
+    /// Cancellation preserves a partial packet. An error (including timeout)
+    /// is fatal to the stream.
     pub async fn read(&mut self, limit: usize) -> Result<Packet> {
-        timeout(TRANSFER, async {
-            let mut head = [0; HEADER];
-            self.reader.read_exact(&mut head).await?;
-            let mut packet = Packet::from_header(&head, limit)?;
-            self.reader.read_exact(&mut packet.body).await?;
-            Ok(packet)
-        })
-        .await?
+        self.read_packet(limit, false).await
+    }
+    /// For subscriptions and relays with their own idle policy. Once a
+    /// packet starts it has exactly the same limits as a normal read.
+    pub async fn read_stream(&mut self, limit: usize) -> Result<Packet> {
+        self.read_packet(limit, true).await
+    }
+    async fn read_packet(&mut self, limit: usize, allow_idle: bool) -> Result<Packet> {
+        let result = self
+            .incoming
+            .read(&mut self.reader, limit, allow_idle)
+            .await;
+        self.incoming.failed = result.is_err();
+        result
     }
     pub async fn control(&mut self, m: Control) -> Result<()> {
         self.send(&m.encode()?).await
@@ -273,7 +373,11 @@ impl Wire {
     }
     pub async fn finish(mut self) -> Result<()> {
         timeout(HANDSHAKE, async {
-            self.writer.0.lock().await.stream.shutdown().await
+            let mut lane = self.writer.0.lock().await;
+            ensure!(!lane.interrupted, "previous packet write interrupted");
+            lane.interrupted = true;
+            lane.stream.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
         })
         .await??;
         drop(self.writer);
@@ -304,6 +408,135 @@ mod tests {
     fn pair() -> (Wire, Wire) {
         let (left, right) = tokio::io::duplex(7);
         (Wire::new(left), Wire::new(right))
+    }
+
+    // Poll once, then let an unrelated ready branch win. No sleeps or
+    // assumptions about the relative speed of the two ends of the stream.
+    async fn interrupt_read(wire: &mut Wire, limit: usize) {
+        tokio::select! {
+            biased;
+            r = wire.read(limit) => panic!("incomplete packet returned {r:?}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_reads_keep_header_body_and_next_packet() -> Result<()> {
+        use xb_protocol::{live::idle, window::Receipt};
+        let stamp = Stamp { epoch: 1, frame: 2 };
+        let ack = Receipt {
+            stamp,
+            serial: 1,
+            applied: true,
+            renew: true,
+        }
+        .encode()?;
+        let idle = idle(stamp);
+        for packet in [&ack, &idle] {
+            let mut bytes = Vec::new();
+            packet.write(&mut bytes)?;
+            let (mut tx, rx) = tokio::io::duplex(256);
+            let mut wire = Wire::new(rx);
+            let mut deadline = None;
+            for byte in &bytes[..bytes.len() - 1] {
+                tx.write_all(&[*byte]).await?;
+                interrupt_read(&mut wire, 16).await;
+                let (current, _) = wire.incoming.partial.unwrap();
+                assert_eq!(*deadline.get_or_insert(current), current);
+                tokio::task::yield_now().await;
+            }
+            tx.write_all(&bytes[bytes.len() - 1..]).await?;
+            tx.write_all(&bytes).await?;
+            assert_eq!(wire.read(16).await?, *packet);
+            assert!(wire.incoming.partial.is_none());
+            assert_eq!(wire.read(16).await?, *packet);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_packet_respects_both_limits_and_rejects_truncation() -> Result<()> {
+        let mut data = Vec::new();
+        Control::Hello(Requirements::local())
+            .encode()?
+            .write(&mut data)?;
+        for (prefix, initial, resumed) in [(HEADER - 1, 1, MAX_BODY), (HEADER + 1, MAX_BODY, 1)] {
+            let (mut tx, rx) = tokio::io::duplex(256);
+            let mut wire = Wire::new(rx);
+            tx.write_all(&data[..prefix]).await?;
+            interrupt_read(&mut wire, initial).await;
+            tx.write_all(&data[prefix..]).await?;
+            drop(tx);
+            assert!(wire.read(resumed).await.is_err());
+        }
+        // Neither waiting with a tighter limit nor changing direction
+        // after the deadline can grant a fresh budget to a partial header.
+        for expired in [false, true] {
+            let (mut tx, rx) = tokio::io::duplex(256);
+            let mut wire = Wire::new(rx);
+            tx.write_all(&data[..1]).await?;
+            interrupt_read(&mut wire, MAX_BODY).await;
+            if expired {
+                wire.incoming.partial.as_mut().unwrap().0 = Instant::now();
+            } else {
+                interrupt_read(&mut wire, 1).await;
+            }
+            tx.write_all(&data[1..]).await?;
+            assert!(wire.read(MAX_BODY).await.is_err());
+        }
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let mut wire = Wire::new(rx);
+        tx.write_all(&data[..HEADER + 1]).await?;
+        interrupt_read(&mut wire, MAX_BODY).await;
+        drop(tx);
+        let err = wire.read(MAX_BODY).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_write_cannot_append_another_header() -> Result<()> {
+        let packet = Control::Hello(Requirements::local()).encode()?;
+        let mut bytes = Vec::new();
+        packet.write(&mut bytes)?;
+        for cut in [1, HEADER - 1, HEADER, HEADER + 1, bytes.len() - 1] {
+            let (tx, mut rx) = tokio::io::duplex(cut);
+            let mut wire = Wire::new(tx);
+            let writer = wire.writer();
+            tokio::select! {
+                biased;
+                result = writer.send(&packet) => panic!("unexpected write: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            let mut prefix = vec![0; cut];
+            rx.read_exact(&mut prefix).await?;
+            assert_eq!(prefix, bytes[..cut]);
+            assert!(wire.control(Control::WhoAmI).await.is_err());
+            assert!(writer.send(&packet).await.is_err());
+            drop(writer);
+            assert!(wire.finish().await.is_err());
+            assert_eq!(rx.read(&mut [0; 1]).await?, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_write_keeps_the_active_writer_usable() -> Result<()> {
+        let (mut sender, mut peer) = pair();
+        let writer = sender.writer();
+        let held = writer.0.lock().await;
+        tokio::select! {
+            biased;
+            result = sender.control(Control::WhoAmI) => panic!("unexpected write: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(held);
+        let ((), msg) = tokio::try_join!(sender.control(Control::List), peer.recv())?;
+        assert_eq!(msg, Control::List);
+        Ok(())
     }
 
     #[tokio::test]

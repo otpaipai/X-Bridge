@@ -1151,44 +1151,29 @@ async fn gateway(path: &Path) -> Result<()> {
     private_dir(path)?;
     let socket = UnixStream::connect(path).await?;
     ensure!(socket.peer_cred()?.uid() == uid(), "wrong service owner");
-    let (mut read, mut write) = socket.into_split();
     // Stdin can remain open while the remote service exits. A plain OS
     // reader thread may be abandoned on shutdown, unlike a Tokio blocking task.
-    let mut output = tokio::io::stdout();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
     std::thread::spawn(move || {
         use std::io::Read;
         let mut input = std::io::stdin().lock();
         loop {
             let mut buf = vec![0u8; 64 * 1024];
-            let Ok(n) = input.read(&mut buf) else { break };
-            if n == 0 {
-                break;
+            match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => buf.truncate(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
             }
-            buf.truncate(n);
-            if tx.blocking_send(buf).is_err() {
+            if tx.blocking_send(Ok(buf)).is_err() {
                 break;
             }
         }
     });
-    let task = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        while let Some(buf) = rx.recv().await {
-            write.write_all(&buf).await?;
-        }
-        write.shutdown().await
-    });
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = read.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        output.write_all(&buf[..n]).await?;
-        output.flush().await?;
-    }
-    task.abort();
+    proxy::stdio(socket, rx, tokio::io::stdout()).await?;
     Ok(())
 }
 

@@ -1646,6 +1646,9 @@ async fn send_input(
                 return Ok(());
             }
             let mut input = lane.lock().await;
+            if shared.stopped.load(Ordering::Acquire) || conn_stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let batch = ffi::lock_unpoison(&shared.inputs).take();
             if batch.is_empty() {
                 break;
@@ -1886,9 +1889,10 @@ async fn stream_connection(
         let lane = Lane::new(InputStream::new(view.session.epoch));
         let writer = wire.writer();
         let conn_stop = AtomicBool::new(false);
-        let outcome = tokio::select! {
-            biased;
-            res = frames(
+        // On a normal close, finish any input packet and drain outstanding
+        // frames before Detach reuses this wire. An error discards the wire.
+        let receive = async {
+            frames(
                 wire,
                 view,
                 shared,
@@ -1899,12 +1903,14 @@ async fn stream_connection(
                 base_lz4,
                 base_zstd,
                 base_delta,
-            ) => res,
-            res = send_input(shared, &lane, writer, &conn_stop) => res,
+            )
+            .await?;
+            conn_stop.store(true, Ordering::Release);
+            shared.input_ready.notify_one();
+            Ok::<_, anyhow::Error>(())
         };
-        conn_stop.store(true, Ordering::Release);
-        shared.input_ready.notify_waiters();
-        outcome
+        tokio::try_join!(biased; receive, send_input(shared, &lane, writer, &conn_stop))?;
+        Ok(())
     }
 }
 
@@ -1967,7 +1973,11 @@ async fn try_reconnect_once(
         let (mut view, ticket) = if let Some(desired) = access {
             let v = match View::attach_shadow(&mut wire, id, desired).await {
                 Ok(v) => v,
-                Err(_) if desired == ShadowAccess::SharedInput => {
+                Err(e)
+                    if desired == ShadowAccess::SharedInput
+                        && xb_transport::as_denial(&e)
+                            == Some(xb_protocol::control::Denial::Forbidden) =>
+                {
                     View::attach_shadow(&mut wire, id, ShadowAccess::ViewOnly).await?
                 }
                 Err(e) => return Err(e),

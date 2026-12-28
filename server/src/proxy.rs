@@ -1,6 +1,6 @@
 //! Hardened bidirectional packet splicers between framed `Wire` streams.
 //!
-//! - When `restrict_shadow_controls` is `true`, enforces a strict packet-tag
+//! - In shadow mode, enforces a strict packet-tag
 //!   allowlist in both directions (never allowing `Authorize`, `Bind`, `Resize`,
 //!   `Resized`/`Clipboard::Watch` tag 45, `PairDevice`, `RevokeDevice`, `Create*`,
 //!   `Terminate`, or `Attach`) and terminates the splice immediately once
@@ -10,15 +10,18 @@
 //!   `Control::AttachShadow.assistant` so only `serve_admin_shadow_proxy` can
 //!   assert `is_admin = true` to a user backend.
 use anyhow::Result;
-use std::time::Duration;
-use tokio::{sync::oneshot, time::timeout};
+use std::{sync::Mutex, time::Duration};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep_until, timeout},
+};
 use xb_protocol::{
     MAX_BODY, Packet,
-    control::{Control, Denial},
+    control::{Channel, Control, Denial},
     live::{ASSIST, CURSOR, IDLE, INPUT, POLL},
     window::{OPEN, RECEIPT},
 };
-use xb_transport::Wire;
+use xb_transport::{TRANSFER, Wire};
 
 pub const ADMIN_BADGE: &str = "(管理员)";
 
@@ -29,11 +32,49 @@ const TAG_DETACH: u16 = 25;
 const TAG_DETACHED: u16 = 26;
 const TAG_COMPLETE: u16 = 29;
 const TAG_DENIED: u16 = 30;
+const TAG_BOUND: u16 = 38;
 const TAG_ATTACH_SHADOW: u16 = 89;
 const TAG_SET_SHADOW_ACCESS: u16 = 90;
 const TAG_SHADOW_ACCESS_CHANGED: u16 = 91;
 
 const DETACH_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The SSH subsystem has no framing of its own. Stdin EOF half-closes
+/// the service socket, then any pending stdout write must finish exactly
+/// once. A failed input pump must not leave the output pump waiting.
+pub async fn stdio(
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    mut input: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut read, mut write) = tokio::io::split(socket);
+    let upload = async {
+        while let Some(buf) = input.recv().await {
+            write.write_all(&buf?).await?;
+        }
+        write.shutdown().await
+    };
+    let download = async {
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = read.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            output.write_all(&buf[..n]).await?;
+            output.flush().await?;
+        }
+    };
+    tokio::pin!(download);
+    tokio::select! {
+        result = &mut download => result,
+        result = upload => {
+            result?;
+            download.await
+        }
+    }
+}
 
 /// Strip the privileged admin marker from an assistant label on non-admin paths.
 pub fn strip_admin_badge(label: &str) -> String {
@@ -92,17 +133,46 @@ fn is_shadow_downstream_allowed(tag: u16) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Relay {
+    Standard,
+    Shadow,
+    ClipboardWatch,
+}
+
+// A large file may take minutes to stream before the receiver replies.
+// Measure inactivity across both pumps, while each partial packet and
+// each write still has its own fixed deadline in Wire.
+struct Idle(Mutex<Option<Instant>>);
+
+impl Idle {
+    fn progress(&self) {
+        if let Some(last) = self.0.lock().unwrap().as_mut() {
+            *last = Instant::now();
+        }
+    }
+
+    async fn expired(&self) {
+        loop {
+            let last = *self.0.lock().unwrap();
+            let Some(last) = last else {
+                return std::future::pending().await;
+            };
+            let due = last + TRANSFER;
+            if due <= Instant::now() {
+                return;
+            }
+            sleep_until(due).await;
+        }
+    }
+}
+
 /// Bidirectional packet bridge between two framed `Wire` streams.
-///
-/// When `restrict_shadow_controls` is `true`, only the strict shadow allowlist
-/// is forwarded and any `Detach` / `Detached` / `Complete` closes the splice.
-/// When `false`, upstream `AttachShadow.assistant` has `"(管理员)"` stripped so
-/// non-admin callers can never spoof administrator privileges.
-pub async fn splice_packets(
-    mut client: Wire,
-    mut backend: Wire,
-    restrict_shadow_controls: bool,
-) -> Result<()> {
+pub async fn splice_packets(mut client: Wire, mut backend: Wire, mode: Relay) -> Result<()> {
+    let restrict_shadow_controls = mode == Relay::Shadow;
+    let idle = Idle(Mutex::new(
+        (mode != Relay::ClipboardWatch).then(Instant::now),
+    ));
     let to_backend = backend.writer();
     let to_client = client.writer();
     let (detach_tx, detach_rx) = oneshot::channel::<()>();
@@ -110,10 +180,11 @@ pub async fn splice_packets(
 
     let upstream = async {
         loop {
-            let pkt = match client.read(MAX_BODY).await {
+            let pkt = match client.read_stream(MAX_BODY).await {
                 Ok(p) => p,
                 Err(_) => return Ok::<_, anyhow::Error>(()),
             };
+            idle.progress();
             if restrict_shadow_controls {
                 if !is_shadow_upstream_allowed(pkt.tag) {
                     to_client
@@ -178,7 +249,7 @@ pub async fn splice_packets(
                         detach_deadline = Some(tokio::time::Instant::now() + DETACH_DRAIN_TIMEOUT);
                         continue;
                     }
-                    res = backend.read(MAX_BODY) => match res {
+                    res = backend.read_stream(MAX_BODY) => match res {
                         Ok(p) => Some(p),
                         Err(_) => return Ok::<_, anyhow::Error>(()),
                     }
@@ -187,6 +258,7 @@ pub async fn splice_packets(
             let Some(pkt) = pkt_opt else {
                 return Ok::<_, anyhow::Error>(());
             };
+            idle.progress();
             if restrict_shadow_controls {
                 if !is_shadow_downstream_allowed(pkt.tag) {
                     // Fail closed on unexpected downstream frames in shadow mode.
@@ -198,6 +270,17 @@ pub async fn splice_packets(
                     return Ok::<_, anyhow::Error>(());
                 }
             } else {
+                // The transparent ingress also relays Bind itself. Only a
+                // confirmed clipboard binding can lead to a quiet watch.
+                // The service enforces the first-request deadline.
+                if pkt.tag == TAG_BOUND
+                    && matches!(
+                        Control::decode(&pkt),
+                        Ok(Control::Bound(_, Channel::Clipboard))
+                    )
+                {
+                    *idle.0.lock().unwrap() = None;
+                }
                 to_client.send(&pkt).await?;
             }
         }
@@ -206,13 +289,14 @@ pub async fn splice_packets(
     tokio::select! {
         r = upstream => r,
         r = downstream => r,
+        _ = idle.expired() => Ok(()),
     }
 }
 
 /// Non-admin relay splice that strips `"(管理员)"` from upstream `AttachShadow`
 /// packets while forwarding all other frames untouched.
 pub async fn splice_strip_admin(client: Wire, backend: Wire) -> Result<()> {
-    splice_packets(client, backend, false).await
+    splice_packets(client, backend, Relay::Standard).await
 }
 
 #[cfg(test)]
@@ -224,6 +308,107 @@ mod tests {
         control::{DevicePair, Id, ShadowAccess},
         live::{AssistNotice, CursorShape, idle, poll},
     };
+
+    #[tokio::test]
+    async fn ssh_half_close_preserves_pending_output_and_final_reply() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        let (socket, mut peer) = duplex(64);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (out, mut stdout) = duplex(1);
+        let task = tokio::spawn(stdio(socket, rx, out));
+        let scenario = async {
+            peer.write_all(b"before").await?;
+            assert_eq!(stdout.read_u8().await?, b'b');
+            tx.send(Ok(b"request".to_vec())).await?;
+            drop(tx);
+            let mut request = vec![];
+            peer.read_to_end(&mut request).await?;
+            assert_eq!(request, b"request");
+            peer.write_all(b"after").await?;
+            peer.shutdown().await?;
+            let mut reply = vec![];
+            stdout.read_to_end(&mut reply).await?;
+            assert_eq!(reply, b"eforeafter");
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(2), scenario).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_input_failure_is_reported_with_a_quiet_peer() -> Result<()> {
+        let (socket, _peer) = tokio::io::duplex(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Err(std::io::ErrorKind::BrokenPipe.into())).await?;
+        let err = timeout(Duration::from_secs(1), stdio(socket, rx, tokio::io::sink()))
+            .await?
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_way_transfer_keeps_relay_alive_until_final_receipt() -> Result<()> {
+        use xb_protocol::exchange::FileMessage;
+        for upload in [true, false] {
+            let (local, left) = tokio::io::duplex(1024);
+            let (right, remote) = tokio::io::duplex(1024);
+            let relay = tokio::spawn(splice_packets(
+                Wire::new(left),
+                Wire::new(right),
+                Relay::Standard,
+            ));
+            let (mut source, mut sink) = if upload {
+                (Wire::new(local), Wire::new(remote))
+            } else {
+                (Wire::new(remote), Wire::new(local))
+            };
+            for offset in 0..6 {
+                let packet = FileMessage::Data(offset, vec![7]).encode(1)?;
+                source.send(&packet).await?;
+                assert_eq!(sink.read(MAX_BODY).await?, packet);
+                tokio::time::advance(TRANSFER / 2).await;
+            }
+            let receipt = FileMessage::Stored(6).encode(1)?;
+            sink.send(&receipt).await?;
+            assert_eq!(source.read(MAX_BODY).await?, receipt);
+            // Genuine inactivity in both directions still closes the relay.
+            tokio::time::timeout(TRANSFER + Duration::from_secs(1), relay).await???;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_watch_survives_but_partial_updates_have_a_deadline() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        use xb_protocol::exchange::Clipboard;
+        for mode in [Relay::ClipboardWatch, Relay::Standard] {
+            let (local, left) = tokio::io::duplex(1024);
+            let (right, mut remote) = tokio::io::duplex(1024);
+            let relay = tokio::spawn(splice_packets(Wire::new(left), Wire::new(right), mode));
+            let mut client = Wire::new(local);
+            if mode == Relay::Standard {
+                let bound = Control::Bound(3, Channel::Clipboard).encode()?;
+                remote.write_all(&bound.header()?).await?;
+                remote.write_all(&bound.body).await?;
+                assert_eq!(client.read(MAX_BODY).await?, bound);
+            }
+            let text = Clipboard::Value("after idle".into()).encode(3)?;
+            let read = client.read_stream(MAX_BODY);
+            let write = async {
+                tokio::time::sleep(TRANSFER * 3).await;
+                remote.write_all(&text.header()?).await?;
+                remote.write_all(&text.body).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (got, ()) = tokio::try_join!(read, write)?;
+            assert_eq!(got, text);
+            remote.write_all(&text.header()?[..1]).await?;
+            tokio::time::timeout(TRANSFER + Duration::from_secs(1), relay).await???;
+        }
+        Ok(())
+    }
 
     #[test]
     fn strip_admin_badge_removes_marker() {
@@ -238,7 +423,7 @@ mod tests {
         let (c_client, c_server) = UnixStream::pair()?;
         let (b_client, b_server) = UnixStream::pair()?;
         let task = tokio::spawn(async move {
-            splice_packets(Wire::new(c_server), Wire::new(b_client), true).await
+            splice_packets(Wire::new(c_server), Wire::new(b_client), Relay::Shadow).await
         });
 
         let mut client = Wire::new(c_client);
@@ -320,7 +505,7 @@ mod tests {
         let (c_client, c_server) = UnixStream::pair()?;
         let (b_client, b_server) = UnixStream::pair()?;
         let task = tokio::spawn(async move {
-            splice_packets(Wire::new(c_server), Wire::new(b_client), true).await
+            splice_packets(Wire::new(c_server), Wire::new(b_client), Relay::Shadow).await
         });
 
         let mut client = Wire::new(c_client);
@@ -340,7 +525,7 @@ mod tests {
         let (c_client, c_server) = UnixStream::pair()?;
         let (b_client, b_server) = UnixStream::pair()?;
         let task = tokio::spawn(async move {
-            splice_packets(Wire::new(c_server), Wire::new(b_client), true).await
+            splice_packets(Wire::new(c_server), Wire::new(b_client), Relay::Shadow).await
         });
 
         let mut client = Wire::new(c_client);

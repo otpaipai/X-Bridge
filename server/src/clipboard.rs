@@ -130,6 +130,9 @@ impl Service {
                             return Ok(());
                         }
                     }
+                    // Watch is one-way after the initial request. Retire a
+                    // disconnected subscriber even if no one copies text.
+                    _ = wire.read_stream(0) => return Ok(()),
                     changed_clip = rx.changed() => {
                         if changed_clip.is_err() {
                             return Ok(());
@@ -759,6 +762,34 @@ mod tests {
         process::{Command, Stdio},
     };
     use x11rb::rust_connection::DefaultStream;
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_watch_releases_subscription_on_disconnect() -> Result<()> {
+        let (jobs, _jobs) = mpsc::sync_channel(1);
+        let (wake, _peer) = UnixStream::pair()?;
+        let (updates_tx, updates) = watch::channel((0, String::new()));
+        let service = Service {
+            jobs,
+            wake: Arc::new(wake),
+            updates,
+        };
+        let (_active, active) = watch::channel(true);
+        let (local, remote) = tokio::io::duplex(1024);
+        let mut client = Wire::new(local);
+        client.send(&Clipboard::Watch.encode(7)?).await?;
+        let task =
+            tokio::spawn(async move { service.serve(&mut Wire::new(remote), 7, active).await });
+        tokio::time::sleep(xb_transport::TRANSFER * 3).await;
+        updates_tx.send((1, "after idle".into()))?;
+        assert_eq!(
+            client.read(TEXT_LIMIT).await?,
+            Clipboard::Value("after idle".into()).encode(7)?
+        );
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), task).await???;
+        assert!(updates_tx.is_closed());
+        Ok(())
+    }
 
     fn read_x11_selection(
         conn: &RustConnection,

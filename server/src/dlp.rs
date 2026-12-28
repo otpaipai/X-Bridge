@@ -8,7 +8,7 @@
 //! - `policy.allows_file_download()`   = remote -> viewer: allows `FileMessage::List` and `FileMessage::Download`.
 use crate::{
     audit::AuditLogger,
-    proxy::{splice_packets, strip_admin_badge},
+    proxy::{Relay, splice_packets, strip_admin_badge},
 };
 use anyhow::Result;
 use serde_json::json;
@@ -216,7 +216,12 @@ pub async fn proxy_bound_channel(
                 return Ok(());
             }
             backend.send(&first).await?;
-            splice_packets(client, backend, false).await
+            let mode = if req == Clipboard::Watch {
+                Relay::ClipboardWatch
+            } else {
+                Relay::Standard
+            };
+            splice_packets(client, backend, mode).await
         }
         Channel::Files => {
             let first = match client.read(CHUNK).await {
@@ -267,7 +272,7 @@ pub async fn proxy_bound_channel(
             } else {
                 backend.send(&first).await?;
             }
-            splice_packets(client, backend, false).await
+            splice_packets(client, backend, Relay::Standard).await
         }
     }
 }
@@ -375,6 +380,61 @@ pub async fn splice_routed_with_dlp(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn routed_idle_and_receipt_can_cross_mid_packet() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        use xb_protocol::{HEADER, Stamp, live::idle, window::Receipt};
+        let stamp = Stamp { epoch: 1, frame: 1 };
+        let receipt = Receipt {
+            stamp,
+            serial: 1,
+            applied: true,
+            renew: true,
+        }
+        .encode()?;
+        let heartbeat = idle(stamp);
+
+        for upstream in [true, false] {
+            // A one-byte pipe guarantees the gateway has consumed all but
+            // at most one byte of the prefix before the reverse send.
+            let (mut split, near) = duplex(1);
+            let (far, other) = duplex(512);
+            let (front, back, first, reverse, cut) = if upstream {
+                (near, far, &receipt, &heartbeat, HEADER + 1)
+            } else {
+                (far, near, &heartbeat, &receipt, HEADER / 2)
+            };
+            let mut other = Wire::new(other);
+            let relay = tokio::spawn(async move {
+                splice_routed_with_dlp(
+                    Wire::new(front),
+                    Wire::new(back),
+                    DlpPolicy::default(),
+                    &DlpAuditContext::noop(),
+                )
+                .await
+            });
+            let scenario = async {
+                let mut bytes = Vec::new();
+                first.write(&mut bytes)?;
+                split.write_all(&bytes[..cut]).await?;
+                other.send(reverse).await?;
+                let mut expected = Vec::new();
+                reverse.write(&mut expected)?;
+                let mut received = vec![0; expected.len()];
+                split.read_exact(&mut received).await?;
+                assert_eq!(received, expected);
+                split.write_all(&bytes[cut..]).await?;
+                assert_eq!(other.read(MAX_BODY).await?, *first);
+                drop(split);
+                relay.await??;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), scenario).await??;
+        }
+        Ok(())
+    }
 
     #[test]
     fn dlp_direction_polarity_matches_protocol_contract() {

@@ -23,3 +23,6 @@ subtle = "2.6"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 x11rb = { version = "0.13", features = ["xtest", "xfixes", "randr"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

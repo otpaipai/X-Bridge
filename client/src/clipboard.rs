@@ -55,9 +55,8 @@ pub async fn exchange(
     }
 }
 
-/// Maintain a background `Clipboard::Watch` subscription while `stop` is false,
-/// automatically re-subscribing across idle read timeouts without clobbering
-/// the local clipboard on initial attach.
+/// Leave a quiet subscription open. Rebind on a broken channel until the
+/// owner stops the subscription or drops its sender.
 pub async fn watch(
     endpoint: &Connection,
     ticket: &Ticket,
@@ -68,51 +67,33 @@ pub async fn watch(
         let run_once = async {
             let mut channel = endpoint.bind(ticket, Channel::Clipboard).await?;
             if !channel.negotiated().has(FEAT_V07_INPUT_CLIP) {
-                return Ok(false);
+                return Ok(());
             }
             channel
                 .send(&Clipboard::Watch.encode(ticket.epoch)?)
                 .await?;
             loop {
-                let packet = channel.read(TEXT_LIMIT).await?;
+                let packet = channel.read_stream(TEXT_LIMIT).await?;
                 match Clipboard::decode(packet, ticket.epoch)? {
                     Clipboard::Value(s) => on_value(s),
-                    Clipboard::Unsupported => return Ok(false),
+                    Clipboard::Unsupported => return Ok(()),
                     _ => {}
                 }
             }
         };
-        let outcome = tokio::select! {
+        let outcome: Result<()> = tokio::select! {
             biased;
-            _ = stop.changed() => {
-                if *stop.borrow() {
-                    break;
-                }
-                Ok(true)
-            }
+            _ = stop.wait_for(|v| *v) => break,
             res = run_once => res,
         };
-        if *stop.borrow() || matches!(outcome, Ok(false)) {
+        let Err(err) = outcome else { break };
+        if xb_transport::as_denial(&err) == Some(xb_protocol::control::Denial::Forbidden) {
             break;
         }
-        if let Err(ref e) = outcome
-            && xb_transport::as_denial(e) == Some(xb_protocol::control::Denial::Forbidden)
-        {
-            break;
-        }
-        let retry_delay = match outcome {
-            Err(ref e) if format!("{e:#}").contains("elapsed") => Duration::from_millis(50),
-            Ok(_) => Duration::from_millis(50),
-            Err(_) => Duration::from_secs(1),
-        };
         tokio::select! {
             biased;
-            _ = stop.changed() => {
-                if *stop.borrow() {
-                    break;
-                }
-            }
-            _ = tokio::time::sleep(retry_delay) => {}
+            _ = stop.wait_for(|v| *v) => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
 }
@@ -162,4 +143,27 @@ pub async fn command(endpoint: &Connection, wire: &mut Wire, id: Id, action: Act
         _ => unreachable!(),
     };
     crate::output(serde_json::json!({"epoch":epoch,"bytes":bytes}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn watch_exits_when_its_owner_is_gone() -> Result<()> {
+        let endpoint = Connection::from(xb_transport::ClientEndpoint::default());
+        let ticket = Ticket {
+            id: Id([1; 16]),
+            epoch: 1,
+            key: [2; 32],
+        };
+        let (owner, stop) = watch::channel(false);
+        drop(owner);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            watch(&endpoint, &ticket, stop, |_| panic!("unexpected text")),
+        )
+        .await?;
+        Ok(())
+    }
 }

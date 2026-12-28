@@ -653,9 +653,14 @@ fn choose(hwnd: HWND, listing: &files::Listing, labels: &menu::Labels) -> Result
     }
 }
 
+struct AutoText {
+    ticket: Ticket,
+    text: String,
+}
+
 enum Reply {
-    Text(u32, Result<Clipboard>),
-    RemoteWatchText(String),
+    Text(Ticket, u32, Result<Clipboard>),
+    RemoteWatchText(watch::Receiver<bool>, String),
     File(Ticket, Option<Result<files::Outcome>>),
 }
 
@@ -696,7 +701,7 @@ pub struct Actions {
     last_clipboard_seq: Cell<u32>,
     last_remote_written: RefCell<Option<String>>,
     last_local_sent: RefCell<Option<String>>,
-    pending_auto_send: Arc<Mutex<Option<String>>>,
+    pending_auto_send: Arc<Mutex<Option<AutoText>>>,
     auto_send_active: Arc<AtomicBool>,
     watch_stop: RefCell<Option<watch::Sender<bool>>>,
     modal_depth: Cell<u32>,
@@ -773,6 +778,9 @@ impl Actions {
     }
     pub fn set_dlp(&self, hwnd: HWND, dlp: DlpPolicy) {
         self.dlp.set(dlp);
+        if !self.dlp_gate().clipboard_outbound {
+            ffi::lock_unpoison(&self.pending_auto_send).take();
+        }
         if !self.dlp_gate().clipboard_watch {
             self.stop_clipboard_watch();
         } else if self.watch_stop.borrow().is_none() {
@@ -817,8 +825,13 @@ impl Actions {
         let tx = self.tx.clone();
         let window = hwnd as usize;
         self.handle.spawn(async move {
+            let subscription = stop_rx.clone();
             xb_client::clipboard::watch(&ep, &ticket, stop_rx, move |value| {
-                notify(window, tx.clone(), Reply::RemoteWatchText(value));
+                notify(
+                    window,
+                    tx.clone(),
+                    Reply::RemoteWatchText(subscription.clone(), value),
+                );
             })
             .await;
         });
@@ -835,6 +848,13 @@ impl Actions {
     }
     pub fn set_ticket(&self, hwnd: HWND, ticket: Option<Ticket>) {
         self.cancel_transfer();
+        if *self.ticket.borrow() != ticket {
+            self.sending.set(false);
+            ffi::lock_unpoison(&self.pending_auto_send).take();
+            self.last_remote_written.take();
+            self.last_local_sent.take();
+            self.last_clipboard_seq.set(clipboard::revision());
+        }
         self.ticket.replace(ticket);
         self.start_clipboard_watch(hwnd);
     }
@@ -862,6 +882,7 @@ impl Actions {
             );
         } else {
             self.stop_clipboard_watch();
+            ffi::lock_unpoison(&self.pending_auto_send).take();
             self.status(
                 hwnd,
                 tr("Auto-sync clipboard paused", "已暂停剪贴板自动同步"),
@@ -894,7 +915,12 @@ impl Actions {
         }
         *self.last_local_sent.borrow_mut() = Some(local_text.clone());
         *self.last_remote_written.borrow_mut() = None;
-        *ffi::lock_unpoison(&self.pending_auto_send) = Some(local_text);
+        // A worker can outlive the attachment during reconnect. Use the
+        // ticket captured with this specific change, never the first one.
+        *ffi::lock_unpoison(&self.pending_auto_send) = Some(AutoText {
+            ticket,
+            text: local_text,
+        });
         if !self.auto_send_active.swap(true, Ordering::AcqRel) {
             let slot = self.pending_auto_send.clone();
             let active = self.auto_send_active.clone();
@@ -903,7 +929,7 @@ impl Actions {
                 loop {
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     let next = ffi::lock_unpoison(&slot).take();
-                    let Some(text) = next else {
+                    let Some(AutoText { ticket, text }) = next else {
                         active.store(false, Ordering::Release);
                         if ffi::lock_unpoison(&slot).is_some()
                             && !active.swap(true, Ordering::AcqRel)
@@ -1158,7 +1184,7 @@ impl Actions {
                 );
                 self.handle.spawn(async move {
                     let result = xb_client::clipboard::exchange(&ep, &ticket, request).await;
-                    notify(window, tx, Reply::Text(rev, result));
+                    notify(window, tx, Reply::Text(ticket, rev, result));
                 });
             }
             UPLOAD | DOWNLOAD | SEND_FOLDER | GET_MANY => {
@@ -1290,8 +1316,8 @@ impl Actions {
     pub fn finish(&self, hwnd: HWND) {
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
-                Reply::RemoteWatchText(s) => {
-                    if !self.dlp_gate().clipboard_watch {
+                Reply::RemoteWatchText(subscription, s) => {
+                    if *subscription.borrow() || !self.dlp_gate().clipboard_watch {
                         continue;
                     }
                     let normalized = s.replace("\r\n", "\n");
@@ -1301,7 +1327,10 @@ impl Actions {
                         *self.last_local_sent.borrow_mut() = None;
                     }
                 }
-                Reply::Text(rev, result) => {
+                Reply::Text(ticket, rev, result) => {
+                    if self.ticket.borrow().as_ref() != Some(&ticket) {
+                        continue;
+                    }
                     self.sending.set(false);
                     self.status(
                         hwnd,
