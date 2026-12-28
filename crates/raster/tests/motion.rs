@@ -541,3 +541,86 @@ fn repeated_terminal_rows_prefer_true_shift_over_line_height_alias() {
         }
     }
 }
+
+#[test]
+fn multi_band_patch_still_reuses_moving_window() {
+    // Reproduces v2cad slot=434/436/437 where static gaps (>=25%) split a moving
+    // window into >=2 bands so delta::plan previously skipped motion search entirely.
+    let mut d = baseline();
+    let w = R.size.w as usize;
+    let h = R.size.h as usize;
+    let mut data = move_patch(&d, R, 12, 0);
+    let old = move_patch(&d, R, 0, 0);
+    // Keep top 28% and middle band static so delta::plan emits >=2 changed bands.
+    for y in 0..h {
+        if y < h * 28 / 100 || (y >= h * 60 / 100 && y < h * 66 / 100) {
+            let row = y * w * 4;
+            data[row..row + w * 4].copy_from_slice(&old[row..row + w * 4]);
+        }
+    }
+    let (f, stats) = check(&mut d, frame(2, vec![patch(R, data)]));
+    assert!(
+        stats.translated > w * h / 4,
+        "expected multi-band patch to trigger motion reuse: {stats:?}"
+    );
+    assert!(f.ops.iter().any(|op| matches!(
+        op,
+        Op::Copy {
+            src: ROOT,
+            dst: ROOT,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn intra_frame_shift_hint_reuses_thin_fragmented_strip() {
+    // First patch is large enough to search and prove (18, 4).
+    // Second patch is a thin horizontal strip (h=24 < 64) split off by X11 Damage.
+    let mut d = baseline();
+    let main_rect = Rect {
+        x: 37,
+        y: 23,
+        size: Size { w: 315, h: 180 },
+    };
+    let strip_rect = Rect {
+        x: 37,
+        y: 210,
+        size: Size { w: 315, h: 24 },
+    };
+    let main_data = move_patch(&d, main_rect, 18, 4);
+    let mut scratch = d.clone();
+    scratch
+        .apply(&frame(2, vec![patch(main_rect, main_data.clone())]))
+        .unwrap();
+    let strip_data = move_patch(&scratch, strip_rect, 18, 4);
+    let (f, stats) = check(
+        &mut d,
+        frame(
+            2,
+            vec![patch(main_rect, main_data), patch(strip_rect, strip_data)],
+        ),
+    );
+    assert_eq!(stats.searches, 1, "thin strip must not burn search budget");
+    assert_eq!(stats.candidates, 1);
+    let expected = (main_rect.size.pixels().unwrap() + strip_rect.size.pixels().unwrap()) * 4 / 5;
+    assert!(
+        stats.translated >= expected,
+        "expected both main patch and thin strip to reuse: translated={}/{expected}",
+        stats.translated
+    );
+    assert!(
+        f.ops
+            .iter()
+            .filter(|op| matches!(
+                op,
+                Op::Copy {
+                    src: ROOT,
+                    dst: ROOT,
+                    ..
+                }
+            ))
+            .count()
+            >= 2
+    );
+}

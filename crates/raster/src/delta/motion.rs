@@ -461,6 +461,200 @@ pub(super) fn plan(
     budget: usize,
     stats: &mut DeltaStats,
 ) -> Option<Plan> {
+    plan_inner(surface, rect, pixels, budget, stats, false)
+}
+
+pub(super) fn plan_omitting(
+    surface: &Surface,
+    rect: Rect,
+    pixels: &[u8],
+    budget: usize,
+    stats: &mut DeltaStats,
+) -> Option<Plan> {
+    plan_inner(surface, rect, pixels, budget, stats, true)
+}
+
+/// Reuse an already-verified displacement from a larger patch in the same frame
+/// on a smaller/fragmented strip without burning search budget. Sources must stay
+/// within the authorized visible root `surface` and pass full bytewise verification.
+pub(super) fn reuse_hint(
+    surface: &Surface,
+    rect: Rect,
+    pixels: &[u8],
+    dx: i32,
+    dy: i32,
+    budget: usize,
+    stats: &mut DeltaStats,
+) -> Option<(Vec<Blit>, Vec<Band>)> {
+    let w = rect.size.w as usize;
+    let h = rect.size.h as usize;
+    let root_w = surface.info.size.w as i32;
+    let root_h = surface.info.size.h as i32;
+    if budget < 2 || w * h < 1024 || (dx == 0 && dy == 0) {
+        return None;
+    }
+    let view = View {
+        old: surface.data[surface.at(rect.x, rect.y)..]
+            .as_chunks::<4>()
+            .0,
+        new: pixels.as_chunks::<4>().0,
+        stride: surface.info.size.w as usize,
+        w,
+        h,
+    };
+    let left = (-rect.x - dx).max(0) as usize;
+    let right = ((root_w - rect.x - dx).max(0) as usize).min(w);
+    let top = (-rect.y - dy).max(0) as usize;
+    let bottom = ((root_h - rect.y - dy).max(0) as usize).min(h);
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let overlap = (right - left) * (bottom - top);
+    if overlap < 1024 || overlap * 4 < w * h {
+        return None;
+    }
+    let mut patches = Vec::new();
+    let mut copies = Vec::new();
+    let push_patch = |patches: &mut Vec<Band>, band: Band| {
+        if band.left >= band.right || band.top >= band.bottom {
+            return;
+        }
+        if view.matches(band, 0, 0) {
+            return;
+        }
+        push(patches, band);
+    };
+    if top > 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: w * 4,
+                top: 0,
+                bottom: top,
+            },
+        );
+    }
+    if bottom < h {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: w * 4,
+                top: bottom,
+                bottom: h,
+            },
+        );
+    }
+    if left > 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: left * 4,
+                top,
+                bottom,
+            },
+        );
+    }
+    if right < w {
+        push_patch(
+            &mut patches,
+            Band {
+                left: right * 4,
+                right: w * 4,
+                top,
+                bottom,
+            },
+        );
+    }
+    let mut copied = 0usize;
+    let step_y = if h < 32 { 4 } else { 8 };
+    for y in (top..bottom).step_by(step_y) {
+        let mut band = Band {
+            left: left * 4,
+            right: right * 4,
+            top: y,
+            bottom: (y + step_y).min(bottom),
+        };
+        if view.matches(band, dx, dy) {
+            copied += (right - left) * (band.bottom - y);
+            push(&mut copies, band);
+        } else {
+            let mut last = None;
+            for x in (left..right).step_by(16) {
+                let end = (x + 16).min(right);
+                let tile = Band {
+                    left: x * 4,
+                    right: end * 4,
+                    ..band
+                };
+                let matched = view.matches(tile, dx, dy);
+                if let Some(previous) = last
+                    && previous != matched
+                {
+                    if previous {
+                        push(&mut copies, band);
+                    } else {
+                        push_patch(&mut patches, band);
+                    }
+                    if copies.len() + patches.len() >= budget.min(MAX_PARTS) {
+                        return None;
+                    }
+                    band.left = x * 4;
+                }
+                if matched {
+                    copied += (end - x) * (band.bottom - y);
+                }
+                band.right = end * 4;
+                last = Some(matched);
+            }
+            if last? {
+                push(&mut copies, band);
+            } else {
+                push_patch(&mut patches, band);
+            }
+        }
+        if copies.len() + patches.len() > budget.min(MAX_PARTS) {
+            return None;
+        }
+    }
+    if copied < 1024 || copied * 4 < w * h || copied * 4 < 64 + (copies.len() + patches.len()) * 28
+    {
+        return None;
+    }
+    let mut blits: Vec<Blit> = copies
+        .into_iter()
+        .map(|b| {
+            let x = rect.x + (b.left / 4) as i32;
+            let y = rect.y + b.top as i32;
+            Blit {
+                sx: x + dx,
+                sy: y + dy,
+                to: Rect {
+                    x,
+                    y,
+                    size: Size {
+                        w: ((b.right - b.left) / 4) as u32,
+                        h: (b.bottom - b.top) as u32,
+                    },
+                },
+            }
+        })
+        .collect();
+    order_blits(&mut blits);
+    stats.translated += copied;
+    Some((blits, patches))
+}
+
+fn plan_inner(
+    surface: &Surface,
+    rect: Rect,
+    pixels: &[u8],
+    budget: usize,
+    stats: &mut DeltaStats,
+    omit_unchanged: bool,
+) -> Option<Plan> {
     let w = rect.size.w as usize;
     let h = rect.size.h as usize;
     if budget < 2 || w < 64 || h < 64 || w * h < MIN_AREA || stats.searches >= 8 {
@@ -481,7 +675,8 @@ pub(super) fn plan(
         stats.candidates += 1;
         counted = true;
         let saved_translated = stats.translated;
-        if let Some((blits, bands)) = rectangles(&view, rect, dx, dy, budget, stats) {
+        if let Some((blits, bands)) = rectangles(&view, rect, dx, dy, budget, stats, omit_unchanged)
+        {
             let copied_1d = stats.translated - saved_translated;
             let overlap = (w - dx.unsigned_abs() as usize) * (h - dy.unsigned_abs() as usize);
             // If >5% of the overlap failed to match 1D (common when a flat terminal
@@ -492,7 +687,9 @@ pub(super) fn plan(
                 && (dx2, dy2) != (dx, dy)
             {
                 stats.translated = saved_translated;
-                if let Some((blits2, bands2)) = rectangles(&view, rect, dx2, dy2, budget, stats) {
+                if let Some((blits2, bands2)) =
+                    rectangles(&view, rect, dx2, dy2, budget, stats, omit_unchanged)
+                {
                     let copied_2d = stats.translated - saved_translated;
                     if copied_2d > copied_1d + 1024 {
                         return Some(Plan::Areas(blits2, bands2));
@@ -516,7 +713,7 @@ pub(super) fn plan(
     if !counted {
         stats.candidates += 1;
     }
-    let (blits, bands) = rectangles(&view, rect, dx, dy, budget, stats)?;
+    let (blits, bands) = rectangles(&view, rect, dx, dy, budget, stats, true)?;
     Some(Plan::Areas(blits, bands))
 }
 
@@ -572,16 +769,18 @@ fn rectangles(
     dy: i32,
     budget: usize,
     stats: &mut DeltaStats,
+    omit_unchanged: bool,
 ) -> Option<(Vec<Blit>, Vec<Band>)> {
     let (w, h) = (view.w, view.h);
     let diagonal = dx != 0 && dy != 0;
+    let skip_static = diagonal || omit_unchanged;
     // Intersect the patch with its translation. Sources never escape
     // the authorized patch, including when it lies at a window edge.
     let left = (-dx).max(0) as usize;
     let right = w - dx.max(0) as usize;
     let top = (-dy).max(0) as usize;
     let bottom = h - dy.max(0) as usize;
-    let minimum = if diagonal {
+    let minimum = if skip_static {
         (w * h / 4).max(MIN_AREA)
     } else {
         w * h * 3 / 5
@@ -595,8 +794,8 @@ fn rectangles(
         if band.left >= band.right || band.top >= band.bottom {
             return;
         }
-        // In 2D mode, skip unchanged static background corners/regions so they emit zero bytes.
-        if diagonal && view.matches(band, 0, 0) {
+        // In 2D or multi-band mode, skip unchanged static background regions.
+        if skip_static && view.matches(band, 0, 0) {
             return;
         }
         push(patches, band);
