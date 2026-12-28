@@ -14,7 +14,7 @@ pub struct Options {
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Create a new private server/client certificate set using local OpenSSL 3.
+    /// Create a new private server/client certificate set using local OpenSSL 1.1.1 or 3.x.
     InitTls(provision::Options),
     /// Resolve the selected desktop without starting a service or executing scripts.
     CheckDesktop {

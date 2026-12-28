@@ -88,8 +88,8 @@ fi
 if [[ ! -x /usr/bin/fcitx5 || ! -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; then
     echo "optional --pinyin requires fcitx5 and fcitx5-pinyin"
 fi
-if [[ ! -x /usr/bin/openssl ]] || ! /usr/bin/openssl version | grep -q '^OpenSSL 3\.'; then
-    echo "optional init-tls requires OpenSSL 3 at /usr/bin/openssl"
+if [[ ! -x /usr/bin/openssl ]] || ! /usr/bin/openssl version | grep -Eq '^OpenSSL (1\.1\.1([a-z]+)?([[:space:]-]|$)|3\.)'; then
+    echo "optional init-tls requires OpenSSL 1.1.1 or 3.x at /usr/bin/openssl"
 fi
 if [[ -d /dev/shm ]]; then
     shm_avail_mib=$(df -Pm /dev/shm 2>/dev/null | awk 'NR==2 {print $4}')

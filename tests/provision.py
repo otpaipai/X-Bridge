@@ -60,6 +60,10 @@ def check(work):
         else:
             require(p.suffix=='.pem' and b'PRIVATE KEY' not in p.read_bytes(),p)
     ca=server/'ca.pem'
+    details=sp.check_output(['openssl','x509','-in',ca,'-noout','-text'],text=True,timeout=5)
+    for label in ['X509v3 Basic Constraints: critical','X509v3 Key Usage: critical',
+                  'CA:TRUE, pathlen:0','Certificate Sign, CRL Sign']:
+        require(details.count(label)==1,('unexpected CA extension',label))
     for option,name in [('-verify_ip','127.0.0.1'),('-verify_ip','::1'),
                         ('-verify_hostname','desktop.test')]:
         command('openssl','verify','-purpose','sslserver',option,name,

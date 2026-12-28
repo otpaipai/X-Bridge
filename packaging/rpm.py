@@ -99,6 +99,7 @@ REQUIRES = [
     ('pam', 0, ''),
     ('shadow-utils', SENSE_PRE | SENSE_POST, ''),
     ('systemd', SENSE_POST | SENSE_PREUN | SENSE_POSTUN, ''),
+    ('/usr/bin/setpriv', SENSE_PREUN, ''),
     ('openssh-clients', 0, ''),
     ('xorg-x11-xauth', 0, ''),
     ('xorg-x11-xkb-utils', 0, ''),

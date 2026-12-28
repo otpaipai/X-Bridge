@@ -140,7 +140,7 @@ fn openssl(
     }
     let result = cmd
         .output()
-        .context("requires /usr/bin/openssl (OpenSSL 3)")?;
+        .context("requires /usr/bin/openssl (OpenSSL 1.1.1 or 3.x)")?;
     ensure!(
         result.status.success(),
         "OpenSSL {} failed: {}",
@@ -148,6 +148,23 @@ fn openssl(
         String::from_utf8_lossy(&result.stderr).trim()
     );
     Ok(())
+}
+
+// Generate the same PKCS#8 key on EL8 and newer hosts. Keeping key
+// generation separate from req avoids version-specific encryption flags.
+fn generate_key(dir: &Path, out: &File) -> Result<()> {
+    openssl(
+        dir,
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+        ],
+        None,
+        Some(out),
+    )
 }
 
 fn issue(
@@ -172,17 +189,21 @@ fn issue(
         ext.push_str(&format!("subjectAltName={names}\n"));
     }
     fs::write(dir.join("extensions"), ext)?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(&key))?;
+        generate_key(dir, &file)?;
+    }
     openssl(
         dir,
         &[
             "req",
             "-new",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-noenc",
-            "-keyout",
+            "-key",
             &key,
             "-out",
             "request.csr",
@@ -232,17 +253,14 @@ pub fn create(args: Options) -> Result<()> {
     let server = dir.join("server");
     private(&server)?;
     let mut ca = File::from(memfd_create("xb-ephemeral-ca", MemfdFlags::CLOEXEC)?);
-    openssl(
-        dir,
-        &[
-            "genpkey",
-            "-algorithm",
-            "EC",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-        ],
-        None,
-        Some(&ca),
+    generate_key(dir, &ca)?;
+    // EL8's openssl.cnf already enables v3_ca. Adding the same fields
+    // with -addext can encode duplicate extensions rejected by rustls.
+    fs::write(
+        dir.join("extensions"),
+        "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n\
+         basicConstraints=critical,CA:TRUE,pathlen:0\n\
+         keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
     )?;
     openssl(
         dir,
@@ -256,10 +274,9 @@ pub fn create(args: Options) -> Result<()> {
             "/CN=X-Bridge local CA",
             "-days",
             &(args.days + 1).to_string(),
-            "-addext",
-            "basicConstraints=critical,CA:TRUE,pathlen:0",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
+            "-config",
+            "extensions",
+            "-sha256",
             "-out",
             "server/ca.pem",
         ],
