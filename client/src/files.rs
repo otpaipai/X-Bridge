@@ -2,14 +2,17 @@
 //! unilaterally select a path on the other computer.
 mod batch;
 mod checkpoint;
+mod manage;
 use crate::connection::Connection;
 use crate::live::View;
 use anyhow::{Context, Result, bail, ensure};
 pub use batch::{Directory, Selection, folder_components};
+pub use manage::{Management, Selected};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+pub use xb_protocol::exchange::{Area, Change};
 use xb_protocol::{
     control::{Channel, FEAT_FILE_PAGES, Id, Ticket},
     exchange::{FILE_LIMIT, FileMessage, MAX_LISTING, PageEnd, check_name},
@@ -19,6 +22,8 @@ use xb_transport::{Wire, transfer::Stream};
 pub enum Request {
     List,
     Browse(Vec<String>),
+    Manage(Area, Vec<String>, Option<Selected>),
+    Edit(Selected, Change),
     SendMany(Vec<PathBuf>),
     Fetch(Selection),
     Send(PathBuf),
@@ -28,6 +33,7 @@ pub enum Request {
 pub enum Outcome {
     Names(Listing),
     Directory(Directory),
+    Edited(Area, Vec<String>),
     Batch {
         files: usize,
         directories: usize,
@@ -161,6 +167,19 @@ pub async fn run_with_index(
     };
     let one = |n, size| progress(1, 1, n, size);
     let outcome = match request {
+        Request::Manage(area, folder, moving) => {
+            manage::run(&mut stream, area, folder, moving, None).await?
+        }
+        Request::Edit(item, change) => {
+            manage::run(
+                &mut stream,
+                item.area,
+                item.folder.clone(),
+                None,
+                Some((item, change)),
+            )
+            .await?
+        }
         Request::Browse(_) | Request::SendMany(_) | Request::Fetch(_) => {
             batch::run(&mut stream, ticket.id, request, mbps, &progress).await?
         }
@@ -288,8 +307,15 @@ pub async fn command(
         } => {
             serde_json::json!({"epoch":epoch,"files":files,"directories":directories,"bytes":bytes,"resumed_bytes":resumed,"transferred_bytes":bytes-resumed,"elapsed_us":started.elapsed().as_micros() as u64})
         }
+        Outcome::Edited(area, folder) => {
+            serde_json::json!({"epoch":epoch, "area":area.label(),"folder":folder,"edited":true})
+        }
         Outcome::Directory(d) => {
-            serde_json::json!({"epoch":epoch,"folder":d.folder,"complete":d.complete,"entries":d.entries.iter().map(|e|serde_json::json!({"name":e.name,"directory":e.size.is_none(),"bytes":e.size})).collect::<Vec<_>>()})
+            let mut listing = serde_json::json!({"epoch":epoch,"folder":d.folder,"complete":d.complete,"entries":d.entries.iter().map(|e|serde_json::json!({"name":e.name,"directory":e.size.is_none(),"bytes":e.size})).collect::<Vec<_>>()});
+            if let Some(m) = d.management {
+                listing["area"] = m.area.label().into();
+            }
+            listing
         }
         Outcome::Names(listing) => {
             let warning = match listing.complete {

@@ -95,6 +95,43 @@ enum Action {
         id: Id,
         #[arg(long)]
         directory: Option<String>,
+        /// Browse remote Inbox instead. Requires bidirectional file access.
+        #[arg(long)]
+        inbox: bool,
+    },
+    /// Rename a remote Outbox item without overwriting an existing name.
+    Rename {
+        id: Id,
+        /// Relative path, e.g. results/plot.svg.
+        path: String,
+        new_name: String,
+        /// Work inside Inbox instead of Outbox.
+        #[arg(long)]
+        inbox: bool,
+    },
+    /// Move a remote item into an existing folder in the same exchange area.
+    Move {
+        id: Id,
+        path: String,
+        /// Relative destination folder. Use . for the root.
+        folder: String,
+        /// Work inside Inbox instead of Outbox.
+        #[arg(long)]
+        inbox: bool,
+    },
+    /// Permanently remove one remote item. Requires --yes.
+    Delete {
+        id: Id,
+        path: String,
+        /// Work inside Inbox instead of Outbox.
+        #[arg(long)]
+        inbox: bool,
+        /// Include contents of a nonempty directory.
+        #[arg(long)]
+        recursive: bool,
+        /// Confirm permanent deletion.
+        #[arg(long)]
+        yes: bool,
     },
     /// Save one file with --out or copy selected files and folders under --into.
     Receive {
@@ -487,8 +524,57 @@ async fn main() -> Result<()> {
             };
             files::command(&connection, &mut wire, id, request).await?
         }
-        Action::Files { id, directory } => {
-            let request = if let Some(folder) = directory {
+        Action::Rename {
+            id,
+            path,
+            new_name,
+            inbox,
+        } => {
+            xb_protocol::exchange::check_name(&new_name)?;
+            let request = files::Request::Edit(
+                files::Selected::parse(inbox, &path)?,
+                files::Change::Rename(new_name),
+            );
+            files::command(&connection, &mut wire, id, request).await?
+        }
+        Action::Move {
+            id,
+            path,
+            folder,
+            inbox,
+        } => {
+            let request = files::Request::Edit(
+                files::Selected::parse(inbox, &path)?,
+                files::Change::Move(files::folder_components(&folder)?),
+            );
+            files::command(&connection, &mut wire, id, request).await?
+        }
+        Action::Delete {
+            id,
+            path,
+            inbox,
+            recursive,
+            yes,
+        } => {
+            ensure!(yes, "permanent deletion requires --yes");
+            let request = files::Request::Edit(
+                files::Selected::parse(inbox, &path)?,
+                files::Change::Delete { recursive },
+            );
+            files::command(&connection, &mut wire, id, request).await?
+        }
+        Action::Files {
+            id,
+            directory,
+            inbox,
+        } => {
+            let request = if inbox {
+                files::Request::Manage(
+                    files::Area::Inbox,
+                    files::folder_components(directory.as_deref().unwrap_or("."))?,
+                    None,
+                )
+            } else if let Some(folder) = directory {
                 files::Request::Browse(files::folder_components(&folder)?)
             } else {
                 files::Request::List

@@ -13,7 +13,7 @@ from desktop import source
 from links import CLIENT, service, certificates, require, cli, tls
 from v09_commercial_readiness import FEATURES_V09, MAX_BODY, pack_hello
 
-FEATURES=FEATURES_V09 | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21)  # DesktopInfo, pages, folder batches, resume
+FEATURES=FEATURES_V09 | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22)  # DesktopInfo, pages, folder batches, resume, management
 HEADER = struct.Struct('<4sHHIIQQ')
 VERSION=sp.check_output([CLIENT,'--version'],timeout=5).split()[1]
 HELLO=pack_hello(FEATURES,MAX_BODY,VERSION.decode("ascii"))
@@ -158,6 +158,23 @@ def run(path,ep,sid,inbox):
             require(not target.exists(),'partial upload published early')
     require(target.read_bytes()==data+b'b' and not list(inbox.glob('*.resume')),'bad final file')
     print('Verified resume offset, cancellation and final confirmation without retransmission',flush=True)
+    owner,epoch,ticket=primary(path,sid)
+    with owner,bind(path,epoch,ticket) as stream:
+        folder=inbox/'managed'
+        folder.mkdir()
+        entry=folder/'note'
+        entry.write_bytes(b'1234')
+        send(stream,72,epoch,0,b'\x01\x07managed')
+        _,end,page=reply(stream,73)
+        require(end==1 and page[:6]==b'\x01\x04note' and len(page)==30,'unexpected inventory')
+        old=page[-16:]
+        entry.rename(folder/'previous')
+        entry.write_bytes(b'5678')
+        send(stream,74,epoch,2,b'\x04note'+old)
+        reply(stream,57)
+        require(entry.read_bytes()==b'5678','replaced file was deleted')
+    wait(lambda:not cli(ep,'info',sid)['busy'],'management owner not released')
+    print('Verified same-length replacement rejected after listing',flush=True)
     cli(ep,'terminate',sid,'--epoch',str(epoch))
 
 

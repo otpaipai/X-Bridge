@@ -6,7 +6,7 @@ use xb_protocol::{
     exchange::{Direction, Entry, MAX_DEPTH},
 };
 
-fn subdir(parent: &File, name: &str) -> Result<Arc<File>> {
+pub(super) fn subdir(parent: &File, name: &str) -> Result<Arc<File>> {
     let d = File::from(openat(
         parent,
         name,
@@ -65,7 +65,7 @@ fn children(folders: Folders, budget: usize) -> Result<(Vec<Entry>, bool, usize)
 }
 
 // Only a fresh, private staging tree is writable. Publish one selected
-// root at a time. There is no merge, remote removal or overwrite operation.
+// root at a time. A transfer never merges, removes or overwrites its target.
 struct Tree {
     parent: Arc<File>,
     temp: String,

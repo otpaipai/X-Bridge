@@ -15,8 +15,8 @@ use serde_json::json;
 use xb_protocol::{
     MAX_BODY, Packet,
     control::{
-        Channel, ClipboardPolicy, Control, DlpPolicy, FEAT_FILE_RESUME, FEAT_V07_INPUT_CLIP,
-        FilePolicy,
+        Channel, ClipboardPolicy, Control, DlpPolicy, FEAT_FILE_MANAGE, FEAT_FILE_RESUME,
+        FEAT_V07_INPUT_CLIP, FilePolicy,
     },
     exchange::{CHUNK, Clipboard, Direction, FileMessage, TEXT_LIMIT},
 };
@@ -138,6 +138,12 @@ impl DlpAuditContext {
         req: &FileMessage,
     ) -> std::result::Result<(), &'static str> {
         match req {
+            FileMessage::Manage(..)
+                if !(policy.allows_file_upload() && policy.allows_file_download()) =>
+            {
+                self.log_dlp_blocked("files", "manage", &policy.files.to_string(), None);
+                Err("managing files requires bidirectional file access")
+            }
             FileMessage::Batch(Direction::Upload) if !policy.allows_file_upload() => {
                 self.log_dlp_blocked("files", "upload", &policy.files.to_string(), None);
                 Err("file upload disabled by server DLP policy")
@@ -230,6 +236,13 @@ pub async fn proxy_bound_channel(
             }
             // The node may be newer than a retained desktop or a routed peer.
             // Keep the old reply intact so the client can mark it unverified.
+            if matches!(req, FileMessage::Manage(..))
+                && !(client.negotiated().has(FEAT_FILE_MANAGE)
+                    && backend.negotiated().has(FEAT_FILE_MANAGE))
+            {
+                client.send(&FileMessage::Rejected.encode(epoch)?).await?;
+                return Ok(());
+            }
             if matches!(req, FileMessage::Batch(_))
                 && (!backend
                     .negotiated()

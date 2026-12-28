@@ -317,6 +317,52 @@ def paced(work,home,sid,native):
     require(filecmp.cmp(payload,work/'limited.received',shallow=False),'paced bytes')
 
 
+def manage(work,home,sid,native,secure,jump):
+    for area,options in [('Outbox',[]),('Inbox',['--inbox'])]:
+        root=home/'X-Bridge'/area
+        base=root/'review'
+        dest=base/'archive'
+        dest.mkdir(parents=True)
+        (base/'old.txt').write_bytes(b'alpha')
+        (base/'used.txt').write_bytes(b'keep')
+        listing=cli(native,'files',sid,'--directory','review',*options)
+        require([e['name'] for e in listing['entries']]==['archive','old.txt','used.txt'],area)
+        def refuse(action,*args):
+            rejected(native,action,sid,*args,*options)
+            wait_detach(native,sid)
+        refuse('rename','review/old.txt','used.txt')
+        refuse('rename','review/old.txt','../outside')
+        refuse('move','review','review/archive')
+        refuse('delete','review/old.txt')
+        refuse('delete','review','--yes')
+        require((base/'used.txt').read_bytes()==b'keep','name collision')
+        cli(secure,'rename',sid,'review/old.txt','新 文件.txt',*options)
+        cli(jump,'move',sid,'review/新 文件.txt','review/archive',*options)
+        require((dest/'新 文件.txt').read_bytes()==b'alpha','wrong move')
+        cli(native,'rename',sid,'review/archive','saved',*options)
+        cli(native,'move',sid,'review/saved','.',*options)
+        require((root/'saved/新 文件.txt').read_bytes()==b'alpha','folder not moved')
+        cli(native,'delete',sid,'saved/新 文件.txt','--yes',*options)
+        cli(native,'delete',sid,'saved','--yes',*options)
+        hidden=base/'.hidden'
+        hidden.touch()
+        refuse('delete','review','--recursive','--yes')
+        require((base/'used.txt').read_bytes()==b'keep' and hidden.exists(),'partial recursive delete')
+        hidden.unlink()
+        (base/'inner').mkdir()
+        (base/'inner/ok').write_text('item')
+        cli(secure,'delete',sid,'review','--recursive','--yes',*options)
+        require(not base.exists() and not (root/'saved').exists(),'delete incomplete')
+    audit=[json.loads(row) for row in (work/'transfers.jsonl').read_text().splitlines()]
+    for area in ('Inbox','Outbox'):
+        for event,name,target in [('file_move','review/新 文件.txt','review/archive/新 文件.txt'),
+                                  ('file_rename','review/archive','review/saved'),('file_delete','review',None)]:
+            require(any(row['event']==event and row['details'].get('area')==area
+                        and row['details']['filename']==name and row['details']['destination']==target
+                        and row['outcome']=='ok' for row in audit),('missing edit audit',area,event))
+    print('Remote edits: Inbox + Outbox, TLS/SSH/jump, collision, confirmation, directory preflight and audit passed',flush=True)
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--mib',default=64,type=int,
@@ -335,6 +381,7 @@ def main():
             sid=cli(native,'create','Transfers')['id']
             home=profiles/sid
             desktop_ready(home)
+            manage(work,home,sid,native,ssh(work),portable(work,True))
             batches(work,home,sid,native,ssh(work),portable(work,True))
             resume_files(work,home,sid,native,ssh(work),portable(work,True))
             basic(work,home,sid,native,ssh(work))

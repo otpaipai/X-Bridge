@@ -38,6 +38,8 @@ pub const FEAT_FILE_PAGES: u32 = 1 << 19;
 pub const FEAT_FILE_TREE: u32 = 1 << 20;
 /// Partial files can be reused after verifying their contents.
 pub const FEAT_FILE_RESUME: u32 = 1 << 21;
+/// Explicit, version-checked edits in the session exchange folders.
+pub const FEAT_FILE_MANAGE: u32 = 1 << 22;
 pub const TAG_QUERY_DESKTOP: u16 = 104;
 pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
     | FEAT_CLUSTER_SHADOW
@@ -48,7 +50,8 @@ pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
     | FEAT_DESKTOP_INFO
     | FEAT_FILE_PAGES
     | FEAT_FILE_TREE
-    | FEAT_FILE_RESUME;
+    | FEAT_FILE_RESUME
+    | FEAT_FILE_MANAGE;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2351,7 +2354,17 @@ mod tests {
             version: "0.7.0".into(),
         };
         let current = Requirements::local();
-        assert_eq!(current.features, 0x3fffff);
+        assert_eq!(current.features, 0x7fffff);
+        let before_management = Requirements {
+            features: 0x3fffff,
+            ..current.clone()
+        };
+        assert!(
+            !current
+                .negotiate(&before_management)
+                .unwrap()
+                .has(FEAT_FILE_MANAGE)
+        );
         let previous = Requirements {
             features: 0x1fffff,
             ..current.clone()

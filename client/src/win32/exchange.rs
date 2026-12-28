@@ -209,7 +209,7 @@ fn populate_transfer_items(menu: &Menu<'_>, actions: &Actions) -> Result<()> {
     )?;
     menu.item(
         GET_MANY,
-        tr("Browse Outbox / save multiple…", "浏览 Outbox / 批量保存…"),
+        tr("Browse, save or manage files…", "浏览、批量保存与管理文件…"),
     )?;
     menu.item(CANCEL, tr("Cancel transfer", "取消传输"))?;
     menu.separator()?;
@@ -663,6 +663,7 @@ enum Reply {
 enum FileActivity {
     Idle,
     Listing,
+    Managing,
     Uploading,
     Downloading,
 }
@@ -1235,6 +1236,20 @@ impl Actions {
             return;
         }
         self.activity.set(match req {
+            files::Request::Manage(..) | files::Request::Edit(..) => {
+                let gate = self.dlp_gate();
+                if !gate.menu_upload || !gate.menu_download {
+                    self.status(
+                        hwnd,
+                        tr(
+                            "Bidirectional file access required",
+                            "管理文件需要双向文件权限",
+                        ),
+                    );
+                    return;
+                }
+                FileActivity::Managing
+            }
             files::Request::List | files::Request::Browse(_) => FileActivity::Listing,
             files::Request::Send(_) | files::Request::SendMany(_) => FileActivity::Uploading,
             files::Request::Receive { .. } | files::Request::Fetch(_) => FileActivity::Downloading,
@@ -1340,6 +1355,23 @@ impl Actions {
                         continue;
                     }
                     match result {
+                        Some(Ok(files::Outcome::Edited(area, folder))) => {
+                            self.file(hwnd, files::Request::Manage(area, folder, None));
+                        }
+                        None | Some(Err(_)) if activity == FileActivity::Managing => {
+                            let message = match result {
+                                None => tr("Refresh to verify the remote changes.", "操作已中断，请刷新核对远端结果。"),
+                                Some(Err(err)) if err.to_string().contains("listing changed") => tr(
+                                    "The item changed. Reopen the folder and select it again.",
+                                    "项目已变化，请重新打开目录并选择。",
+                                ),
+                                _ => tr(
+                                    "Could not confirm the operation. Check the folder, policy and server version.",
+                                    "未能确认操作结果，请核对目录、文件策略和服务端版本。",
+                                ),
+                            };
+                            self.status(hwnd, message);
+                        }
                         None => self.status(
                             hwnd,
                             tr(
@@ -1407,11 +1439,10 @@ impl Actions {
                         Some(Ok(files::Outcome::Directory(directory))) => {
                             use dialog::transfers::{Choice, choose_many, local_folder};
                             self.status(hwnd, "");
-                            let choice = self.with_modal(|| choose_many(hwnd, &directory));
+                            let gate=self.dlp_gate();
+                            let choice = self.with_modal(|| choose_many(hwnd, &directory,gate.menu_upload && gate.menu_download));
                             let request = match choice {
-                                Some(Choice::Navigate(folder)) => {
-                                    Some(files::Request::Browse(folder))
-                                }
+                                Some(Choice::Remote(request)) => Some(request),
                                 Some(Choice::Save(names)) => self
                                     .with_modal(|| local_folder(hwnd, false))
                                     .map(|destination| {

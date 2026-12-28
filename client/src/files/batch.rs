@@ -14,6 +14,7 @@ pub struct Selection {
 }
 
 pub struct Directory {
+    pub management: Option<Management>,
     pub folder: Vec<String>,
     pub entries: Vec<Entry>,
     pub complete: bool,
@@ -63,6 +64,7 @@ async fn list(stream: &mut Stream<'_>, folder: Vec<String>) -> Result<Directory>
         }
         if end != PageEnd::More {
             return Ok(Directory {
+                management: None,
                 folder,
                 entries,
                 complete: end == PageEnd::Complete,

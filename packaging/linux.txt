@@ -11,7 +11,7 @@ X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 预检要求 D-Bus、xkbcomp、XKB 键盘规则和程序运行库。XFCE 为推荐桌面，可选组件缺失只提示。
 --desktop xterm 需要 xterm，light-eda 需要 xfwm4 和一种终端（xfce4-terminal 或 xterm）。使用 xstartup 时请检查脚本所需的命令。
 首次配置原生直连推荐用 --auto-tls（配合 xb-server passwd 或系统 PAM 口令认证，支持临时登录与多客户端热配对），
-也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 3），详见 docs/deployment.md 第 1 节与第 4 节。
+也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 1.1.1 或 3.x），详见 docs/deployment.md 第 1 节与第 4 节。
 多用户/HPC 集群节点可使用 ./xb-server node 对接 NIS/LDAP 用户组与模式 1 管理员协同同屏（自动隔离其他管理员桌面）。
 服务端本机可用 ./xb-server create [--desktop-profile ID] / list / kill 直连本地 service.sock 预建或管理后台会话；
 用户会话服务共享宿主 /tmp/.X11-unix（不启用 PrivateTmp 隔离），SSH 或 LSF/Slurm 交互作业可直接设置 DISPLAY=:<N> 将图形/EDA 程序投屏至既有桌面。
@@ -19,7 +19,8 @@ X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 或在 /etc/xbridge/profiles.d/*.conf 发布多种桌面环境（配合 /etc/xbridge/pre-session.d/*.sh 全局环境钩子）供客户端按会话选择。
 系统级每用户服务通过 /etc/pam.d/xbridge-session 继承 PAM 会话栈（pam_nologin、limits.conf、用户 umask 与 logind 会话）。
 多用户网关 xbridge-node.service 不持有 shadow 组权限，通过独立 xbridge-pam.service（/run/xbridge-pam/pam.sock）执行 PAM 校验。
-.deb 包升级时仅平滑重启无状态网关 xbridge-node 与 PAM 服务 xbridge-pam，保留运行中的 xbridge-session@<UID> 用户桌面进程。经网关连接的客户端可能短暂断开，可重新连接。
+DEB 和 RPM 升级时保留运行中的 xbridge-session@<UID> 与个人服务，重启启用的网关、激活套接字和 PAM 服务。经网关连接的客户端可能短暂断开，可重新连接。
+双向文件策略下，xb-client 可用 rename、move、delete 管理 Outbox 内项目。加 --inbox 管理 Inbox。删除需 --yes，非空文件夹另需 --recursive。
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。

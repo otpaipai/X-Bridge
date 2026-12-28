@@ -410,6 +410,10 @@ def test_item2_dlp(work: Path) -> None:
         wait_idle(ep, sid, pw)
         outbox = home / 'X-Bridge/Outbox' / 'secret.gds'
         outbox.write_bytes(b'tape-out data')
+        cli(ep, 'rename', sid, payload.name, 'other', '--inbox', password=pw, error=True)
+        require(inbox.read_bytes()==payload.read_bytes() and ('files','manage') in blocked(audit),
+                'upload-only must deny edits')
+        wait_idle(ep,sid,pw)
         cli(ep, 'files', sid, password=pw, error=True)
         wait_idle(ep, sid, pw)
         cli(ep, 'receive', sid, 'secret.gds', '--out', work / 'secret.gds', password=pw, error=True)
@@ -447,6 +451,9 @@ def test_item2_dlp(work: Path) -> None:
         wait_idle(ep, sid, pw)
         out = home / 'X-Bridge/Outbox' / 'result.csv'
         out.write_bytes(os.urandom(70_001))
+        cli(ep, 'delete', sid, 'result.csv', '--yes', password=pw, error=True)
+        require(out.exists() and ('files','manage') in blocked(audit), 'download-only must deny edits')
+        wait_idle(ep,sid,pw)
         require(cli(ep, 'files', sid, password=pw)['names'] == ['result.csv'], 'List under download-only')
         wait_idle(ep, sid, pw)
         got_file = work / 'result.csv'
@@ -550,6 +557,10 @@ def test_item2_node_intersection(work: Path) -> None:
         require(cli(ep, 'send', sid, payload, password=pwn)['bytes'] == 50_000, 'gateway upload')
         wait_idle(ep, sid, pwn)
         (shome / 'X-Bridge/Outbox/out.txt').write_text('no')
+        cli(ep, 'delete', sid, 'out.txt', '--yes', password=pwn, error=True)
+        require((shome / 'X-Bridge/Outbox/out.txt').read_text()=='no'
+                and ('files','manage') in blocked(node_audit), 'gateway must deny edits')
+        wait_idle(ep,sid,pwn)
         cli(ep, 'files', sid, password=pwn, error=True)
         wait_idle(ep, sid, pwn)
         cli(ep, 'receive', sid, 'out.txt', '--out', base / 'out.txt', password=pwn, error=True)

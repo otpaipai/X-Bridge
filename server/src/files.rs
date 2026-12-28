@@ -1,6 +1,7 @@
 //! File operations are relative to directory descriptors opened on creation
 //! of this private session. A transfer never evaluates a peer-supplied path.
 use crate::dlp::DlpAuditContext;
+mod manage;
 mod tree;
 use anyhow::{Result, bail, ensure};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
@@ -318,6 +319,7 @@ pub async fn serve_with_policy(
                 }
             }
         }
+        Manage(area, path) => manage::serve(stream, folders, active, audit, area, path).await,
         Batch(direction) => tree::serve(stream, folders, active, audit, direction, resume).await,
         _ => {
             transfer(

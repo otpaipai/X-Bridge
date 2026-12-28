@@ -4,7 +4,7 @@ use super::*;
 use launcher::tr;
 use std::{cell::Cell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows_sys::Win32::{System::Com::*, UI::Shell::*};
-use xb_client::files::Directory;
+use xb_client::files::{Area, Change, Directory, Request};
 
 const PATH: i32 = 501;
 const BROWSE: i32 = 502;
@@ -15,6 +15,12 @@ const ALL: i32 = 506;
 const SEARCH: i32 = 507;
 const STATUS: i32 = 508;
 const REFRESH: i32 = 509;
+const MANAGE: i32 = 510;
+const SWITCH: i32 = 511;
+const RENAME: i32 = 512;
+const MOVE: i32 = 513;
+const DELETE: i32 = 514;
+const HERE: i32 = 515;
 
 fn template(title: &str, count: u16, width: u16, height: u16) -> Template {
     let mut t = Template(Vec::new());
@@ -194,7 +200,7 @@ pub(in crate::win32) fn local_folder(owner: HWND, upload: bool) -> Option<PathBu
 }
 
 pub(in crate::win32) enum Choice {
-    Navigate(Vec<String>),
+    Remote(Request),
     Save(Vec<String>),
 }
 struct Picker<'a> {
@@ -229,6 +235,20 @@ fn refresh_buttons(h: HWND, d: &Directory) {
             .get(ids[0])
             .is_some_and(|entry| entry.size.is_none());
     let n = ids.len();
+    if let Some(manager) = &d.management {
+        // SAFETY: the controls are live for this entire modal call.
+        unsafe {
+            EnableWindow(GetDlgItem(h, OPEN), directory as i32);
+            if let Some(moving) = &manager.moving {
+                EnableWindow(GetDlgItem(h, HERE), (moving.folder != d.folder) as i32);
+            } else {
+                for id in [RENAME, MOVE, DELETE] {
+                    EnableWindow(GetDlgItem(h, id), (n == 1) as i32);
+                }
+            }
+        }
+        return;
+    }
     let caption = if launcher::zh() {
         format!("保存所选 ({n})…")
     } else {
@@ -253,6 +273,11 @@ fn refill(h: HWND, d: &Directory) {
         SendMessageW(list, LB_INITSTORAGE, d.entries.len(), 0);
         for folders in [true, false] {
             for (i, e) in d.entries.iter().enumerate() {
+                if let Some(item) = d.management.as_ref().and_then(|m| m.moving.as_ref())
+                    && (e.size.is_some() || (d.folder == item.folder && e.name == item.name))
+                {
+                    continue;
+                }
                 if folders != e.size.is_none()
                     || (!query.is_empty() && !e.name.to_lowercase().contains(&query))
                 {
@@ -278,6 +303,18 @@ fn refill(h: HWND, d: &Directory) {
                 "Some items excluded or scan limit reached.",
                 "部分项目不可传输或已达到扫描上限。",
             )
+        } else if let Some(m) = &d.management {
+            if m.moving.is_some() {
+                tr(
+                    "Open a folder, then choose Move here.",
+                    "打开目标文件夹，然后选择“移到这里”。",
+                )
+            } else {
+                tr(
+                    "Choose one item to manage. Double-click a folder to open.",
+                    "选择一项进行管理，双击打开文件夹。",
+                )
+            }
         } else {
             tr(
                 "Ctrl / Shift to select. Double-click a folder to open.",
@@ -287,6 +324,163 @@ fn refill(h: HWND, d: &Directory) {
         SetDlgItemTextW(h, STATUS, wide(&format!("{count}  ·  {note}")).as_ptr());
     }
     refresh_buttons(h, d);
+}
+
+fn navigate(d: &Directory, folder: Vec<String>) -> Choice {
+    Choice::Remote(match &d.management {
+        None => Request::Browse(folder),
+        Some(m) => Request::Manage(m.area, folder, m.moving.clone()),
+    })
+}
+
+fn new_name(owner: HWND, name: &str) -> Option<String> {
+    let title = tr("Rename remote item", "重命名远端项目");
+    let mut t = template(title, 4, 300, 85);
+    t.control(
+        STATIC,
+        0,
+        [10, 10, 280, 14],
+        NO_PREFIX,
+        tr("New name", "新名称"),
+    );
+    t.control_ex(
+        EDIT,
+        CHALLENGE_INPUT,
+        [10, 26, 280, 18],
+        WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        WS_EX_CLIENTEDGE,
+        name,
+    );
+    t.control(
+        BUTTON,
+        IDOK,
+        [140, 56, 72, 19],
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        tr("Rename", "重命名"),
+    );
+    t.control(
+        BUTTON,
+        IDCANCEL,
+        [218, 56, 72, 19],
+        WS_TABSTOP,
+        tr("Cancel", "取消"),
+    );
+    let mut state = PromptState {
+        limit: 240,
+        result: None,
+    };
+    if t.show_with(
+        owner,
+        Some(prompt_proc),
+        std::ptr::from_mut(&mut state) as LPARAM,
+    ) != IDOK as isize
+    {
+        return None;
+    }
+    let value = state.result?;
+    if value == name {
+        return None;
+    }
+    if xb_protocol::exchange::check_name(&value).is_err() {
+        info(
+            owner,
+            title,
+            tr(
+                "Enter one valid file name without a path.",
+                "请填写有效的单个名称，不含路径。",
+            ),
+        );
+        return None;
+    }
+    Some(value)
+}
+
+fn manage_choice(h: HWND, d: &Directory, id: i32) -> Option<Choice> {
+    let m = d.management.as_ref()?;
+    let available = |name: &str| {
+        if d.entries.iter().any(|e| e.name == name) {
+            info(
+                h,
+                tr("Name in use", "同名项目"),
+                tr(
+                    "The destination already contains that name. Choose a different name or folder.",
+                    "目标位置已有同名项目。请更换名称或选择其他文件夹。",
+                ),
+            );
+            false
+        } else {
+            true
+        }
+    };
+    if id == HERE {
+        let moving = m.moving.clone()?;
+        return (moving.folder != d.folder && available(&moving.name))
+            .then(|| Choice::Remote(Request::Edit(moving, Change::Move(d.folder.clone()))));
+    }
+    if m.moving.is_some() {
+        return None;
+    }
+    if id == SWITCH {
+        let area = if m.area == Area::Inbox {
+            Area::Outbox
+        } else {
+            Area::Inbox
+        };
+        return Some(Choice::Remote(Request::Manage(area, vec![], None)));
+    }
+    let [index] = *selected(h).as_slice() else {
+        return None;
+    };
+    let item = d.select(index)?;
+    let change = match id {
+        RENAME => {
+            let to = new_name(h, &item.name)?;
+            if !available(&to) {
+                return None;
+            }
+            Change::Rename(to)
+        }
+        MOVE => {
+            return Some(Choice::Remote(Request::Manage(
+                m.area,
+                d.folder.clone(),
+                Some(item),
+            )));
+        }
+        DELETE => {
+            let recursive = d.entries[index].size.is_none();
+            let detail = if recursive {
+                tr(
+                    "The folder and ALL its contents will be permanently deleted.",
+                    "此文件夹及其全部内容将被永久删除。",
+                )
+            } else {
+                tr(
+                    "The file will be permanently deleted.",
+                    "此文件将被永久删除。",
+                )
+            };
+            let path = d
+                .folder
+                .iter()
+                .chain([&item.name])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("/");
+            let body = format!("{detail}\r\n\r\n{} / {path}", m.area.label());
+            if !confirm(
+                h,
+                tr("Delete remote item?", "确认删除远端项目？"),
+                &body,
+                tr("Delete", "删除"),
+            ) {
+                return None;
+            }
+            Change::Delete { recursive }
+        }
+        _ => return None,
+    };
+    Some(Choice::Remote(Request::Edit(item, change)))
 }
 
 unsafe extern "system" fn picker_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -324,7 +518,16 @@ unsafe extern "system" fn picker_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             refresh_buttons(h, d);
                             return 1;
                         }
-                        ALL => {
+                        MANAGE if d.management.is_none() => {
+                            Choice::Remote(Request::Manage(Area::Outbox, d.folder.clone(), None))
+                        }
+                        SWITCH | RENAME | MOVE | DELETE | HERE => {
+                            let Some(action) = manage_choice(h, d, id) else {
+                                return 1;
+                            };
+                            action
+                        }
+                        ALL if d.management.is_none() => {
                             SendDlgItemMessageW(h, ITEMS, LB_SETSEL, 1, -1);
                             refresh_buttons(h, d);
                             return 1;
@@ -334,7 +537,7 @@ unsafe extern "system" fn picker_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             if id == UP {
                                 path.pop();
                             }
-                            Choice::Navigate(path)
+                            navigate(d, path)
                         }
                         OPEN | ITEMS | IDOK if id != ITEMS || code == LBN_DBLCLK => {
                             let indices = selected(h);
@@ -348,10 +551,15 @@ unsafe extern "system" fn picker_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             else {
                                 return 1;
                             };
-                            if id != IDOK && items.len() == 1 && items[0].size.is_none() {
+                            if (id != IDOK || d.management.is_some())
+                                && items.len() == 1
+                                && items[0].size.is_none()
+                            {
                                 let mut path = d.folder.clone();
                                 path.push(items[0].name.clone());
-                                Choice::Navigate(path)
+                                navigate(d, path)
+                            } else if d.management.is_some() {
+                                return 1;
                             } else {
                                 Choice::Save(items.into_iter().map(|e| e.name.clone()).collect())
                             }
@@ -380,14 +588,36 @@ unsafe extern "system" fn picker_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     })
 }
 
-pub(in crate::win32) fn choose_many(owner: HWND, directory: &Directory) -> Option<Choice> {
-    let mut t = template(
-        tr("Outbox · Files and folders", "Outbox · 文件与文件夹"),
-        11,
-        406,
-        295,
-    );
-    let path = format!("Outbox / {}", directory.folder.join(" / "));
+pub(in crate::win32) fn choose_many(
+    owner: HWND,
+    directory: &Directory,
+    can_manage: bool,
+) -> Option<Choice> {
+    let manager = directory.management.as_ref();
+    let moving = manager.and_then(|m| m.moving.as_ref());
+    let area = manager.map_or(Area::Outbox, |m| m.area);
+    let (title, count) = if let Some(item) = moving {
+        (
+            format!("{}  {}", tr("Move remote item", "移动远端项目"), item.name),
+            11,
+        )
+    } else if manager.is_some() {
+        (
+            format!(
+                "{} · {}",
+                area.label(),
+                tr("Manage remote files", "管理远端文件")
+            ),
+            13,
+        )
+    } else {
+        (
+            tr("Outbox · Files and folders", "Outbox · 文件与文件夹").to_owned(),
+            11 + u16::from(can_manage),
+        )
+    };
+    let mut t = template(&title, count, 406, 295);
+    let path = format!("{} / {}", area.label(), directory.folder.join(" / "));
     t.control(STATIC, 0, [10, 12, 251, 16], NO_PREFIX | 0x4000, &path);
     t.control(BUTTON, UP, [264, 9, 64, 18], WS_TABSTOP, tr("Up", "上一级"));
     t.control(
@@ -406,13 +636,32 @@ pub(in crate::win32) fn choose_many(owner: HWND, directory: &Directory) -> Optio
         WS_EX_CLIENTEDGE,
         "",
     );
-    t.control(
-        BUTTON,
-        ALL,
-        [332, 32, 64, 18],
-        WS_TABSTOP,
-        tr("Select all", "全选"),
-    );
+    if manager.is_some() {
+        let other = if area == Area::Inbox {
+            "Outbox"
+        } else {
+            "Inbox"
+        };
+        t.control(
+            BUTTON,
+            SWITCH,
+            [332, 32, 64, 18],
+            if moving.is_some() {
+                WS_DISABLED
+            } else {
+                WS_TABSTOP
+            },
+            other,
+        );
+    } else {
+        t.control(
+            BUTTON,
+            ALL,
+            [332, 32, 64, 18],
+            WS_TABSTOP,
+            tr("Select all", "全选"),
+        );
+    }
     t.control_ex(
         0x83,
         ITEMS,
@@ -432,13 +681,54 @@ pub(in crate::win32) fn choose_many(owner: HWND, directory: &Directory) -> Optio
         WS_TABSTOP,
         tr("Open folder", "打开文件夹"),
     );
-    t.control(
-        BUTTON,
-        IDOK,
-        [204, 262, 120, 20],
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        tr("Save selected…", "保存所选…"),
-    );
+    if moving.is_some() {
+        t.control(
+            BUTTON,
+            HERE,
+            [204, 262, 120, 20],
+            WS_TABSTOP,
+            tr("Move here", "移到这里"),
+        );
+    } else if manager.is_some() {
+        t.control(
+            BUTTON,
+            RENAME,
+            [102, 262, 66, 20],
+            WS_TABSTOP,
+            tr("Rename…", "重命名…"),
+        );
+        t.control(
+            BUTTON,
+            MOVE,
+            [173, 262, 66, 20],
+            WS_TABSTOP,
+            tr("Move…", "移动…"),
+        );
+        t.control(
+            BUTTON,
+            DELETE,
+            [258, 262, 66, 20],
+            WS_TABSTOP,
+            tr("Delete…", "删除…"),
+        );
+    } else {
+        if can_manage {
+            t.control(
+                BUTTON,
+                MANAGE,
+                [102, 262, 96, 20],
+                WS_TABSTOP,
+                tr("Manage files…", "管理远端文件…"),
+            );
+        }
+        t.control(
+            BUTTON,
+            IDOK,
+            [204, 262, 120, 20],
+            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            tr("Save selected…", "保存所选…"),
+        );
+    }
     t.control(
         BUTTON,
         IDCANCEL,

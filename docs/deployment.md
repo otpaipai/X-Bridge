@@ -64,7 +64,7 @@ target/release/xb-server serve \
 
 AlmaLinux 8 等系统若只有 OpenSSL 1.1.1，可用前面的 `--auto-tls` 配对流程，或由站点提供现有证书和私钥。
 
-`init-tls` 只在本机运行，依赖 `/usr/bin/openssl` 3，不监听端口，适合完全关闭口令登录（纯双向证书）的环境。要从另一台 Windows 机器访问，在**生成前**把 `--host` 替换或增加为实际输入的服务器名或 IP，如 `--host desktop.example --host 192.0.2.10`。不写端口或方括号。
+`init-tls` 只在本机运行，依赖 `/usr/bin/openssl` 1.1.1 或 3.x，不监听端口，适合完全关闭口令登录（纯双向证书）的环境。要从另一台 Windows 机器访问，在**生成前**把 `--host` 替换或增加为实际输入的服务器名或 IP，如 `--host desktop.example --host 192.0.2.10`。不写端口或方括号。
 
 ~~~bash
 base="$HOME/.config/xbridge"
@@ -207,7 +207,7 @@ target/release/xb-server serve \
 
 **断开、注销与启动器**　关闭查看窗口或选择“断开并保留桌面”只断开连接，应用继续运行。在远端桌面内注销、桌面进程退出或会话被终止时，服务端发送 `Control::Complete`，查看器回复 `Detach` 后干净关闭窗口，不进入自动重连。启动器会话列表中的“注销会话”需再次确认后终止桌面。会话正被其他查看器使用时，启动器提供“结束”（Terminate）按钮，确认后强制断开所有接入画面并关闭桌面及应用。仍有查看窗口打开时，关闭启动器只会隐藏到后台，等所有查看器退出后再结束进程。
 
-**数据出口策略（DLP）提示**　0.9 查看器连接后通过 `QueryPolicy` 获取服务端生效策略：被禁止方向的“自动同步剪贴板”、“取回远端剪贴板文本”、“发送本机剪贴板文本”、“发送文件到远端 Inbox（可多选）…”、“发送整个文件夹到 Inbox…”、“浏览 Outbox / 批量保存…”、“从远端 Outbox 保存…”菜单项置灰，“连接状态…”对话框中显示“安全策略 (DLP)”一行。策略配置见第 6 节。
+**数据出口策略（DLP）提示**　0.9 查看器连接后通过 `QueryPolicy` 获取服务端生效策略：被禁止方向的“自动同步剪贴板”、“取回远端剪贴板文本”、“发送本机剪贴板文本”、“发送文件到远端 Inbox（可多选）…”、“发送整个文件夹到 Inbox…”、“浏览、批量保存与管理文件…”、“从远端 Outbox 保存…”菜单项置灰，“连接状态…”对话框中显示“安全策略 (DLP)”一行。策略配置见第 6 节。
 
 **自动双向剪贴板与 X11 `PRIMARY` 选区同步**　0.7.0 起连接期间默认开启双向 UTF-8 文本剪贴板自动同步（单次上限 1 MiB，自动执行 Windows `CRLF` 与 Linux `LF` 换行转换），同时桥接 Linux X11 `CLIPBOARD` 与 **`PRIMARY` 选区**：在远端 `xterm`、Cadence Virtuoso CIW、`gvim` 等 EDA 工具中用鼠标拖选高亮文本即可直接回到 Windows 粘贴；在 Windows 复制文本后也可直接在远端窗口点击**鼠标中键**（或按 `Ctrl+V` / `Shift+Insert`）粘贴。接收时若本机刚复制了更新内容，保留本机新内容。需要手动同步时，使用“传输 → 取回远端剪贴板文本 / 发送本机剪贴板文本”。协同旁路（Shadow）连接不访问宿主剪贴板与文件通道。
 
@@ -232,9 +232,18 @@ target/release/xb-server serve \
 批量和目录操作要求客户端、沿途网关及桌面后端均支持 0.9.5。升级网关后保留的旧桌面可继续使用原单文件收发。若工作尚未保存，请保留旧桌面，另建一个新版桌面使用新功能。
 
 - **发送文件**　在查看器“传输”中选择“发送文件到远端 Inbox（可多选）…”，用 Ctrl 或 Shift 多选同一位置的文件。要保留目录结构，选择“发送整个文件夹到 Inbox…”，通过“浏览”选择文件夹或粘贴完整本机路径。
-- **取回文件**　选“浏览 Outbox / 批量保存…”，双击文件夹进入下一级。可搜索当前目录、刷新、返回上一级、Ctrl / Shift 多选或全选当前筛选结果。选择一个文件夹并点“保存所选”会连同其内容保存。请选择已有的本机目录。原单文件入口仍可另存为新文件名。
+- **取回文件**　选“浏览、批量保存与管理文件…”，双击文件夹进入下一级。可搜索当前目录、刷新、返回上一级、Ctrl / Shift 多选或全选当前筛选结果。选择一个文件夹并点“保存所选”会连同其内容保存。请选择已有的本机目录。原单文件入口仍可另存为新文件名。
 - **完成与取消**　一个批次沿用开始时的限速和方向策略。按顶层项目顺序处理，逐文件传输，保留空目录。每个顶层文件夹在其内容全部收到后才提交。同名冲突、不可传输的子项或取消会停止该批次，已提交的项目保留。不会合并、覆盖或删除已有目标。中断后先确认两端已完成的项目，再选余项重试。
 - **范围**　仅处理 Inbox 与 Outbox，最多 32 层目录，每批最多 16,384 个项目（含子目录），单文件最多 8 GiB。每次目录扫描最多检查 16,384 个条目。隐藏名、特殊文件、链接、不可移植名称或同层仅大小写不同的名称可能阻止整目录传输。目录列表不完整时可选择已列出的文件，递归取回不完整目录时会停止。只传文件内容和目录结构，不复制权限、时间戳或扩展属性。
+
+### 远端文件管理
+
+在查看器中打开“传输 → 浏览、批量保存与管理文件 → 管理远端文件”。默认管理当前 Outbox 目录。点击右上方的 Inbox 或 Outbox 切换到相应根目录。此功能要求客户端、网关和桌面服务均支持文件管理，且网关和桌面均允许双向传输。协助连接不能使用。
+
+- **重命名**　选中一个文件或目录，点击“重命名”，直接输入新名称。只改当前项目的名称。
+- **移动**　点击“移动”，双击进入目标文件夹，或点“上一级”，再点“移到这里”。只能移到同一个交换区的已有目录。重命名和移动均拒绝覆盖同名目标。
+- **删除**　确认框默认选择取消。确认后会永久删除，文件夹包含其中的全部内容。请先停下仍在写入这些文件的应用。递归删除会在开始前检查整个目录，遇到链接、隐藏文件、不支持的项目或超过深度和数量上限会拒绝。执行期间发生并发改动、权限变化或断线，目录可能只删除了一部分。重新查看目录再决定是否重试。
+- **结果核对**　客户端会核对选中项目的版本。列表过期、操作中断或未收到回执时请刷新目录，客户端不会自动重试修改操作。若升级后保留了旧版会话进程，保存工作并切换到新版服务后再使用管理功能。
 
 ### 命令行
 
@@ -255,6 +264,13 @@ target/release/xb-client --ssh workstation files "$id" --directory .
 target/release/xb-client --ssh workstation files "$id" --directory results/tt
 target/release/xb-client --ssh workstation receive "$id" --from results/tt wave.csv logs --into ./saved
 target/release/xb-client --ssh workstation receive "$id" result.txt --out new-result.txt
+# 管理现有项目。默认使用 Outbox，添加 --inbox 可改用 Inbox。点号表示根目录。
+target/release/xb-client --ssh workstation files "$id" --inbox --directory .
+target/release/xb-client --ssh workstation rename "$id" results/tt/wave.csv wave-final.csv
+target/release/xb-client --ssh workstation move "$id" results/tt/wave-final.csv .
+# 仅在确认不再需要相应文件或目录后执行。非空目录必须显式追加 --recursive。
+# target/release/xb-client --ssh workstation delete "$id" old.log --yes
+# target/release/xb-client --ssh workstation delete "$id" old-run --inbox --yes --recursive
 target/release/xb-client --ssh workstation info "$id"
 target/release/xb-client --ssh workstation observe "$id" --ticks 20
 target/release/xb-client --ssh workstation terminate "$id" --epoch "$epoch"
@@ -359,6 +375,8 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 
 ## 5. 预览包的安装、升级和移除
 
+DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。重启网关后可以重新连接。新版可执行文件安装到磁盘后，已运行的会话进程仍使用旧代码。请等用户保存工作、退出桌面后再切换服务版本。卸载前也请先保存工作。卸载会停止当前系统服务和活跃的个人服务，保留用户数据和已有的 linger 设置。
+
 0.2.0 增加独立输入消息，0.3.0 增加流水发送、无损平移补图、自适应帧压缩与跨帧掩码，0.4.0 增加服务端本机建会话与 `xstartup` 桌面环境配置、启动器分级预设与新建桌面规格卡片、全屏浮动工具条与正交缩放开关，0.5.0 增加 `--auto-tls` 免手动导证书、账号口令临时登录与多客户端热配对、SSH 一键自动配对 TLS、HPC 多节点会话发现与 NIS/LDAP 管理员模式 1 协同同屏，0.5.1 增加跨发行版原生 `Xsession` + 登录 Shell（含 `tcsh/csh`）桌面启动链、多用户按需会话激活、`Lanczos-2`/`Catmull-Rom` 高清缩放重采样与全屏悬浮胶囊窗亚像素抗锯齿渲染，0.6.0 增加每会话桌面规格目录（`/etc/xbridge/profiles.d/*.conf`）与客户端按会话选桌面环境及目标计算节点、集群全局前置环境钩子（`/etc/xbridge/pre-session.d/*.sh`）、完整 PAM 会话栈（`/etc/pam.d/xbridge-session` 继承 `limits.conf`/用户 `umask`/`logind` 并设 `LimitNOFILE=524288`）及共享 NFS `$HOME` 节点本地运行时隔离，0.7.0 增加 `F8` 查看器菜单与特殊按键快捷键、自动双向剪贴板与 X11 `PRIMARY` 中键选区同步、`7680×2160` 超宽/双 4K 像素容量、共享 `/tmp/.X11-unix` 支持 SSH `DISPLAY=:<N>` 投屏、完整无头 `Xvfb`/Mesa `llvmpipe` 运行时依赖声明及零停机 `.deb` 热升级，0.8.0 增加向后兼容能力位协商、独立 `xbridge-pam.service` 权限分离（移除 `xbridge-node.service` 的 `SupplementaryGroups=shadow`）、企业 LDAP/SSSD/AD 高 UID（`>= 100000` 等，排除 `65534` 与 `4294967295`）按需激活与并发线程池、已配对设备管理与吊销、独立 `packaging/assets/` 资源目录及基于 `SOURCE_DATE_EPOCH` 的可复现 `.deb` 构建，0.9.0 增加 glibc 2.28 通用 Linux 构建、纯 Python 可复现 `.rpm`（RHEL/Rocky/Alma 8–9、SLES）、XFCE 改为 `Recommends`、数据出口策略（DLP）与 SHA-256 JSON 审计日志、多轮 PAM 双因素登录、`F8` 唯一本地热键与全屏系统键转发、断线自动重连及内置 SSH 交互式口令/`keyboard-interactive` 登录，0.9.1 修正新网关接回 `0.6.0`/`0.7.0` 存量会话后端的握手兼容性、按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）、加引号的 DLP 配置样例、`--max-size` 显式分辨率上限约束、GitHub 资产文件名统一 `.preview`（包内仍保留 `~preview`）及 `make release-packages` 干净目录四包一键构建验收。已在本机实测 `0.6.0–0.9.0` 与 `0.9.1` 客户端/服务端在 TLS、OpenSSH、内置 SSH、跳板上的双向列表，以及 `0.9.1` 网关接回在运行 `0.6.0–0.9.0` 桌面（保留桌面 ID、首帧、输入与两次附加）均通过。仍建议尽量成对更新 Linux 服务和 Windows 程序。新版握手会核对基础能力与消息上限。旧端可能只报连接提前关闭。同版不同预览构建也请手工核对 BUILD.txt 的源码摘要。
 
 两个包分别供 Linux x86_64（glibc 2.28 及以上）和 Windows x64 使用。核对从可信渠道得到的发行包 SHA256SUMS，解压到独立目录，再核对两端 BUILD.txt 末行的源码摘要。包内 SHA256SUMS 可用于发现解压损坏，摘要本身不提供发布方身份认证。这是未签名的开发预览。
@@ -386,7 +404,7 @@ target/release/xb-server node --listen 0.0.0.0:14500 --auto-tls \
 - `--clipboard-policy bidirectional|c2s-only|s2c-only|off`（默认 `bidirectional`）：限制剪贴板方向。`c2s-only` 只允许本机 → 远端粘贴（远端 `Clipboard::Read` 返回 `Unsupported`，后台 `Watch` 不下发任何远端文本）；`s2c-only` 只允许远端 → 本机复制；`off` 双向关闭。
 - `--file-policy bidirectional|upload-only|download-only|off`（默认 `bidirectional`）：限制 `~/X-Bridge/Inbox`（上传）与 `~/X-Bridge/Outbox`（列表/下载）文件通道方向，被拒绝的请求返回 `FileMessage::Rejected`。Shadow（协同）连接始终不能访问剪贴板与文件通道。
 - 桌面配置 `/etc/xbridge/profiles.d/*.conf` 可再写 `clipboard_policy=` / `file_policy=`（取值同上）对单个桌面进一步收紧，与命令行策略取交集；取值非法时该配置拒绝加载。
-- `--audit-log stderr|off|<路径>`：结构化 JSON 审计日志（每行一个对象：`{"ts_ms","event","user","peer","node","session","outcome","details"}`）。事件包括 `auth_login`、`auth_mfa_challenge`、`device_pair`、`device_revoke`、`session_create`、`session_attach`、`session_terminate`、`shadow_attach`、`file_upload` / `file_download`（`details` 含 `filename`、`bytes` 与 `sha256:<64 位十六进制>`）以及 `dlp_blocked`（`channel`、`operation`、`policy`）。网关默认 `stderr`（进入 `journald`），会话服务默认 `off`。指定路径时以追加方式、`0600` 权限打开（拒绝符号链接），文件须可由服务账户写入（网关为 `xbridge-node`，`/var/lib/xbridge-node/` 已在单元的 `ReadWritePaths` 中）。原有 `AUDIT ...` / `xbridge-auth:` 文本行保持不变。
+- `--audit-log stderr|off|<路径>`：结构化 JSON 审计日志（每行一个对象：`{"ts_ms","event","user","peer","node","session","outcome","details"}`）。事件包括 `auth_login`、`auth_mfa_challenge`、`device_pair`、`device_revoke`、`session_create`、`session_attach`、`session_terminate`、`shadow_attach`、`file_upload` / `file_download`（`details` 含 `filename`、`bytes` 与 `sha256:<64 位十六进制>`）、`file_rename` / `file_move` / `file_delete`（交换区、相对路径、目标与递归标记）以及 `dlp_blocked`（`channel`、`operation`、`policy`）。网关默认 `stderr`（进入 `journald`），会话服务默认 `off`。指定路径时以追加方式、`0600` 权限打开（拒绝符号链接），文件须可由服务账户写入（网关为 `xbridge-node`，`/var/lib/xbridge-node/` 已在单元的 `ReadWritePaths` 中）。原有 `AUDIT ...` / `xbridge-auth:` 文本行保持不变。
 
 ~~~text
 # /etc/xbridge/node.env —— 洁净室：允许粘贴/上传进入，禁止任何数据流出（含空格值须加单引号）

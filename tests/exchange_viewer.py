@@ -230,6 +230,58 @@ def folders(env,work,home):
     print('Win32 folder upload and multi-selection download passed',flush=True)
 
 
+def manage(env,home):
+    outbox=home/'X-Bridge/Outbox'
+    (outbox/'first').mkdir()
+    (outbox/'first/inside').write_bytes(b'folder data')
+    (outbox/'target').mkdir()
+    def dialog(name):
+        wait_for(lambda:name in tree(env))
+        time.sleep(.24)
+    def click_after(n):
+        for _ in range(n):
+            chord(env,23)  # Tab
+        chord(env,65)      # Space
+    hot(env,'browse')
+    dialog('Files and folders')
+    click_after(1)
+    dialog('Manage remote files')
+    chord(env,110)
+    click_after(2)
+    dialog('Rename remote item')  # The original name should already be selected.
+    for k in 'renamed':
+        chord(env,k)
+    chord(env,36)
+    wait_for(lambda:(outbox/'renamed').is_dir())
+    dialog('Manage remote files')
+    chord(env,110)
+    click_after(3)
+    dialog('Move remote item')
+    chord(env,110)
+    click_after(1)
+    time.sleep(.6)
+    dialog('Move remote item')
+    click_after(1)
+    wait_for(lambda:(outbox/'target/renamed/inside').exists())
+    require((outbox/'target/renamed/inside').read_bytes()==b'folder data','remote move')
+    dialog('Manage remote files')
+    chord(env,110)
+    click_after(4)
+    dialog('Delete remote item?')
+    chord(env,36)  # non-destructive default
+    time.sleep(.25)
+    require((outbox/'target/renamed/inside').exists(),'Enter deleted without explicit confirmation')
+    chord(env,65)
+    dialog('Delete remote item?')
+    chord(env,113)
+    chord(env,36)
+    wait_for(lambda:not (outbox/'target').exists())
+    dialog('Manage remote files')
+    chord(env,9)
+    wait_for(lambda:'Manage remote files' not in tree(env))
+    print('Win32 remote rename, browse to move, cancel and confirm folder deletion passed',flush=True)
+
+
 def check(env,work,home,name):
     inner=xenv(home)
     pos=compare(env,home)
@@ -251,6 +303,7 @@ def check(env,work,home,name):
     if name=='tls':
         multi_upload(env,work,home)
         folders(env,work,home)
+        manage(env,home)
         # Unscaled placement on a large monitor and both fullscreen modes.
         hot(env,'1')
         hot(env,'f')

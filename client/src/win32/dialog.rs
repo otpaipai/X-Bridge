@@ -85,6 +85,9 @@ unsafe extern "system" fn prompt_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if !input.is_null() {
                         SendMessageW(input, EM_LIMITTEXT, (*(lp as *const PromptState)).limit, 0);
                         SetFocus(input);
+                        if GetWindowTextLengthW(input) > 0 {
+                            SendMessageW(input, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+                        }
                     }
                     0
                 }

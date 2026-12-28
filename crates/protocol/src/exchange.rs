@@ -98,8 +98,54 @@ fn put_names(buf: &mut Vec<u8>, names: Vec<String>, end: Option<PageEnd>) -> Res
     Ok(())
 }
 
+/// Management is separate from the two directional file batches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Area {
+    Inbox,
+    Outbox,
+}
+
+impl Area {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inbox => "Inbox",
+            Self::Outbox => "Outbox",
+        }
+    }
+}
+
+pub type Revision = [u8; 16];
+#[derive(Clone, PartialEq, Eq)]
+pub enum Change {
+    Rename(String),
+    Move(Vec<String>),
+    Delete { recursive: bool },
+}
+
+fn put_folder(buf: &mut Vec<u8>, parts: Vec<String>) -> Result<()> {
+    if parts.len() > MAX_DEPTH {
+        return Err(Error::Limit);
+    }
+    buf.push(parts.len() as u8);
+    for part in parts {
+        put_name(buf, &part)?;
+    }
+    Ok(())
+}
+
+fn read_folder(r: &mut Reader<'_>) -> Result<Vec<String>> {
+    let count = usize::from(r.take(1)?[0]);
+    if count > MAX_DEPTH {
+        return Err(Error::Limit);
+    }
+    (0..count).map(|_| read_name(r)).collect()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum FileMessage {
+    Manage(Area, Vec<String>),
+    Inventory(Vec<(Entry, Revision)>, PageEnd),
+    Edit(String, Revision, Change),
     Batch(Direction),
     Enter(String),
     Leave,
@@ -125,6 +171,9 @@ impl fmt::Debug for FileMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use FileMessage::*;
         f.write_str(match self {
+            Manage(..) => "Manage",
+            Inventory(..) => "Inventory",
+            Edit(..) => "Edit",
             Batch(_) => "Batch",
             Enter(_) => "Enter",
             Leave => "Leave",
@@ -182,6 +231,41 @@ impl FileMessage {
         }
         let mut body = Vec::new();
         let (kind, frame) = match self {
+            Manage(area, path) => {
+                put_folder(&mut body, path)?;
+                (24, u64::from(area == Area::Outbox))
+            }
+            Edit(name, rev, change) => {
+                put_name(&mut body, &name)?;
+                body.extend_from_slice(&rev);
+                let mode = match change {
+                    Change::Rename(to) => {
+                        put_name(&mut body, &to)?;
+                        0
+                    }
+                    Change::Move(path) => {
+                        put_folder(&mut body, path)?;
+                        1
+                    }
+                    Change::Delete { recursive } => 2 + u64::from(recursive),
+                };
+                (26, mode)
+            }
+            Inventory(items, end) => {
+                if items.len() > ENTRIES || (end == PageEnd::More && items.len() != ENTRIES) {
+                    return Err(Error::Limit);
+                }
+                body.push(items.len() as u8);
+                for (entry, rev) in items {
+                    put_name(&mut body, &entry.name)?;
+                    if entry.size.is_some_and(|n| n > FILE_LIMIT) {
+                        return Err(Error::Limit);
+                    }
+                    body.extend_from_slice(&entry.size.unwrap_or(u64::MAX).to_le_bytes());
+                    body.extend_from_slice(&rev);
+                }
+                (25, end as u64)
+            }
             Batch(direction) => (12, u64::from(direction == Direction::Download)),
             Enter(name) => {
                 put_name(&mut body, &name)?;
@@ -274,12 +358,27 @@ impl FileMessage {
             12 if n == 1 => Batch(Direction::Download),
             13 if n == 0 => Enter(read_name(&mut r)?),
             14 if n == 0 => Leave,
-            15 if n <= 2 => {
+            24 if n <= 1 => Manage(
+                if n == 0 { Area::Inbox } else { Area::Outbox },
+                read_folder(&mut r)?,
+            ),
+            26 if n <= 3 => {
+                let name = read_name(&mut r)?;
+                let rev = r.take(16)?.try_into().unwrap();
+                let action = match n {
+                    0 => Change::Rename(read_name(&mut r)?),
+                    1 => Change::Move(read_folder(&mut r)?),
+                    _ => Change::Delete { recursive: n == 3 },
+                };
+                Edit(name, rev, action)
+            }
+            15 | 25 if n <= 2 => {
                 let count = usize::from(r.take(1)?[0]);
                 if count > ENTRIES || (n == 0 && count != ENTRIES) {
                     return Err(Error::Limit);
                 }
                 let mut entries = Vec::with_capacity(count);
+                let mut marked = Vec::new();
                 for _ in 0..count {
                     let name = read_name(&mut r)?;
                     let size = match u64::from_le_bytes(r.take(8)?.try_into().unwrap()) {
@@ -287,16 +386,23 @@ impl FileMessage {
                         n if n <= FILE_LIMIT => Some(n),
                         _ => return Err(Error::Limit),
                     };
-                    entries.push(Entry { name, size });
+                    let entry = Entry { name, size };
+                    if kind == 25 {
+                        marked.push((entry, r.take(16)?.try_into().unwrap()));
+                    } else {
+                        entries.push(entry);
+                    }
                 }
-                Children(
-                    entries,
-                    match n {
-                        0 => PageEnd::More,
-                        1 => PageEnd::Complete,
-                        _ => PageEnd::Truncated,
-                    },
-                )
+                let end = match n {
+                    0 => PageEnd::More,
+                    1 => PageEnd::Complete,
+                    _ => PageEnd::Truncated,
+                };
+                if kind == 25 {
+                    Inventory(marked, end)
+                } else {
+                    Children(entries, end)
+                }
             }
             0 if n == 0 => List,
             10 if n == 0 => ListPages,
@@ -446,6 +552,57 @@ mod tests {
         short.body.pop();
         assert!(FileMessage::decode(short, 1).is_err());
         assert!(Offset(FILE_LIMIT + 1).encode(1).is_err());
+    }
+
+    #[test]
+    fn remote_edit_messages_are_bounded_and_cannot_target_the_root() {
+        use FileMessage::*;
+        for msg in [
+            Manage(Area::Inbox, vec![]),
+            Manage(Area::Outbox, vec!["目录".into(); MAX_DEPTH]),
+            Edit("one".into(), [1; 16], Change::Rename("two".into())),
+            Edit("one".into(), [2; 16], Change::Move(vec![])),
+            Edit("one".into(), [3; 16], Change::Delete { recursive: false }),
+            Edit("one".into(), [4; 16], Change::Delete { recursive: true }),
+            Inventory(
+                vec![
+                    (
+                        Entry {
+                            name: "x".repeat(NAME_BYTES),
+                            size: None
+                        },
+                        [2; 16]
+                    );
+                    ENTRIES
+                ],
+                PageEnd::More,
+            ),
+        ] {
+            let mut p = msg.clone().encode(3).unwrap();
+            assert_eq!(FileMessage::decode(p.clone(), 3).unwrap(), msg);
+            p.body.push(0);
+            assert!(FileMessage::decode(p, 3).is_err());
+        }
+        assert!(
+            Manage(Area::Inbox, vec!["x".into(); MAX_DEPTH + 1])
+                .encode(1)
+                .is_err()
+        );
+        assert!(
+            Edit(".".into(), [0; 16], Change::Delete { recursive: true })
+                .encode(1)
+                .is_err()
+        );
+        assert!(
+            Edit("x".into(), [0; 16], Change::Move(vec!["..".into()]))
+                .encode(1)
+                .is_err()
+        );
+        assert!(
+            Edit("x".into(), [0; 16], Change::Rename("a/b".into()))
+                .encode(1)
+                .is_err()
+        );
     }
 
     #[test]

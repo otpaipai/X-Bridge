@@ -45,7 +45,7 @@ After installing, run `/opt/xbridge/check-runtime.sh --desktop auto --real-home`
 
 ## Viewer experience
 
-- **Batch transfers and folders**　Send multiple files or an entire directory. After an interruption, reselect the same file and destination to verify and resume the transfer. Browse Outbox to filter, open subfolders and select items with Ctrl or Shift. Existing items are preserved.
+- **Batch transfers and folders**　Send multiple files or an entire directory. After an interruption, reselect the same file and destination to verify and resume the transfer. With bidirectional file access, you can rename, move or permanently delete items within Inbox or Outbox. Browse Outbox to filter, open subfolders and select items with Ctrl or Shift. Existing items are preserved.
 - **Selected monitors**　Use F8 to select displays individually. Uncheck the last one to restore the window. Gaps between selected displays hide the corresponding part of the remote desktop. Prefer adjacent screens.
 
 - **Scaling**: HiDPI, viewport-clipped `Lanczos-2` / `Catmull-Rom` scaling; up to `7680×2160` ultrawide or dual-4K.
