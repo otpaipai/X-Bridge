@@ -139,6 +139,7 @@ impl Desktop {
         }
         let mut replacements = vec![];
         let mut frame_shifts: Vec<(i32, i32)> = Vec::new();
+        let mut remaining_2d_steps = motion::BUDGET_2D_STEPS;
         let kept_bytes = |bands: &[Band]| -> usize {
             bands
                 .iter()
@@ -172,35 +173,40 @@ impl Desktop {
                         bgra: sub_bgra,
                         ..
                     } = crop(rect, bgra, bands[0])
-                    && let Some(inner) =
-                        motion::plan(surface, sub_rect, &sub_bgra, budget, &mut stats)
                 {
-                    match inner {
-                        Plan::Areas(copies, sub_bands) => {
+                    let mut inner = None;
+                    for &(dx, dy) in &frame_shifts {
+                        let saved_translated = stats.translated;
+                        if let Some((blits, sub_bands)) = motion::reuse_hint(
+                            surface, sub_rect, &sub_bgra, dx, dy, budget, &mut stats,
+                        ) {
+                            if kept_bytes(&sub_bands) < raw_kept {
+                                inner = Some(Plan::Areas(blits, sub_bands));
+                                break;
+                            }
+                            stats.translated = saved_translated;
+                        }
+                    }
+                    match inner.or_else(|| {
+                        motion::plan(
+                            surface,
+                            sub_rect,
+                            &sub_bgra,
+                            budget,
+                            &mut stats,
+                            &mut remaining_2d_steps,
+                        )
+                    }) {
+                        Some(Plan::Areas(copies, sub_bands)) => {
                             Plan::Trimmed(sub_rect, copies, sub_bgra, sub_bands)
                         }
-                        Plan::Sparse(patch) => Plan::Sparse(patch),
-                        Plan::Trimmed(..) => unreachable!(),
+                        Some(Plan::Sparse(patch)) => Plan::Sparse(patch),
+                        Some(Plan::Trimmed(..)) => unreachable!(),
+                        None => Plan::Areas(Vec::new(), bands),
                     }
                 } else {
                     let mut chosen = None;
-                    if translate && bands.len() >= 2 && raw_kept >= 16_384 * 4 {
-                        // Keep ordinary row reduction if the proposed move
-                        // leaves at least as many literal pixels to send.
-                        let saved = stats.translated;
-                        chosen = motion::plan_omitting(surface, rect, bgra, budget, &mut stats)
-                            .filter(|p| match p {
-                                Plan::Areas(_, rest) => kept_bytes(rest) < raw_kept,
-                                Plan::Sparse(scroll) => {
-                                    bgra.len() - scroll.inherited() * 4 < raw_kept
-                                }
-                                Plan::Trimmed(..) => unreachable!(),
-                            });
-                        if chosen.is_none() {
-                            stats.translated = saved;
-                        }
-                    }
-                    if translate && chosen.is_none() && raw_kept >= 4_096 {
+                    if translate && raw_kept >= 4_096 {
                         for &(dx, dy) in &frame_shifts {
                             let saved_translated = stats.translated;
                             if let Some((blits, new_bands)) =
@@ -214,12 +220,29 @@ impl Desktop {
                             }
                         }
                     }
+                    if translate && chosen.is_none() && bands.len() >= 2 && raw_kept >= 16_384 * 4 {
+                        // Keep ordinary row reduction if the proposed move
+                        // leaves at least as many literal pixels to send.
+                        let saved = stats.translated;
+                        chosen = motion::plan_omitting(
+                            surface,
+                            rect,
+                            bgra,
+                            budget,
+                            &mut stats,
+                            &mut remaining_2d_steps,
+                        )
+                        .filter(|p| match p {
+                            Plan::Areas(_, rest) => kept_bytes(rest) < raw_kept,
+                            Plan::Sparse(scroll) => bgra.len() - scroll.inherited() * 4 < raw_kept,
+                            Plan::Trimmed(..) => unreachable!(),
+                        });
+                        if chosen.is_none() {
+                            stats.translated = saved;
+                        }
+                    }
                     chosen.unwrap_or_else(|| Plan::Areas(Vec::new(), bands))
                 }
-            } else if translate
-                && let Some(parts) = motion::plan(surface, rect, bgra, budget, &mut stats)
-            {
-                parts
             } else if translate {
                 let mut chosen = None;
                 for &(dx, dy) in &frame_shifts {
@@ -230,7 +253,16 @@ impl Desktop {
                         break;
                     }
                 }
-                let Some(parts) = chosen else {
+                let Some(parts) = chosen.or_else(|| {
+                    motion::plan(
+                        surface,
+                        rect,
+                        bgra,
+                        budget,
+                        &mut stats,
+                        &mut remaining_2d_steps,
+                    )
+                }) else {
                     return;
                 };
                 parts

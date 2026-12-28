@@ -326,6 +326,14 @@ fn rate_estimator_selects_lossless_tier_after_rtt_calibration() {
         est.observe(65_536, 21_000);
     }
     assert_eq!(est.select(), Compression::Lz4);
+    // Small interactive drag packets with scheduling jitter must not downgrade Lz4.
+    let mut jittery = RateEstimator::default();
+    jittery.observe(64, 2_000);
+    for _ in 0..4 {
+        jittery.observe(12_000, 8_000);
+    }
+    assert_eq!(jittery.estimated_bytes_per_sec(), None);
+    assert_eq!(jittery.select(), Compression::Lz4);
     // Constrained jump link: 64 KiB in 26.5 ms -> 6.5 ms transfer -> ~10 MB/s -> Zstd1
     let mut mid = RateEstimator::default();
     mid.observe(64, 20_000);

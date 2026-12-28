@@ -8,6 +8,8 @@ use xb_protocol::{live::Input, window::MIN_PERIOD_MS};
 const FAST: Duration = Duration::from_millis(MIN_PERIOD_MS as u64);
 pub(super) const NORMAL: Duration = Duration::from_millis(16);
 const RECENT: Duration = Duration::from_millis(40);
+const MAX_FAST_UPDATE_BYTES: usize = 24 * 1024;
+const MAX_FAST_QUEUE_BYTES: usize = 48 * 1024;
 
 #[derive(Default)]
 struct Pointer {
@@ -43,20 +45,7 @@ impl Activity {
     pub(super) fn period(&self, queue: &Queue, update: &Update, now: Instant) -> Duration {
         let mut p = self.pointer.lock().unwrap();
         let recent = |t: Instant| now.saturating_duration_since(t) < RECENT;
-        // Leave one free credit even after issuing this reply. Larger
-        // repaints, long return paths and backpressure keep normal pacing.
-        let limit = queue.limit();
-        let age = queue.feedback.as_ref().map_or(0, |f| f.times().0);
-        if !p.moved.is_some_and(recent)
-            || queue.draining
-            || queue.invalid
-            || update.reset
-            || limit < 4
-            || queue.inflight.len() + 1 >= limit
-            || age > FAST.as_micros() as u64 * limit as u64
-            || update.bytes() > 8192
-            || queue.bytes > 32 * 1024
-        {
+        if !p.moved.is_some_and(recent) || queue.draining || queue.invalid || update.reset {
             p.translated = None;
             return NORMAL;
         }
@@ -65,6 +54,20 @@ impl Activity {
         // short gaps. Mouse motion alone cannot keep the fast clock alive.
         if update.motion {
             p.translated = Some(now);
+        }
+        // Leave one free credit even after issuing this reply. Larger
+        // repaints, long return paths and backpressure keep normal pacing for
+        // this tick without forgetting an active drag gesture.
+        let limit = queue.limit();
+        let age = queue.feedback.as_ref().map_or(0, |f| f.times().0);
+        if limit < 4
+            || queue.inflight.len() + 1 >= limit
+            || age > FAST.as_micros() as u64 * limit as u64
+            || update.bytes() > MAX_FAST_UPDATE_BYTES
+            || queue.bytes > MAX_FAST_QUEUE_BYTES
+            || queue.bytes + update.bytes() >= queue.soft_high_water()
+        {
+            return NORMAL;
         }
         if p.translated.is_some_and(recent) {
             FAST
@@ -142,21 +145,25 @@ mod tests {
         let now = Instant::now();
         a.observe(&[DOWN, MOVE], now);
         assert_eq!(a.period(&queue, &update, now), FAST);
-        queue.bytes = 40_000;
+        queue.bytes = 50_000;
         assert_eq!(a.period(&queue, &update, now), NORMAL);
         queue.bytes = 0;
         queue.credits = 3;
         assert_eq!(a.period(&queue, &update, now), NORMAL);
         queue.credits = 6;
+        // Transient large update returns NORMAL without clearing the gesture.
+        update.motion = false;
+        update.image.body.resize(MAX_FAST_UPDATE_BYTES + 1, 0);
+        assert_eq!(a.period(&queue, &update, now), NORMAL);
+        update.image.body.clear();
+        assert_eq!(a.period(&queue, &update, now), FAST);
         queue.draining = true;
         assert_eq!(a.period(&queue, &update, now), NORMAL);
         queue.draining = false;
         update.reset = true;
         assert_eq!(a.period(&queue, &update, now), NORMAL);
         update.reset = false;
-        update.image.body.resize(8193, 0);
-        assert_eq!(a.period(&queue, &update, now), NORMAL);
-        update.image.body.clear();
+        update.motion = true;
         assert_eq!(a.period(&queue, &update, now), FAST);
         queue
             .feedback

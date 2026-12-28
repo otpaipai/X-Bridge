@@ -812,11 +812,12 @@ mod tests {
         q.rate = Some(rate_with(1_250_000, 20_000));
         assert_eq!(q.soft_high_water(), HIGH_WATER);
 
-        // With feedback enabled and no >= 8192 B rate samples yet, keep full HIGH_WATER.
+        // With feedback enabled and no >= 32 KiB rate samples yet, keep full HIGH_WATER.
         q.feedback = Some(Feedback::new(config));
         let mut small_only = RateEstimator::default();
         small_only.observe(128, 20_000);
         small_only.observe(2_000, 22_000);
+        small_only.observe(16_000, 25_000);
         q.rate = Some(Arc::new(Mutex::new(small_only)));
         assert_eq!(q.soft_high_water(), HIGH_WATER);
 

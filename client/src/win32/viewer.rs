@@ -981,6 +981,9 @@ impl Window {
     }
 
     fn paint(&self, hwnd: HWND) {
+        // Drain any frames already committed into `shared.damage` before
+        // BeginPaint so `scaled_dirty` and `ps.rcPaint` match `active_desktop`.
+        self.invalidate_updates(hwnd);
         let begin = self.shared.log.as_ref().map(|_| Instant::now());
         let mut drawn = None;
         let active_desktop = ffi::lock_unpoison(&self.shared.active_desktop).clone();
@@ -1827,7 +1830,9 @@ async fn frames(
             // SAFETY: no borrowed data is sent to the UI. A late message
             // to a closed window can fail and carries no resource ownership.
             unsafe {
-                PostMessageW(window as HWND, FRAME_READY, 0, 0);
+                if PostMessageW(window as HWND, FRAME_READY, 0, 0) == 0 {
+                    shared.wake_pending.store(false, Ordering::Release);
+                }
             }
         }
         if view.pending() > 0 {

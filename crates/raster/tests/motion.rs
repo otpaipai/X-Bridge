@@ -713,3 +713,28 @@ fn intra_frame_shift_hint_reuses_thin_fragmented_strip() {
             >= 2
     );
 }
+
+#[test]
+fn single_pixel_change_in_large_patch_keeps_row_crop() {
+    let mut d = baseline();
+    let r = Rect {
+        x: 40,
+        y: 30,
+        size: Size { w: 315, h: 229 },
+    };
+    let mut pixels = move_patch(&d, r, 0, 0);
+    // Flip exactly one pixel inside the 315x229 patch with no usable translation.
+    let idx = (114 * r.size.w as usize + 157) * 4;
+    pixels[idx] ^= 0xff;
+    let (f, stats) = check(&mut d, frame(2, vec![patch(r, pixels)]));
+    assert_eq!(stats.translated, 0);
+    assert_eq!(f.ops.len(), 1);
+    match &f.ops[0] {
+        Op::Patch {
+            dst: ROOT, rect, ..
+        } => {
+            assert!(rect.size.w <= 16 && rect.size.h == 1, "got {rect:?}");
+        }
+        other => panic!("expected cropped patch, got {other:?}"),
+    }
+}

@@ -13,7 +13,7 @@ const ANCHORS_2D: usize = 12;
 const RADIUS_2D_TINY: usize = 32;
 const RADIUS_2D_NEAR: usize = 96;
 const RADIUS_2D_FAR: usize = 256;
-const BUDGET_2D_STEPS: usize = 450_000;
+pub(super) const BUDGET_2D_STEPS: usize = 450_000;
 const MAX_VOTES_2D: usize = 128;
 
 struct View<'a> {
@@ -355,19 +355,21 @@ impl View<'_> {
         best.map(|(_, cx, cy)| (cx, cy))
     }
 
-    fn displacement_2d(&self) -> Option<(i32, i32)> {
+    fn displacement_2d(&self, remaining_steps: &mut usize) -> Option<(i32, i32)> {
+        if *remaining_steps == 0 {
+            return None;
+        }
         let anchors = self.pick_anchors_2d(ANCHORS_2D);
         if anchors.len() < 2 {
             return None;
         }
-        let mut remaining_steps = BUDGET_2D_STEPS;
-        self.search_ring_2d(&anchors, RADIUS_2D_TINY, 0, &mut remaining_steps)
+        self.search_ring_2d(&anchors, RADIUS_2D_TINY, 0, remaining_steps)
             .or_else(|| {
                 self.search_ring_2d(
                     &anchors[..anchors.len().min(8)],
                     RADIUS_2D_NEAR,
                     RADIUS_2D_TINY,
-                    &mut remaining_steps,
+                    remaining_steps,
                 )
             })
             .or_else(|| {
@@ -375,7 +377,7 @@ impl View<'_> {
                     &anchors[..anchors.len().min(6)],
                     RADIUS_2D_FAR,
                     RADIUS_2D_NEAR,
-                    &mut remaining_steps,
+                    remaining_steps,
                 )
             })
     }
@@ -524,8 +526,17 @@ pub(super) fn plan(
     pixels: &[u8],
     budget: usize,
     stats: &mut DeltaStats,
+    remaining_2d_steps: &mut usize,
 ) -> Option<Plan> {
-    plan_inner(surface, rect, pixels, budget, stats, false)
+    plan_inner(
+        surface,
+        rect,
+        pixels,
+        budget,
+        stats,
+        false,
+        remaining_2d_steps,
+    )
 }
 
 pub(super) fn plan_omitting(
@@ -534,8 +545,17 @@ pub(super) fn plan_omitting(
     pixels: &[u8],
     budget: usize,
     stats: &mut DeltaStats,
+    remaining_2d_steps: &mut usize,
 ) -> Option<Plan> {
-    plan_inner(surface, rect, pixels, budget, stats, true)
+    plan_inner(
+        surface,
+        rect,
+        pixels,
+        budget,
+        stats,
+        true,
+        remaining_2d_steps,
+    )
 }
 
 /// Reuse an already-verified displacement from a larger patch in the same frame
@@ -723,6 +743,7 @@ fn plan_inner(
     budget: usize,
     stats: &mut DeltaStats,
     omit_unchanged: bool,
+    remaining_2d_steps: &mut usize,
 ) -> Option<Plan> {
     let w = rect.size.w as usize;
     let h = rect.size.h as usize;
@@ -752,7 +773,9 @@ fn plan_inner(
             // body satisfies the 1D threshold while text/titlebar drifted vertically),
             // check whether a 2D displacement reuses substantially more pixels.
             if copied_1d * 100 < overlap * 95
-                && let Some((dx2, dy2)) = view.refine_1d(dx, dy).or_else(|| view.displacement_2d())
+                && let Some((dx2, dy2)) = view
+                    .refine_1d(dx, dy)
+                    .or_else(|| view.displacement_2d(remaining_2d_steps))
                 && (dx2, dy2) != (dx, dy)
             {
                 stats.translated = saved_translated;
@@ -778,7 +801,7 @@ fn plan_inner(
     }
     // 2D diagonal motion fallback (e.g. redirected 32-bit windows under +Composite).
     // Uses Op::Copy + Op::Patch so all existing clients replay losslessly with zero wire change.
-    let (dx, dy) = view.displacement_2d()?;
+    let (dx, dy) = view.displacement_2d(remaining_2d_steps)?;
     if !counted {
         stats.candidates += 1;
     }

@@ -65,7 +65,10 @@ def local_port():
 def service(work, mode='server', source=None, include_process=False):
     sock = work/f'{mode}.sock'
     args = [SERVER, 'serve', '--socket', sock]
-    args += source if source else ['--trace', SUITE/'probe']
+    src_args = source if source else ['--trace', SUITE/'probe']
+    args += src_args
+    if '--cluster-dir' not in [str(x) for x in src_args]:
+        args += ['--cluster-dir', work/'cluster']
     if mode != 'ssh':
         args += ['--listen','127.0.0.1:0','--ca',work/'ca.crt','--cert',work/f'{mode}.crt',
                  '--key',work/f'{mode}.key','--allow-client',work/'client.crt']

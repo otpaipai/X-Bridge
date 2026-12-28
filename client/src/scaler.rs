@@ -158,7 +158,8 @@ pub struct ScaledSurface {
     output: Vec<u8>,
     vp: (usize, usize, usize, usize),
     sy_base: usize,
-    stamp: Option<(u64, u64)>,
+    baseline_epoch: Option<u64>,
+    full_stamp: Option<(u64, u64)>,
 }
 
 impl ScaledSurface {
@@ -173,7 +174,8 @@ impl ScaledSurface {
         self.output.shrink_to_fit();
         self.vp = (0, 0, 0, 0);
         self.sy_base = 0;
-        self.stamp = None;
+        self.baseline_epoch = None;
+        self.full_stamp = None;
     }
 
     /// Total heap bytes owned by the scaler buffers and filter tables.
@@ -250,7 +252,8 @@ impl ScaledSurface {
         {
             self.output.clear();
             self.vp = (0, 0, 0, 0);
-            self.stamp = None;
+            self.baseline_epoch = None;
+            self.full_stamp = None;
             return &self.output;
         }
 
@@ -291,11 +294,11 @@ impl ScaledSurface {
             self.row_acc.shrink_to_fit();
             self.output.resize(vw * vh * 4, 0);
             self.output.shrink_to_fit();
-            self.stamp = None;
-        } else if self.stamp == Some(stamp) {
-            return &self.output;
+            self.baseline_epoch = None;
+            self.full_stamp = None;
         }
 
+        let need_full = self.baseline_epoch != Some(stamp.0) || dirty_dst.is_none();
         let full = [Rect {
             x: vx0 as i32,
             y: vy0 as i32,
@@ -304,9 +307,17 @@ impl ScaledSurface {
                 h: vh as u32,
             },
         }];
-        let regions = match (self.stamp, dirty_dst) {
-            (Some(_), Some(rects)) => rects,
-            _ => &full,
+        let regions: &[Rect] = if need_full {
+            if self.full_stamp == Some(stamp) {
+                return &self.output;
+            }
+            &full
+        } else {
+            let rects = dirty_dst.unwrap_or(&[]);
+            if rects.is_empty() {
+                return &self.output;
+            }
+            rects
         };
 
         let vx1 = vx0 + vw;
@@ -403,7 +414,8 @@ impl ScaledSurface {
             }
         }
 
-        self.stamp = Some(stamp);
+        self.baseline_epoch = Some(stamp.0);
+        self.full_stamp = need_full.then_some(stamp);
         &self.output
     }
 }
@@ -580,5 +592,89 @@ mod tests {
         );
         scaler.clear();
         assert_eq!(scaler.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn same_stamp_late_dirty_rects_never_leave_left_edge_ghost_strip() {
+        let src_sz = Size { w: 192, h: 108 };
+        let (dw, dh) = (144u32, 81u32);
+        let bg = [18u8, 28, 42, 255];
+        let win = [235u8, 235, 240, 255];
+        let paint_window = |buf: &mut [u8], x0: usize, x1: usize| {
+            for px in buf.as_chunks_mut::<4>().0 {
+                *px = bg;
+            }
+            for y in 20..80usize {
+                for x in x0..x1 {
+                    let i = (y * src_sz.w as usize + x) * 4;
+                    buf[i..i + 4].copy_from_slice(&win);
+                }
+            }
+        };
+
+        let mut src = vec![0u8; (src_sz.w * src_sz.h * 4) as usize];
+        let mut inc = ScaledSurface::default();
+        paint_window(&mut src, 20, 100);
+        let _ = inc.resample(src_sz, &src, (1, 10), dw, dh, None);
+
+        // Frame 11 moves the window right to x=36..116, restoring x=20..36 to bg.
+        // An early WM_PAINT observes stamp (1, 11) with empty dirty rects first.
+        paint_window(&mut src, 36, 116);
+        let _ = inc.resample(src_sz, &src, (1, 11), dw, dh, Some(&[]));
+        // Then FRAME_READY delivers the actual dirty rect for (1, 11).
+        let _ = inc.resample(
+            src_sz,
+            &src,
+            (1, 11),
+            dw,
+            dh,
+            Some(&[Rect {
+                x: 12,
+                y: 12,
+                size: Size { w: 96, h: 56 },
+            }]),
+        );
+
+        // Frame 12 moves further right to x=52..132; its damage only covers x=36..132.
+        paint_window(&mut src, 52, 132);
+        let got = inc
+            .resample(
+                src_sz,
+                &src,
+                (1, 12),
+                dw,
+                dh,
+                Some(&[Rect {
+                    x: 24,
+                    y: 12,
+                    size: Size { w: 84, h: 56 },
+                }]),
+            )
+            .to_vec();
+
+        let mut full = ScaledSurface::default();
+        let expected = full.resample(src_sz, &src, (1, 12), dw, dh, None);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn same_stamp_overflow_to_none_forces_full_resample() {
+        let src_sz = Size { w: 160, h: 120 };
+        let mut src = vec![20u8; (src_sz.w * src_sz.h * 4) as usize];
+        let mut inc = ScaledSurface::default();
+        let _ = inc.resample(src_sz, &src, (1, 1), 110, 83, None);
+
+        for y in 20..60usize {
+            for x in 30..90usize {
+                let i = (y * 160 + x) * 4;
+                src[i..i + 4].copy_from_slice(&[220, 90, 60, 255]);
+            }
+        }
+        let _ = inc.resample(src_sz, &src, (1, 2), 110, 83, Some(&[]));
+        let got = inc.resample(src_sz, &src, (1, 2), 110, 83, None).to_vec();
+
+        let mut full = ScaledSurface::default();
+        let expected = full.resample(src_sz, &src, (1, 2), 110, 83, None);
+        assert_eq!(got, expected);
     }
 }

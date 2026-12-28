@@ -368,7 +368,16 @@ impl View {
             self.confirm(wire, frame.stamp, false, false).await?;
             return Ok(false);
         }
-        let result = self.desktop.write().unwrap().apply(&frame);
+        let result = {
+            let mut desktop = self.desktop.write().unwrap();
+            let res = desktop.apply(&frame);
+            if res.is_ok()
+                && let Some(damage) = &self.damage
+            {
+                damage.lock().unwrap().committed(&frame);
+            }
+            res
+        };
         if let Err(e) = result {
             self.confirm(wire, frame.stamp, false, false).await?;
             if frame.base == 0 {
@@ -379,9 +388,6 @@ impl View {
         }
         self.session.size = frame.size;
         self.base = frame.stamp;
-        if let Some(damage) = &self.damage {
-            damage.lock().unwrap().committed(&frame);
-        }
         let replayed = self.measure.then(Instant::now);
         self.confirm(wire, self.base, true, renew).await?;
         if let (Some(start), Some(received), Some(decoded), Some(applied)) =

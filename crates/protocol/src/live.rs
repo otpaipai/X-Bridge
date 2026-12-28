@@ -68,7 +68,7 @@ impl RateEstimator {
             self.min_rtt_us = rtt_us / 2;
         }
         let transfer_us = rtt_us.saturating_sub(base).max(250);
-        if write_bytes >= 8192 {
+        if write_bytes >= 32 * 1024 {
             let bps = (write_bytes as u128 * 1_000_000 / u128::from(transfer_us))
                 .min(u128::from(u64::MAX)) as u64;
             self.ring[self.cursor] = bps;

@@ -147,7 +147,8 @@ impl Damage {
 
     /// Map accumulated damage to scaled destination viewport coordinates
     /// (`0..v.width, 0..v.height`) and client window coordinates, expanded by
-    /// the resampling kernel margin (3 dest pixels) for seamless edges.
+    /// the resampling kernel margin (at least 3 dest pixels, scaled up for
+    /// 4-tap bicubic magnification) for seamless edges.
     pub fn take_scaled(self, v: Viewport) -> Option<(Vec<Rect>, Vec<Rect>)> {
         if self.full
             || self.size.is_some_and(|s| s != v.source)
@@ -180,10 +181,12 @@ impl Damage {
             if sx0 >= sx1 || sy0 >= sy1 {
                 continue;
             }
-            let dx0 = ((sx0 * dw) / sw - 3).clamp(0, dw) as i32;
-            let dy0 = ((sy0 * dh) / sh - 3).clamp(0, dh) as i32;
-            let dx1 = (((sx1 * dw + sw - 1) / sw) + 3).clamp(0, dw) as i32;
-            let dy1 = (((sy1 * dh + sh - 1) / sh) + 3).clamp(0, dh) as i32;
+            let mx = ((2 * dw + sw - 1) / sw + 1).max(3);
+            let my = ((2 * dh + sh - 1) / sh + 1).max(3);
+            let dx0 = ((sx0 * dw) / sw - mx).clamp(0, dw) as i32;
+            let dy0 = ((sy0 * dh) / sh - my).clamp(0, dh) as i32;
+            let dx1 = (((sx1 * dw + sw - 1) / sw) + mx).clamp(0, dw) as i32;
+            let dy1 = (((sy1 * dh + sh - 1) / sh) + my).clamp(0, dh) as i32;
             if dx0 < dx1 && dy0 < dy1 {
                 let size = Size {
                     w: (dx1 - dx0) as u32,
@@ -369,5 +372,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn take_scaled_expands_margin_for_upscaling_kernel() {
+        let mut damage = Damage {
+            size: Some(SIZE),
+            ..Default::default()
+        };
+        damage.mark(
+            Rect {
+                x: 100,
+                y: 100,
+                size: Size { w: 20, h: 10 },
+            },
+            SIZE,
+        );
+        let vp = Viewport {
+            source: SIZE,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2400,
+        };
+        let (dst, _) = damage.take_scaled(vp).unwrap();
+        assert_eq!(dst.len(), 1);
+        // 3x upscale -> ceil(2 * 3) + 1 = 7 dest pixels margin on every side.
+        assert_eq!(dst[0].x, 300 - 7);
+        assert_eq!(dst[0].y, 300 - 7);
+        assert_eq!(dst[0].size.w, 60 + 14);
+        assert_eq!(dst[0].size.h, 30 + 14);
     }
 }
