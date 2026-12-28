@@ -68,6 +68,17 @@ int main(void)
             if (!RedrawWindow(target,&r,NULL,RDW_INVALIDATE|RDW_UPDATENOW)) return 6;
             break;
         }
+        case 'd': {
+            // Trigger unrelated WM_PAINTs while the caller drags in Fit mode.
+            // Limit exposure to this test window and a corner away from the drag.
+            RECT r={4,4,8,8};
+            ULONGLONG end=GetTickCount64()+1100;
+            while (GetTickCount64()<end) {
+                if (!RedrawWindow(target,&r,NULL,RDW_INVALIDATE|RDW_UPDATENOW)) return 16;
+                Sleep(2);
+            }
+            break;
+        }
         case 'f':
             if (!RedrawWindow(target,NULL,NULL,RDW_INVALIDATE|RDW_UPDATENOW)) return 7;
             break;
