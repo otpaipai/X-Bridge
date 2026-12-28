@@ -72,10 +72,12 @@ impl Damage {
             }
         }
         if self.rects.len() == MAX_REGIONS {
-            self.full = true;
-        } else {
-            self.rects.push(rect);
+            // Copy groups and residual patches can fragment a single moving
+            // window. Bound their union instead of resampling the full screen.
+            // Subsequent writes, including later frames, still join the batch.
+            rect = self.rects.drain(..).fold(rect, union);
         }
+        self.rects.push(rect);
     }
 
     /// Call only after the transactional rasterizer has accepted this frame.
@@ -306,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_scaling_overflow_and_resize_force_full_repaint() {
+    fn reset_scaling_and_resize_force_full_repaint() {
         let mut d = Damage::default();
         d.committed(&Frame {
             base: 0,
@@ -319,16 +321,68 @@ mod tests {
                 .is_none()
         );
         let mut d = Damage::default();
-        d.committed(&frame(
-            (0..=MAX_REGIONS).map(|i| fill(i as i32 * 32, 0)).collect(),
-        ));
-        assert!(d.take(viewport()).is_none());
-        let mut d = Damage::default();
         d.committed(&frame(vec![fill(20, 20)]));
         assert!(
             d.take(Viewport::native(1024, 768, Size { w: 1365, h: 767 }, 0, 0).unwrap())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fragmented_drag_stays_local_and_keeps_later_writes() {
+        let mut d = Damage::default();
+        let x = |i: usize| 64 + i as i32 * 32;
+        d.committed(&frame((0..=MAX_REGIONS).map(|i| fill(x(i), 120)).collect()));
+        let bounds = union(r(x(0), 120), r(x(MAX_REGIONS), 120));
+        assert_eq!(d.rects, [bounds]);
+        let later = Frame {
+            stamp: Stamp { epoch: 2, frame: 3 },
+            base: 2,
+            ..frame(vec![fill(1100, 710)])
+        };
+        d.committed(&later);
+        assert_eq!(d.take(viewport()), Some(vec![bounds, r(1100, 710)]));
+    }
+
+    #[test]
+    fn repeated_overflow_matches_a_fresh_fractional_resample() {
+        use crate::scaler::ScaledSurface;
+        let size = Size { w: 320, h: 200 };
+        let vp = Viewport::fit(213, 145, size).unwrap();
+        let (w, h) = (vp.width as u32, vp.height as u32);
+        let mut pixels = [10, 30, 50, 255].repeat(size.pixels().unwrap());
+        let mut cache = ScaledSurface::default();
+        cache.resample(size, &pixels, (2, 1), w, h, None);
+        let mut d = Damage::default();
+        let stripe = [123, 0, 0, 255].repeat(10);
+        for row in 0..4 {
+            let mut ops = Vec::new();
+            for col in 0..18 {
+                let x = 25 + 12 * col;
+                let y = 42 + 20 * row;
+                ops.push(fill(x, y));
+                for j in y..y + 10 {
+                    let at = (j * size.w as i32 + x) as usize * 4;
+                    pixels[at..at + 40].copy_from_slice(&stripe);
+                }
+            }
+            let base = row as u64 + 1;
+            d.committed(&Frame {
+                size,
+                stamp: Stamp {
+                    epoch: 2,
+                    frame: base + 1,
+                },
+                base,
+                ops,
+            });
+            assert!(d.rects.len() <= MAX_REGIONS);
+        }
+        let (dirty, _) = d.take_scaled(vp).unwrap();
+        assert!(dirty.iter().all(|r| area(*r) < w * h / 2));
+        let partial = cache.resample(size, &pixels, (2, 5), w, h, Some(&dirty));
+        let mut fresh = ScaledSurface::default();
+        assert!(partial == fresh.resample(size, &pixels, (2, 5), w, h, None));
     }
 
     #[test]
