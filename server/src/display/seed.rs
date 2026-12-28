@@ -180,6 +180,23 @@ fn ensure_owner_writable_file(path: &Path, base_mode: u32) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
+// xfdesktop ties positions to the monitor identifiers of the original
+// desktop. Importing them into a fresh Xvfb ("screen") opens its monitor
+// chooser. Older .rc layouts can also be migrated into the new YAML file.
+fn is_xfdesktop_layout(path: &Path) -> bool {
+    if !path.parent().is_some_and(|p| p.ends_with("xfce4/desktop")) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "icons.screen.latest.rc"
+        || name.strip_prefix("icons.screen").is_some_and(|suffix| {
+            suffix.starts_with(|c: char| c.is_ascii_digit())
+                && (suffix.ends_with(".yaml") || suffix.ends_with(".rc"))
+        })
+}
+
 fn copy_tree_bounded_inner(src: &Path, dst: &Path, budget: &mut usize, depth: usize) -> Result<()> {
     if depth > MAX_COPY_DEPTH || *budget == 0 {
         return Ok(());
@@ -197,6 +214,9 @@ fn copy_tree_bounded_inner(src: &Path, dst: &Path, budget: &mut usize, depth: us
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
+        if is_xfdesktop_layout(&from) {
+            continue;
+        }
         let Ok(meta) = fs::metadata(&from) else {
             continue;
         };
@@ -1109,6 +1129,47 @@ mod tests {
         assert!(!xfwm_patched.contains("value=\"true\""));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_xvfb_does_not_import_foreign_monitor_layouts() {
+        let root = temp_test_dir("desktop-layout");
+        let home = root.join("home");
+        let session = root.join("session");
+        let desktop = ".config/xfce4/desktop";
+        let src = home.join(desktop);
+        let dst = session.join(desktop);
+        fs::create_dir_all(&src).unwrap();
+        let layouts = [
+            "icons.screen0.yaml",
+            "icons.screen12.yaml",
+            "icons.screen0.rc",
+            "icons.screen0-1920x1080.rc",
+            "icons.screen.latest.rc",
+        ];
+        for name in layouts {
+            fs::write(src.join(name), "VNC-0").unwrap();
+        }
+        fs::write(src.join("accels.scm"), "custom shortcuts").unwrap();
+        seed_real_user_config(&session, &home).unwrap();
+        for name in layouts {
+            assert!(!dst.join(name).exists());
+            assert_eq!(fs::read_to_string(src.join(name)).unwrap(), "VNC-0");
+        }
+        assert_eq!(
+            fs::read_to_string(dst.join("accels.scm")).unwrap(),
+            "custom shortcuts"
+        );
+        fs::write(dst.join("icons.screen0.yaml"), "screen").unwrap();
+        seed_real_user_config(&session, &home).unwrap();
+        assert_eq!(
+            fs::read_to_string(dst.join("icons.screen0.yaml")).unwrap(),
+            "screen"
+        );
+        assert!(!is_xfdesktop_layout(Path::new(
+            "other/desktop/icons.screen0.yaml"
+        )));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
