@@ -48,7 +48,10 @@ DESCRIPTION = (
     'shadow co-viewing) and command line tools. Binaries require glibc 2.28 or newer.\n'
     'The XFCE desktop is recommended, not required.'
 )
-LICENSE = 'Apache-2.0 AND MIT AND X11 (bundled third-party notices in /usr/share/doc/xbridge)'
+# Public distribution only. A separate commercial agreement is not an RPM grant.
+LICENSE = ('AGPL-3.0-only AND Adobe-Display-PostScript AND Apache-2.0 AND BSD-2-Clause '
+           'AND BSD-3-Clause AND HPND-sell-variant AND ISC AND MIT AND SGI-B-2.0 '
+           'AND Unicode-3.0 AND X11')
 
 # Header constants.
 LEAD_MAGIC = 0xEDABEEDB
@@ -266,7 +269,9 @@ def build_rpm_bytes(stage: Path, epoch: int) -> bytes:
     h.add(TAG['BUILDHOST'], T_STRING, 'xbridge-build')
     h.add(TAG['SIZE'], T_INT32, [sum(len(f['data']) for f in files if stat.S_ISREG(f['mode']))])
     h.add(TAG['VENDOR'], T_STRING, 'X-Bridge Developers')
-    h.add(TAG['LICENSE'], T_STRING, LICENSE)
+    terms = stage / 'opt/xbridge/LICENSE'
+    current_terms = terms.is_file() and terms.read_bytes() == (ROOT / 'LICENSE').read_bytes()
+    h.add(TAG['LICENSE'], T_STRING, LICENSE if current_terms else 'LicenseRef-XBridge-Legacy')
     h.add(TAG['PACKAGER'], T_STRING, 'X-Bridge Developers <noreply@xbridge.local>')
     h.add(TAG['GROUP'], T_I18N, 'Applications/System')
     h.add(TAG['OS'], T_STRING, 'linux')

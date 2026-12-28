@@ -69,6 +69,39 @@ def documentation(entries):
         entries[path]=re.sub(r'\[([^]\n]+)\]\(([^)\n]+)\)',link,body).encode()
 
 
+def crate_notices(pkg):
+    """Include nested license files and attributions missing from crate-level texts."""
+    src=Path(pkg['manifest_path']).parent
+    licenses=('copying','license','licence','unlicense')
+    texts={}
+    credits=set()
+    for p in sorted(src.rglob('*')):
+        if not p.is_file():
+            continue
+        if p.name.lower().startswith(licenses+('notice','copyright')):
+            texts[p.relative_to(src).as_posix()]=p.read_text(encoding='utf-8').strip()
+        elif p.suffix.lower() in {'.rs','.c','.h','.s','.pl'}:
+            with p.open('rb') as f:
+                header=f.read(8192).decode('utf-8',errors='replace')
+            for line in header.split('\n')[:-1]:
+                line=line.lstrip(' \t/*!#;')
+                if re.match(r'(?i)copyright\s+(?!notice\b)',line):
+                    credits.add(line)
+    if not any(Path(name).name.lower().startswith(licenses) for name in texts):
+        if 'Apache-2.0' not in (pkg['license'] or '').split(' OR '):
+            raise ValueError('Missing license text for '+pkg['name'])
+        texts[APACHE.name]=APACHE.read_text(encoding='utf-8').strip()
+
+    # The queue carries a separate BSD-2-Clause notice only in its source.
+    if pkg['name']=='futures-channel':
+        queue='src/mpsc/queue.rs'
+        header,sep,_=(src/queue).read_text(encoding='utf-8').partition('*/')
+        if not sep or 'Dmitry Vyukov' not in header or 'Redistribution' not in header:
+            raise ValueError('Review futures-channel queue attribution')
+        texts[queue]=header+sep
+    return texts,sorted(credits)
+
+
 def notices(platform):
     meta=json.loads(command('cargo','metadata','--format-version','1','--locked','--offline',
                             '--filter-platform',platform))
@@ -76,32 +109,23 @@ def notices(platform):
             'Includes build-time and optional workspace packages for this target.',
             'License declarations come from the locked Cargo manifests.',
             'Packages with no standalone license file here use the Apache-2.0 option.',
-            'The source tree of X-Bridge has no redistribution license specified yet.']
+            'X-Bridge itself is available under AGPL-3.0-only or a separate written',
+            'commercial agreement. See LICENSE and COMMERCIAL.md at the package root.',
+            'Third-party materials retain their original terms.']
     texts={}
     for pkg in sorted(meta['packages'],key=lambda p:(p['name'],p['version'])):
         if not pkg['source']:
             continue
         title=pkg['name']+' '+pkg['version']
-        src=Path(pkg['manifest_path']).parent
-        files=sorted(p for p in src.iterdir() if p.is_file() and
-                     p.name.lower().startswith(('copying','license','licence','unlicense','notice')))
-        if not files:
-            if 'Apache-2.0' not in (pkg['license'] or ''):
-                raise ValueError('Missing license text for '+title)
-            files=[APACHE]
+        files,credits=crate_notices(pkg)
         refs=[]
-        for p in files:
-            data=p.read_text(encoding='utf-8').strip()
+        for name,data in files.items():
             if data not in texts:
                 texts[data]=len(texts)+1
-            refs.append(f'{p.name} [{texts[data]}]')
+            refs.append(f'{name} [{texts[data]}]')
         output.append(f"\n{title}  {pkg['license']}  {', '.join(refs)}")
         output.append(f"https://crates.io/crates/{pkg['name']}/{pkg['version']}")
-        if not files[0].is_relative_to(src):
-            lib=src/'src/lib.rs'
-            if lib.exists():
-                output.extend(line.lstrip('/ ') for line in lib.read_text().splitlines()[:32]
-                              if 'copyright' in line.lower())
+        output.extend(credits)
     for text,n in texts.items():
         output.extend([f'\n===== [{n}] =====\n',text])
     return ('\n'.join(output)+'\n').encode()
@@ -128,6 +152,8 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch):
     entries['notices/Rust-library.html']=(sysroot/'share/doc/rust/COPYRIGHT-library.html').read_bytes()
     entries['notices/cargo.txt']=notices(platform)
     entries['notices/Cargo.lock']=(ROOT/'Cargo.lock').read_bytes()
+    for name in ('LICENSE','COMMERCIAL.md'):
+        entries[name]=(ROOT/name).read_bytes()
     entries['README.txt']=(ROOT/'packaging'/('windows.txt' if windows else 'linux.txt')).read_bytes()
     if windows:
         for component in ('mingw-w64-common','gcc-mingw-w64-x86-64'):
@@ -139,10 +165,11 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch):
             entries['notices/Xorg-COPYING.txt']=(notices_dir/'Xorg.txt').read_bytes()
             # Xvfb statically links libmd's SHA-1 in the probe-compat build.
             entries['notices/libmd.txt']=(notices_dir/'libmd.txt').read_bytes()
+            entries['notices/Zig.txt']=(ROOT/'packaging/notices/Zig.txt').read_bytes()
         else:
             entries['notices/Xorg-COPYING.txt']=(ROOT/'build/xserver/stock/src/COPYING').read_bytes()
         entries['notices/Xorg-Ubuntu.txt']=Path('/usr/share/doc/xorg-server-source/copyright').read_bytes()
-        for name in ('hooks.patch','xb_abi_limits.h','xb_capture.c','xb_capture.h','build.sh'):
+        for name in ('NOTICE','hooks.patch','xb_abi_limits.h','xb_capture.c','xb_capture.h','build.sh'):
             entries['xserver/'+name]=(ROOT/'xserver'/name).read_bytes()
         for name in ('xbridge-ingress.service','xbridge-session@.service'):
             entries['systemd/'+name]=(ROOT/'packaging/assets/systemd/system'/name).read_bytes()

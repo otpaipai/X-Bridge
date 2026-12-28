@@ -210,7 +210,14 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
 
     doc_dir = stage / 'usr/share/doc/xbridge'
     doc_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-    copy_asset(opt / 'notices/cargo.txt', doc_dir / 'copyright', 0o644)
+    # Use the archive's own notices. Do not apply today's grant to an older build.
+    parts = [opt / 'notices/cargo.txt']
+    if (opt / 'LICENSE').is_file():
+        parts[:0] = [opt / 'COMMERCIAL.md', opt / 'LICENSE']
+    write_text(doc_dir / 'copyright',
+               'Package notices and upstream terms are in /opt/xbridge/notices/ and '
+               '/opt/xbridge/xserver/.\n\n' +
+               '\n\n'.join(p.read_text(encoding='utf-8') for p in parts))
     return epoch
 
 

@@ -102,6 +102,14 @@ python3 tests/packaged.py
 - 交互与恢复：[交互与恢复](docs/benchmarks/p8.md) · [画面阻塞时松键](docs/benchmarks/p8-input.md) · [预览包与稳定性测试](docs/benchmarks/p9.md)
 - 传输优化：[流水发送与局部重绘](docs/benchmarks/p7-window.md) · [实测拖窗位置与延迟](docs/benchmarks/p7-drag.md) · [4K 窗口复制合并](docs/benchmarks/p7-merge.md) · [唤醒、光标与点击](docs/benchmarks/p7-wake.md) · [带宽变化与画面延迟](docs/benchmarks/p7-adaptive.md) · [rise4 对照](docs/benchmarks/p7-rise4.md) · [TCP 抖动和丢包](docs/benchmarks/p7-netem.md) · [Chromium 滚动与同机对照](docs/benchmarks/p7-translation.md)
 
+## 许可证
+
+X-Bridge 自有部分采用 **[AGPLv3（仅第 3 版）](LICENSE) 与 [商业许可](COMMERCIAL.md) 双授权**。遵守 AGPLv3 即可商用。需要其他授权条件时，请联系 [@otpaipai](https://github.com/otpaipai) 另签书面协议。
+
+分发二进制时请按第 6 条提供对应源码。若修改后通过网络向用户提供交互服务，请按第 13 条向所有远程交互用户显著提供免费获取该版本对应源码的途径。
+
+第三方代码及 X.Org 补丁中的上游内容保留原许可。详见[权属与依赖审计](docs/license-audit.md)和[补丁声明](xserver/NOTICE)。双授权适用于包含上述声明的版本，既往发布物的随附条款不变。
+
 ## 安全声明
 
 本预览版二进制尚未附加 Authenticode 数字签名；生产环境部署请配合服务端 TLS 指纹校验、DLP 策略与组织安全规范验收。

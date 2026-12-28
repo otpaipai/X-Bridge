@@ -37,6 +37,19 @@ def verify_tree(target):
     require(actual==listed|{'SHA256SUMS'} and 'SHA256SUMS' not in listed,
             ('manifest membership',target,actual^(listed|{'SHA256SUMS'})))
     require(not any(n.endswith(('.key','.pem','.bgra','.cap','.xbr')) for n in actual),'unexpected data')
+    terms=['LICENSE','COMMERCIAL.md']
+    if 'Xvfb' in actual:
+        terms.append('xserver/NOTICE')
+        require('notices/Xorg-COPYING.txt' in actual,'missing X.Org terms')
+        if 'notices/libmd.txt' in actual:
+            terms.append('notices/Zig.txt')
+    for name in terms:
+        source=ROOT/('packaging' if name=='notices/Zig.txt' else '')/name
+        require((target/name).read_bytes()==source.read_bytes(),('license mismatch',target,name))
+    notices=(target/'notices/cargo.txt').read_text()
+    for marker in ('AGPL-3.0-only','third_party/fiat/LICENSE','src/polyfill/once_cell/LICENSE-MIT',
+                   'LICENSE-UNICODE','src/mpsc/queue.rs','Dmitry Vyukov'):
+        require(marker in notices,('missing license notice',target,marker))
     for doc in (target/'docs').glob('*.md'):
         for link in re.findall(r'\[[^\]\n]+\]\(([^)\n]+)\)',doc.read_text()):
             if not link.startswith(('#','https://')):
@@ -63,6 +76,9 @@ def verify_windows_timestamps(target):
 def verify_installation(root,linux):
     opt=root/'opt/xbridge'
     (_,epoch),installed=verify_tree(opt)
+    copyright_file=(root/'usr/share/doc/xbridge/copyright').read_bytes()
+    for name in ('LICENSE','COMMERCIAL.md','notices/cargo.txt'):
+        require((opt/name).read_bytes() in copyright_file,('missing installed notice',root,name))
     helpers={'xb-gateway','xb-user-serve','xb-session-serve','xb-node-serve','xb-activate-daemon'}
     portable={p.relative_to(linux).as_posix() for p in linux.rglob('*') if p.is_file()}-{'SHA256SUMS'}
     require(installed==portable|helpers,('installed files',root,installed^(portable|helpers)))
@@ -252,6 +268,9 @@ def verify_rpm_package(dist,work,linux_archive,extracted_linux):
     require(rpm_mod.VERSION==rpm_mod.deb.VERSION+'~preview','unexpected internal .rpm VERSION')
     data=candidate.read_bytes()
     require(data[:4]==bytes.fromhex('edabeedb'),'.rpm lead magic')
+    _,_,end=rpm_mod.parse_header(data,96,rpm_mod.REGION_SIG)
+    tags,_,_=rpm_mod.parse_header(data,end+(-end % 8),rpm_mod.REGION_IMMUTABLE)
+    require('AGPL-3.0-only' in tags[rpm_mod.TAG['LICENSE']].split(' AND '),'missing RPM public license')
     system_rpm=shutil.which('rpm')
     if system_rpm:
         sp.run([system_rpm,'--nosignature','-qpl',str(candidate)],check=True,capture_output=True,timeout=30)

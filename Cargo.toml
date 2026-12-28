@@ -6,6 +6,8 @@ resolver = "3"
 edition = "2024"
 version = "0.9.5"
 publish = false
+# Public license. Separate commercial agreements are described in COMMERCIAL.md.
+license = "AGPL-3.0-only"
 rust-version = "1.89"
 
 [workspace.dependencies]

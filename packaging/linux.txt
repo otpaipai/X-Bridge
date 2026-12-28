@@ -1,5 +1,10 @@
 X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 
+X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可。
+请查阅 LICENSE、COMMERCIAL.md 和 notices/ 下的第三方声明。
+对应源码请以本构建发布者随下载提供的源码及构建说明为准，用 BUILD.txt 核对版本。
+项目仓库 https://github.com/otpaipai/X-Bridge
+
 便携包可解压到 /opt/xbridge 或其他目录。使用 DEB 或 RPM 安装时，程序位于 /opt/xbridge。
 先核对发行包 SHA256SUMS，再在解压目录或 /opt/xbridge 执行 sha256sum -c SHA256SUMS 和 ./check-runtime.sh。
 系统包推荐管理员启用 sudo systemctl enable --now xbridge-node，客户端连接 HOST:14500。
