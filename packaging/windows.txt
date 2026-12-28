@@ -5,7 +5,7 @@ X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可�
 对应源码请以本构建发布者随下载提供的源码及构建说明为准，用 BUILD.txt 核对版本。
 项目仓库 https://github.com/otpaipai/X-Bridge
 
-推荐配套使用同一批 0.9.6 Linux 和 Windows 包（历史版本连接与网关接回检查见 docs/deployment.md 第 5 节）。
+推荐配套使用同一批 0.9.7 Linux 和 Windows 包（历史版本连接与网关接回检查见 docs/deployment.md 第 5 节）。
 解压后启动 xb-viewer.exe。原生直连使用主机和端口，默认端口为 14500。
 支持直接输入账号口令登录：勾选“记住并配对此电脑”可在本机自动生成设备证书并完成配对（下次免密直连），
 不勾选则为临时登录，本机不留任何证书文件；也可在 SSH 连接后一键自动配对 TLS。

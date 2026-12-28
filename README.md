@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **中文**
 
-> **v0.9.6-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面
+> **v0.9.7-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面
 
 ## 核心价值
 
@@ -11,7 +11,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
 - 统一的 **TLS 1.3** 原生端口与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
-- **不兼容 RFB（VNC）或 Xpra 协议**，两端请优先配套使用同一批 0.9.6 构建（历史版本的双向连接和网关接回验证见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
+- **不兼容 RFB（VNC）或 Xpra 协议**，两端请优先配套使用同一批 0.9.7 构建（历史版本的双向连接和网关接回验证见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
@@ -19,12 +19,12 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-0.9.6.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.6.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.6.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.6.preview-1_amd64.deb` |
-| 其他 Linux（便携） | `X-Bridge-0.9.6-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| Windows x64 | `X-Bridge-0.9.6-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-0.9.7.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.7.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.7.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.7.preview-1_amd64.deb` |
+| 其他 Linux（便携） | `X-Bridge-0.9.7-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| Windows x64 | `X-Bridge-0.9.7-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
 
-Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_0.9.6.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
+Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_0.9.7.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
 
 SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.preview`（与 GitHub Release 下载名完全一致，可直接 `sha256sum -c SHA256SUMS` 校验），包内 Debian/RPM 元数据保留 `~preview` 以保证正确排序。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
 
@@ -96,7 +96,7 @@ python3 tests/packaged.py
 **基准与实测报告**
 
 - 捕获与传输：[捕获基准](docs/benchmarks/p0.md) · [传输](docs/benchmarks/p1.md) · [实时桌面](docs/benchmarks/p2.md)
-- 拖窗与画布：[拖窗和背景恢复](docs/benchmarks/p3.md) · [可见画布](docs/benchmarks/p4.md) · [1440p 和 4K 拖窗](docs/benchmarks/p3-screens.md)
+- 拖窗与画布：[拖窗和背景恢复](docs/benchmarks/p3.md) · [可见画布](docs/benchmarks/p4.md) · [1440p 和 4K 拖窗](docs/benchmarks/p3-screens.md) · [Composite 终端拖动与应用启动](docs/benchmarks/drag-composite.md)
 - EDA 场景：[Virtuoso 版图测试](docs/benchmarks/virtuoso.md) · [真实版图平移与缩放](docs/benchmarks/virtuoso-motion.md) · [选区与高亮](docs/benchmarks/virtuoso-selection.md) · [应用退出](docs/benchmarks/virtuoso-exit.md)
 - 编码：[线段和光栅](docs/benchmarks/p5.md) · [文字和图案](docs/benchmarks/p6.md) · [无损编码对照](docs/benchmarks/p7.md)
 - 交互与恢复：[交互与恢复](docs/benchmarks/p8.md) · [画面阻塞时松键](docs/benchmarks/p8-input.md) · [预览包与稳定性测试](docs/benchmarks/p9.md)
