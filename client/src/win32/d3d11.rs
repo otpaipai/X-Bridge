@@ -481,6 +481,9 @@ fn create_device(allow_software: bool) -> Result<DeviceState, String> {
 
 impl DeviceState {
     fn detach_swapchain(&mut self) {
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+        }
         self.rtv = None;
         self.swapchain = None;
         self.swap_size = (0, 0);
@@ -553,7 +556,11 @@ impl DeviceState {
         }
 
         if self.swap_size != (width, height) || self.rtv.is_none() {
-            // Release all RTV references before ResizeBuffers or DXGI fails.
+            // Unbind and release all RTV references before ResizeBuffers or DXGI
+            // fails (notably on DXGI_SWAP_EFFECT_DISCARD fallback chains).
+            unsafe {
+                self.context.OMSetRenderTargets(None, None);
+            }
             self.rtv = None;
             let sc = self.swapchain.as_ref().unwrap();
             unsafe {
@@ -777,8 +784,10 @@ impl DeviceState {
                 self.context.PSSetShaderResources(0, Some(&srvs));
                 self.context.PSSetConstantBuffers(0, Some(&cbs));
                 self.context.Draw(4, 0);
-                // Clear SRV binding so future texture replacement releases promptly.
+                // Clear SRV and RTV bindings so texture replacement and ResizeBuffers
+                // succeed even on legacy DXGI_SWAP_EFFECT_DISCARD chains.
                 self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.OMSetRenderTargets(None, None);
             }
         }
         let sc = self.swapchain.as_ref().unwrap();
@@ -818,12 +827,13 @@ impl Renderer {
     }
 
     pub fn set_preference(&mut self, pref: RenderPreference) {
+        if pref != self.pref || pref == RenderPreference::Gdi {
+            self.shutdown();
+        }
         self.pref = pref;
         self.probed = false;
         self.fallback_reason = None;
-        if pref == RenderPreference::Gdi {
-            self.shutdown();
-        } else {
+        if pref != RenderPreference::Gdi {
             let _ = self.ensure_ready();
         }
     }
