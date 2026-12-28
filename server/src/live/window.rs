@@ -29,6 +29,7 @@ use xb_protocol::{
 use xb_transport::Wire;
 
 const HIGH_WATER: usize = 512 * 1024;
+const MIN_SOFT_WATER: usize = 16 * 1024;
 const QUIET: u8 = 4;
 const HEARTBEAT: Duration = Duration::from_millis(128);
 
@@ -139,6 +140,7 @@ struct Flight {
 struct Queue {
     // Credits include issued responses and those still to be sampled.
     credits: usize,
+    period_ms: u64,
     confirmed: Stamp,
     tail: Stamp,
     serial: u64,
@@ -154,6 +156,7 @@ impl Queue {
     fn new(window: Window, confirmed: Stamp, serial: u64) -> Self {
         Self {
             credits: window.depth as usize,
+            period_ms: u64::from(window.period_ms),
             confirmed,
             tail: confirmed,
             serial,
@@ -164,6 +167,25 @@ impl Queue {
             feedback: None,
             rate: None,
         }
+    }
+
+    // Bound admitted backlog by BDP + target queueing time when adaptive pacing is
+    // enabled so bursty updates (e.g. app startup splash) do not stall active drags
+    // without starving higher-RTT links.
+    fn soft_high_water(&self) -> usize {
+        if self.draining || self.feedback.is_none() {
+            return HIGH_WATER;
+        }
+        let Some((bps, min_rtt_us)) = self.rate.as_ref().and_then(|r| {
+            let r = r.lock().ok()?;
+            Some((r.estimated_bytes_per_sec()?, r.min_rtt_us()))
+        }) else {
+            return HIGH_WATER;
+        };
+        let rtt_ms = (min_rtt_us.unwrap_or(0) / 1000).min(250);
+        let target_queue_ms = (self.period_ms * 2).clamp(32, 64);
+        let budget = (u128::from(bps) * u128::from(rtt_ms + target_queue_ms) / 1000) as usize;
+        budget.clamp(MIN_SOFT_WATER, HIGH_WATER)
     }
 
     fn limit(&self) -> usize {
@@ -178,7 +200,7 @@ impl Queue {
 
     fn available(&self) -> bool {
         self.inflight.len() < self.limit()
-            && self.bytes < HIGH_WATER
+            && self.bytes < self.soft_high_water()
             && !self.inflight.back().is_some_and(|f| f.reset)
     }
 
@@ -189,7 +211,7 @@ impl Queue {
         } else if self.inflight.len() >= self.limit() {
             mask |= 2;
         }
-        if self.bytes >= HIGH_WATER {
+        if self.bytes >= self.soft_high_water() {
             mask |= 4;
         }
         if self.inflight.back().is_some_and(|f| f.reset) {
@@ -227,9 +249,9 @@ impl Queue {
         }
         // Serialize a large message or a new baseline. One whole legal frame
         // must always make progress, even when it exceeds the soft budget.
+        let water = self.soft_high_water();
         if !self.available()
-            || (!self.inflight.is_empty()
-                && (flight.reset || flight.bytes > HIGH_WATER - self.bytes))
+            || (!self.inflight.is_empty() && (flight.reset || flight.bytes > water - self.bytes))
         {
             return Ok(false);
         }
@@ -731,5 +753,87 @@ mod tests {
         assert!(q.acknowledge(ack(3, 12, false, false)).is_err());
         q.acknowledge(ack(3, 13, false, false)).unwrap();
         assert_eq!((q.credits, q.bytes, q.confirmed.frame), (0, 0, 0));
+    }
+
+    fn rate_with(bps: u64, min_rtt_us: u64) -> Arc<Mutex<RateEstimator>> {
+        let mut r = RateEstimator::default();
+        // Seed unloaded RTT floor via a small idle reply.
+        r.observe(128, min_rtt_us);
+        // Seed a 100 KB transfer taking min_rtt + (100_000 / bps) s.
+        let xfer_us = (100_000u128 * 1_000_000 / u128::from(bps)).max(250) as u64;
+        r.observe(100_000, min_rtt_us + xfer_us);
+        Arc::new(Mutex::new(r))
+    }
+
+    #[test]
+    fn soft_water_bounds_backlog_by_bdp_plus_queue_time() {
+        let config = Window {
+            depth: 6,
+            period_ms: 16,
+        };
+        let mut q = Queue::new(config, BASE, 10);
+        q.feedback = Some(Feedback::new(config));
+        // 10 Mbps = 1,250,000 B/s, RTT = 20 ms -> (20 + 32) ms = 65,000 B soft water.
+        q.rate = Some(rate_with(1_250_000, 20_000));
+        let water = q.soft_high_water();
+        assert!(
+            (63_000..=67_000).contains(&water),
+            "expected ~65 KB soft water at 10 Mbps / 20 ms RTT, got {water}"
+        );
+        // A single 80 KB burst is admitted on an empty queue (never deadlocks),
+        // then blocks further captures until acknowledged.
+        assert!(q.enqueue(flight(2, 80_000)).unwrap());
+        assert!(!q.available());
+        assert_eq!(q.blocked() & 4, 4);
+        assert!(!q.enqueue(flight(3, 2_000)).unwrap());
+        q.acknowledge(ack(2, 11, true, true)).unwrap();
+        assert!(q.available());
+        // Re-seed steady 10 Mbps / 20 ms RTT because the synthetic instant ACK above
+        // measured sub-millisecond loopback throughput in RateEstimator.
+        q.rate = Some(rate_with(1_250_000, 20_000));
+        // Small active drag frames still pipeline under the 65 KB budget.
+        assert!(q.enqueue(flight(3, 30_000)).unwrap());
+        assert!(q.enqueue(flight(4, 2_000)).unwrap());
+        assert!(q.available());
+        assert!(!q.enqueue(flight(5, 40_000)).unwrap());
+        // Draining always falls back to HIGH_WATER so granted credits finish.
+        q.draining = true;
+        assert_eq!(q.soft_high_water(), HIGH_WATER);
+    }
+
+    #[test]
+    fn soft_water_preserves_bdp_on_high_rtt_and_clamps_bounds() {
+        let config = Window {
+            depth: 6,
+            period_ms: 16,
+        };
+        let mut q = Queue::new(config, BASE, 10);
+        // Without feedback enabled, always keep full HIGH_WATER.
+        q.rate = Some(rate_with(1_250_000, 20_000));
+        assert_eq!(q.soft_high_water(), HIGH_WATER);
+
+        // With feedback enabled and no >= 8192 B rate samples yet, keep full HIGH_WATER.
+        q.feedback = Some(Feedback::new(config));
+        let mut small_only = RateEstimator::default();
+        small_only.observe(128, 20_000);
+        small_only.observe(2_000, 22_000);
+        q.rate = Some(Arc::new(Mutex::new(small_only)));
+        assert_eq!(q.soft_high_water(), HIGH_WATER);
+
+        // 60 ms RTT at 10 Mbps -> BDP is 75 KB; soft water must stay above BDP (~115 KB).
+        q.rate = Some(rate_with(1_250_000, 60_000));
+        let high_rtt = q.soft_high_water();
+        assert!(
+            (112_000..=118_000).contains(&high_rtt),
+            "expected ~115 KB soft water at 10 Mbps / 60 ms RTT, got {high_rtt}"
+        );
+
+        // Fast LAN link clamps to HIGH_WATER.
+        q.rate = Some(rate_with(100_000_000, 1_000));
+        assert_eq!(q.soft_high_water(), HIGH_WATER);
+
+        // Very slow link clamps to MIN_SOFT_WATER.
+        q.rate = Some(rate_with(100_000, 20_000));
+        assert_eq!(q.soft_high_water(), MIN_SOFT_WATER);
     }
 }

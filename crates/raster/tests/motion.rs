@@ -62,6 +62,12 @@ fn check(d: &mut Desktop, mut f: Frame) -> (Frame, xb_raster::DeltaStats) {
     let mut client = d.clone();
     original.apply(&f).unwrap();
     let stats = d.compact_motion(&mut f).unwrap();
+    assert!(
+        stats.candidates <= stats.searches && stats.searches <= 8,
+        "capture_stats invariant violated: candidates={} searches={}",
+        stats.candidates,
+        stats.searches
+    );
     if !f.ops.is_empty() {
         client
             .apply(&decode_frame(&encode_frame(&f).unwrap()).unwrap())
@@ -331,4 +337,290 @@ fn periodic_edges_do_not_override_a_better_interior_alignment() {
         let (_, stats) = check(&mut d, frame(2, vec![patch(SCREEN.full(), shifted)]));
         assert_eq!(stats.translated, (length - 61) * lines);
     }
+}
+
+#[test]
+fn diagonal_and_slight_drift_reuse_2d_translations_byte_for_byte() {
+    for (dx, dy) in [
+        (18, 1),
+        (-18, -1),
+        (18, 6),
+        (-6, -18),
+        (11, -13),
+        (1, 1),
+        (-37, 29),
+    ] {
+        let mut d = baseline();
+        let old = d.image().unwrap().1.to_vec();
+        let mut data = move_patch(&d, R, dx, dy);
+        let stride = R.size.w as usize;
+        // Inject a few local edits so we verify byte-exact fallback inside the patch.
+        for (x, y) in [(0, 0), (103, 73), (200, 128)] {
+            data[(y * stride + x) * 4 + 1] ^= 1;
+        }
+        let (f, stats) = check(&mut d, frame(2, vec![patch(R, data.clone())]));
+        assert!(
+            stats.translated > R.size.pixels().unwrap() * 3 / 5,
+            "dx={dx}, dy={dy}, translated={}",
+            stats.translated
+        );
+        assert!(
+            f.ops.iter().any(|op| matches!(
+                op,
+                Op::Copy {
+                    src: ROOT,
+                    dst: ROOT,
+                    ..
+                }
+            )),
+            "expected Op::Copy for diagonal dx={dx}, dy={dy}"
+        );
+        assert!(
+            !f.ops.iter().any(|op| matches!(op, Op::Scroll(_))),
+            "diagonal motion must never emit Op::Scroll"
+        );
+        for op in &f.ops {
+            if let Op::Copy { rects, .. } = op {
+                for b in rects {
+                    assert_eq!((b.sx - b.to.x, b.sy - b.to.y), (dx, dy));
+                    for y in 0..b.to.size.h as i32 {
+                        for x in 0..b.to.size.w as i32 {
+                            let i = ((b.sy + y) * SCREEN.w as i32 + b.sx + x) as usize * 4;
+                            let p = ((b.to.y - R.y + y) * R.size.w as i32 + b.to.x - R.x + x)
+                                as usize
+                                * 4;
+                            assert_eq!(old[i..i + 4], data[p..p + 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn diagonal_far_ring_handles_large_jump() {
+    let mut d = baseline();
+    let data = move_patch(&d, R, 110, 80);
+    let (f, stats) = check(&mut d, frame(2, vec![patch(R, data)]));
+    assert!(
+        stats.translated > R.size.pixels().unwrap() / 4,
+        "translated={}",
+        stats.translated
+    );
+    assert!(f.ops.iter().any(|op| matches!(
+        op,
+        Op::Copy {
+            src: ROOT,
+            dst: ROOT,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn diagonal_partial_window_over_static_background_reuses_and_omits_unchanged() {
+    // Only the left ~48% of R moves diagonally; the right ~52% stays unchanged (0, 0).
+    let mut d = baseline();
+    let old = d.image().unwrap().1.to_vec();
+    let mut data = move_patch(&d, R, 0, 0);
+    let moved = move_patch(&d, R, 18, 6);
+    let w = R.size.w as usize;
+    let h = R.size.h as usize;
+    let split = w / 2;
+    for y in 0..h {
+        let row = y * w * 4;
+        data[row..row + split * 4].copy_from_slice(&moved[row..row + split * 4]);
+    }
+    let (_, stats) = check(&mut d, frame(2, vec![patch(R, data)]));
+    assert!(
+        stats.translated >= w * h / 4,
+        "expected moving window reuse, got translated={}",
+        stats.translated
+    );
+    assert!(
+        stats.omitted > stats.translated,
+        "expected unchanged static background to be omitted: omitted={} translated={}",
+        stats.omitted,
+        stats.translated
+    );
+    let _ = old;
+}
+
+#[test]
+fn diagonal_terminal_with_flat_body_does_not_settle_for_1d() {
+    // Reproduces Xfce Terminal under +Composite: top 25% holds text/titlebar
+    // while bottom 75% is a flat dark body that falsely satisfies (dx, 0).
+    let w = R.size.w as usize;
+    let h = R.size.h as usize;
+    let mut term = [0, 0, 0, 255].repeat(SCREEN.w as usize * SCREEN.h as usize);
+    let text_rows = h / 4;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((R.y as usize + y) * SCREEN.w as usize + R.x as usize + x) * 4;
+            let px = if y < text_rows {
+                let v = ((y * 131 + x * 17) as u32).wrapping_mul(2654435761);
+                [v as u8, (v >> 8) as u8, (v >> 16) as u8, 255]
+            } else if x < 2 || x + 2 >= w || y + 2 >= h {
+                // Moving window frame around the flat dark terminal body.
+                [70, 74, 86, 255]
+            } else {
+                [24, 24, 28, 255]
+            };
+            term[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    for (dx, dy) in [(18, 6), (18, 1), (-12, -3)] {
+        let mut d = Desktop::new(9).unwrap();
+        d.apply(&frame(1, vec![patch(SCREEN.full(), term.clone())]))
+            .unwrap();
+        let moved = move_patch(&d, R, dx, dy);
+        let (f, stats) = check(&mut d, frame(2, vec![patch(R, moved)]));
+        let total = w * h;
+        assert!(
+            stats.translated >= total * 88 / 100,
+            "dx={dx}, dy={dy}: expected 2D match to recover text area, translated={}/{total}",
+            stats.translated
+        );
+        assert!(f.ops.iter().any(|op| matches!(
+            op,
+            Op::Copy {
+                src: ROOT,
+                dst: ROOT,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn repeated_terminal_rows_prefer_true_shift_over_line_height_alias() {
+    // Reproduces #108: identical text rows spaced by 19px caused (-6, 2) to
+    // alias to (-6, 21) and (-12, 4) to (-12, 23). Unique titlebar/menu rows
+    // and full-interior ranking must select the true short displacement.
+    let w = R.size.w as usize;
+    let h = R.size.h as usize;
+    let mut term = [0, 0, 0, 255].repeat(SCREEN.w as usize * SCREEN.h as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((R.y as usize + y) * SCREEN.w as usize + R.x as usize + x) * 4;
+            let px = if y < 32 {
+                let v = ((y * 97 + x * 31) as u32).wrapping_mul(2654435761);
+                [v as u8, (v >> 8) as u8, (v >> 16) as u8, 255]
+            } else {
+                let ry = (y - 32) % 19;
+                if ry < 10 && x % 17 < 12 {
+                    let v = ((ry * 53 + x * 19) as u32).wrapping_mul(2246822519);
+                    [v as u8, (v >> 8) as u8, (v >> 16) as u8, 255]
+                } else if x < 2 || x + 2 >= w || y + 2 >= h {
+                    [70, 74, 86, 255]
+                } else {
+                    [20, 22, 26, 255]
+                }
+            };
+            term[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    for (dx, dy) in [(-6, 2), (-12, 4), (6, -2), (12, -4)] {
+        let mut d = Desktop::new(9).unwrap();
+        d.apply(&frame(1, vec![patch(SCREEN.full(), term.clone())]))
+            .unwrap();
+        let moved = move_patch(&d, R, dx, dy);
+        let (f, stats) = check(&mut d, frame(2, vec![patch(R, moved)]));
+        let overlap = (w - dx.unsigned_abs() as usize) * (h - dy.unsigned_abs() as usize);
+        assert!(
+            stats.translated >= overlap * 95 / 100,
+            "dx={dx}, dy={dy}: alias selected instead of true shift, stats={stats:?}, overlap={overlap}"
+        );
+        for op in &f.ops {
+            if let Op::Copy { rects, .. } = op {
+                for b in rects {
+                    assert_eq!((b.sx - b.to.x, b.sy - b.to.y), (dx, dy));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_band_patch_still_reuses_moving_window() {
+    // Reproduces v2cad slot=434/436/437 where static gaps (>=25%) split a moving
+    // window into >=2 bands so delta::plan previously skipped motion search entirely.
+    let mut d = baseline();
+    let w = R.size.w as usize;
+    let h = R.size.h as usize;
+    let mut data = move_patch(&d, R, 12, 0);
+    let old = move_patch(&d, R, 0, 0);
+    // Keep top 28% and middle band static so delta::plan emits >=2 changed bands.
+    for y in 0..h {
+        if y < h * 28 / 100 || (y >= h * 60 / 100 && y < h * 66 / 100) {
+            let row = y * w * 4;
+            data[row..row + w * 4].copy_from_slice(&old[row..row + w * 4]);
+        }
+    }
+    let (f, stats) = check(&mut d, frame(2, vec![patch(R, data)]));
+    assert!(
+        stats.translated > w * h / 4,
+        "expected multi-band patch to trigger motion reuse: {stats:?}"
+    );
+    assert!(f.ops.iter().any(|op| matches!(
+        op,
+        Op::Copy {
+            src: ROOT,
+            dst: ROOT,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn intra_frame_shift_hint_reuses_thin_fragmented_strip() {
+    // First patch is large enough to search and prove (18, 4).
+    // Second patch is a thin horizontal strip (h=24 < 64) split off by X11 Damage.
+    let mut d = baseline();
+    let main_rect = Rect {
+        x: 37,
+        y: 23,
+        size: Size { w: 315, h: 180 },
+    };
+    let strip_rect = Rect {
+        x: 37,
+        y: 210,
+        size: Size { w: 315, h: 24 },
+    };
+    let main_data = move_patch(&d, main_rect, 18, 4);
+    let mut scratch = d.clone();
+    scratch
+        .apply(&frame(2, vec![patch(main_rect, main_data.clone())]))
+        .unwrap();
+    let strip_data = move_patch(&scratch, strip_rect, 18, 4);
+    let (f, stats) = check(
+        &mut d,
+        frame(
+            2,
+            vec![patch(main_rect, main_data), patch(strip_rect, strip_data)],
+        ),
+    );
+    assert_eq!(stats.searches, 1, "thin strip must not burn search budget");
+    assert_eq!(stats.candidates, 1);
+    let expected = (main_rect.size.pixels().unwrap() + strip_rect.size.pixels().unwrap()) * 4 / 5;
+    assert!(
+        stats.translated >= expected,
+        "expected both main patch and thin strip to reuse: translated={}/{expected}",
+        stats.translated
+    );
+    assert!(
+        f.ops
+            .iter()
+            .filter(|op| matches!(
+                op,
+                Op::Copy {
+                    src: ROOT,
+                    dst: ROOT,
+                    ..
+                }
+            ))
+            .count()
+            >= 2
+    );
 }

@@ -9,6 +9,12 @@ const LINES: usize = 24;
 const ALTERNATIVES: usize = 4;
 const MIN_AREA: usize = 96 * 96;
 const MAX_PARTS: usize = 96;
+const ANCHORS_2D: usize = 12;
+const RADIUS_2D_TINY: usize = 32;
+const RADIUS_2D_NEAR: usize = 96;
+const RADIUS_2D_FAR: usize = 256;
+const BUDGET_2D_STEPS: usize = 450_000;
+const MAX_VOTES_2D: usize = 128;
 
 struct View<'a> {
     old: &'a [[u8; 4]],
@@ -87,13 +93,17 @@ impl View<'_> {
         best
     }
 
-    // Periodic edges can all vote for the wrong pitch. Rank a small fixed
-    // number of candidates using samples spread across the interior. A
-    // mismatch in the middle tends to fragment a run more than an exposed
-    // border. Only the winner proceeds to full comparison and construction.
-    fn rank(&self, dx: i32, dy: i32) -> u64 {
-        let width = self.w - dx.unsigned_abs() as usize;
-        let height = self.h - dy.unsigned_abs() as usize;
+    fn rank_with(&self, dx: i32, dy: i32, max_err_num: u64, max_err_den: u64) -> u64 {
+        if dx == 0 && dy == 0 {
+            return 0;
+        }
+        let ax = dx.unsigned_abs() as usize;
+        let ay = dy.unsigned_abs() as usize;
+        if ax >= self.w || ay >= self.h {
+            return 0;
+        }
+        let width = self.w - ax;
+        let height = self.h - ay;
         let left = (-dx).max(0) as usize;
         let top = (-dy).max(0) as usize;
         let origin = dy.max(0) as usize * self.stride + dx.max(0) as usize;
@@ -107,11 +117,15 @@ impl View<'_> {
             errors += u64::from(
                 self.new[(top + y) * self.w + left + x] != self.old[origin + y * self.stride + x],
             );
-            if errors * 4 >= SAMPLES as u64 {
+            if errors * max_err_den >= SAMPLES as u64 * max_err_num {
                 return 0;
             }
         }
-        (width * height) as u64 * (SAMPLES as u64 - 4 * errors)
+        (width * height) as u64 * (SAMPLES as u64 * max_err_num - errors * max_err_den)
+    }
+
+    fn rank(&self, dx: i32, dy: i32) -> u64 {
+        self.rank_with(dx, dy, 1, 4)
     }
 
     fn displacement(&self) -> Option<(i32, i32)> {
@@ -138,6 +152,232 @@ impl View<'_> {
             }
         }
         Some((best.1, best.2))
+    }
+
+    // Collect deterministic, changed, non-flat 8-pixel horizontal anchors
+    // spread across the interior so partial occlusion still yields hits.
+    fn pick_anchors_2d(&self, max_anchors: usize) -> Vec<(usize, usize)> {
+        let mut preferred = Vec::with_capacity(max_anchors);
+        let mut fallback = Vec::with_capacity(max_anchors);
+        let x_lo = self.w / 8;
+        let x_hi = (self.w - 8).saturating_sub(self.w / 8);
+        let y_lo = self.h / 8;
+        let y_hi = self.h.saturating_sub(self.h / 8);
+        if x_hi <= x_lo || y_hi <= y_lo {
+            return preferred;
+        }
+        let rows = 6usize;
+        let cols = 4usize;
+        for ri in 0..rows {
+            let y_base = y_lo + (2 * ri + 1) * (y_hi - y_lo) / (2 * rows);
+            let y_end = (y_base + 12).min(y_hi);
+            for ci in 0..cols {
+                let x_base = x_lo + (2 * ci + 1) * (x_hi - x_lo) / (2 * cols);
+                let x_end = (x_base + 48).min(x_hi);
+                let mut picked = false;
+                for y in y_base..y_end {
+                    let new_row = &self.new[y * self.w..];
+                    let old_row = &self.old[y * self.stride..];
+                    for x in (x_base..x_end).step_by(4) {
+                        let p = &new_row[x..x + 8];
+                        if p == &old_row[x..x + 8] {
+                            continue;
+                        }
+                        let transitions = (0..7).filter(|&k| p[k] != p[k + 1]).count();
+                        if transitions < 2 {
+                            continue;
+                        }
+                        let mut distinct = [p[0]; 4];
+                        let mut n_distinct = 1usize;
+                        for &px in &p[1..] {
+                            if !distinct[..n_distinct].contains(&px) {
+                                distinct[n_distinct] = px;
+                                n_distinct += 1;
+                                if n_distinct == 4 {
+                                    break;
+                                }
+                            }
+                        }
+                        if n_distinct >= 3 {
+                            preferred.push((x, y));
+                            picked = true;
+                            break;
+                        } else if fallback.len() < max_anchors {
+                            fallback.push((x, y));
+                        }
+                    }
+                    if picked {
+                        break;
+                    }
+                }
+                if preferred.len() >= max_anchors {
+                    return preferred;
+                }
+            }
+        }
+        for a in fallback {
+            if preferred.len() >= max_anchors {
+                break;
+            }
+            if !preferred
+                .iter()
+                .any(|&p| p.1 == a.1 && p.0.abs_diff(a.0) < 16)
+            {
+                preferred.push(a);
+            }
+        }
+        preferred
+    }
+
+    fn search_ring_2d(
+        &self,
+        anchors: &[(usize, usize)],
+        radius: usize,
+        skip_inner: usize,
+        remaining_steps: &mut usize,
+    ) -> Option<(i32, i32)> {
+        let max_dx = (self.w * 2 / 5) as i32;
+        let max_dy = (self.h * 2 / 5) as i32;
+        let mut votes: Vec<((i32, i32), u8)> = Vec::new();
+        for &(nx, ny) in anchors {
+            if *remaining_steps == 0 {
+                break;
+            }
+            let pat = &self.new[ny * self.w + nx..ny * self.w + nx + 8];
+            let p0 = pat[0];
+            let p1 = pat[1];
+            let x0 = nx.saturating_sub(radius);
+            let x1 = (nx + radius + 1).min(self.w - 7);
+            let y0 = ny.saturating_sub(radius);
+            let y1 = (ny + radius + 1).min(self.h);
+            // Keep the 8 closest matches by Manhattan distance so repeated terminal
+            // lines (e.g. 19px row height) do not discard the true short shift.
+            let mut hits = [(0i32, 0i32, i32::MAX); 8];
+            let mut n = 0usize;
+            let mut exhausted = false;
+            for oy in y0..y1 {
+                let dy = oy as i32 - ny as i32;
+                if dy.abs() > max_dy {
+                    continue;
+                }
+                let row = &self.old[oy * self.stride..];
+                let dy_inner = dy.unsigned_abs() as usize <= skip_inner;
+                for ox in x0..x1 {
+                    let dx = ox as i32 - nx as i32;
+                    if (dx == 0 && dy == 0)
+                        || dx.abs() > max_dx
+                        || (dy_inner && dx.unsigned_abs() as usize <= skip_inner)
+                    {
+                        continue;
+                    }
+                    if *remaining_steps == 0 {
+                        exhausted = true;
+                        break;
+                    }
+                    *remaining_steps -= 1;
+                    if row[ox] != p0 || row[ox + 1] != p1 {
+                        continue;
+                    }
+                    if row[ox + 2..ox + 8] != pat[2..8] {
+                        continue;
+                    }
+                    let dist = dx.abs() + dy.abs();
+                    if n < hits.len() {
+                        hits[n] = (dx, dy, dist);
+                        n += 1;
+                    } else if let Some(worst) = (0..hits.len()).max_by_key(|&i| hits[i].2)
+                        && dist < hits[worst].2
+                    {
+                        hits[worst] = (dx, dy, dist);
+                    }
+                }
+                if exhausted {
+                    break;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            for &(dx, dy, _) in &hits[..n] {
+                let shift = (dx, dy);
+                if let Some((_, count)) = votes.iter_mut().find(|(s, _)| *s == shift) {
+                    *count = count.saturating_add(1);
+                } else if votes.len() < MAX_VOTES_2D {
+                    votes.push((shift, 1));
+                }
+            }
+            // Do not early-exit on the first high-vote alias: repeated rows can
+            // pass rank(..., 1/8) at +/-1 line height while the true shift has a
+            // strictly higher full-interior score and smaller displacement.
+        }
+        votes.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| (a.0.0.abs() + a.0.1.abs()).cmp(&(b.0.0.abs() + b.0.1.abs())))
+        });
+        let mut best = None;
+        for ((dx, dy), count) in votes.into_iter().take(ALTERNATIVES * 2) {
+            if count < 2 {
+                break;
+            }
+            let score = self.rank_with(dx, dy, 3, 5);
+            if score == 0 {
+                continue;
+            }
+            let key = (score, count, std::cmp::Reverse(dx.abs() + dy.abs()));
+            if best.is_none_or(|b: (_, i32, i32)| key > b.0) {
+                best = Some((key, dx, dy));
+            }
+        }
+        best.map(|(_, dx, dy)| (dx, dy))
+    }
+
+    // When a 1D candidate matches a large flat interior (e.g. dark terminal body)
+    // but misses shifted text/borders, probe small orthogonal offsets before
+    // falling back to the full 2D ring search.
+    fn refine_1d(&self, dx: i32, dy: i32) -> Option<(i32, i32)> {
+        let base_score = self.rank_with(dx, dy, 1, 4);
+        let mut best: Option<(u64, i32, i32)> = None;
+        for off in -24..=24 {
+            if off == 0 {
+                continue;
+            }
+            let (cx, cy) = if dy == 0 { (dx, off) } else { (off, dy) };
+            if cx.unsigned_abs() as usize * 5 > self.w * 2
+                || cy.unsigned_abs() as usize * 5 > self.h * 2
+            {
+                continue;
+            }
+            let score = self.rank_with(cx, cy, 1, 4);
+            if score > base_score && best.is_none_or(|b| score > b.0) {
+                best = Some((score, cx, cy));
+            }
+        }
+        best.map(|(_, cx, cy)| (cx, cy))
+    }
+
+    fn displacement_2d(&self) -> Option<(i32, i32)> {
+        let anchors = self.pick_anchors_2d(ANCHORS_2D);
+        if anchors.len() < 2 {
+            return None;
+        }
+        let mut remaining_steps = BUDGET_2D_STEPS;
+        self.search_ring_2d(&anchors, RADIUS_2D_TINY, 0, &mut remaining_steps)
+            .or_else(|| {
+                self.search_ring_2d(
+                    &anchors[..anchors.len().min(8)],
+                    RADIUS_2D_NEAR,
+                    RADIUS_2D_TINY,
+                    &mut remaining_steps,
+                )
+            })
+            .or_else(|| {
+                self.search_ring_2d(
+                    &anchors[..anchors.len().min(6)],
+                    RADIUS_2D_FAR,
+                    RADIUS_2D_NEAR,
+                    &mut remaining_steps,
+                )
+            })
     }
 
     fn sparse(&self, rect: Rect, pixels: &[u8], dx: i32, dy: i32) -> Option<Scroll> {
@@ -221,6 +461,200 @@ pub(super) fn plan(
     budget: usize,
     stats: &mut DeltaStats,
 ) -> Option<Plan> {
+    plan_inner(surface, rect, pixels, budget, stats, false)
+}
+
+pub(super) fn plan_omitting(
+    surface: &Surface,
+    rect: Rect,
+    pixels: &[u8],
+    budget: usize,
+    stats: &mut DeltaStats,
+) -> Option<Plan> {
+    plan_inner(surface, rect, pixels, budget, stats, true)
+}
+
+/// Reuse an already-verified displacement from a larger patch in the same frame
+/// on a smaller/fragmented strip without burning search budget. Sources must stay
+/// within the authorized visible root `surface` and pass full bytewise verification.
+pub(super) fn reuse_hint(
+    surface: &Surface,
+    rect: Rect,
+    pixels: &[u8],
+    dx: i32,
+    dy: i32,
+    budget: usize,
+    stats: &mut DeltaStats,
+) -> Option<(Vec<Blit>, Vec<Band>)> {
+    let w = rect.size.w as usize;
+    let h = rect.size.h as usize;
+    let root_w = surface.info.size.w as i32;
+    let root_h = surface.info.size.h as i32;
+    if budget < 2 || w * h < 1024 || (dx == 0 && dy == 0) {
+        return None;
+    }
+    let view = View {
+        old: surface.data[surface.at(rect.x, rect.y)..]
+            .as_chunks::<4>()
+            .0,
+        new: pixels.as_chunks::<4>().0,
+        stride: surface.info.size.w as usize,
+        w,
+        h,
+    };
+    let left = (-rect.x - dx).max(0) as usize;
+    let right = ((root_w - rect.x - dx).max(0) as usize).min(w);
+    let top = (-rect.y - dy).max(0) as usize;
+    let bottom = ((root_h - rect.y - dy).max(0) as usize).min(h);
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let overlap = (right - left) * (bottom - top);
+    if overlap < 1024 || overlap * 4 < w * h {
+        return None;
+    }
+    let mut patches = Vec::new();
+    let mut copies = Vec::new();
+    let push_patch = |patches: &mut Vec<Band>, band: Band| {
+        if band.left >= band.right || band.top >= band.bottom {
+            return;
+        }
+        if view.matches(band, 0, 0) {
+            return;
+        }
+        push(patches, band);
+    };
+    if top > 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: w * 4,
+                top: 0,
+                bottom: top,
+            },
+        );
+    }
+    if bottom < h {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: w * 4,
+                top: bottom,
+                bottom: h,
+            },
+        );
+    }
+    if left > 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: left * 4,
+                top,
+                bottom,
+            },
+        );
+    }
+    if right < w {
+        push_patch(
+            &mut patches,
+            Band {
+                left: right * 4,
+                right: w * 4,
+                top,
+                bottom,
+            },
+        );
+    }
+    let mut copied = 0usize;
+    let step_y = if h < 32 { 4 } else { 8 };
+    for y in (top..bottom).step_by(step_y) {
+        let mut band = Band {
+            left: left * 4,
+            right: right * 4,
+            top: y,
+            bottom: (y + step_y).min(bottom),
+        };
+        if view.matches(band, dx, dy) {
+            copied += (right - left) * (band.bottom - y);
+            push(&mut copies, band);
+        } else {
+            let mut last = None;
+            for x in (left..right).step_by(16) {
+                let end = (x + 16).min(right);
+                let tile = Band {
+                    left: x * 4,
+                    right: end * 4,
+                    ..band
+                };
+                let matched = view.matches(tile, dx, dy);
+                if let Some(previous) = last
+                    && previous != matched
+                {
+                    if previous {
+                        push(&mut copies, band);
+                    } else {
+                        push_patch(&mut patches, band);
+                    }
+                    if copies.len() + patches.len() >= budget.min(MAX_PARTS) {
+                        return None;
+                    }
+                    band.left = x * 4;
+                }
+                if matched {
+                    copied += (end - x) * (band.bottom - y);
+                }
+                band.right = end * 4;
+                last = Some(matched);
+            }
+            if last? {
+                push(&mut copies, band);
+            } else {
+                push_patch(&mut patches, band);
+            }
+        }
+        if copies.len() + patches.len() > budget.min(MAX_PARTS) {
+            return None;
+        }
+    }
+    if copied < 1024 || copied * 4 < w * h || copied * 4 < 64 + (copies.len() + patches.len()) * 28
+    {
+        return None;
+    }
+    let mut blits: Vec<Blit> = copies
+        .into_iter()
+        .map(|b| {
+            let x = rect.x + (b.left / 4) as i32;
+            let y = rect.y + b.top as i32;
+            Blit {
+                sx: x + dx,
+                sy: y + dy,
+                to: Rect {
+                    x,
+                    y,
+                    size: Size {
+                        w: ((b.right - b.left) / 4) as u32,
+                        h: (b.bottom - b.top) as u32,
+                    },
+                },
+            }
+        })
+        .collect();
+    order_blits(&mut blits);
+    stats.translated += copied;
+    Some((blits, patches))
+}
+
+fn plan_inner(
+    surface: &Surface,
+    rect: Rect,
+    pixels: &[u8],
+    budget: usize,
+    stats: &mut DeltaStats,
+    omit_unchanged: bool,
+) -> Option<Plan> {
     let w = rect.size.w as usize;
     let h = rect.size.h as usize;
     if budget < 2 || w < 64 || h < 64 || w * h < MIN_AREA || stats.searches >= 8 {
@@ -236,15 +670,96 @@ pub(super) fn plan(
         w,
         h,
     };
-    let (dx, dy) = view.displacement()?;
-    stats.candidates += 1;
-    if let Some((blits, bands)) = rectangles(&view, rect, dx, dy, budget, stats) {
-        return Some(Plan::Areas(blits, bands));
+    let mut counted = false;
+    if let Some((dx, dy)) = view.displacement() {
+        stats.candidates += 1;
+        counted = true;
+        let saved_translated = stats.translated;
+        if let Some((blits, bands)) = rectangles(&view, rect, dx, dy, budget, stats, omit_unchanged)
+        {
+            let copied_1d = stats.translated - saved_translated;
+            let overlap = (w - dx.unsigned_abs() as usize) * (h - dy.unsigned_abs() as usize);
+            // If >5% of the overlap failed to match 1D (common when a flat terminal
+            // body satisfies the 1D threshold while text/titlebar drifted vertically),
+            // check whether a 2D displacement reuses substantially more pixels.
+            if copied_1d * 100 < overlap * 95
+                && let Some((dx2, dy2)) = view.refine_1d(dx, dy).or_else(|| view.displacement_2d())
+                && (dx2, dy2) != (dx, dy)
+            {
+                stats.translated = saved_translated;
+                if let Some((blits2, bands2)) =
+                    rectangles(&view, rect, dx2, dy2, budget, stats, omit_unchanged)
+                {
+                    let copied_2d = stats.translated - saved_translated;
+                    if copied_2d > copied_1d + 1024 {
+                        return Some(Plan::Areas(blits2, bands2));
+                    }
+                }
+                stats.translated = saved_translated + copied_1d;
+            }
+            return Some(Plan::Areas(blits, bands));
+        }
+        stats.translated = saved_translated;
+        // Broken lines, overlays and subpixel rounding can fragment a highly
+        // accurate displacement into thousands of rectangles. One lossless
+        // patch keeps the exact matches and supplies all remaining colors.
+        if let Some(sparse) = view.sparse(rect, pixels, dx, dy) {
+            return Some(Plan::Sparse(sparse));
+        }
     }
-    // Broken lines, overlays and subpixel rounding can fragment a highly
-    // accurate displacement into thousands of rectangles. One lossless
-    // patch keeps the exact matches and supplies all remaining colors.
-    view.sparse(rect, pixels, dx, dy).map(Plan::Sparse)
+    // 2D diagonal motion fallback (e.g. redirected 32-bit windows under +Composite).
+    // Uses Op::Copy + Op::Patch so all existing clients replay losslessly with zero wire change.
+    let (dx, dy) = view.displacement_2d()?;
+    if !counted {
+        stats.candidates += 1;
+    }
+    let (blits, bands) = rectangles(&view, rect, dx, dy, budget, stats, true)?;
+    Some(Plan::Areas(blits, bands))
+}
+
+// Kahn topological order so no earlier destination overlaps any later source.
+// Matches `copy_in_order` on the decoder so replay needs no snapshot when acyclic.
+fn order_blits(blits: &mut [Blit]) {
+    let n = blits.len();
+    if n <= 1 || n > MAX_PARTS {
+        return;
+    }
+    let mut indeg = [0u8; MAX_PARTS];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let d = blits[i].to;
+        for (j, b) in blits.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if d.x < b.sx + b.to.size.w as i32
+                && b.sx < d.x + d.size.w as i32
+                && d.y < b.sy + b.to.size.h as i32
+                && b.sy < d.y + d.size.h as i32
+            {
+                // Destination i overwrites source j, so j must run before i.
+                adj[j].push(i);
+                indeg[i] += 1;
+            }
+        }
+    }
+    let mut queue: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = queue.pop() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push(v);
+            }
+        }
+    }
+    if order.len() == n {
+        let old = blits.to_owned();
+        for (dst, idx) in blits.iter_mut().zip(order) {
+            *dst = old[idx];
+        }
+    }
 }
 
 fn rectangles(
@@ -254,36 +769,79 @@ fn rectangles(
     dy: i32,
     budget: usize,
     stats: &mut DeltaStats,
+    omit_unchanged: bool,
 ) -> Option<(Vec<Blit>, Vec<Band>)> {
     let (w, h) = (view.w, view.h);
+    let diagonal = dx != 0 && dy != 0;
+    let skip_static = diagonal || omit_unchanged;
     // Intersect the patch with its translation. Sources never escape
     // the authorized patch, including when it lies at a window edge.
     let left = (-dx).max(0) as usize;
     let right = w - dx.max(0) as usize;
     let top = (-dy).max(0) as usize;
     let bottom = h - dy.max(0) as usize;
-    let minimum = w * h * 3 / 5;
+    let minimum = if skip_static {
+        (w * h / 4).max(MIN_AREA)
+    } else {
+        w * h * 3 / 5
+    };
     if (right - left) * (bottom - top) < minimum {
         return None;
     }
     let mut patches = Vec::new();
     let mut copies = Vec::new();
-    // Only one axis can move. There is exactly one newly exposed edge.
-    patches.push(if dy == 0 {
-        Band {
-            left: if dx < 0 { 0 } else { right * 4 },
-            right: if dx < 0 { left * 4 } else { w * 4 },
-            top: 0,
-            bottom: h,
+    let push_patch = |patches: &mut Vec<Band>, band: Band| {
+        if band.left >= band.right || band.top >= band.bottom {
+            return;
         }
-    } else {
-        Band {
-            top: if dy < 0 { 0 } else { bottom },
-            bottom: if dy < 0 { top } else { h },
-            left: 0,
-            right: w * 4,
+        // In 2D or multi-band mode, skip unchanged static background regions.
+        if skip_static && view.matches(band, 0, 0) {
+            return;
         }
-    });
+        push(patches, band);
+    };
+    if dy < 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: w * 4,
+                top: 0,
+                bottom: top,
+            },
+        );
+    } else if dy > 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: w * 4,
+                top: bottom,
+                bottom: h,
+            },
+        );
+    }
+    if dx < 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: 0,
+                right: left * 4,
+                top,
+                bottom,
+            },
+        );
+    } else if dx > 0 {
+        push_patch(
+            &mut patches,
+            Band {
+                left: right * 4,
+                right: w * 4,
+                top,
+                bottom,
+            },
+        );
+    }
     let mut copied = 0;
     for y in (top..bottom).step_by(8) {
         let mut band = Band {
@@ -308,7 +866,11 @@ fn rectangles(
                 if let Some(previous) = last
                     && previous != matched
                 {
-                    push(if previous { &mut copies } else { &mut patches }, band);
+                    if previous {
+                        push(&mut copies, band);
+                    } else {
+                        push_patch(&mut patches, band);
+                    }
                     if copies.len() + patches.len() >= budget.min(MAX_PARTS) {
                         return None;
                     }
@@ -320,7 +882,11 @@ fn rectangles(
                 band.right = end * 4;
                 last = Some(matched);
             }
-            push(if last? { &mut copies } else { &mut patches }, band);
+            if last? {
+                push(&mut copies, band);
+            } else {
+                push_patch(&mut patches, band);
+            }
         }
         if copies.len() + patches.len() > budget.min(MAX_PARTS) {
             return None;
@@ -332,13 +898,7 @@ fn rectangles(
     // The disjoint destinations of a single translation can be visited from
     // the leading edge. The decoder checks the actual dependency order before
     // skipping its snapshot, regardless of how the group was constructed.
-    copies.sort_unstable_by_key(|b| match (dx.signum(), dy.signum()) {
-        (1, _) => b.left,
-        (-1, _) => w * 4 - b.right,
-        (_, 1) => b.top,
-        _ => h - b.bottom,
-    });
-    let blits = copies
+    let mut blits: Vec<Blit> = copies
         .into_iter()
         .map(|b| {
             let x = rect.x + (b.left / 4) as i32;
@@ -357,6 +917,16 @@ fn rectangles(
             }
         })
         .collect();
+    if diagonal {
+        order_blits(&mut blits);
+    } else {
+        blits.sort_unstable_by_key(|b| match (dx.signum(), dy.signum()) {
+            (1, _) => b.to.x - rect.x,
+            (-1, _) => rect.x + w as i32 - (b.to.x + b.to.size.w as i32),
+            (_, 1) => b.to.y - rect.y,
+            _ => rect.y + h as i32 - (b.to.y + b.to.size.h as i32),
+        });
+    }
     stats.translated += copied;
     Some((blits, patches))
 }

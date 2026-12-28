@@ -185,7 +185,7 @@ pub(super) struct Renderer {
 
 impl Renderer {
     pub fn new(epoch: u64, options: &RenderOptions) -> Result<Self> {
-        let rate = (options.compression == CompressionMode::Auto)
+        let rate = (options.compression == CompressionMode::Auto || options.adaptive_window)
             .then(|| Arc::new(Mutex::new(RateEstimator::default())));
         Ok(Self {
             stats: options.stats.as_ref().map(stats::Log::attach),
