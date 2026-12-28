@@ -2,6 +2,7 @@
 //! the protocol, replay engine or networking tasks.
 mod clipboard;
 mod cursor;
+mod d3d11;
 mod dialog;
 mod exchange;
 mod ffi;

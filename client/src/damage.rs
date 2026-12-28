@@ -4,6 +4,7 @@ use crate::interaction::Viewport;
 use xb_protocol::{Frame, Op, ROOT, Rect, Segment, Size};
 
 const MAX_REGIONS: usize = 16;
+const CLUSTER_WASTE_LIMIT: u64 = 4096;
 
 #[derive(Default)]
 pub struct Damage {
@@ -71,13 +72,42 @@ impl Damage {
                 i += 1;
             }
         }
-        if self.rects.len() == MAX_REGIONS {
-            // Copy groups and residual patches can fragment a single moving
-            // window. Bound their union instead of resampling the full screen.
-            // Subsequent writes, including later frames, still join the batch.
-            rect = self.rects.drain(..).fold(rect, union);
-        }
         self.rects.push(rect);
+        if self.rects.len() > MAX_REGIONS {
+            // Merge the closest pair by dead-area growth instead of collapsing
+            // unrelated screen corners into a full-screen bounding box. Keep
+            // folding tight clusters (<= 64x64 dead pixels) such as fragments
+            // of a single moving window, while stopping at MAX_REGIONS when
+            // remaining regions are widely separated.
+            while self.rects.len() > 1 {
+                let mut best_pair = (0usize, 1usize);
+                let mut best_joined = union(self.rects[0], self.rects[1]);
+                let mut best_area = u64::from(area(best_joined));
+                let mut best_waste = best_area.saturating_sub(
+                    u64::from(area(self.rects[0])) + u64::from(area(self.rects[1])),
+                );
+                for i in 0..self.rects.len() {
+                    let a = self.rects[i];
+                    let area_a = u64::from(area(a));
+                    for (j, &b) in self.rects.iter().enumerate().skip(i + 1) {
+                        let joined = union(a, b);
+                        let joined_area = u64::from(area(joined));
+                        let waste = joined_area.saturating_sub(area_a + u64::from(area(b)));
+                        if (waste, joined_area) < (best_waste, best_area) {
+                            best_pair = (i, j);
+                            best_joined = joined;
+                            best_waste = waste;
+                            best_area = joined_area;
+                        }
+                    }
+                }
+                if self.rects.len() <= MAX_REGIONS && best_waste > CLUSTER_WASTE_LIMIT {
+                    break;
+                }
+                self.rects[best_pair.0] = best_joined;
+                self.rects.swap_remove(best_pair.1);
+            }
+        }
     }
 
     /// Call only after the transactional rasterizer has accepted this frame.
@@ -131,6 +161,15 @@ impl Damage {
                 | Op::Copy { .. }
                 | Op::Line { .. } => {}
             }
+        }
+    }
+
+    /// Raw desktop-space dirty rectangles, or `None` when a full upload is required.
+    pub fn source_rects(&self, expected: Size) -> Option<&[Rect]> {
+        if self.full || self.size.is_some_and(|s| s != expected) {
+            None
+        } else {
+            Some(&self.rects)
         }
     }
 
@@ -456,5 +495,37 @@ mod tests {
         assert_eq!(dst[0].y, 300 - 7);
         assert_eq!(dst[0].size.w, 60 + 14);
         assert_eq!(dst[0].size.h, 30 + 14);
+    }
+
+    #[test]
+    fn distant_corner_updates_do_not_collapse_into_fullscreen_box() {
+        let mut d = Damage::default();
+        let mut ops: Vec<Op> = (0..MAX_REGIONS)
+            .map(|i| fill(40 + i as i32 * 24, 60))
+            .collect();
+        ops.push(fill(1240, 770));
+        d.committed(&frame(ops));
+        let src = d.source_rects(SIZE).expect("expected partial source rects");
+        assert_eq!(src.len(), 2);
+        let total_area: u64 = src.iter().map(|rect| u64::from(area(*rect))).sum();
+        assert!(
+            total_area < 15_000,
+            "unexpected total dirty area {total_area}: {src:?}"
+        );
+    }
+
+    #[test]
+    fn seventeen_widely_scattered_updates_merge_only_closest_pair() {
+        let mut d = Damage::default();
+        let mut ops = Vec::with_capacity(MAX_REGIONS + 1);
+        for row in 0..4 {
+            for col in 0..4 {
+                ops.push(fill(col * 300 + row * 70 + 20, row * 180 + col * 30 + 20));
+            }
+        }
+        ops.push(fill(180, 120));
+        d.committed(&frame(ops));
+        let src = d.source_rects(SIZE).expect("expected partial source rects");
+        assert_eq!(src.len(), MAX_REGIONS);
     }
 }

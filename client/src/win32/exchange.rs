@@ -64,12 +64,21 @@ pub const SEND_ALT_TAB: usize = 361;
 pub const SEND_SUPER: usize = 362;
 pub const SEND_CAD: usize = 363;
 pub const SEND_PRINT: usize = 364;
+pub const RENDER_AUTO: usize = 365;
+pub const RENDER_D3D11: usize = 366;
+pub const RENDER_GDI: usize = 367;
 // Display monitor-subset command IDs stay isolated at >= 5000 (no overlap with file transfer IDs).
 pub const MONITOR_FIRST: usize = 5000;
 pub const MONITOR_LAST: usize = MONITOR_FIRST + xb_client::interaction::MAX_MONITORS - 1;
 pub const MONITORS_MODE: usize = 5020;
 // File limits may include a custom command-line value after the presets.
-const _: () = assert!(ZOOM_LAST < RATE && RATE + 16 < SEND_F8 && MONITOR_LAST < MONITORS_MODE);
+const _: () = assert!(
+    ZOOM_LAST < RATE
+        && RATE + 16 < SEND_F8
+        && SEND_PRINT < RENDER_AUTO
+        && RENDER_GDI < SIZE_FIRST
+        && MONITOR_LAST < MONITORS_MODE
+);
 
 pub(super) struct Menu<'a>(HMENU, &'a menu::Labels, usize);
 impl<'a> Menu<'a> {
@@ -382,6 +391,22 @@ fn populate_display_scale_items(menu: &Menu<'_>, actions: &Actions) -> Result<()
     menu.submenu(tr("Remote resolution", "更改远端分辨率"), sizes)?;
     let advanced = Menu::popup(menu.1)?;
     advanced.item(DIRTY, tr("Repaint changed regions", "局部脏区重绘"))?;
+    advanced.separator()?;
+    advanced.item(
+        RENDER_AUTO,
+        tr("Renderer: Auto (prefer GPU)", "图形呈现：自动（优先 GPU）"),
+    )?;
+    advanced.item(
+        RENDER_D3D11,
+        tr(
+            "Renderer: GPU (Direct3D 11)",
+            "图形呈现：GPU（Direct3D 11）",
+        ),
+    )?;
+    advanced.item(
+        RENDER_GDI,
+        tr("Renderer: CPU (GDI)", "图形呈现：CPU（GDI）"),
+    )?;
     menu.submenu(tr("Advanced display options", "高级显示选项"), advanced)?;
     Ok(())
 }

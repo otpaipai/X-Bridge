@@ -149,12 +149,170 @@ fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+#[inline(always)]
+fn dot_horiz(ps: &[[u8; 4]], ws: &[i16]) -> [u8; 4] {
+    let mut b = FP_HALF;
+    let mut g = FP_HALF;
+    let mut r = FP_HALF;
+    match (ps, ws) {
+        ([p0, p1, p2, p3, ..], &[w0, w1, w2, w3]) => {
+            let (w0, w1, w2, w3) = (i32::from(w0), i32::from(w1), i32::from(w2), i32::from(w3));
+            b += i32::from(p0[0]) * w0
+                + i32::from(p1[0]) * w1
+                + i32::from(p2[0]) * w2
+                + i32::from(p3[0]) * w3;
+            g += i32::from(p0[1]) * w0
+                + i32::from(p1[1]) * w1
+                + i32::from(p2[1]) * w2
+                + i32::from(p3[1]) * w3;
+            r += i32::from(p0[2]) * w0
+                + i32::from(p1[2]) * w1
+                + i32::from(p2[2]) * w2
+                + i32::from(p3[2]) * w3;
+        }
+        ([p0, p1, p2, p3, p4, ..], &[w0, w1, w2, w3, w4]) => {
+            let (w0, w1, w2, w3, w4) = (
+                i32::from(w0),
+                i32::from(w1),
+                i32::from(w2),
+                i32::from(w3),
+                i32::from(w4),
+            );
+            b += i32::from(p0[0]) * w0
+                + i32::from(p1[0]) * w1
+                + i32::from(p2[0]) * w2
+                + i32::from(p3[0]) * w3
+                + i32::from(p4[0]) * w4;
+            g += i32::from(p0[1]) * w0
+                + i32::from(p1[1]) * w1
+                + i32::from(p2[1]) * w2
+                + i32::from(p3[1]) * w3
+                + i32::from(p4[1]) * w4;
+            r += i32::from(p0[2]) * w0
+                + i32::from(p1[2]) * w1
+                + i32::from(p2[2]) * w2
+                + i32::from(p3[2]) * w3
+                + i32::from(p4[2]) * w4;
+        }
+        ([p0, p1, p2, p3, p4, p5, ..], &[w0, w1, w2, w3, w4, w5]) => {
+            let (w0, w1, w2, w3, w4, w5) = (
+                i32::from(w0),
+                i32::from(w1),
+                i32::from(w2),
+                i32::from(w3),
+                i32::from(w4),
+                i32::from(w5),
+            );
+            b += i32::from(p0[0]) * w0
+                + i32::from(p1[0]) * w1
+                + i32::from(p2[0]) * w2
+                + i32::from(p3[0]) * w3
+                + i32::from(p4[0]) * w4
+                + i32::from(p5[0]) * w5;
+            g += i32::from(p0[1]) * w0
+                + i32::from(p1[1]) * w1
+                + i32::from(p2[1]) * w2
+                + i32::from(p3[1]) * w3
+                + i32::from(p4[1]) * w4
+                + i32::from(p5[1]) * w5;
+            r += i32::from(p0[2]) * w0
+                + i32::from(p1[2]) * w1
+                + i32::from(p2[2]) * w2
+                + i32::from(p3[2]) * w3
+                + i32::from(p4[2]) * w4
+                + i32::from(p5[2]) * w5;
+        }
+        ([p0, p1, p2, p3, p4, p5, p6, ..], &[w0, w1, w2, w3, w4, w5, w6]) => {
+            let (w0, w1, w2, w3, w4, w5, w6) = (
+                i32::from(w0),
+                i32::from(w1),
+                i32::from(w2),
+                i32::from(w3),
+                i32::from(w4),
+                i32::from(w5),
+                i32::from(w6),
+            );
+            b += i32::from(p0[0]) * w0
+                + i32::from(p1[0]) * w1
+                + i32::from(p2[0]) * w2
+                + i32::from(p3[0]) * w3
+                + i32::from(p4[0]) * w4
+                + i32::from(p5[0]) * w5
+                + i32::from(p6[0]) * w6;
+            g += i32::from(p0[1]) * w0
+                + i32::from(p1[1]) * w1
+                + i32::from(p2[1]) * w2
+                + i32::from(p3[1]) * w3
+                + i32::from(p4[1]) * w4
+                + i32::from(p5[1]) * w5
+                + i32::from(p6[1]) * w6;
+            r += i32::from(p0[2]) * w0
+                + i32::from(p1[2]) * w1
+                + i32::from(p2[2]) * w2
+                + i32::from(p3[2]) * w3
+                + i32::from(p4[2]) * w4
+                + i32::from(p5[2]) * w5
+                + i32::from(p6[2]) * w6;
+        }
+        ([p0, p1, p2, p3, p4, p5, p6, p7, ..], &[w0, w1, w2, w3, w4, w5, w6, w7]) => {
+            let (w0, w1, w2, w3, w4, w5, w6, w7) = (
+                i32::from(w0),
+                i32::from(w1),
+                i32::from(w2),
+                i32::from(w3),
+                i32::from(w4),
+                i32::from(w5),
+                i32::from(w6),
+                i32::from(w7),
+            );
+            b += i32::from(p0[0]) * w0
+                + i32::from(p1[0]) * w1
+                + i32::from(p2[0]) * w2
+                + i32::from(p3[0]) * w3
+                + i32::from(p4[0]) * w4
+                + i32::from(p5[0]) * w5
+                + i32::from(p6[0]) * w6
+                + i32::from(p7[0]) * w7;
+            g += i32::from(p0[1]) * w0
+                + i32::from(p1[1]) * w1
+                + i32::from(p2[1]) * w2
+                + i32::from(p3[1]) * w3
+                + i32::from(p4[1]) * w4
+                + i32::from(p5[1]) * w5
+                + i32::from(p6[1]) * w6
+                + i32::from(p7[1]) * w7;
+            r += i32::from(p0[2]) * w0
+                + i32::from(p1[2]) * w1
+                + i32::from(p2[2]) * w2
+                + i32::from(p3[2]) * w3
+                + i32::from(p4[2]) * w4
+                + i32::from(p5[2]) * w5
+                + i32::from(p6[2]) * w6
+                + i32::from(p7[2]) * w7;
+        }
+        _ => {
+            for (p, &w_i16) in ps.iter().zip(ws.iter()) {
+                let w = i32::from(w_i16);
+                b += i32::from(p[0]) * w;
+                g += i32::from(p[1]) * w;
+                r += i32::from(p[2]) * w;
+            }
+        }
+    }
+    [
+        clamp_u8(b >> FP_SHIFT),
+        clamp_u8(g >> FP_SHIFT),
+        clamp_u8(r >> FP_SHIFT),
+        255,
+    ]
+}
+
 #[derive(Default)]
 pub struct ScaledSurface {
     x_table: Option<FilterTable>,
     y_table: Option<FilterTable>,
     scratch: Vec<u8>,
-    row_acc: Vec<i32>,
+    row_acc: Vec<[i32; 4]>,
     output: Vec<u8>,
     vp: (usize, usize, usize, usize),
     sy_base: usize,
@@ -192,7 +350,7 @@ impl ScaledSurface {
         table_bytes(&self.x_table)
             + table_bytes(&self.y_table)
             + self.scratch.capacity()
-            + self.row_acc.capacity() * std::mem::size_of::<i32>()
+            + self.row_acc.capacity() * std::mem::size_of::<[i32; 4]>()
             + self.output.capacity()
     }
 
@@ -290,7 +448,7 @@ impl ScaledSurface {
             self.vp = next_vp;
             self.scratch.resize(vw * vp_sh * 4, 0);
             self.scratch.shrink_to_fit();
-            self.row_acc.resize(vw * 3, 0);
+            self.row_acc.resize(vw, [0; 4]);
             self.row_acc.shrink_to_fit();
             self.output.resize(vw * vh * 4, 0);
             self.output.shrink_to_fit();
@@ -352,64 +510,331 @@ impl ScaledSurface {
             }
 
             // Pass 1: horizontal resample for source rows [sy0..sy1) and dest cols [x0..x1).
-            for sy in sy0..sy1 {
-                let srow = &src_bgra[sy * src_stride..(sy + 1) * src_stride];
-                let mrow = &mut self.scratch
-                    [(sy - sy_base) * scratch_stride..(sy - sy_base + 1) * scratch_stride];
+            // Process 4 rows at a time so filter table lookups are reused 4x.
+            let mut sy = sy0;
+            while sy + 4 <= sy1 {
+                let s0 = src_bgra[sy * src_stride..(sy + 1) * src_stride]
+                    .as_chunks::<4>()
+                    .0;
+                let s1 = src_bgra[(sy + 1) * src_stride..(sy + 2) * src_stride]
+                    .as_chunks::<4>()
+                    .0;
+                let s2 = src_bgra[(sy + 2) * src_stride..(sy + 3) * src_stride]
+                    .as_chunks::<4>()
+                    .0;
+                let s3 = src_bgra[(sy + 3) * src_stride..(sy + 4) * src_stride]
+                    .as_chunks::<4>()
+                    .0;
+                let base_off = (sy - sy_base) * scratch_stride;
+                let (m0, rest) = self.scratch[base_off..base_off + 4 * scratch_stride]
+                    .split_at_mut(scratch_stride);
+                let (m1, rest) = rest.split_at_mut(scratch_stride);
+                let (m2, m3) = rest.split_at_mut(scratch_stride);
+                let m0 = m0.as_chunks_mut::<4>().0;
+                let m1 = m1.as_chunks_mut::<4>().0;
+                let m2 = m2.as_chunks_mut::<4>().0;
+                let m3 = m3.as_chunks_mut::<4>().0;
+                for dx in x0..x1 {
+                    let s_start = xt.starts[dx];
+                    let taps = usize::from(xt.counts[dx]);
+                    let s_end = s_start + taps;
+                    let w_off = xt.weight_offsets[dx];
+                    let ws = &xt.weights[w_off..w_off + taps];
+                    let lx = dx - vx0;
+                    m0[lx] = dot_horiz(&s0[s_start..s_end], ws);
+                    m1[lx] = dot_horiz(&s1[s_start..s_end], ws);
+                    m2[lx] = dot_horiz(&s2[s_start..s_end], ws);
+                    m3[lx] = dot_horiz(&s3[s_start..s_end], ws);
+                }
+                sy += 4;
+            }
+            while sy < sy1 {
+                let srow = src_bgra[sy * src_stride..(sy + 1) * src_stride]
+                    .as_chunks::<4>()
+                    .0;
+                let mrow = self.scratch
+                    [(sy - sy_base) * scratch_stride..(sy - sy_base + 1) * scratch_stride]
+                    .as_chunks_mut::<4>()
+                    .0;
                 for dx in x0..x1 {
                     let s_start = xt.starts[dx];
                     let taps = usize::from(xt.counts[dx]);
                     let w_off = xt.weight_offsets[dx];
                     let ws = &xt.weights[w_off..w_off + taps];
-                    let mut b_acc = FP_HALF;
-                    let mut g_acc = FP_HALF;
-                    let mut r_acc = FP_HALF;
-                    for (k, &w_i16) in ws.iter().enumerate() {
-                        let w = i32::from(w_i16);
-                        let p = &srow[(s_start + k) * 4..(s_start + k) * 4 + 3];
-                        b_acc += i32::from(p[0]) * w;
-                        g_acc += i32::from(p[1]) * w;
-                        r_acc += i32::from(p[2]) * w;
-                    }
-                    let out = &mut mrow[(dx - vx0) * 4..(dx - vx0) * 4 + 4];
-                    out[0] = clamp_u8(b_acc >> FP_SHIFT);
-                    out[1] = clamp_u8(g_acc >> FP_SHIFT);
-                    out[2] = clamp_u8(r_acc >> FP_SHIFT);
-                    out[3] = 255;
+                    mrow[dx - vx0] = dot_horiz(&srow[s_start..s_start + taps], ws);
                 }
+                sy += 1;
             }
 
-            // Pass 2: vertical resample in row-major cache/SIMD-friendly `for tap { for dx }` order.
+            // Pass 2: vertical resample with register-only fused loops for common
+            // 4..=8 tap counts and aligned [i32; 4] accumulator fallback otherwise.
             let lx0 = x0 - vx0;
             let row_len = x1 - x0;
-            let acc_slice = &mut self.row_acc[..row_len * 3];
+            let scratch_ref = &self.scratch;
+            let acc_slice = &mut self.row_acc[..row_len];
             for dy in y0..y1 {
                 let s_start = yt.starts[dy];
                 let taps = usize::from(yt.counts[dy]);
                 let w_off = yt.weight_offsets[dy];
                 let ws = &yt.weights[w_off..w_off + taps];
-                acc_slice.fill(FP_HALF);
-                for (k, &w_i16) in ws.iter().enumerate() {
-                    let w = i32::from(w_i16);
+                let drow = self.output[(dy - vy0) * out_stride + lx0 * 4
+                    ..(dy - vy0) * out_stride + (lx0 + row_len) * 4]
+                    .as_chunks_mut::<4>()
+                    .0;
+                let srow_at = |k: usize| -> &[[u8; 4]] {
                     let row_start = (s_start + k - sy_base) * scratch_stride + lx0 * 4;
-                    let srow = &self.scratch[row_start..row_start + row_len * 4];
-                    for i in 0..row_len {
-                        let p = &srow[i * 4..i * 4 + 3];
-                        let acc = &mut acc_slice[i * 3..i * 3 + 3];
-                        acc[0] += i32::from(p[0]) * w;
-                        acc[1] += i32::from(p[1]) * w;
-                        acc[2] += i32::from(p[2]) * w;
+                    scratch_ref[row_start..row_start + row_len * 4]
+                        .as_chunks::<4>()
+                        .0
+                };
+                match *ws {
+                    [w0, w1, w2, w3] => {
+                        let (w0, w1, w2, w3) =
+                            (i32::from(w0), i32::from(w1), i32::from(w2), i32::from(w3));
+                        let (r0, r1, r2, r3) = (srow_at(0), srow_at(1), srow_at(2), srow_at(3));
+                        for i in 0..row_len {
+                            let (p0, p1, p2, p3) = (r0[i], r1[i], r2[i], r3[i]);
+                            let b = FP_HALF
+                                + i32::from(p0[0]) * w0
+                                + i32::from(p1[0]) * w1
+                                + i32::from(p2[0]) * w2
+                                + i32::from(p3[0]) * w3;
+                            let g = FP_HALF
+                                + i32::from(p0[1]) * w0
+                                + i32::from(p1[1]) * w1
+                                + i32::from(p2[1]) * w2
+                                + i32::from(p3[1]) * w3;
+                            let r = FP_HALF
+                                + i32::from(p0[2]) * w0
+                                + i32::from(p1[2]) * w1
+                                + i32::from(p2[2]) * w2
+                                + i32::from(p3[2]) * w3;
+                            drow[i] = [
+                                clamp_u8(b >> FP_SHIFT),
+                                clamp_u8(g >> FP_SHIFT),
+                                clamp_u8(r >> FP_SHIFT),
+                                255,
+                            ];
+                        }
                     }
-                }
-                let drow = &mut self.output[(dy - vy0) * out_stride + lx0 * 4
-                    ..(dy - vy0) * out_stride + (lx0 + row_len) * 4];
-                for i in 0..row_len {
-                    let acc = &acc_slice[i * 3..i * 3 + 3];
-                    let out = &mut drow[i * 4..i * 4 + 4];
-                    out[0] = clamp_u8(acc[0] >> FP_SHIFT);
-                    out[1] = clamp_u8(acc[1] >> FP_SHIFT);
-                    out[2] = clamp_u8(acc[2] >> FP_SHIFT);
-                    out[3] = 255;
+                    [w0, w1, w2, w3, w4] => {
+                        let (w0, w1, w2, w3, w4) = (
+                            i32::from(w0),
+                            i32::from(w1),
+                            i32::from(w2),
+                            i32::from(w3),
+                            i32::from(w4),
+                        );
+                        let (r0, r1, r2, r3, r4) =
+                            (srow_at(0), srow_at(1), srow_at(2), srow_at(3), srow_at(4));
+                        for i in 0..row_len {
+                            let (p0, p1, p2, p3, p4) = (r0[i], r1[i], r2[i], r3[i], r4[i]);
+                            let b = FP_HALF
+                                + i32::from(p0[0]) * w0
+                                + i32::from(p1[0]) * w1
+                                + i32::from(p2[0]) * w2
+                                + i32::from(p3[0]) * w3
+                                + i32::from(p4[0]) * w4;
+                            let g = FP_HALF
+                                + i32::from(p0[1]) * w0
+                                + i32::from(p1[1]) * w1
+                                + i32::from(p2[1]) * w2
+                                + i32::from(p3[1]) * w3
+                                + i32::from(p4[1]) * w4;
+                            let r = FP_HALF
+                                + i32::from(p0[2]) * w0
+                                + i32::from(p1[2]) * w1
+                                + i32::from(p2[2]) * w2
+                                + i32::from(p3[2]) * w3
+                                + i32::from(p4[2]) * w4;
+                            drow[i] = [
+                                clamp_u8(b >> FP_SHIFT),
+                                clamp_u8(g >> FP_SHIFT),
+                                clamp_u8(r >> FP_SHIFT),
+                                255,
+                            ];
+                        }
+                    }
+                    [w0, w1, w2, w3, w4, w5] => {
+                        let (w0, w1, w2, w3, w4, w5) = (
+                            i32::from(w0),
+                            i32::from(w1),
+                            i32::from(w2),
+                            i32::from(w3),
+                            i32::from(w4),
+                            i32::from(w5),
+                        );
+                        let (r0, r1, r2, r3, r4, r5) = (
+                            srow_at(0),
+                            srow_at(1),
+                            srow_at(2),
+                            srow_at(3),
+                            srow_at(4),
+                            srow_at(5),
+                        );
+                        for i in 0..row_len {
+                            let (p0, p1, p2, p3, p4, p5) =
+                                (r0[i], r1[i], r2[i], r3[i], r4[i], r5[i]);
+                            let b = FP_HALF
+                                + i32::from(p0[0]) * w0
+                                + i32::from(p1[0]) * w1
+                                + i32::from(p2[0]) * w2
+                                + i32::from(p3[0]) * w3
+                                + i32::from(p4[0]) * w4
+                                + i32::from(p5[0]) * w5;
+                            let g = FP_HALF
+                                + i32::from(p0[1]) * w0
+                                + i32::from(p1[1]) * w1
+                                + i32::from(p2[1]) * w2
+                                + i32::from(p3[1]) * w3
+                                + i32::from(p4[1]) * w4
+                                + i32::from(p5[1]) * w5;
+                            let r = FP_HALF
+                                + i32::from(p0[2]) * w0
+                                + i32::from(p1[2]) * w1
+                                + i32::from(p2[2]) * w2
+                                + i32::from(p3[2]) * w3
+                                + i32::from(p4[2]) * w4
+                                + i32::from(p5[2]) * w5;
+                            drow[i] = [
+                                clamp_u8(b >> FP_SHIFT),
+                                clamp_u8(g >> FP_SHIFT),
+                                clamp_u8(r >> FP_SHIFT),
+                                255,
+                            ];
+                        }
+                    }
+                    [w0, w1, w2, w3, w4, w5, w6] => {
+                        let (w0, w1, w2, w3, w4, w5, w6) = (
+                            i32::from(w0),
+                            i32::from(w1),
+                            i32::from(w2),
+                            i32::from(w3),
+                            i32::from(w4),
+                            i32::from(w5),
+                            i32::from(w6),
+                        );
+                        let (r0, r1, r2, r3, r4, r5, r6) = (
+                            srow_at(0),
+                            srow_at(1),
+                            srow_at(2),
+                            srow_at(3),
+                            srow_at(4),
+                            srow_at(5),
+                            srow_at(6),
+                        );
+                        for i in 0..row_len {
+                            let (p0, p1, p2, p3, p4, p5, p6) =
+                                (r0[i], r1[i], r2[i], r3[i], r4[i], r5[i], r6[i]);
+                            let b = FP_HALF
+                                + i32::from(p0[0]) * w0
+                                + i32::from(p1[0]) * w1
+                                + i32::from(p2[0]) * w2
+                                + i32::from(p3[0]) * w3
+                                + i32::from(p4[0]) * w4
+                                + i32::from(p5[0]) * w5
+                                + i32::from(p6[0]) * w6;
+                            let g = FP_HALF
+                                + i32::from(p0[1]) * w0
+                                + i32::from(p1[1]) * w1
+                                + i32::from(p2[1]) * w2
+                                + i32::from(p3[1]) * w3
+                                + i32::from(p4[1]) * w4
+                                + i32::from(p5[1]) * w5
+                                + i32::from(p6[1]) * w6;
+                            let r = FP_HALF
+                                + i32::from(p0[2]) * w0
+                                + i32::from(p1[2]) * w1
+                                + i32::from(p2[2]) * w2
+                                + i32::from(p3[2]) * w3
+                                + i32::from(p4[2]) * w4
+                                + i32::from(p5[2]) * w5
+                                + i32::from(p6[2]) * w6;
+                            drow[i] = [
+                                clamp_u8(b >> FP_SHIFT),
+                                clamp_u8(g >> FP_SHIFT),
+                                clamp_u8(r >> FP_SHIFT),
+                                255,
+                            ];
+                        }
+                    }
+                    [w0, w1, w2, w3, w4, w5, w6, w7] => {
+                        let (w0, w1, w2, w3, w4, w5, w6, w7) = (
+                            i32::from(w0),
+                            i32::from(w1),
+                            i32::from(w2),
+                            i32::from(w3),
+                            i32::from(w4),
+                            i32::from(w5),
+                            i32::from(w6),
+                            i32::from(w7),
+                        );
+                        let (r0, r1, r2, r3, r4, r5, r6, r7) = (
+                            srow_at(0),
+                            srow_at(1),
+                            srow_at(2),
+                            srow_at(3),
+                            srow_at(4),
+                            srow_at(5),
+                            srow_at(6),
+                            srow_at(7),
+                        );
+                        for i in 0..row_len {
+                            let (p0, p1, p2, p3, p4, p5, p6, p7) =
+                                (r0[i], r1[i], r2[i], r3[i], r4[i], r5[i], r6[i], r7[i]);
+                            let b = FP_HALF
+                                + i32::from(p0[0]) * w0
+                                + i32::from(p1[0]) * w1
+                                + i32::from(p2[0]) * w2
+                                + i32::from(p3[0]) * w3
+                                + i32::from(p4[0]) * w4
+                                + i32::from(p5[0]) * w5
+                                + i32::from(p6[0]) * w6
+                                + i32::from(p7[0]) * w7;
+                            let g = FP_HALF
+                                + i32::from(p0[1]) * w0
+                                + i32::from(p1[1]) * w1
+                                + i32::from(p2[1]) * w2
+                                + i32::from(p3[1]) * w3
+                                + i32::from(p4[1]) * w4
+                                + i32::from(p5[1]) * w5
+                                + i32::from(p6[1]) * w6
+                                + i32::from(p7[1]) * w7;
+                            let r = FP_HALF
+                                + i32::from(p0[2]) * w0
+                                + i32::from(p1[2]) * w1
+                                + i32::from(p2[2]) * w2
+                                + i32::from(p3[2]) * w3
+                                + i32::from(p4[2]) * w4
+                                + i32::from(p5[2]) * w5
+                                + i32::from(p6[2]) * w6
+                                + i32::from(p7[2]) * w7;
+                            drow[i] = [
+                                clamp_u8(b >> FP_SHIFT),
+                                clamp_u8(g >> FP_SHIFT),
+                                clamp_u8(r >> FP_SHIFT),
+                                255,
+                            ];
+                        }
+                    }
+                    _ => {
+                        acc_slice.fill([FP_HALF, FP_HALF, FP_HALF, 0]);
+                        for (k, &w_i16) in ws.iter().enumerate() {
+                            let w = i32::from(w_i16);
+                            let srow = srow_at(k);
+                            for (acc, p) in acc_slice.iter_mut().zip(srow.iter()) {
+                                acc[0] += i32::from(p[0]) * w;
+                                acc[1] += i32::from(p[1]) * w;
+                                acc[2] += i32::from(p[2]) * w;
+                            }
+                        }
+                        for (out, acc) in drow.iter_mut().zip(acc_slice.iter()) {
+                            out[0] = clamp_u8(acc[0] >> FP_SHIFT);
+                            out[1] = clamp_u8(acc[1] >> FP_SHIFT);
+                            out[2] = clamp_u8(acc[2] >> FP_SHIFT);
+                            out[3] = 255;
+                        }
+                    }
                 }
             }
         }
@@ -676,5 +1101,94 @@ mod tests {
         let mut full = ScaledSurface::default();
         let expected = full.resample(src_sz, &src, (1, 2), 110, 83, None);
         assert_eq!(got, expected);
+    }
+
+    fn scalar_reference_resample(src_sz: Size, src_bgra: &[u8], dst_w: u32, dst_h: u32) -> Vec<u8> {
+        let (sw, sh, dw, dh) = (
+            src_sz.w as usize,
+            src_sz.h as usize,
+            dst_w as usize,
+            dst_h as usize,
+        );
+        let xt = FilterTable::build(sw, dw);
+        let yt = FilterTable::build(sh, dh);
+        let mut scratch = vec![0u8; sh * dw * 4];
+        for sy in 0..sh {
+            for dx in 0..dw {
+                let s_start = xt.starts[dx];
+                let taps = usize::from(xt.counts[dx]);
+                let w_off = xt.weight_offsets[dx];
+                let (mut b, mut g, mut r) = (FP_HALF, FP_HALF, FP_HALF);
+                for k in 0..taps {
+                    let w = i32::from(xt.weights[w_off + k]);
+                    let i = (sy * sw + s_start + k) * 4;
+                    b += i32::from(src_bgra[i]) * w;
+                    g += i32::from(src_bgra[i + 1]) * w;
+                    r += i32::from(src_bgra[i + 2]) * w;
+                }
+                let o = (sy * dw + dx) * 4;
+                scratch[o] = clamp_u8(b >> FP_SHIFT);
+                scratch[o + 1] = clamp_u8(g >> FP_SHIFT);
+                scratch[o + 2] = clamp_u8(r >> FP_SHIFT);
+                scratch[o + 3] = 255;
+            }
+        }
+        let mut out = vec![0u8; dw * dh * 4];
+        for dy in 0..dh {
+            let s_start = yt.starts[dy];
+            let taps = usize::from(yt.counts[dy]);
+            let w_off = yt.weight_offsets[dy];
+            for dx in 0..dw {
+                let (mut b, mut g, mut r) = (FP_HALF, FP_HALF, FP_HALF);
+                for k in 0..taps {
+                    let w = i32::from(yt.weights[w_off + k]);
+                    let i = ((s_start + k) * dw + dx) * 4;
+                    b += i32::from(scratch[i]) * w;
+                    g += i32::from(scratch[i + 1]) * w;
+                    r += i32::from(scratch[i + 2]) * w;
+                }
+                let o = (dy * dw + dx) * 4;
+                out[o] = clamp_u8(b >> FP_SHIFT);
+                out[o + 1] = clamp_u8(g >> FP_SHIFT);
+                out[o + 2] = clamp_u8(r >> FP_SHIFT);
+                out[o + 3] = 255;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn vectorized_kernels_are_bit_exact_to_scalar_reference() {
+        let cases = [
+            (160u32, 120u32, 160u32, 120u32), // 1:1 (1-tap)
+            (160, 120, 241, 181),             // upscale (4-tap Catmull-Rom)
+            (160, 120, 137, 103),             // mild downscale (5-tap)
+            (192, 120, 128, 80),              // 1.5x downscale (6-tap)
+            (192, 120, 110, 69),              // 1.75x downscale (7-tap)
+            (192, 120, 96, 60),               // 2.0x downscale (8-tap)
+            (270, 180, 60, 40),               // 4.5x downscale (16-tap capped)
+        ];
+        let mut scaler = ScaledSurface::default();
+        for (idx, (sw, sh, dw, dh)) in cases.into_iter().enumerate() {
+            let mut src = vec![0u8; (sw * sh * 4) as usize];
+            let mut seed: u32 = 0x9e37_79b9 ^ (idx as u32).wrapping_mul(0x85eb_ca6b);
+            for px in src.as_chunks_mut::<4>().0 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let b = (seed >> 24) as u8;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let g = (seed >> 24) as u8;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let r = (seed >> 24) as u8;
+                *px = [b, g, r, 255];
+            }
+            let sz = Size { w: sw, h: sh };
+            let got = scaler.resample(sz, &src, (1, idx as u64 + 1), dw, dh, None);
+            let expected = scalar_reference_resample(sz, &src, dw, dh);
+            assert_eq!(
+                got,
+                expected.as_slice(),
+                "mismatch for {sw}x{sh} -> {dw}x{dh}"
+            );
+        }
     }
 }

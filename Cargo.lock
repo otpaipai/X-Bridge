@@ -1847,6 +1847,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tokio",
+ "windows",
  "windows-sys 0.59.0",
  "xb-protocol",
  "xb-raster",

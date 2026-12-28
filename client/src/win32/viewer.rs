@@ -204,6 +204,8 @@ struct Window {
     dirty: Cell<bool>,
     scaled: RefCell<ScaledSurface>,
     scaled_dirty: RefCell<Option<Vec<Rect>>>,
+    d3d_dirty: RefCell<Option<Vec<Rect>>>,
+    renderer: RefCell<d3d11::Renderer>,
     paint_buf: RefCell<Vec<u8>>,
     key_hook: RefCell<Option<ffi::KeyboardHookGuard>>,
     access: Cell<Option<ShadowAccess>>,
@@ -333,6 +335,7 @@ impl Window {
             self.layout.update_menu(hwnd, popup.raw());
             exchange::check_size(popup.raw(), self.size.get());
             menu::check(popup.raw(), exchange::DIRTY, self.dirty.get());
+            self.check_renderer_menu(popup.raw());
             self.actions
                 .update_menu(popup.raw(), self.switching.get(), false);
 
@@ -506,9 +509,14 @@ impl Window {
                 )
             })
             .unwrap_or_default();
+        let renderer_desc = {
+            let mut r = self.renderer.borrow_mut();
+            let _ = r.ensure_ready();
+            r.summary()
+        };
         let body = if launcher::zh() {
             format!(
-                "会话名称：{}  (epoch {epoch})\n会话 ID：{id_str}\n接入角色：{role_desc}{location}\n\n远端分辨率：{} × {}\n显示与缩放：{mode_desc}  ·  {scale_desc}\n画面流水：{} 帧窗口  ·  {}\n传输通道：{transport_desc}\n图像编码：{codec_detail}\n累计接收：{frames} 帧  ·  {mib:.2} MiB ({bytes} B)\n估计带宽：{mbps:.1} Mbps\n剪贴板：{clip_desc}  ·  文件限速：{file_cap}\n安全策略 (DLP)：{dlp_desc}\n\n服务器指纹：\n{pin_desc}",
+                "会话名称：{}  (epoch {epoch})\n会话 ID：{id_str}\n接入角色：{role_desc}{location}\n\n远端分辨率：{} × {}\n显示与缩放：{mode_desc}  ·  {scale_desc}\n画面流水：{} 帧窗口  ·  {}\n图形呈现：{renderer_desc}\n传输通道：{transport_desc}\n图像编码：{codec_detail}\n累计接收：{frames} 帧  ·  {mib:.2} MiB ({bytes} B)\n估计带宽：{mbps:.1} Mbps\n剪贴板：{clip_desc}  ·  文件限速：{file_cap}\n安全策略 (DLP)：{dlp_desc}\n\n服务器指纹：\n{pin_desc}",
                 self.shared.session_name,
                 size.w,
                 size.h,
@@ -521,7 +529,7 @@ impl Window {
             )
         } else {
             format!(
-                "Session: {}  (epoch {epoch})\nSession ID: {id_str}\nRole: {role_desc}{location}\n\nResolution: {} × {}\nDisplay & scale: {mode_desc}  ·  {scale_desc}\nPipeline: {} frame window  ·  {}\nTransport: {transport_desc}\nCompression: {codec_detail}\nReceived: {frames} frames  ·  {mib:.2} MiB ({bytes} B)\nEstimated link rate: {mbps:.1} Mbps\nClipboard: {clip_desc}  ·  File cap: {file_cap}\nDLP policy: {dlp_desc}\n\nPinned fingerprint:\n{pin_desc}",
+                "Session: {}  (epoch {epoch})\nSession ID: {id_str}\nRole: {role_desc}{location}\n\nResolution: {} × {}\nDisplay & scale: {mode_desc}  ·  {scale_desc}\nPipeline: {} frame window  ·  {}\nRenderer: {renderer_desc}\nTransport: {transport_desc}\nCompression: {codec_detail}\nReceived: {frames} frames  ·  {mib:.2} MiB ({bytes} B)\nEstimated link rate: {mbps:.1} Mbps\nClipboard: {clip_desc}  ·  File cap: {file_cap}\nDLP policy: {dlp_desc}\n\nPinned fingerprint:\n{pin_desc}",
                 self.shared.session_name,
                 size.w,
                 size.h,
@@ -775,12 +783,32 @@ impl Window {
             self.bar.hide();
         }
     }
+    fn check_renderer_menu(&self, menu: HMENU) {
+        let pref = self.renderer.borrow().preference();
+        menu::check(
+            menu,
+            exchange::RENDER_AUTO,
+            pref == d3d11::RenderPreference::Auto || pref == d3d11::RenderPreference::D3d11Warp,
+        );
+        menu::check(
+            menu,
+            exchange::RENDER_D3D11,
+            pref == d3d11::RenderPreference::D3d11,
+        );
+        menu::check(
+            menu,
+            exchange::RENDER_GDI,
+            pref == d3d11::RenderPreference::Gdi,
+        );
+    }
+
     fn update_controls(&self, hwnd: HWND) {
         let menu = self.layout.menu(hwnd);
         if !menu.is_null() {
             self.layout.update_menu(hwnd, menu);
             exchange::check_size(menu, self.size.get());
             menu::check(menu, exchange::DIRTY, self.dirty.get());
+            self.check_renderer_menu(menu);
             self.actions.update_menu(menu, self.switching.get(), true);
         }
         self.update_bar(hwnd);
@@ -883,6 +911,7 @@ impl Window {
             exchange::DIRTY => {
                 self.dirty.set(!self.dirty.get());
                 *self.scaled_dirty.borrow_mut() = None;
+                *self.d3d_dirty.borrow_mut() = None;
                 // A mode change always starts with a complete exposure. The
                 // streaming thread can keep accumulating damage concurrently.
                 unsafe {
@@ -896,6 +925,25 @@ impl Window {
                         launcher::tr("Full repaint", "整屏重绘")
                     },
                 );
+            }
+            exchange::RENDER_AUTO | exchange::RENDER_D3D11 | exchange::RENDER_GDI => {
+                let pref = match id {
+                    exchange::RENDER_D3D11 => d3d11::RenderPreference::D3d11,
+                    exchange::RENDER_GDI => d3d11::RenderPreference::Gdi,
+                    _ => d3d11::RenderPreference::Auto,
+                };
+                let summary = {
+                    let mut r = self.renderer.borrow_mut();
+                    r.set_preference(pref);
+                    r.summary()
+                };
+                *self.scaled_dirty.borrow_mut() = None;
+                *self.d3d_dirty.borrow_mut() = None;
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                let prefix = launcher::tr("Renderer", "图形呈现");
+                self.actions.status(hwnd, &format!("{prefix}: {summary}"));
             }
             other => {
                 self.sync_keyboard_hook(hwnd);
@@ -934,12 +982,28 @@ impl Window {
         let mapped = if self.dirty.get() && self.actions.reconnect_banner().is_empty() {
             v.and_then(|vp| {
                 let batch = std::mem::take(&mut *self.shared.damage.lock().ok()?);
+                {
+                    let mut d3d_slot = self.d3d_dirty.borrow_mut();
+                    match batch.source_rects(vp.source) {
+                        Some(src_rects) => {
+                            if let Some(existing) = d3d_slot.as_mut() {
+                                if existing.len() + src_rects.len() <= 64 {
+                                    existing.extend_from_slice(src_rects);
+                                } else {
+                                    *d3d_slot = None;
+                                }
+                            }
+                        }
+                        None => *d3d_slot = None,
+                    }
+                }
                 batch.take_scaled(vp)
             })
         } else {
             if let Ok(mut d) = self.shared.damage.lock() {
                 let _ = std::mem::take(&mut *d);
             }
+            *self.d3d_dirty.borrow_mut() = None;
             None
         };
         let partial = match mapped {
@@ -1023,8 +1087,85 @@ impl Window {
                     let mut frame_no = 0u64;
                     let mut unscaled_rect = None;
                     let mut scaled_ready = false;
+                    let mut d3d_drawn = None;
 
-                    if let Ok(guard) = active_desktop.read() {
+                    let allow_d3d = !(banner_active && !self.layout.fullscreen());
+                    if !allow_d3d {
+                        self.renderer.borrow_mut().detach_swapchain();
+                    } else if has_cr
+                        && cr.right > 0
+                        && cr.bottom > 0
+                        && self.renderer.borrow_mut().ensure_ready()
+                    {
+                        let mut d3d_err = None;
+                        let mut d3d_uploaded = 0u32;
+                        if let Ok(guard) = active_desktop.read() {
+                            if let Some((size, pixels)) = guard.image()
+                                && size == v.source
+                            {
+                                have_frame = true;
+                                frame_no = guard.stamp().frame;
+                                {
+                                    let mut pb = self.paint_buf.borrow_mut();
+                                    pb.clear();
+                                    pb.shrink_to_fit();
+                                }
+                                self.scaled.borrow_mut().clear();
+                                *self.scaled_dirty.borrow_mut() = None;
+                                let stamp = guard.stamp();
+                                let src_dirty = if self.dirty.get() {
+                                    self.d3d_dirty.borrow_mut().replace(Vec::new())
+                                } else {
+                                    *self.d3d_dirty.borrow_mut() = None;
+                                    None
+                                };
+                                match self.renderer.borrow_mut().upload_desktop(
+                                    size,
+                                    pixels,
+                                    (stamp.epoch, stamp.frame),
+                                    src_dirty.as_deref(),
+                                ) {
+                                    Ok(n) => d3d_uploaded = n,
+                                    Err(err) => d3d_err = Some(err),
+                                }
+                            }
+                            drop(guard);
+                        }
+                        if d3d_err.is_none() && have_frame {
+                            if let Err(err) = self.renderer.borrow_mut().present(
+                                hwnd,
+                                cr.right as u32,
+                                cr.bottom as u32,
+                                v,
+                                vp_x,
+                                vp_y,
+                                vp_w,
+                                vp_h,
+                            ) {
+                                d3d_err = Some(err);
+                            } else {
+                                let sampled = if !self.dirty.get() {
+                                    v.source.w.saturating_mul(v.source.h)
+                                } else if d3d_uploaded > 0 {
+                                    d3d_uploaded
+                                } else {
+                                    source_clip(v, p.left, p.top, p.right, p.bottom)
+                                        .map_or(1, |r| r.size.w.saturating_mul(r.size.h))
+                                };
+                                d3d_drawn = Some((frame_no, true, sampled));
+                            }
+                        }
+                        if let Some(err) = d3d_err {
+                            self.renderer.borrow_mut().handle_runtime_error(err);
+                            *self.d3d_dirty.borrow_mut() = None;
+                            *self.scaled_dirty.borrow_mut() = None;
+                            have_frame = false;
+                        }
+                    }
+
+                    if let Some(ok) = d3d_drawn {
+                        drawn = Some(ok);
+                    } else if let Ok(guard) = active_desktop.read() {
                         if let Some((size, pixels)) = guard.image()
                             && size == v.source
                         {
@@ -1100,7 +1241,9 @@ impl Window {
                         drop(guard);
                     }
 
-                    if have_frame {
+                    if drawn.is_some() {
+                        // D3D11 already presented the complete backbuffer.
+                    } else if have_frame {
                         for band in [
                             RECT {
                                 right: p.right.min(v.left),
@@ -1568,6 +1711,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_DESTROY => {
                     w.destroying.set(true);
+                    w.renderer.borrow_mut().shutdown();
                     w.sync_keyboard_hook(hwnd);
                     if w.clipboard_listening.replace(false) {
                         clipboard::stop_listener(hwnd);
@@ -2319,6 +2463,8 @@ pub fn open(
         dirty: Cell::new(dirty_paint),
         scaled: RefCell::new(ScaledSurface::default()),
         scaled_dirty: RefCell::new(None),
+        d3d_dirty: RefCell::new(None),
+        renderer: RefCell::new(d3d11::Renderer::default()),
         paint_buf: RefCell::new(Vec::new()),
         key_hook: RefCell::new(None),
         access: Cell::new(access),

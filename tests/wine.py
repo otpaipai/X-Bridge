@@ -30,6 +30,8 @@ def wine_display(work,log_path=None,*,screen_size=None):
             env['XBRIDGE_WINDOW']=os.environ['XBRIDGE_TEST_WINDOW']
         if 'XBRIDGE_TEST_PAINT' in os.environ:
             env['XBRIDGE_PAINT']=os.environ['XBRIDGE_TEST_PAINT']
+        if 'XBRIDGE_TEST_RENDER' in os.environ:
+            env['XBRIDGE_RENDER']=os.environ['XBRIDGE_TEST_RENDER']
         try:
             sp.run([WINE,'wineboot','--init'],env=env,check=True,timeout=50)
             yield env
