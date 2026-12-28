@@ -431,6 +431,70 @@ impl View<'_> {
         (patch.inherited() * 10 >= 9 * overlap).then_some(patch)
     }
 
+    // A stationary overlay can be surrounded by changed pixels on both
+    // sides. Cropping a row at its outer edges then keeps the whole overlay.
+    // Split only residual literals, and only within the existing op budget.
+    fn omit_static_tiles(&self, patches: &mut Vec<Band>, origin: (i32, i32), room: usize) {
+        const MIN_BYTES: usize = 4096;
+        let bytes = |b: &Band| (b.right - b.left) * (b.bottom - b.top);
+        if !patches.iter().any(|b| bytes(b) >= MIN_BYTES) {
+            return;
+        }
+        let mut reduced = Vec::with_capacity(patches.len());
+        let mut saved = 0;
+        for &band in patches.iter() {
+            if bytes(&band) < MIN_BYTES {
+                reduced.push(band);
+                continue;
+            }
+            for top in (band.top..band.bottom).step_by(8) {
+                let bottom = (top + 8).min(band.bottom);
+                let mut start = band.left;
+                for left in (band.left..band.right).step_by(64) {
+                    let right = (left + 64).min(band.right);
+                    let tile = Band {
+                        left,
+                        right,
+                        top,
+                        bottom,
+                    };
+                    if self.matches(tile, origin.0, origin.1) {
+                        if start < left {
+                            push(
+                                &mut reduced,
+                                Band {
+                                    left: start,
+                                    right: left,
+                                    top,
+                                    bottom,
+                                },
+                            );
+                        }
+                        saved += bytes(&tile);
+                        start = right;
+                    }
+                    if reduced.len() > room {
+                        return;
+                    }
+                }
+                if start < band.right {
+                    push(
+                        &mut reduced,
+                        Band {
+                            left: start,
+                            top,
+                            bottom,
+                            ..band
+                        },
+                    );
+                }
+            }
+        }
+        if reduced.len() <= room && saved > 64 + 28 * reduced.len().saturating_sub(patches.len()) {
+            *patches = reduced;
+        }
+    }
+
     fn matches(&self, b: Band, dx: i32, dy: i32) -> bool {
         let x = b.left / 4;
         let w = (b.right - b.left) / 4;
@@ -643,6 +707,11 @@ pub(super) fn reuse_hint(
         })
         .collect();
     order_blits(&mut blits);
+    view.omit_static_tiles(
+        &mut patches,
+        (rect.x, rect.y),
+        budget.min(MAX_PARTS) - blits.len(),
+    );
     stats.translated += copied;
     Some((blits, patches))
 }
@@ -927,6 +996,7 @@ fn rectangles(
             _ => rect.y + h as i32 - (b.to.y + b.to.size.h as i32),
         });
     }
+    view.omit_static_tiles(&mut patches, (0, 0), budget.min(MAX_PARTS) - blits.len());
     stats.translated += copied;
     Some((blits, patches))
 }

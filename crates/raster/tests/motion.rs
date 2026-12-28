@@ -484,6 +484,30 @@ fn diagonal_far_ring_handles_large_jump() {
 }
 
 #[test]
+fn fixed_overlay_inside_a_moving_window_does_not_become_a_large_literal() {
+    for (dx, dy) in [(6, 0), (-6, 0), (6, 2), (-6, -2)] {
+        let mut d = baseline();
+        let mut data = move_patch(&d, R, dx, dy);
+        let fixed = move_patch(&d, R, 0, 0);
+        // Neither edge of the stationary overlay lies on a tile boundary.
+        // Its left and right neighbours change on every affected row.
+        for y in 58..147 {
+            let row = y * R.size.w as usize;
+            let range = (row + 43) * 4..(row + 188) * 4;
+            data[range.clone()].copy_from_slice(&fixed[range]);
+        }
+        // The overlay can itself repaint during the move.
+        data[(93 * R.size.w as usize + 132) * 4] ^= 7;
+        let (_, stats) = check(&mut d, frame(2, vec![patch(R, data)]));
+        let literal = stats.inspected - stats.omitted;
+        assert!(
+            stats.translated > 45_000 && literal < 8_000,
+            "{dx},{dy} {stats:?}"
+        );
+    }
+}
+
+#[test]
 fn diagonal_partial_window_over_static_background_reuses_and_omits_unchanged() {
     // Only the left ~48% of R moves diagonally; the right ~52% stays unchanged (0, 0).
     let mut d = baseline();
