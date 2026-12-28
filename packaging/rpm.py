@@ -8,7 +8,7 @@ reproducible from SOURCE_DATE_EPOCH, so dist/xbridge-<ver>.el8.x86_64.rpm only
 changes when its inputs change.
 
     python3 packaging/rpm.py                       # build from build/compat/bin (default)
-    python3 packaging/rpm.py --verify dist/xbridge-0.9.8.preview-1.el8.x86_64.rpm
+    python3 packaging/rpm.py --verify dist/xbridge-0.9.9.preview-1.el8.x86_64.rpm
 """
 from pathlib import Path
 import argparse
