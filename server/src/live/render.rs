@@ -63,6 +63,7 @@ pub(super) struct Update {
     pub assist: Option<Packet>,
     pub reset: bool,
     pub move_groups: usize,
+    pub motion: bool,
 }
 
 impl Update {
@@ -73,6 +74,7 @@ impl Update {
             assist: None,
             reset: false,
             move_groups: 0,
+            motion: false,
         }
     }
 
@@ -344,6 +346,7 @@ impl Renderer {
                 assist,
                 reset,
                 move_groups,
+                motion: move_groups != 0 || delta.translated >= 96 * 96,
             };
             if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
                 log.finish(

@@ -1,5 +1,6 @@
 //! One capture producer and one ordered reader. The queue stores accounting
 //! only. No past packet bodies or desktop snapshots are retained for retries.
+mod drag;
 mod feedback;
 use super::{
     ReceiveEvent, receive,
@@ -8,6 +9,7 @@ use super::{
 };
 use crate::{display::Wake, sessions::Lease};
 use anyhow::{Result, ensure};
+pub(super) use drag::Activity;
 use feedback::Feedback;
 use std::{
     collections::VecDeque,
@@ -329,7 +331,7 @@ impl Stream {
         }
         let queue = Mutex::new(queue);
         let wake = Notify::new();
-        let activity = Notify::new();
+        let activity = Activity::default();
         let writer = wire.writer();
         let stats = renderer.has_stats();
         let mut assist_watch = lease.hub.subscribe_assist();
@@ -337,7 +339,9 @@ impl Stream {
         let _ = assist_watch.borrow_and_update();
         let produce = async {
             let mut due = Instant::now();
-            let period = Duration::from_millis(u64::from(self.config.period_ms));
+            let normal = Duration::from_millis(u64::from(self.config.period_ms));
+            let mut period = normal;
+            let adaptive_drag = self.adaptive && normal == drag::NORMAL;
             let mut quiet = 0u8;
             let mut armed = false;
             let mut motion = MovePhase::default();
@@ -385,7 +389,7 @@ impl Stream {
                             period,
                             quiet,
                             signal,
-                            &activity,
+                            &activity.ready,
                             &mut assist_watch,
                             &queue,
                         )
@@ -409,7 +413,6 @@ impl Stream {
                     if due.elapsed() >= period {
                         due = Instant::now();
                     }
-                    due += period;
                     // Arm as part of publication, before the server can draw
                     // again. A stale hint can only cause an extra sample.
                     armed = renderer.wake.is_some() && !draining;
@@ -428,7 +431,17 @@ impl Stream {
                     issued: None,
                 };
                 shift = Duration::ZERO;
-                if armed && flight.changed && !flight.reset {
+                // Schedule from the start of this sample, never from the
+                // completion time of capture, rendering or transmission.
+                period = if armed && adaptive_drag {
+                    activity.period(&queue.lock().unwrap(), &update, Instant::now())
+                } else {
+                    normal
+                };
+                if !invalid {
+                    due += period;
+                }
+                if armed && flight.changed && !flight.reset && period == normal {
                     if motion.observe(update.move_groups) && due > Instant::now() {
                         // Keep the next deadlines at this phase. Do not use
                         // a correction when the next deadline already passed.
@@ -465,7 +478,7 @@ impl Stream {
                 q.acknowledge(ack)?;
                 wake.notify_one();
                 if q.draining {
-                    activity.notify_one();
+                    activity.ready.notify_one();
                 }
                 if q.credits == 0 {
                     return Ok(Some((q.confirmed, q.serial)));

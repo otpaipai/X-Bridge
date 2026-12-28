@@ -39,7 +39,7 @@ async fn receive(
     size: Size,
     ready: bool,
     check_finished: bool,
-    activity: Option<&tokio::sync::Notify>,
+    activity: Option<&window::Activity>,
 ) -> Result<ReceiveEvent> {
     let mut active_rx = lease.active.clone();
     if !*active_rx.borrow() {
@@ -93,6 +93,9 @@ async fn receive(
         if events.is_empty() {
             continue;
         }
+        if let Some(activity) = activity {
+            activity.observe(&events, tokio::time::Instant::now());
+        }
         let device = lease.display.clone().context("no live display")?;
         let active = lease.active.clone();
         let injected = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -118,7 +121,7 @@ async fn receive(
             return Err(e);
         }
         if let Some(activity) = activity {
-            activity.notify_one();
+            activity.ready.notify_one();
         }
     }
 }
