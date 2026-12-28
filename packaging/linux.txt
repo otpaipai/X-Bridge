@@ -29,7 +29,7 @@ DEB 和 RPM 升级时保留运行中的 xbridge-session@<UID> 与个人服务，
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.9.7 客户端和服务端（历史版本连接与网关接回检查见 docs/deployment.md 第 5 节）。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。推荐配套使用同一批 0.9.8 客户端和服务端（历史版本连接与网关接回检查见 docs/deployment.md 第 5 节）。
 客户端选择 3–8 帧时，可试用 --adaptive-window 观察窄带下的画面延迟。以上选项默认关闭。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 
@@ -39,8 +39,8 @@ DEB 和 RPM 升级时保留运行中的 xbridge-session@<UID> 与个人服务，
 
 Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3，SHA-1 使用静态链接的 libmd（见 notices/libmd.txt）。修改见 xserver/。
 全部 Linux 程序按 glibc 2.28 构建（packaging/build_compat.sh），目标 Ubuntu 20.04+、Debian 10+、RHEL/Rocky/AlmaLinux 8/9 与 SLES 15。
-安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_0.9.7.preview-1_amd64.deb；
-RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-0.9.7.preview-1.el8.x86_64.rpm（SLES 用 zypper install）。
+安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_0.9.8.preview-1_amd64.deb；
+RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-0.9.8.preview-1.el8.x86_64.rpm（SLES 用 zypper install）。
 安装体积与依赖：
 - 精简安装（复用已有桌面，DEB 加 --no-install-recommends）：仅含基础运行库（Xvfb、dbus-run-session、xkbcomp、xkb-data/xkeyboard-config、Mesa llvmpipe、openssh-client(s)、python3）；需另行安装 xterm 或站点桌面（如 light-eda 需 xfwm4 + xfce4-terminal 或 xterm）。
 - 完整中文桌面（DEB 默认含 Recommends，RPM 需启用 EPEL 后补装）：额外安装 XFCE（xfce4-session、xfwm4、xfce4-panel、xfce4-terminal、thunar、xfdesktop4）、xterm、fcitx5、fcitx5-chinese-addons、fonts-noto-cjk。

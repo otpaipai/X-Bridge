@@ -2,7 +2,7 @@
 
 **English** · [中文](README.md)
 
-> **v0.9.7-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads
+> **v0.9.8-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads
 
 *Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
 
@@ -13,7 +13,7 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
 - A unified **TLS 1.3** native port and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
-- **Not compatible with RFB (VNC) or Xpra.** Prefer matching 0.9.7 builds on Linux and Windows. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除) for cross-version checks.
+- **Not compatible with RFB (VNC) or Xpra.** Prefer matching 0.9.8 builds on Linux and Windows. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除) for cross-version checks.
 
 ## One-command installation
 
@@ -21,12 +21,12 @@ All Linux binaries are built against **glibc 2.28+**, so one set of binaries cov
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-0.9.7.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.7.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.7.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.7.preview-1_amd64.deb` |
-| Other Linux (portable) | `X-Bridge-0.9.7-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| Windows x64 | `X-Bridge-0.9.7-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-0.9.8.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.8.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.8.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.8.preview-1_amd64.deb` |
+| Other Linux (portable) | `X-Bridge-0.9.8-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-0.9.8-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
 
-On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_0.9.7.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
+On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_0.9.8.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
 
 SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.preview` to match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), while `.deb`/`.rpm` internal metadata retains `~preview` for proper package sorting. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
 
@@ -98,7 +98,7 @@ python3 tests/packaged.py
 **Benchmarks and measurement reports**
 
 - Capture and transport: [capture](docs/benchmarks/p0.md) · [transport](docs/benchmarks/p1.md) · [live desktop](docs/benchmarks/p2.md)
-- Window drag and canvas: [drag and background recovery](docs/benchmarks/p3.md) · [visible canvas](docs/benchmarks/p4.md) · [1440p and 4K drag](docs/benchmarks/p3-screens.md) · [Composite terminal drag and app startup](docs/benchmarks/drag-composite.md)
+- Window drag and canvas: [drag and background recovery](docs/benchmarks/p3.md) · [visible canvas](docs/benchmarks/p4.md) · [1440p and 4K drag](docs/benchmarks/p3-screens.md) · [Composite terminal drag and app startup](docs/benchmarks/drag-composite.md) · [scaled viewer terminal drag](docs/benchmarks/drag-repaint.md)
 - EDA scenarios: [Virtuoso layout](docs/benchmarks/virtuoso.md) · [layout pan and zoom](docs/benchmarks/virtuoso-motion.md) · [selection and highlight](docs/benchmarks/virtuoso-selection.md) · [application exit](docs/benchmarks/virtuoso-exit.md)
 - Encoding: [lines and raster](docs/benchmarks/p5.md) · [text and patterns](docs/benchmarks/p6.md) · [lossless codec comparison](docs/benchmarks/p7.md)
 - Interaction and recovery: [interaction and recovery](docs/benchmarks/p8.md) · [key release under blocked frames](docs/benchmarks/p8-input.md) · [preview package and stability](docs/benchmarks/p9.md)
