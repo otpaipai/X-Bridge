@@ -182,25 +182,25 @@ impl Desktop {
                         Plan::Sparse(patch) => Plan::Sparse(patch),
                         Plan::Trimmed(..) => unreachable!(),
                     }
-                } else if translate && bands.len() >= 2 && raw_kept >= 16_384 * 4 {
-                    // When static gaps split a moving window into >=2 bands (e.g. Virtuoso +
-                    // terminal), try motion reuse on the whole patch before falling back to raw bands.
-                    let saved_translated = stats.translated;
-                    let candidate = motion::plan_omitting(surface, rect, bgra, budget, &mut stats);
-                    let better = match &candidate {
-                        Some(Plan::Areas(_, new_bands)) => kept_bytes(new_bands) < raw_kept,
-                        Some(Plan::Sparse(_)) => true,
-                        _ => false,
-                    };
-                    if better {
-                        candidate.unwrap()
-                    } else {
-                        stats.translated = saved_translated;
-                        Plan::Areas(Vec::new(), bands)
-                    }
                 } else {
                     let mut chosen = None;
-                    if translate && raw_kept >= 4_096 {
+                    if translate && bands.len() >= 2 && raw_kept >= 16_384 * 4 {
+                        // Keep ordinary row reduction if the proposed move
+                        // leaves at least as many literal pixels to send.
+                        let saved = stats.translated;
+                        chosen = motion::plan_omitting(surface, rect, bgra, budget, &mut stats)
+                            .filter(|p| match p {
+                                Plan::Areas(_, rest) => kept_bytes(rest) < raw_kept,
+                                Plan::Sparse(scroll) => {
+                                    bgra.len() - scroll.inherited() * 4 < raw_kept
+                                }
+                                Plan::Trimmed(..) => unreachable!(),
+                            });
+                        if chosen.is_none() {
+                            stats.translated = saved;
+                        }
+                    }
+                    if translate && chosen.is_none() && raw_kept >= 4_096 {
                         for &(dx, dy) in &frame_shifts {
                             let saved_translated = stats.translated;
                             if let Some((blits, new_bands)) =

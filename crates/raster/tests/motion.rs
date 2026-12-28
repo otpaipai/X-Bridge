@@ -81,6 +81,71 @@ fn check(d: &mut Desktop, mut f: Frame) -> (Frame, xb_raster::DeltaStats) {
 }
 
 #[test]
+fn clipped_and_overlapping_strips_read_the_state_immediately_before_each_write() {
+    let body = Rect {
+        x: 37,
+        y: 22,
+        size: Size { w: 315, h: 180 },
+    };
+    // Each strip is too thin to start a search. The first overlaps the
+    // bottom of the body, the others touch the four screen edges.
+    for (dx, dy) in [
+        (-18, -4),
+        (-18, 4),
+        (18, -4),
+        (18, 4),
+        (-15, 0),
+        (15, 0),
+        (0, -13),
+        (0, 13),
+    ] {
+        let mut desktop = baseline();
+        let mut ops = vec![patch(body, move_patch(&desktop, body, dx, dy))];
+        for (x, y, w, h) in [
+            (37, 195, 315, 24),
+            (0, 0, 378, 19),
+            (2, 247, 379, 22),
+            (363, 1, 18, 250),
+            (0, 9, 28, 260),
+        ] {
+            let strip = Rect {
+                x,
+                y,
+                size: Size { w, h },
+            };
+            // Build the reference from every preceding patch, including
+            // the writes that may have changed this strip's source.
+            let mut pre = desktop.clone();
+            pre.apply(&frame(2, ops.clone())).unwrap();
+            let root = pre.image().unwrap().1;
+            let mut data = Vec::new();
+            for r in y..y + h as i32 {
+                for c in x..x + w as i32 {
+                    let s = r + dy;
+                    let t = c + dx;
+                    if (0..SCREEN.w as i32).contains(&t) && (0..SCREEN.h as i32).contains(&s) {
+                        let ofs = (s * SCREEN.w as i32 + t) as usize * 4;
+                        data.extend_from_slice(&root[ofs..ofs + 4]);
+                    } else {
+                        data.extend_from_slice(&[r as u8, c as u8, 17, 255]);
+                    }
+                }
+            }
+            // A mismatching literal must survive even in a repeated band.
+            let mid = data.len() / 2;
+            data[mid] ^= 0x33;
+            ops.push(patch(strip, data));
+        }
+        let (_, stats) = check(&mut desktop, frame(2, ops));
+        assert!(
+            stats.translated > body.size.pixels().unwrap() * 3 / 4,
+            "{stats:?}"
+        );
+        assert_eq!(stats.searches, 1, "{stats:?}");
+    }
+}
+
+#[test]
 fn every_copied_byte_is_identical_and_destinations_partition_the_patch() {
     for (dx, dy) in [
         (1, 0),

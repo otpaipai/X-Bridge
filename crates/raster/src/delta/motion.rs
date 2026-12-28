@@ -493,10 +493,10 @@ pub(super) fn reuse_hint(
     if budget < 2 || w * h < 1024 || (dx == 0 && dy == 0) {
         return None;
     }
+    // A same-frame hint may refer to the left of or above a thin strip.
+    // Keep old anchored at the full root and pass absolute offsets to matches.
     let view = View {
-        old: surface.data[surface.at(rect.x, rect.y)..]
-            .as_chunks::<4>()
-            .0,
+        old: surface.data.as_chunks::<4>().0,
         new: pixels.as_chunks::<4>().0,
         stride: surface.info.size.w as usize,
         w,
@@ -519,7 +519,7 @@ pub(super) fn reuse_hint(
         if band.left >= band.right || band.top >= band.bottom {
             return;
         }
-        if view.matches(band, 0, 0) {
+        if view.matches(band, rect.x, rect.y) {
             return;
         }
         push(patches, band);
@@ -577,7 +577,7 @@ pub(super) fn reuse_hint(
             top: y,
             bottom: (y + step_y).min(bottom),
         };
-        if view.matches(band, dx, dy) {
+        if view.matches(band, rect.x + dx, rect.y + dy) {
             copied += (right - left) * (band.bottom - y);
             push(&mut copies, band);
         } else {
@@ -589,7 +589,7 @@ pub(super) fn reuse_hint(
                     right: end * 4,
                     ..band
                 };
-                let matched = view.matches(tile, dx, dy);
+                let matched = view.matches(tile, rect.x + dx, rect.y + dy);
                 if let Some(previous) = last
                     && previous != matched
                 {
