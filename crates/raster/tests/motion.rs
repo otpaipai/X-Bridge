@@ -57,11 +57,19 @@ fn move_patch(d: &Desktop, r: Rect, dx: i32, dy: i32) -> Vec<u8> {
     data
 }
 
-fn check(d: &mut Desktop, mut f: Frame) -> (Frame, xb_raster::DeltaStats) {
+fn check(d: &mut Desktop, f: Frame) -> (Frame, xb_raster::DeltaStats) {
+    check_hint(d, f, None)
+}
+
+fn check_hint(
+    d: &mut Desktop,
+    mut f: Frame,
+    hint: Option<(i32, i32)>,
+) -> (Frame, xb_raster::DeltaStats) {
     let mut original = d.clone();
     let mut client = d.clone();
     original.apply(&f).unwrap();
-    let stats = d.compact_motion(&mut f).unwrap();
+    let stats = d.compact_motion_with_hint(&mut f, hint).unwrap();
     assert!(
         stats.candidates <= stats.searches && stats.searches <= 8,
         "capture_stats invariant violated: candidates={} searches={}",
@@ -536,8 +544,7 @@ fn diagonal_partial_window_over_static_background_reuses_and_omits_unchanged() {
     let _ = old;
 }
 
-#[test]
-fn diagonal_terminal_with_flat_body_does_not_settle_for_1d() {
+fn flat_terminal() -> Desktop {
     // Reproduces Xfce Terminal under +Composite: top 25% holds text/titlebar
     // while bottom 75% is a flat dark body that falsely satisfies (dx, 0).
     let w = R.size.w as usize;
@@ -559,13 +566,19 @@ fn diagonal_terminal_with_flat_body_does_not_settle_for_1d() {
             term[idx..idx + 4].copy_from_slice(&px);
         }
     }
+    let mut d = Desktop::new(9).unwrap();
+    d.apply(&frame(1, vec![patch(SCREEN.full(), term)]))
+        .unwrap();
+    d
+}
+
+#[test]
+fn diagonal_terminal_with_flat_body_does_not_settle_for_1d() {
+    let total = R.size.pixels().unwrap();
     for (dx, dy) in [(18, 6), (18, 1), (-12, -3)] {
-        let mut d = Desktop::new(9).unwrap();
-        d.apply(&frame(1, vec![patch(SCREEN.full(), term.clone())]))
-            .unwrap();
+        let mut d = flat_terminal();
         let moved = move_patch(&d, R, dx, dy);
         let (f, stats) = check(&mut d, frame(2, vec![patch(R, moved)]));
-        let total = w * h;
         assert!(
             stats.translated >= total * 88 / 100,
             "dx={dx}, dy={dy}: expected 2D match to recover text area, translated={}/{total}",
@@ -579,6 +592,66 @@ fn diagonal_terminal_with_flat_body_does_not_settle_for_1d() {
                 ..
             }
         )));
+    }
+}
+
+#[test]
+fn a_flat_background_cannot_lock_in_the_previous_drag_direction() {
+    // With no geometry on older producers the turn must be rediscovered.
+    // Even an unrelated window moving in the old direction is not proof.
+    for stale in [None, Some((-18, 1))] {
+        let mut d = flat_terminal();
+        let outward = move_patch(&d, R, -18, 1);
+        let (_, first) = check(&mut d, frame(2, vec![patch(R, outward)]));
+        assert_eq!(first.searches, 1);
+        let returning = move_patch(&d, R, 18, -1);
+        let (_, turn) = check_hint(&mut d, frame(3, vec![patch(R, returning)]), stale);
+        assert_eq!(turn.searches, 1, "{turn:?}");
+        assert!(
+            turn.translated > R.size.pixels().unwrap() * 9 / 10,
+            "{turn:?}"
+        );
+        let next = move_patch(&d, R, 18, -1);
+        let (_, steady) = check(&mut d, frame(4, vec![patch(R, next)]));
+        assert_eq!(steady.searches, 0, "{steady:?}");
+    }
+}
+
+#[test]
+fn intact_client_can_reuse_pixels_outside_its_destination() {
+    let mut d = baseline();
+    let source = Rect {
+        x: R.x - 18,
+        y: R.y + 6,
+        size: R.size,
+    };
+    let moved = move_patch(&d, source, 0, 0);
+    let (result, stats) = check_hint(&mut d, frame(2, vec![patch(R, moved)]), Some((-18, 6)));
+    assert_eq!(stats.searches, 0);
+    assert_eq!(stats.translated, R.size.pixels().unwrap());
+    assert!(matches!(result.ops.as_slice(), [Op::Copy { rects, .. }] if rects.len() == 1));
+}
+
+#[test]
+fn a_geometry_hint_handles_turns_but_never_substitutes_for_pixel_equality() {
+    let mut d = flat_terminal();
+    for (i, (dx, dy)) in [(-18, 1), (18, -1), (-18, 6), (18, -6)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut moved = move_patch(&d, R, dx, dy);
+        // Preserve a single edited pixel inside the moved text.
+        moved[4 * (24 * R.size.w as usize + 80)] ^= 1;
+        let (_, stats) = check_hint(
+            &mut d,
+            frame(i as u64 + 2, vec![patch(R, moved)]),
+            Some((dx, dy)),
+        );
+        assert_eq!(stats.searches, 0, "{stats:?}");
+        assert!(
+            stats.translated > R.size.pixels().unwrap() * 9 / 10,
+            "{stats:?}"
+        );
     }
 }
 

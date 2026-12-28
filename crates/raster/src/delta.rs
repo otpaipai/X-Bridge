@@ -109,6 +109,47 @@ fn crop(rect: Rect, pixels: &[u8], band: Band) -> Op {
     }
 }
 
+const MAX_SHIFTS: usize = 4;
+
+fn push_shift(shifts: &mut Vec<(i32, i32)>, shift: (i32, i32)) {
+    if shifts.len() < MAX_SHIFTS && shift != (0, 0) && !shifts.contains(&shift) {
+        shifts.push(shift);
+    }
+}
+
+fn initial_shifts(
+    f: &Frame,
+    window: Option<(i32, i32)>,
+    previous: Option<(i32, i32)>,
+) -> Vec<(i32, i32)> {
+    let mut shifts = Vec::new();
+    if let Some((dx, dy)) = window
+        && dx.unsigned_abs() < f.size.w
+        && dy.unsigned_abs() < f.size.h
+    {
+        push_shift(&mut shifts, (dx, dy));
+    }
+    for op in &f.ops {
+        if let Op::Copy {
+            src: ROOT,
+            dst: ROOT,
+            rects,
+        } = op
+        {
+            for b in rects {
+                push_shift(&mut shifts, (b.sx - b.to.x, b.sy - b.to.y));
+                if shifts.len() == MAX_SHIFTS {
+                    return shifts;
+                }
+            }
+        }
+    }
+    if let Some(shift) = previous {
+        push_shift(&mut shifts, shift);
+    }
+    shifts
+}
+
 impl Desktop {
     /// Apply the authoritative input and reduce root patches to a sequence
     /// with the same result. Call only for the active attachment. The peer
@@ -116,17 +157,32 @@ impl Desktop {
     /// and rebuild both sides from a complete image.
     /// If all operations disappear, send Idle and reuse this frame number.
     pub fn compact(&mut self, f: &mut Frame) -> Result<DeltaStats> {
-        self.reduce(f, false)
+        self.reduce(f, false, None)
     }
 
     /// As for compact, with optional lossless translation of root patches.
     /// Each copy group reads from one pre-patch state. Its destinations and
     /// all emitted patches are disjoint and stay within the original patch.
     pub fn compact_motion(&mut self, f: &mut Frame) -> Result<DeltaStats> {
-        self.reduce(f, true)
+        self.compact_motion_with_hint(f, None)
     }
 
-    fn reduce(&mut self, f: &mut Frame, translate: bool) -> Result<DeltaStats> {
+    /// As for compact_motion, with an optional source-minus-destination
+    /// proposal from the local window tree. Never used to authorize a copy.
+    pub fn compact_motion_with_hint(
+        &mut self,
+        f: &mut Frame,
+        shift: Option<(i32, i32)>,
+    ) -> Result<DeltaStats> {
+        self.reduce(f, true, shift)
+    }
+
+    fn reduce(
+        &mut self,
+        f: &mut Frame,
+        translate: bool,
+        shift: Option<(i32, i32)>,
+    ) -> Result<DeltaStats> {
         let mut stats = DeltaStats::default();
         let previous = self.stamp;
         let mut available = MAX_OPS;
@@ -138,37 +194,10 @@ impl Desktop {
             available = available.saturating_sub(cost);
         }
         let mut replacements = vec![];
-        let mut frame_shifts: Vec<(i32, i32)> = Vec::new();
-        let push_shift = |shifts: &mut Vec<(i32, i32)>, s: (i32, i32)| {
-            if s != (0, 0) && !shifts.contains(&s) && shifts.len() < 4 {
-                shifts.push(s);
-            }
-        };
-        if translate && f.base != 0 {
-            // Seed hints from same-frame root CopyWindow ops (e.g. xfwm4 24-bit
-            // titlebar/border moves preceding a 32-bit Composite client patch).
-            for op in &f.ops {
-                if let Op::Copy {
-                    src: ROOT,
-                    dst: ROOT,
-                    rects,
-                } = op
-                {
-                    for b in rects {
-                        push_shift(&mut frame_shifts, (b.sx - b.to.x, b.sy - b.to.y));
-                        if frame_shifts.len() >= 4 {
-                            break;
-                        }
-                    }
-                }
-                if frame_shifts.len() >= 4 {
-                    break;
-                }
-            }
-            if let Some(prev) = self.last_shift {
-                push_shift(&mut frame_shifts, prev);
-            }
-        }
+        // Wait for apply_observing to validate all coordinates before
+        // subtracting them. Frames without root patches need no hints.
+        let mut hints = None;
+        let previous_shift = self.last_shift;
         let mut verified_shift: Option<(i32, i32)> = None;
         let mut remaining_2d_steps = motion::BUDGET_2D_STEPS;
         let kept_bytes = |bands: &[Band]| -> usize {
@@ -188,12 +217,17 @@ impl Desktop {
                 && s != (0, 0)
             {
                 verified_shift = Some(s);
-                if !shifts.contains(&s) && shifts.len() < 4 {
-                    shifts.push(s);
-                }
+                push_shift(shifts, s);
             }
         };
         self.apply_observing(f, |pos, surface, rect, bgra| {
+            let frame_shifts = hints.get_or_insert_with(|| {
+                if translate {
+                    initial_shifts(f, shift, previous_shift)
+                } else {
+                    Vec::new()
+                }
+            });
             stats.inspected += bgra.len() / 4;
             let budget = available + 1;
             let replacement = if let Some(bands) = plan(surface, rect, bgra, budget) {
@@ -207,7 +241,7 @@ impl Desktop {
                     } = crop(rect, bgra, bands[0])
                 {
                     let mut inner = None;
-                    for &(dx, dy) in &frame_shifts {
+                    for &(dx, dy) in frame_shifts.iter() {
                         let saved_translated = stats.translated;
                         if let Some((blits, sub_bands)) = motion::reuse_hint(
                             surface, sub_rect, &sub_bgra, dx, dy, budget, &mut stats,
@@ -239,7 +273,7 @@ impl Desktop {
                 } else {
                     let mut chosen = None;
                     if translate && raw_kept >= 4_096 {
-                        for &(dx, dy) in &frame_shifts {
+                        for &(dx, dy) in frame_shifts.iter() {
                             let saved_translated = stats.translated;
                             if let Some((blits, new_bands)) =
                                 motion::reuse_hint(surface, rect, bgra, dx, dy, budget, &mut stats)
@@ -277,7 +311,7 @@ impl Desktop {
                 }
             } else if translate {
                 let mut chosen = None;
-                for &(dx, dy) in &frame_shifts {
+                for &(dx, dy) in frame_shifts.iter() {
                     if let Some((blits, bands)) =
                         motion::reuse_hint(surface, rect, bgra, dx, dy, budget, &mut stats)
                     {
@@ -301,7 +335,7 @@ impl Desktop {
             } else {
                 return;
             };
-            record_shift(&mut frame_shifts, &replacement);
+            record_shift(frame_shifts, &replacement);
             let parts = match &replacement {
                 Plan::Areas(copies, bands) | Plan::Trimmed(_, copies, _, bands) => {
                     stats.omitted += (bgra.len() - kept_bytes(bands)) / 4;

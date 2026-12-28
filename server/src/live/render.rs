@@ -425,15 +425,17 @@ impl Renderer {
                 }
                 self.layer = capture.scene.is_some().then(Underlay::default);
             }
-            if let Some(cache) = &mut self.layer {
-                cache.plan(&mut frame, capture.scene)?;
-            }
+            let movement = if let Some(cache) = &mut self.layer {
+                cache.plan(&mut frame, capture.scene)?.movement
+            } else {
+                None
+            };
             if let Some(history) = &self.masks {
                 masks::reuse(&mut frame, history)?;
             }
             if let Some(replica) = &mut self.shadow {
                 delta = if self.scroll {
-                    replica.compact_motion(&mut frame)?
+                    replica.compact_motion_with_hint(&mut frame, movement)?
                 } else {
                     replica.compact(&mut frame)?
                 };

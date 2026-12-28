@@ -1094,18 +1094,19 @@ visit_window(WindowPtr win, void *arg)
         return WT_STOPWALKING;
     if (!win->viewable)
         return WT_DONTWALKCHILDREN;
-    /* A redirected child can have clip coordinates local to an off-screen
-     * pixmap. Exclude that subtree from hints. The visible root readback
-     * still validates any candidate crossing it, pixel for pixel. */
+    /* A redirected top-level frame still has screen-space geometry. Record
+     * only its identity and geometry, never its pixmap-local clips or children.
+     * A zero clip count cannot authorize an underlay restoration. */
     if (win->redirectDraw) {
         ++slot->reserved[3];
-        return WT_DONTWALKCHILDREN;
+        if (!win->parent || win->parent->parent)
+            return WT_DONTWALKCHILDREN;
     }
     if (tree->nodes >= MAX_NODES)
         return WT_STOPWALKING;
     RegionPtr region = win->parent ? &win->borderClip : &win->clipList;
-    int n = RegionNumRects(region);
-    if (RegionBroken(region) || n < 0 || n > MAX_OPS ||
+    int n = win->redirectDraw ? 0 : RegionNumRects(region);
+    if ((!win->redirectDraw && RegionBroken(region)) || n < 0 || n > MAX_OPS ||
         tree->words + 10 + 4 * n > MAX_TREE_BYTES / sizeof(uint32_t))
         return WT_STOPWALKING;
     WindowIdentity *key = dixLookupPrivate(&win->devPrivates, &serial_key);
@@ -1128,7 +1129,7 @@ visit_window(WindowPtr win, void *arg)
     *out++ = win->drawable.height;
     *out++ = win->borderWidth;
     *out++ = n;
-    BoxPtr b = RegionRects(region);
+    BoxPtr b = n ? RegionRects(region) : NULL;
     for (int i = 0; i < n; ++i, ++b) {
         *out++ = b->x1;
         *out++ = b->y1;
@@ -1136,7 +1137,7 @@ visit_window(WindowPtr win, void *arg)
         *out++ = b->y2 - b->y1;
     }
     tree->words = out - tree->data;
-    return WT_WALKCHILDREN;
+    return win->redirectDraw ? WT_DONTWALKCHILDREN : WT_WALKCHILDREN;
 }
 
 static void

@@ -30,6 +30,9 @@ pub struct Stats {
     pub resized: usize,
     pub reparented: usize,
     pub restacked: bool,
+    /// Source minus destination of the largest moving top-level window.
+    /// Local candidate only. Geometry is never evidence of a pixel match.
+    pub movement: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -66,6 +69,7 @@ fn stationary(prev: &Scene, now: &Scene, stats: &mut Stats) -> Vec<Rect> {
     };
     stats.restacked = order(prev) != order(now);
     changed |= stats.restacked;
+    let mut largest = 0;
     for w in &now.nodes {
         let Some(old) = by_id.get(&w.id) else {
             changed = true;
@@ -79,6 +83,15 @@ fn stationary(prev: &Scene, now: &Scene, stats: &mut Stats) -> Vec<Rect> {
         stats.moved += usize::from(moved);
         stats.resized += usize::from(resized);
         changed |= moved || resized || parent_changed || old.visible != w.visible;
+        if moved && !resized && !parent_changed && w.parent == Some(0) {
+            let size = w.geometry.size;
+            let area = u64::from(size.w) * u64::from(size.h);
+            if area > largest {
+                largest = area;
+                stats.movement =
+                    Some((old.geometry.x - w.geometry.x, old.geometry.y - w.geometry.y));
+            }
+        }
         // xfwm4 frames, including the stationary desktop frame, may have
         // a Shape bounding region. Their actual borderClip already includes
         // that geometry. Never treat a shape bit as proof of pixel content.

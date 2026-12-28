@@ -767,7 +767,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
         };
         let key = k.trim();
         let val = strip_matching_quotes(v.trim()).trim();
-        if val.is_empty() || val.contains('\0') {
+        if key != "composite" && (val.is_empty() || val.contains('\0')) {
             continue;
         }
         match key {
@@ -1419,6 +1419,26 @@ Exec=FOO=1 /bin/sh -c true\n";
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn composite_defaults_to_on_and_rejects_an_invalid_explicit_value() {
+        for action in ["desktop=xfce", "exec=/usr/bin/xterm"] {
+            for (setting, expected) in [
+                ("", Some(true)),
+                ("composite=on", Some(true)),
+                ("composite=off", Some(false)),
+                ("composite=", None),
+                ("composite=maybe", None),
+            ] {
+                let text = format!("{action}\n{setting}\n");
+                assert_eq!(
+                    parse_admin_profile_conf_text("cad", &text).map(|p| p.composite),
+                    expected,
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]

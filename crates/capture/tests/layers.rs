@@ -58,6 +58,28 @@ fn make(n: u64, base: u64, value: u8) -> Frame {
 }
 
 #[test]
+fn top_level_without_clips_only_suggests_moves_of_the_same_window() {
+    let mut cache = Underlay::default();
+    // Redirected top levels expose geometry but no usable border clips.
+    let mut update = |i: u64, mut tree: Scene| {
+        tree.nodes[0].visible.clear();
+        let mut frame = make(i, i - 1, 20);
+        let stats = cache.plan(&mut frame, Some(tree)).unwrap();
+        assert_eq!(stats.restored, 0);
+        stats.movement
+    };
+    assert_eq!(update(1, scene(-1)), None);
+    assert_eq!(update(2, scene(7)), Some((-8, 0)));
+    assert_eq!(update(3, scene(2)), Some((5, 0)));
+    for (i, x, width) in [(4, 10, 3), (5, 11, 4)] {
+        let mut reused = scene(x);
+        reused.nodes[1].id.generation += 1;
+        reused.nodes[1].geometry.size.w = width;
+        assert_eq!(update(i, reused), None);
+    }
+}
+
+#[test]
 fn restore_requires_an_exact_patch_and_a_known_baseline() {
     let mut cache = Underlay::default();
     let mut desktop = Desktop::new(3).unwrap();

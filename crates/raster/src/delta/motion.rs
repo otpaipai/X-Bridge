@@ -8,6 +8,7 @@ const SHIFT: usize = 512;
 const LINES: usize = 24;
 const ALTERNATIVES: usize = 4;
 const MIN_AREA: usize = 96 * 96;
+const SAMPLES: usize = 512;
 const MAX_PARTS: usize = 96;
 const ANCHORS_2D: usize = 12;
 const RADIUS_2D_TINY: usize = 32;
@@ -15,6 +16,16 @@ const RADIUS_2D_NEAR: usize = 96;
 const RADIUS_2D_FAR: usize = 256;
 pub(super) const BUDGET_2D_STEPS: usize = 450_000;
 const MAX_VOTES_2D: usize = 128;
+
+// Fixed-point low-discrepancy increments avoid sampling on the same grid
+// as the scanlines, tiles or repeating patterns.
+fn samples(w: usize, h: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..SAMPLES).map(move |i| {
+        let x = (((i * 49472 + 32768) & 65535) * w) >> 16;
+        let y = (((i * 37349 + 32768) & 65535) * h) >> 16;
+        (x, y)
+    })
+}
 
 struct View<'a> {
     old: &'a [[u8; 4]],
@@ -108,12 +119,7 @@ impl View<'_> {
         let top = (-dy).max(0) as usize;
         let origin = dy.max(0) as usize * self.stride + dx.max(0) as usize;
         let mut errors = 0_u64;
-        const SAMPLES: usize = 512;
-        for i in 0..SAMPLES {
-            // Low-discrepancy increments in fixed point. Do not sample on
-            // the same grid as the scanlines, tiles or repeating patterns.
-            let x = (((i * 49472 + 32768) & 65535) * width) >> 16;
-            let y = (((i * 37349 + 32768) & 65535) * height) >> 16;
+        for (x, y) in samples(width, height) {
             errors += u64::from(
                 self.new[(top + y) * self.w + left + x] != self.old[origin + y * self.stride + x],
             );
@@ -558,9 +564,8 @@ pub(super) fn plan_omitting(
     )
 }
 
-/// Reuse an already-verified displacement from a larger patch in the same frame
-/// on a smaller/fragmented strip without burning search budget. Sources must stay
-/// within the authorized visible root `surface` and pass full bytewise verification.
+/// Test a displacement from geometry, a Copy or an earlier patch without
+/// searching. Only exact matches on the current root can become copies.
 pub(super) fn reuse_hint(
     surface: &Surface,
     rect: Rect,
@@ -596,6 +601,65 @@ pub(super) fn reuse_hint(
     let overlap = (right - left) * (bottom - top);
     if overlap < 1024 || overlap * 4 < w * h {
         return None;
+    }
+    // A stale direction can still copy most of a plain terminal background.
+    // Before letting it suppress a search, sample *changed* pixels. This is
+    // only a rejection test; every accepted tile is still compared in full.
+    if w >= 64 && h >= 64 && w * h >= MIN_AREA {
+        let mut changed = 0;
+        let mut matched = 0;
+        for (x, y) in samples(right - left, bottom - top) {
+            let (x, y) = (x + left, y + top);
+            let px = view.new[y * w + x];
+            let ox = rect.x + x as i32;
+            let oy = rect.y + y as i32;
+            if px != view.old[oy as usize * view.stride + ox as usize] {
+                changed += 1;
+                if px == view.old[(oy + dy) as usize * view.stride + (ox + dx) as usize] {
+                    matched += 1;
+                }
+            }
+        }
+        if matched == 0 || matched * 4 < changed * 3 {
+            return None;
+        }
+        // A separately damaged client may have moved intact, with its
+        // previous edges outside this patch. Preserve the entire copy.
+        if overlap == w * h
+            && view.matches(
+                Band {
+                    left: 0,
+                    right: w * 4,
+                    top: 0,
+                    bottom: h,
+                },
+                rect.x + dx,
+                rect.y + dy,
+            )
+        {
+            stats.translated += overlap;
+            let blit = Blit {
+                sx: rect.x + dx,
+                sy: rect.y + dy,
+                to: rect,
+            };
+            return Some((vec![blit], vec![]));
+        }
+        // On the main window patch, anchor tiles at the translated overlap
+        // just as a search would. A tile straddling the exposed edge would
+        // otherwise resend moving pixels. Narrow fragments still need the
+        // full root as their source, often outside the patch itself.
+        let ax = dx.unsigned_abs() as usize;
+        let ay = dy.unsigned_abs() as usize;
+        if ax < w && ay < h && (w - ax) * (h - ay) * 4 >= w * h * 3 {
+            let local = View {
+                old: surface.data[surface.at(rect.x, rect.y)..]
+                    .as_chunks::<4>()
+                    .0,
+                ..view
+            };
+            return rectangles(&local, rect, dx, dy, budget, stats, true);
+        }
     }
     let mut patches = Vec::new();
     let mut copies = Vec::new();

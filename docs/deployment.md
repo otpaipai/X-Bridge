@@ -154,6 +154,10 @@ target/release/xb-server serve \
 
 使用 `--profile eda` 或同时开启 `--idle-wake` 和 `--adaptive-window` 时，查看器可在左键拖动期间临时加快画面更新。客户端需使用 4–8 帧流水和默认 16 ms 采样间隔。服务端检测到窗口搬移或较大范围的像素平移，且传输有余量时，采样间隔可缩短到 8 ms。松手、停止移动或传输积压后恢复常规节奏。实际更新速度取决于应用绘制、链路和本机显示。此优化可用于启用或禁用 X Server Composite 扩展的桌面。
 
+**拖动与 Composite**　默认保留 X Server 的 Composite 扩展。使用 `--profile eda` 或同时开启 `--layers` 和 `--scroll` 时，服务端会从本机窗口树获取顶层窗口的位移。对重定向的窗口只记录身份和几何信息，跳过子树和裁剪区域。即使窗口没有独立标题栏，也可以用这个位移尝试复用画面。缺少窗口信息时还可尝试同帧复制和上次位移。转向后若原位移解释不了画面变化，服务端会重新搜索或发送补图。每个复制区域都与当前可见画面逐字节核对。
+
+对只运行传统 X11 应用的桌面，可在对应的 `/etc/xbridge/profiles.d/*.conf` 设置 `composite=off`，再按该规格新建桌面。服务端只给这个桌面的 Xvfb 增加 `-extension COMPOSITE`。GNOME 或需要透明窗口、客户端装饰的 GTK 应用建议保持 `composite=on`。省略该项也默认开启。此设置不会改变已有桌面，也不会修改窗口管理器的合成设置。
+
 ### 如何选择试用设置
 
 服务端参数加在上面 `xb-server serve` 命令末尾。同一个服务的两种入口共用服务端图形选项。客户端从“自动均衡”开始即可。如需对照排查画面问题，可切换到“保守兼容”。
@@ -393,7 +397,7 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 **RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-0.9.9.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。RPM 版 PAM 栈包含 `system-auth`（而非 Debian 的 `common-auth`）。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
 
-**从旧版升级到 0.9.9**　建议更新所有转发网关、桌面服务和查看器。本版消息格式和协议能力位（`0x7fffff`）保持不变。替换 `xb-viewer.exe` 即可启用自适应 Direct3D 11 / DXGI GPU 呈现器（动态加载零新增静态 DLL 依赖，核显/3D 虚机自动加速，纯 CPU 虚机/RDP/Wine 自动回退并支持设备丢失热回退）、1.70×–1.85× 向量化安全 CPU 缩放核以及聚类式脏区合并；保存工作并注销全部桌面后重启对应的 `xbridge-session@<UID>.service`，即可同时启用 0.9.9 服务端的 `+Composite` 同帧/跨帧零搜索位移提示与 `profiles.d` 可选 `composite=on|off`。仅关闭查看器会保留桌面。
+**从旧版升级到 0.9.9**　建议更新所有转发网关、桌面服务和查看器。本版消息格式和协议能力位（`0x7fffff`）保持不变。替换 `xb-viewer.exe` 即可启用自适应 Direct3D 11 / DXGI GPU 呈现器（动态加载零新增静态 DLL 依赖，核显/3D 虚机自动加速，纯 CPU 虚机/RDP/Wine 自动回退并支持设备丢失热回退）、1.70×–1.85× 向量化安全 CPU 缩放核以及聚类式脏区合并；保存工作并注销全部桌面后重启对应的 `xbridge-session@<UID>.service`，即可同时启用 0.9.9 服务端的窗口位移提示与 `profiles.d` 可选 `composite=on|off`。仅关闭查看器会保留桌面。
 
 **升级（含 `.deb` 保留桌面升级）**　在 Debian / Ubuntu 系统部署中使用 `sudo apt install ./xbridge_0.9.9.preview-1_amd64.deb`（文件名使用 `.preview` 与 GitHub 下载名一致，控制字段 `Version` 仍保留 `~preview-1`）安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——正在运行的桌面与作业继续保留，经网关的连接可能短暂断开，查看器需重新附加，终端会打印已保留的活跃会话单元提示，待用户后续主动重启个人会话守护进程时自然切换至新版二进制（而仅在 `apt remove` 卸载或 `deconfigure` 时 `prerm` 才会停止全部服务）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；只更新独立入口时连接重连后可接回用户服务会话，手动替换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
 
@@ -407,7 +411,7 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 - `--clipboard-policy bidirectional|c2s-only|s2c-only|off`（默认 `bidirectional`）：限制剪贴板方向。`c2s-only` 只允许本机 → 远端粘贴（远端 `Clipboard::Read` 返回 `Unsupported`，后台 `Watch` 不下发任何远端文本）；`s2c-only` 只允许远端 → 本机复制；`off` 双向关闭。
 - `--file-policy bidirectional|upload-only|download-only|off`（默认 `bidirectional`）：限制 `~/X-Bridge/Inbox`（上传）与 `~/X-Bridge/Outbox`（列表/下载）文件通道方向，被拒绝的请求返回 `FileMessage::Rejected`。Shadow（协同）连接始终不能访问剪贴板与文件通道。
-- 桌面配置 `/etc/xbridge/profiles.d/*.conf` 可再写 `clipboard_policy=` / `file_policy=`（取值同上）对单个桌面进一步收紧，与命令行策略取交集；另支持可选 `composite=on|off`（默认 `on`，兼容 GNOME 与 GTK3/4 CSD 窗口；传统纯 X11 EDA 桌面可设为 `off` 向 `Xvfb` 追加 `-extension COMPOSITE` 以降低窗口拖动 CPU）。取值非法时该配置拒绝加载。
+- 桌面配置 `/etc/xbridge/profiles.d/*.conf` 可再写 `clipboard_policy=` / `file_policy=`（取值同上）对单个桌面进一步收紧，与命令行策略取交集。可选的 `composite=on|off` 只影响 X Server 显示扩展。取值非法时该配置拒绝加载。
 - `--audit-log stderr|off|<路径>`：结构化 JSON 审计日志（每行一个对象：`{"ts_ms","event","user","peer","node","session","outcome","details"}`）。事件包括 `auth_login`、`auth_mfa_challenge`、`device_pair`、`device_revoke`、`session_create`、`session_attach`、`session_terminate`、`shadow_attach`、`file_upload` / `file_download`（`details` 含 `filename`、`bytes` 与 `sha256:<64 位十六进制>`）、`file_rename` / `file_move` / `file_delete`（交换区、相对路径、目标与递归标记）以及 `dlp_blocked`（`channel`、`operation`、`policy`）。网关默认 `stderr`（进入 `journald`），会话服务默认 `off`。指定路径时以追加方式、`0600` 权限打开（拒绝符号链接），文件须可由服务账户写入（网关为 `xbridge-node`，`/var/lib/xbridge-node/` 已在单元的 `ReadWritePaths` 中）。原有 `AUDIT ...` / `xbridge-auth:` 文本行保持不变。
 
 ~~~text
