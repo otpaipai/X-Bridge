@@ -1,9 +1,366 @@
 //! CPU replay of a complete transaction. No UI or transport is required.
 #![forbid(unsafe_code)]
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use xb_protocol::*;
 mod delta;
 pub use delta::DeltaStats;
+
+const MAX_DIRTY_RECTS: usize = 64;
+
+/// Exact XRender/Pixman `UN8` rounded multiply (`round(a * b / 255)`).
+#[inline]
+pub fn mul_un8(a: u8, b: u8) -> u8 {
+    let t = u32::from(a) * u32::from(b) + 0x80;
+    (((t >> 8) + t) >> 8) as u8
+}
+
+#[inline]
+fn over_channel(src: u8, dst: u8, inv_sa: u8) -> u8 {
+    src.saturating_add(mul_un8(dst, inv_sa))
+}
+
+#[inline]
+fn rect_to_bounds(r: Rect) -> (i64, i64, i64, i64) {
+    let x0 = i64::from(r.x);
+    let y0 = i64::from(r.y);
+    (x0, y0, x0 + i64::from(r.size.w), y0 + i64::from(r.size.h))
+}
+
+#[inline]
+fn intersect_bounds(
+    a: (i64, i64, i64, i64),
+    b: (i64, i64, i64, i64),
+) -> Option<(i64, i64, i64, i64)> {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = a.2.min(b.2);
+    let y1 = a.3.min(b.3);
+    (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+}
+
+#[inline]
+fn union_bounds(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+#[inline]
+fn bounds_to_rect(b: (i64, i64, i64, i64)) -> Option<Rect> {
+    if b.0 >= b.2 || b.1 >= b.3 {
+        return None;
+    }
+    Some(Rect {
+        x: b.0 as i32,
+        y: b.1 as i32,
+        size: Size {
+            w: (b.2 - b.0) as u32,
+            h: (b.3 - b.1) as u32,
+        },
+    })
+}
+
+/// Compute the visible `ROOT`-clipped bounding rectangle for a layer placement.
+/// Returns `None` if `opacity == 0`, the layer lies completely outside `ROOT`,
+/// or none of its clip rectangles intersect the layer inside `ROOT`.
+pub fn placement_bounds(
+    canvas: Size,
+    layer_size: Size,
+    placement: &LayerPlacement,
+) -> Option<Rect> {
+    if placement.opacity == 0 {
+        return None;
+    }
+    let root = (0i64, 0i64, i64::from(canvas.w), i64::from(canvas.h));
+    let lx0 = i64::from(placement.x);
+    let ly0 = i64::from(placement.y);
+    let layer_box = intersect_bounds(
+        root,
+        (
+            lx0,
+            ly0,
+            lx0 + i64::from(layer_size.w),
+            ly0 + i64::from(layer_size.h),
+        ),
+    )?;
+    if placement.clip.is_empty() {
+        return bounds_to_rect(layer_box);
+    }
+    let mut acc: Option<(i64, i64, i64, i64)> = None;
+    for &c in &placement.clip {
+        if let Some(hit) = intersect_bounds(layer_box, rect_to_bounds(c)) {
+            acc = Some(match acc {
+                Some(prev) => union_bounds(prev, hit),
+                None => hit,
+            });
+        }
+    }
+    acc.and_then(bounds_to_rect)
+}
+
+fn push_dirty(list: &mut Vec<Rect>, canvas: Size, rect: Rect) {
+    let root = (0i64, 0i64, i64::from(canvas.w), i64::from(canvas.h));
+    let Some(clipped) = intersect_bounds(root, rect_to_bounds(rect)).and_then(bounds_to_rect)
+    else {
+        return;
+    };
+    if clipped == canvas.full() {
+        list.clear();
+        list.push(clipped);
+        return;
+    }
+    if list.len() == 1 && list[0] == canvas.full() {
+        return;
+    }
+    let cb = rect_to_bounds(clipped);
+    for existing in list.iter_mut() {
+        let eb = rect_to_bounds(*existing);
+        if eb.0 <= cb.0 && eb.1 <= cb.1 && eb.2 >= cb.2 && eb.3 >= cb.3 {
+            return;
+        }
+        if cb.0 <= eb.0 && cb.1 <= eb.1 && cb.2 >= eb.2 && cb.3 >= eb.3 {
+            *existing = clipped;
+            return;
+        }
+    }
+    if list.len() >= MAX_DIRTY_RECTS {
+        let mut union = cb;
+        for &existing in list.iter() {
+            union = union_bounds(union, rect_to_bounds(existing));
+        }
+        list.clear();
+        if let Some(r) = bounds_to_rect(union) {
+            list.push(r);
+        }
+        return;
+    }
+    list.push(clipped);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerInfo {
+    pub handle: Handle,
+    pub size: Size,
+    pub opaque: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Layer {
+    info: LayerInfo,
+    data: Vec<u8>,
+}
+
+impl Layer {
+    fn new(info: LayerInfo) -> Result<Self> {
+        let n = info.size.pixels()? * 4;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).map_err(|_| Error::Limit)?;
+        data.resize(n, 0);
+        if info.opaque {
+            for p in data.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+        }
+        Ok(Self { info, data })
+    }
+
+    fn at(&self, x: i32, y: i32) -> usize {
+        (y as usize * self.info.size.w as usize + x as usize) * 4
+    }
+
+    fn stride(&self) -> usize {
+        self.info.size.w as usize * 4
+    }
+
+    fn put(&mut self, rect: Rect, src: &[u8]) {
+        let first = self.at(rect.x, rect.y);
+        let stride = self.stride();
+        let width = rect.size.w as usize * 4;
+        for (i, line) in src.chunks_exact(width).enumerate() {
+            let offset = first + i * stride;
+            self.data[offset..offset + width].copy_from_slice(line);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_span(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    lx0: i64,
+    ly0: i64,
+    y: i64,
+    x0: i64,
+    x1: i64,
+    opacity: u8,
+    opaque_layer: bool,
+) {
+    let count = (x1 - x0) as usize;
+    let dst_off = y as usize * dst_stride + x0 as usize * 4;
+    let src_off = (y - ly0) as usize * src_stride + (x0 - lx0) as usize * 4;
+    let bytes = count * 4;
+    if opacity == 255 && opaque_layer {
+        dst[dst_off..dst_off + bytes].copy_from_slice(&src[src_off..src_off + bytes]);
+        return;
+    }
+    let dst_px = dst[dst_off..dst_off + bytes].as_chunks_mut::<4>().0;
+    let src_px = src[src_off..src_off + bytes].as_chunks::<4>().0;
+    if opacity == 255 {
+        for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+            if s[3] == 255 {
+                d.copy_from_slice(s);
+            } else if u32::from_ne_bytes(*s) != 0 {
+                let inv = 255 - s[3];
+                d[0] = over_channel(s[0], d[0], inv);
+                d[1] = over_channel(s[1], d[1], inv);
+                d[2] = over_channel(s[2], d[2], inv);
+                d[3] = over_channel(s[3], d[3], inv);
+            }
+        }
+    } else {
+        for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+            if u32::from_ne_bytes(*s) == 0 {
+                continue;
+            }
+            let sb = mul_un8(s[0], opacity);
+            let sg = mul_un8(s[1], opacity);
+            let sr = mul_un8(s[2], opacity);
+            let sa = mul_un8(s[3], opacity);
+            let inv = 255 - sa;
+            d[0] = over_channel(sb, d[0], inv);
+            d[1] = over_channel(sg, d[1], inv);
+            d[2] = over_channel(sr, d[2], inv);
+            d[3] = over_channel(sa, d[3], inv);
+        }
+    }
+}
+
+fn composite_placement(
+    dst: &mut [u8],
+    canvas: Size,
+    layer: &Layer,
+    placement: &LayerPlacement,
+    dirty: Rect,
+) {
+    if placement.opacity == 0 {
+        return;
+    }
+    let lx0 = i64::from(placement.x);
+    let ly0 = i64::from(placement.y);
+    let layer_box = (
+        lx0,
+        ly0,
+        lx0 + i64::from(layer.info.size.w),
+        ly0 + i64::from(layer.info.size.h),
+    );
+    let root = (0i64, 0i64, i64::from(canvas.w), i64::from(canvas.h));
+    let Some(base) =
+        intersect_bounds(root, layer_box).and_then(|b| intersect_bounds(b, rect_to_bounds(dirty)))
+    else {
+        return;
+    };
+    let dst_stride = canvas.w as usize * 4;
+    let src_stride = layer.info.size.w as usize * 4;
+    let opacity = placement.opacity;
+    let opaque_layer = layer.info.opaque;
+
+    if placement.clip.is_empty() {
+        for y in base.1..base.3 {
+            composite_span(
+                dst,
+                dst_stride,
+                &layer.data,
+                src_stride,
+                lx0,
+                ly0,
+                y,
+                base.0,
+                base.2,
+                opacity,
+                opaque_layer,
+            );
+        }
+        return;
+    }
+
+    let mut clips = [(0i64, 0i64, 0i64, 0i64); MAX_SCENE_CLIPS];
+    let mut clip_len = 0usize;
+    let mut y_min = base.3;
+    let mut y_max = base.1;
+    for &c in &placement.clip {
+        if let Some(hit) = intersect_bounds(base, rect_to_bounds(c)) {
+            clips[clip_len] = hit;
+            clip_len += 1;
+            y_min = y_min.min(hit.1);
+            y_max = y_max.max(hit.3);
+        }
+    }
+    if clip_len == 0 {
+        return;
+    }
+    // Merge overlapping clip spans per scanline so translucent pixels are never
+    // double-blended even when a caller provides overlapping clip rectangles.
+    let mut spans = [(0i64, 0i64); MAX_SCENE_CLIPS];
+    for y in y_min..y_max {
+        let mut n = 0usize;
+        for &(x0, cy0, x1, cy1) in &clips[..clip_len] {
+            if y >= cy0 && y < cy1 {
+                spans[n] = (x0, x1);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            continue;
+        }
+        let active = &mut spans[..n];
+        active.sort_unstable_by_key(|&(x0, _)| x0);
+        let mut cur = active[0];
+        for &(x0, x1) in &active[1..] {
+            if x0 <= cur.1 {
+                cur.1 = cur.1.max(x1);
+            } else {
+                composite_span(
+                    dst,
+                    dst_stride,
+                    &layer.data,
+                    src_stride,
+                    lx0,
+                    ly0,
+                    y,
+                    cur.0,
+                    cur.1,
+                    opacity,
+                    opaque_layer,
+                );
+                cur = (x0, x1);
+            }
+        }
+        composite_span(
+            dst,
+            dst_stride,
+            &layer.data,
+            src_stride,
+            lx0,
+            ly0,
+            y,
+            cur.0,
+            cur.1,
+            opacity,
+            opaque_layer,
+        );
+    }
+}
+
+fn copy_rect_bytes(dst: &mut [u8], src: &[u8], canvas: Size, rect: Rect) {
+    let stride = canvas.w as usize * 4;
+    let width = rect.size.w as usize * 4;
+    let start_x = rect.x as usize * 4;
+    for row in 0..rect.size.h as usize {
+        let off = (rect.y as usize + row) * stride + start_x;
+        dst[off..off + width].copy_from_slice(&src[off..off + width]);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Info {
@@ -121,6 +478,58 @@ impl Surface {
         }
     }
 
+    fn glyph_run<'a>(
+        &mut self,
+        clip: Rect,
+        fg: u32,
+        placements: &[GlyphPlacement],
+        resolve: impl Fn(u16) -> &'a AlphaGlyph,
+    ) {
+        let fg_b = fg as u8;
+        let fg_g = (fg >> 8) as u8;
+        let fg_r = (fg >> 16) as u8;
+        let clip_box = rect_to_bounds(clip);
+        let stride = self.stride();
+        for g in placements {
+            let glyph = resolve(g.index);
+            let gx = i64::from(g.x);
+            let gy = i64::from(g.y);
+            let glyph_box = (
+                gx,
+                gy,
+                gx + i64::from(glyph.width),
+                gy + i64::from(glyph.height),
+            );
+            let Some((x0, y0, x1, y1)) = intersect_bounds(clip_box, glyph_box) else {
+                continue;
+            };
+            let gw = usize::from(glyph.width);
+            let src_x0 = (x0 - gx) as usize;
+            let span = (x1 - x0) as usize;
+            for y in y0..y1 {
+                let src_row = (y - gy) as usize * gw + src_x0;
+                let dst_row = y as usize * stride + x0 as usize * 4;
+                let dst_px = self.data[dst_row..dst_row + span * 4]
+                    .as_chunks_mut::<4>()
+                    .0;
+                for (p, &cov) in dst_px.iter_mut().zip(&glyph.alpha[src_row..src_row + span]) {
+                    if cov == 0 {
+                        continue;
+                    }
+                    if cov == 255 {
+                        *p = [fg_b, fg_g, fg_r, 255];
+                    } else {
+                        let inv = 255 - cov;
+                        p[0] = over_channel(mul_un8(fg_b, cov), p[0], inv);
+                        p[1] = over_channel(mul_un8(fg_g, cov), p[1], inv);
+                        p[2] = over_channel(mul_un8(fg_r, cov), p[2], inv);
+                        p[3] = over_channel(cov, p[3], inv);
+                    }
+                }
+            }
+        }
+    }
+
     // Horizontal overlap is handled by memmove. Vertical overlap determines
     // row order. No temporary image is needed for a single translation.
     fn scroll(&mut self, b: Blit) {
@@ -191,9 +600,18 @@ pub struct Desktop {
     max_generation: u32,
     surfaces: BTreeMap<u32, Surface>,
     masks: MaskHistory,
+    /// Lazily sized to `MAX_ALPHA_GLYPHS` on first `DefineAlphaGlyph`, empty otherwise.
+    alpha_glyphs: Vec<Option<AlphaGlyph>>,
+    layers: BTreeMap<u32, Layer>,
+    scene: Vec<LayerPlacement>,
     needs_reset: bool,
     /// Sender-only displacement hint from recent root moves; excluded from state equality.
     last_shift: Option<(i32, i32)>,
+    /// Derived compositor cache and dirty tracking; excluded from state equality.
+    composited: Vec<u8>,
+    composited_valid: bool,
+    cache_dirty: Vec<Rect>,
+    pending_dirty: Vec<Rect>,
 }
 
 impl PartialEq for Desktop {
@@ -202,6 +620,9 @@ impl PartialEq for Desktop {
             && self.max_generation == other.max_generation
             && self.surfaces == other.surfaces
             && self.masks == other.masks
+            && self.alpha_glyphs == other.alpha_glyphs
+            && self.layers == other.layers
+            && self.scene == other.scene
             && self.needs_reset == other.needs_reset
     }
 }
@@ -210,10 +631,14 @@ impl Eq for Desktop {}
 
 struct Prepared<'a> {
     catalog: BTreeMap<u32, Info>,
+    layer_catalog: BTreeMap<u32, LayerInfo>,
     generation: u32,
     new: Vec<Surface>,
+    new_layers: Vec<Layer>,
     scratch: Vec<u8>,
     masks: Vec<&'a Bitmap>,
+    alpha_glyphs: BTreeMap<u16, &'a AlphaGlyph>,
+    touches_scene: bool,
 }
 
 impl Prepared<'_> {
@@ -223,6 +648,89 @@ impl Prepared<'_> {
             return Err(Error::Generation);
         }
         Ok(info.size)
+    }
+
+    fn lookup_layer(&self, id: Handle) -> Result<LayerInfo> {
+        let info = self.layer_catalog.get(&id.id).ok_or(Error::Missing)?;
+        if info.handle != id {
+            return Err(Error::Generation);
+        }
+        Ok(*info)
+    }
+}
+
+fn record_scene_diff(
+    canvas: Size,
+    old_scene: &[LayerPlacement],
+    old_sizes: &BTreeMap<u32, Size>,
+    new_scene: &[LayerPlacement],
+    new_layers: &BTreeMap<u32, Layer>,
+    out: &mut Vec<Rect>,
+) {
+    let mut prefix = 0usize;
+    while prefix < old_scene.len()
+        && prefix < new_scene.len()
+        && old_scene[prefix] == new_scene[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < old_scene.len()
+        && prefix + suffix < new_scene.len()
+        && old_scene[old_scene.len() - 1 - suffix] == new_scene[new_scene.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_scene[prefix..old_scene.len() - suffix];
+    let new_mid = &new_scene[prefix..new_scene.len() - suffix];
+    let shared = old_mid.len().min(new_mid.len());
+    for i in 0..shared {
+        let old_p = &old_mid[i];
+        let new_p = &new_mid[i];
+        let old_b = old_sizes
+            .get(&old_p.layer.id)
+            .and_then(|&sz| placement_bounds(canvas, sz, old_p))
+            .map(rect_to_bounds);
+        let new_b = new_layers
+            .get(&new_p.layer.id)
+            .and_then(|l| placement_bounds(canvas, l.info.size, new_p))
+            .map(rect_to_bounds);
+        if old_p.layer == new_p.layer {
+            match (old_b, new_b) {
+                (Some(a), Some(b)) => {
+                    if let Some(r) = bounds_to_rect(union_bounds(a, b)) {
+                        push_dirty(out, canvas, r);
+                    }
+                }
+                (Some(a), None) | (None, Some(a)) => {
+                    if let Some(r) = bounds_to_rect(a) {
+                        push_dirty(out, canvas, r);
+                    }
+                }
+                (None, None) => {}
+            }
+        } else {
+            if let Some(r) = old_b.and_then(bounds_to_rect) {
+                push_dirty(out, canvas, r);
+            }
+            if let Some(r) = new_b.and_then(bounds_to_rect) {
+                push_dirty(out, canvas, r);
+            }
+        }
+    }
+    for old_p in &old_mid[shared..] {
+        if let Some(&sz) = old_sizes.get(&old_p.layer.id)
+            && let Some(r) = placement_bounds(canvas, sz, old_p)
+        {
+            push_dirty(out, canvas, r);
+        }
+    }
+    for new_p in &new_mid[shared..] {
+        if let Some(l) = new_layers.get(&new_p.layer.id)
+            && let Some(r) = placement_bounds(canvas, l.info.size, new_p)
+        {
+            push_dirty(out, canvas, r);
+        }
     }
 }
 
@@ -236,8 +744,15 @@ impl Desktop {
             max_generation: 1,
             surfaces: BTreeMap::new(),
             masks: MaskHistory::default(),
+            alpha_glyphs: Vec::new(),
+            layers: BTreeMap::new(),
+            scene: Vec::new(),
             needs_reset: true,
             last_shift: None,
+            composited: Vec::new(),
+            composited_valid: false,
+            cache_dirty: Vec::new(),
+            pending_dirty: Vec::new(),
         })
     }
     pub fn stamp(&self) -> Stamp {
@@ -249,10 +764,100 @@ impl Desktop {
     pub fn mask_history(&self) -> &MaskHistory {
         &self.masks
     }
+    pub fn alpha_glyph(&self, index: u16) -> Option<&AlphaGlyph> {
+        self.alpha_glyphs
+            .get(usize::from(index))
+            .and_then(Option::as_ref)
+    }
+    pub fn scene(&self) -> &[LayerPlacement] {
+        &self.scene
+    }
+    pub fn layers(&self) -> impl Iterator<Item = LayerInfo> + '_ {
+        self.layers.values().map(|l| l.info)
+    }
+    pub fn layer(&self, handle: Handle) -> Option<(LayerInfo, &[u8])> {
+        let layer = self.layers.get(&handle.id)?;
+        (layer.info.handle == handle).then_some((layer.info, layer.data.as_slice()))
+    }
+    pub fn layer_data(&self, handle: Handle) -> Option<&[u8]> {
+        self.layer(handle).map(|(_, data)| data)
+    }
+    /// Dirty rectangles in `ROOT` coordinates accumulated since the last
+    /// [`Self::take_dirty_rects`] call (including `SetScene` moves and layer updates).
+    pub fn dirty_rects(&self) -> &[Rect] {
+        &self.pending_dirty
+    }
+    pub fn take_dirty_rects(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.pending_dirty)
+    }
+    /// Returns the raw `ROOT` surface pixels (never mutated by `SetScene`).
     pub fn image(&self) -> Option<(Size, &[u8])> {
         self.surfaces
             .get(&0)
             .map(|s| (s.info.size, s.data.as_slice()))
+    }
+    /// Returns the composited desktop pixels (bottom-to-top `scene` over `ROOT`).
+    /// Zero-copy direct borrow of `&root.data` when `scene` is empty; cached and
+    /// dirty-rect updated when layers are active.
+    pub fn composited_bgra(&mut self) -> Option<(Size, &[u8])> {
+        let root = self.surfaces.get(&0)?;
+        let canvas = root.info.size;
+        if self.scene.is_empty() {
+            return Some((canvas, root.data.as_slice()));
+        }
+        if !self.composited_valid || self.composited.len() != root.data.len() {
+            self.composited.clear();
+            self.composited.resize(root.data.len(), 0);
+            self.composited.copy_from_slice(&root.data);
+            let full = canvas.full();
+            for p in &self.scene {
+                if let Some(layer) = self.layers.get(&p.layer.id)
+                    && layer.info.handle == p.layer
+                {
+                    composite_placement(&mut self.composited, canvas, layer, p, full);
+                }
+            }
+            self.composited_valid = true;
+            self.cache_dirty.clear();
+        } else if !self.cache_dirty.is_empty() {
+            let dirty = std::mem::take(&mut self.cache_dirty);
+            for rect in dirty {
+                copy_rect_bytes(&mut self.composited, &root.data, canvas, rect);
+                for p in &self.scene {
+                    if let Some(layer) = self.layers.get(&p.layer.id)
+                        && layer.info.handle == p.layer
+                    {
+                        composite_placement(&mut self.composited, canvas, layer, p, rect);
+                    }
+                }
+            }
+        }
+        Some((canvas, self.composited.as_slice()))
+    }
+    /// Read-only view of composited pixels: zero-copy `Cow::Borrowed` when
+    /// `scene` is empty or the composited cache is already up to date.
+    pub fn composited_pixels(&self) -> Option<(Size, Cow<'_, [u8]>)> {
+        let root = self.surfaces.get(&0)?;
+        let canvas = root.info.size;
+        if self.scene.is_empty() {
+            return Some((canvas, Cow::Borrowed(root.data.as_slice())));
+        }
+        if self.composited_valid
+            && self.cache_dirty.is_empty()
+            && self.composited.len() == root.data.len()
+        {
+            return Some((canvas, Cow::Borrowed(self.composited.as_slice())));
+        }
+        let mut out = root.data.clone();
+        let full = canvas.full();
+        for p in &self.scene {
+            if let Some(layer) = self.layers.get(&p.layer.id)
+                && layer.info.handle == p.layer
+            {
+                composite_placement(&mut out, canvas, layer, p, full);
+            }
+        }
+        Some((canvas, Cow::Owned(out)))
     }
     /// A diagnostic trace may restore only data previously delivered by this
     /// protocol. Never read an X server's uninitialized or unrelated pixmaps.
@@ -296,10 +901,14 @@ impl Desktop {
         }
         let mut tx = Prepared {
             catalog: BTreeMap::new(),
+            layer_catalog: BTreeMap::new(),
             generation: 1,
             new: vec![],
+            new_layers: vec![],
             scratch: vec![],
             masks: vec![],
+            alpha_glyphs: BTreeMap::new(),
+            touches_scene: false,
         };
         if f.base == 0 {
             if !matches!(f.ops.as_slice(), [Op::Patch {dst: ROOT, rect, ..}] if *rect == f.size.full())
@@ -325,13 +934,19 @@ impl Desktop {
             }
             tx.generation = self.max_generation;
             tx.catalog = self.surfaces.iter().map(|(&k, v)| (k, v.info)).collect();
+            tx.layer_catalog = self.layers.iter().map(|(&k, v)| (k, v.info)).collect();
         }
         let mut used = tx
             .catalog
             .values()
             .filter(|i| i.id != ROOT)
-            .try_fold(0, |n, info| info.size.pixels().map(|p| n + p * 4))?;
+            .try_fold(0usize, |n, info| info.size.pixels().map(|p| n + p * 4))?;
+        used = tx
+            .layer_catalog
+            .values()
+            .try_fold(used, |n, info| info.size.pixels().map(|p| n + p * 4))?;
         let mut created = vec![];
+        let mut created_layers = vec![];
         let mut allocated = 0;
         let mut work = 0;
         let mut scratch = 0;
@@ -370,6 +985,7 @@ impl Desktop {
                     if dst.id == 0
                         || dst.generation <= tx.generation
                         || tx.catalog.contains_key(&dst.id)
+                        || tx.layer_catalog.contains_key(&dst.id)
                     {
                         return Err(Error::Generation);
                     }
@@ -466,6 +1082,121 @@ impl Desktop {
                         return Err(Error::Pixels);
                     }
                 }
+                Op::DefineAlphaGlyph(glyph) => {
+                    glyph.check()?;
+                    work += glyph.alpha.len();
+                    tx.alpha_glyphs.insert(glyph.index, glyph);
+                }
+                Op::GlyphRun {
+                    dst,
+                    clip,
+                    fg,
+                    glyphs,
+                } => {
+                    if *fg > 0xffffff {
+                        return Err(Error::Pixels);
+                    }
+                    if glyphs.is_empty() {
+                        return Err(Error::Length);
+                    }
+                    if glyphs.len() > MAX_GLYPH_RUN {
+                        return Err(Error::Limit);
+                    }
+                    clip.checked(tx.lookup(*dst)?)?;
+                    for g in glyphs {
+                        if usize::from(g.index) >= MAX_ALPHA_GLYPHS {
+                            return Err(Error::Bounds);
+                        }
+                        let glyph = tx
+                            .alpha_glyphs
+                            .get(&g.index)
+                            .copied()
+                            .or_else(|| self.alpha_glyph(g.index))
+                            .ok_or(Error::Missing)?;
+                        work += usize::from(glyph.width) * usize::from(glyph.height);
+                        if work > MAX_WORK {
+                            return Err(Error::Limit);
+                        }
+                    }
+                }
+                Op::CreateLayer {
+                    layer,
+                    size,
+                    opaque,
+                } => {
+                    if layer.id == 0
+                        || layer.generation == 0
+                        || layer.generation <= tx.generation
+                        || tx.catalog.contains_key(&layer.id)
+                        || tx.layer_catalog.contains_key(&layer.id)
+                    {
+                        return Err(Error::Generation);
+                    }
+                    let pixels = size.pixels()?;
+                    if pixels > MAX_PIXELS || tx.layer_catalog.len() >= MAX_LAYERS {
+                        return Err(Error::Limit);
+                    }
+                    let n = pixels * 4;
+                    allocated += n;
+                    used += n;
+                    if used > MAX_RESOURCES || allocated > MAX_RESOURCES {
+                        return Err(Error::Limit);
+                    }
+                    let info = LayerInfo {
+                        handle: *layer,
+                        size: *size,
+                        opaque: *opaque,
+                    };
+                    tx.generation = layer.generation;
+                    tx.layer_catalog.insert(layer.id, info);
+                    created_layers.push(info);
+                }
+                Op::UpdateLayer { layer, rect, data } => {
+                    let info = tx.lookup_layer(*layer)?;
+                    let n = rect.checked(info.size)?;
+                    work += n;
+                    if data.len() != n * 4 {
+                        return Err(Error::Length);
+                    }
+                    if info.opaque && !is_opaque(data.as_chunks::<4>().0) {
+                        return Err(Error::Pixels);
+                    }
+                    tx.touches_scene = true;
+                }
+                Op::DropLayer(layer) => {
+                    if layer.id == 0 || layer.generation == 0 {
+                        return Err(Error::Generation);
+                    }
+                    let info = tx.lookup_layer(*layer)?;
+                    used -= info.size.pixels()? * 4;
+                    tx.layer_catalog.remove(&layer.id);
+                    tx.touches_scene = true;
+                }
+                Op::SetScene(placements) => {
+                    if placements.len() > MAX_LAYERS {
+                        return Err(Error::Limit);
+                    }
+                    let root_size = tx.lookup(ROOT)?;
+                    for p in placements {
+                        if p.layer.id == 0 || p.layer.generation == 0 {
+                            return Err(Error::Generation);
+                        }
+                        let info = tx.lookup_layer(p.layer)?;
+                        if p.clip.len() > MAX_SCENE_CLIPS {
+                            return Err(Error::Limit);
+                        }
+                        for c in &p.clip {
+                            c.checked(root_size)?;
+                        }
+                        if let Some(bounds) = placement_bounds(root_size, info.size, p) {
+                            work += bounds.size.w as usize * bounds.size.h as usize;
+                            if work > MAX_WORK {
+                                return Err(Error::Limit);
+                            }
+                        }
+                    }
+                    tx.touches_scene = true;
+                }
             }
             if work > MAX_WORK {
                 return Err(Error::Limit);
@@ -476,6 +1207,9 @@ impl Desktop {
             .map_err(|_| Error::Limit)?;
         for info in created {
             tx.new.push(Surface::new(info)?);
+        }
+        for info in created_layers {
+            tx.new_layers.push(Layer::new(info)?);
         }
         Ok(tx)
     }
@@ -510,9 +1244,26 @@ impl Desktop {
             self.surfaces.clear();
             self.surfaces.insert(0, root);
             self.masks = MaskHistory::default();
+            self.alpha_glyphs.clear();
+            self.layers.clear();
+            self.scene.clear();
+            self.composited.clear();
+            self.composited_valid = false;
+            self.cache_dirty.clear();
+            self.pending_dirty.clear();
+            self.pending_dirty.push(f.size.full());
             self.last_shift = None;
         } else {
+            let canvas = f.size;
+            let mut frame_dirty = Vec::new();
+            let old_scene_snapshot = tx.touches_scene.then(|| self.scene.clone());
+            let old_layer_sizes: BTreeMap<u32, Size> = if tx.touches_scene {
+                self.layers.iter().map(|(&k, l)| (k, l.info.size)).collect()
+            } else {
+                BTreeMap::new()
+            };
             let mut created = tx.new.into_iter();
+            let mut created_layers = tx.new_layers.into_iter();
             for (position, op) in f.ops.iter().enumerate() {
                 match op {
                     Op::DefineMask(_) => {}
@@ -528,6 +1279,9 @@ impl Desktop {
                             .get_mut(&dst.id)
                             .unwrap()
                             .mask(*rect, bitmap, *fg, *bg);
+                        if *dst == ROOT {
+                            push_dirty(&mut frame_dirty, canvas, *rect);
+                        }
                     }
                     Op::Create { dst, .. } => {
                         self.surfaces.insert(dst.id, created.next().unwrap());
@@ -536,29 +1290,61 @@ impl Desktop {
                         self.surfaces.remove(&h.id);
                     }
                     Op::Fill { dst, rect, rgb } => {
-                        self.surfaces.get_mut(&dst.id).unwrap().fill(*rect, *rgb)
+                        self.surfaces.get_mut(&dst.id).unwrap().fill(*rect, *rgb);
+                        if *dst == ROOT {
+                            push_dirty(&mut frame_dirty, canvas, *rect);
+                        }
                     }
                     Op::Logic { dst, rect, logic } => {
-                        self.surfaces.get_mut(&dst.id).unwrap().logic(*rect, *logic)
+                        self.surfaces.get_mut(&dst.id).unwrap().logic(*rect, *logic);
+                        if *dst == ROOT {
+                            push_dirty(&mut frame_dirty, canvas, *rect);
+                        }
                     }
                     Op::Line {
                         dst,
                         segment,
                         logic,
-                    } => self
-                        .surfaces
-                        .get_mut(&dst.id)
-                        .unwrap()
-                        .line(*segment, *logic),
-                    Op::Scroll(patch) => self
-                        .surfaces
-                        .get_mut(&ROOT.id)
-                        .unwrap()
-                        .scroll_patch(patch, &mut tx.scratch),
+                    } => {
+                        self.surfaces
+                            .get_mut(&dst.id)
+                            .unwrap()
+                            .line(*segment, *logic);
+                        if *dst == ROOT {
+                            let mut pts = segment.points(canvas).expect("validated endpoints");
+                            if let Some((fx, fy)) = pts.next() {
+                                let (lx, ly) = pts.last().unwrap_or((fx, fy));
+                                let x0 = fx.min(lx);
+                                let y0 = fy.min(ly);
+                                let x1 = fx.max(lx);
+                                let y1 = fy.max(ly);
+                                push_dirty(
+                                    &mut frame_dirty,
+                                    canvas,
+                                    Rect {
+                                        x: x0,
+                                        y: y0,
+                                        size: Size {
+                                            w: (x1 - x0 + 1) as u32,
+                                            h: (y1 - y0 + 1) as u32,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Op::Scroll(patch) => {
+                        self.surfaces
+                            .get_mut(&ROOT.id)
+                            .unwrap()
+                            .scroll_patch(patch, &mut tx.scratch);
+                        push_dirty(&mut frame_dirty, canvas, patch.rect());
+                    }
                     Op::Patch { dst, rect, bgra } => {
                         let surface = self.surfaces.get_mut(&dst.id).unwrap();
                         if *dst == ROOT {
                             before_patch(position, surface, *rect, bgra);
+                            push_dirty(&mut frame_dirty, canvas, *rect);
                         }
                         surface.put(*rect, bgra)
                     }
@@ -594,8 +1380,99 @@ impl Desktop {
                                 }
                             }
                         }
+                        if *dst == ROOT {
+                            for b in rects {
+                                push_dirty(&mut frame_dirty, canvas, b.to);
+                            }
+                        }
+                    }
+                    Op::DefineAlphaGlyph(glyph) => {
+                        if self.alpha_glyphs.is_empty() {
+                            self.alpha_glyphs.resize(MAX_ALPHA_GLYPHS, None);
+                        }
+                        self.alpha_glyphs[usize::from(glyph.index)] = Some(glyph.clone());
+                    }
+                    Op::GlyphRun {
+                        dst,
+                        clip,
+                        fg,
+                        glyphs,
+                    } => {
+                        let table = &self.alpha_glyphs;
+                        self.surfaces.get_mut(&dst.id).unwrap().glyph_run(
+                            *clip,
+                            *fg,
+                            glyphs,
+                            |idx| table[usize::from(idx)].as_ref().expect("validated glyph"),
+                        );
+                        if *dst == ROOT {
+                            push_dirty(&mut frame_dirty, canvas, *clip);
+                        }
+                    }
+                    Op::CreateLayer { layer, .. } => {
+                        self.layers.insert(layer.id, created_layers.next().unwrap());
+                    }
+                    Op::UpdateLayer { layer, rect, data } => {
+                        let target = self.layers.get_mut(&layer.id).unwrap();
+                        target.put(*rect, data);
+                        let layer_size = target.info.size;
+                        for p in &self.scene {
+                            if p.layer == *layer
+                                && let Some(pb) = placement_bounds(canvas, layer_size, p)
+                            {
+                                let dst_rect = Rect {
+                                    x: i32::from(p.x) + rect.x,
+                                    y: i32::from(p.y) + rect.y,
+                                    size: rect.size,
+                                };
+                                if let Some(hit) =
+                                    intersect_bounds(rect_to_bounds(pb), rect_to_bounds(dst_rect))
+                                        .and_then(bounds_to_rect)
+                                {
+                                    push_dirty(&mut frame_dirty, canvas, hit);
+                                }
+                            }
+                        }
+                    }
+                    Op::DropLayer(layer) => {
+                        if let Some(removed) = self.layers.remove(&layer.id) {
+                            let sz = removed.info.size;
+                            for p in &self.scene {
+                                if p.layer == *layer
+                                    && let Some(r) = placement_bounds(canvas, sz, p)
+                                {
+                                    push_dirty(&mut frame_dirty, canvas, r);
+                                }
+                            }
+                            self.scene.retain(|p| p.layer != *layer);
+                        }
+                    }
+                    Op::SetScene(placements) => {
+                        self.scene.clone_from(placements);
                     }
                 }
+            }
+            if let Some(old_scene) = old_scene_snapshot {
+                record_scene_diff(
+                    canvas,
+                    &old_scene,
+                    &old_layer_sizes,
+                    &self.scene,
+                    &self.layers,
+                    &mut frame_dirty,
+                );
+            }
+            if self.scene.is_empty() {
+                self.composited.clear();
+                self.composited_valid = false;
+                self.cache_dirty.clear();
+            } else if self.composited_valid {
+                for &r in &frame_dirty {
+                    push_dirty(&mut self.cache_dirty, canvas, r);
+                }
+            }
+            for &r in &frame_dirty {
+                push_dirty(&mut self.pending_dirty, canvas, r);
             }
         }
         // An old slot can still be read by the last command in this frame.

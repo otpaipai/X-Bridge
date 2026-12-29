@@ -290,21 +290,287 @@ fn compact_rect_and_blit_reject_overflow_and_reserved_opcodes() {
     over_pixels.body[38..40].copy_from_slice(&2161u16.to_le_bytes());
     assert_eq!(decode_frame(&over_pixels), Err(Error::Bounds));
 
-    // Reserved Wave 2+ opcodes (12..=18) decode as Unsupported.
+    // Reserved Wave 3 opcode (18) still decodes as Unsupported.
     f.ops = vec![Op::Drop(ROOT)];
     let mut reserved = encode_frame(&f).unwrap();
-    for op in [
-        OP_ALPHA_GLYPH_DEF,
-        OP_RESERVED_13,
-        OP_RESERVED_14,
-        OP_RESERVED_15,
-        OP_RESERVED_16,
-        OP_RESERVED_17,
-        OP_PREVIEW_PATCH,
-    ] {
-        reserved.body[20..24].copy_from_slice(&op.to_le_bytes());
-        assert_eq!(decode_frame(&reserved), Err(Error::Unsupported));
+    reserved.body[20..24].copy_from_slice(&OP_PREVIEW_PATCH.to_le_bytes());
+    assert_eq!(decode_frame(&reserved), Err(Error::Unsupported));
+}
+
+#[test]
+fn phase2_ops_12_to_17_roundtrip_and_reject_bad_bounds() {
+    let size = Size { w: 64, h: 48 };
+    let layer = Handle {
+        id: 10,
+        generation: 3,
+    };
+    let glyph = AlphaGlyph {
+        index: 4095,
+        width: 2,
+        height: 3,
+        alpha: vec![0, 64, 128, 192, 254, 255],
+    };
+    let run = Op::GlyphRun {
+        dst: ROOT,
+        clip: Rect {
+            x: 2,
+            y: 4,
+            size: Size { w: 20, h: 12 },
+        },
+        fg: 0x336699,
+        glyphs: vec![
+            GlyphPlacement {
+                index: 4095,
+                x: -1,
+                y: 5,
+            },
+            GlyphPlacement {
+                index: 0,
+                x: 10,
+                y: -2,
+            },
+        ],
+    };
+    let update_rect = Rect {
+        x: 1,
+        y: 2,
+        size: Size { w: 4, h: 2 },
+    };
+    let update_data = vec![
+        10, 20, 30, 128, 0, 0, 0, 0, 50, 60, 70, 255, 1, 2, 3, 4, 12, 34, 56, 78, 90, 11, 22, 255,
+        0, 100, 50, 200, 255, 255, 255, 255,
+    ];
+    let scene = vec![LayerPlacement {
+        layer,
+        x: -3,
+        y: 7,
+        clip: vec![
+            Rect {
+                x: 0,
+                y: 7,
+                size: Size { w: 12, h: 10 },
+            },
+            Rect {
+                x: 6,
+                y: 7,
+                size: Size { w: 8, h: 10 },
+            },
+        ],
+        opacity: 180,
+    }];
+    let frame = Frame {
+        stamp: Stamp { epoch: 5, frame: 2 },
+        base: 1,
+        size,
+        ops: vec![
+            Op::DefineAlphaGlyph(glyph.clone()),
+            run.clone(),
+            Op::CreateLayer {
+                layer,
+                size: Size { w: 16, h: 12 },
+                opaque: false,
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: update_rect,
+                data: update_data.clone(),
+            },
+            Op::SetScene(scene.clone()),
+            Op::SetScene(vec![]),
+            Op::DropLayer(layer),
+        ],
+    };
+    let encoded = encode_frame(&frame).unwrap();
+    assert_eq!(decode_frame(&encoded).unwrap(), frame);
+
+    // Every prefix truncation fails cleanly.
+    for n in 0..encoded.body.len() {
+        let mut bad = encoded.clone();
+        bad.body.truncate(n);
+        assert!(decode_frame(&bad).is_err(), "truncate {n}");
     }
+
+    // Reject invalid alpha glyph metadata.
+    for bad_glyph in [
+        AlphaGlyph {
+            index: MAX_ALPHA_GLYPHS as u16,
+            ..glyph.clone()
+        },
+        AlphaGlyph {
+            width: 0,
+            alpha: vec![],
+            ..glyph.clone()
+        },
+        AlphaGlyph {
+            height: MAX_ALPHA_GLYPH_SIDE + 1,
+            alpha: vec![0; 2 * (usize::from(MAX_ALPHA_GLYPH_SIDE) + 1)],
+            ..glyph.clone()
+        },
+        AlphaGlyph {
+            alpha: vec![0; 5],
+            ..glyph.clone()
+        },
+    ] {
+        let bad = Frame {
+            ops: vec![Op::DefineAlphaGlyph(bad_glyph)],
+            ..frame.clone()
+        };
+        assert!(encode_frame(&bad).is_err());
+    }
+
+    // Reject non-ROOT header on DefineAlphaGlyph and SetScene.
+    for op in [Op::DefineAlphaGlyph(glyph), Op::SetScene(scene.clone())] {
+        let mut p = encode_frame(&Frame {
+            ops: vec![op],
+            ..frame.clone()
+        })
+        .unwrap();
+        p.body[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(decode_frame(&p), Err(Error::Unsupported));
+    }
+
+    // Reject invalid GlyphRun fg, empty glyphs, oversized run, and bad glyph index.
+    for bad_run in [
+        Op::GlyphRun {
+            dst: ROOT,
+            clip: size.full(),
+            fg: 0x0100_0000,
+            glyphs: vec![GlyphPlacement {
+                index: 0,
+                x: 0,
+                y: 0,
+            }],
+        },
+        Op::GlyphRun {
+            dst: ROOT,
+            clip: size.full(),
+            fg: 0,
+            glyphs: vec![],
+        },
+        Op::GlyphRun {
+            dst: ROOT,
+            clip: size.full(),
+            fg: 0,
+            glyphs: vec![
+                GlyphPlacement {
+                    index: 0,
+                    x: 0,
+                    y: 0
+                };
+                MAX_GLYPH_RUN + 1
+            ],
+        },
+        Op::GlyphRun {
+            dst: ROOT,
+            clip: size.full(),
+            fg: 0,
+            glyphs: vec![GlyphPlacement {
+                index: MAX_ALPHA_GLYPHS as u16,
+                x: 0,
+                y: 0,
+            }],
+        },
+    ] {
+        let bad = Frame {
+            ops: vec![bad_run],
+            ..frame.clone()
+        };
+        assert!(encode_frame(&bad).is_err());
+    }
+
+    // Reject ROOT / zero-generation handles on layer ops and invalid opaque flag.
+    for bad_handle in [
+        ROOT,
+        Handle {
+            id: 0,
+            generation: 5,
+        },
+        Handle {
+            id: 2,
+            generation: 0,
+        },
+    ] {
+        for bad_op in [
+            Op::CreateLayer {
+                layer: bad_handle,
+                size: Size { w: 4, h: 4 },
+                opaque: true,
+            },
+            Op::UpdateLayer {
+                layer: bad_handle,
+                rect: update_rect,
+                data: update_data.clone(),
+            },
+            Op::DropLayer(bad_handle),
+            Op::SetScene(vec![LayerPlacement {
+                layer: bad_handle,
+                x: 0,
+                y: 0,
+                clip: vec![],
+                opacity: 255,
+            }]),
+        ] {
+            assert_eq!(
+                encode_frame(&Frame {
+                    ops: vec![bad_op],
+                    ..frame.clone()
+                }),
+                Err(Error::Generation)
+            );
+        }
+    }
+
+    let mut bad_opaque = encode_frame(&Frame {
+        ops: vec![Op::CreateLayer {
+            layer,
+            size: Size { w: 4, h: 4 },
+            opaque: true,
+        }],
+        ..frame.clone()
+    })
+    .unwrap();
+    *bad_opaque.body.last_mut().unwrap() = 2;
+    assert_eq!(decode_frame(&bad_opaque), Err(Error::Unsupported));
+
+    // Reject oversized CreateLayer (> MAX_PIXELS) and SetScene layer/clip limits.
+    assert_eq!(
+        encode_frame(&Frame {
+            ops: vec![Op::CreateLayer {
+                layer,
+                size: Size { w: 7680, h: 2161 },
+                opaque: true,
+            }],
+            ..frame.clone()
+        }),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        encode_frame(&Frame {
+            ops: vec![Op::SetScene(vec![scene[0].clone(); MAX_LAYERS + 1])],
+            ..frame.clone()
+        }),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        encode_frame(&Frame {
+            ops: vec![Op::SetScene(vec![LayerPlacement {
+                layer,
+                x: 0,
+                y: 0,
+                clip: vec![
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        size: Size { w: 2, h: 2 }
+                    };
+                    MAX_SCENE_CLIPS + 1
+                ],
+                opacity: 255,
+            }])],
+            ..frame
+        }),
+        Err(Error::Limit)
+    );
 }
 
 #[test]

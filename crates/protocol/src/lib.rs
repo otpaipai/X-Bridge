@@ -13,8 +13,8 @@ pub use masks::MaskHistory;
 pub mod window;
 pub use codec::{
     APPLIED, FRAME, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
-    OP_ALPHA_GLYPH_DEF, OP_PREVIEW_PATCH, OP_RESERVED_13, OP_RESERVED_14, OP_RESERVED_15,
-    OP_RESERVED_16, OP_RESERVED_17, Packet, Reader, applied, decode_frame, encode_frame,
+    OP_ALPHA_GLYPH_DEF, OP_CREATE_LAYER, OP_DROP_LAYER, OP_GLYPH_RUN, OP_PREVIEW_PATCH,
+    OP_SET_SCENE, OP_UPDATE_LAYER, Packet, Reader, applied, decode_frame, encode_frame,
     parse_applied,
 };
 
@@ -29,6 +29,11 @@ pub const MAX_RESOURCES: usize = MAX_CAPTURE_RESOURCES + MAX_CACHE_RESOURCES;
 pub const MAX_WORK: usize = MAX_PIXELS * 16;
 pub const MAX_MASKS: usize = 1024;
 pub const MAX_MASK_ROWS: usize = 16 * 1024;
+pub const MAX_ALPHA_GLYPHS: usize = 4096;
+pub const MAX_ALPHA_GLYPH_SIDE: u8 = 64;
+pub const MAX_GLYPH_RUN: usize = 4096;
+pub const MAX_LAYERS: usize = 16;
+pub const MAX_SCENE_CLIPS: usize = 64;
 pub const TRANSPARENT: u32 = u32::MAX;
 pub const ROOT: Handle = Handle {
     id: 0,
@@ -233,6 +238,56 @@ impl Bitmap {
     }
 }
 
+/// A8 coverage glyph mask (`0` = transparent, `255` = full foreground coverage).
+/// Row-major layout with `alpha.len() == usize::from(width) * usize::from(height)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlphaGlyph {
+    pub index: u16,
+    pub width: u8,
+    pub height: u8,
+    pub alpha: Vec<u8>,
+}
+
+impl AlphaGlyph {
+    pub fn check(&self) -> Result<()> {
+        if usize::from(self.index) >= MAX_ALPHA_GLYPHS {
+            return Err(Error::Bounds);
+        }
+        if !(1..=MAX_ALPHA_GLYPH_SIDE).contains(&self.width)
+            || !(1..=MAX_ALPHA_GLYPH_SIDE).contains(&self.height)
+        {
+            return Err(Error::Bounds);
+        }
+        if self.alpha.len() != usize::from(self.width) * usize::from(self.height) {
+            return Err(Error::Length);
+        }
+        Ok(())
+    }
+}
+
+/// One positioned A8 glyph within an [`Op::GlyphRun`]. Coordinates are in the
+/// destination surface space and may be negative for partially clipped glyphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlyphPlacement {
+    pub index: u16,
+    pub x: i16,
+    pub y: i16,
+}
+
+/// Bottom-to-top placement of a live compositing layer over `ROOT`.
+/// `x` and `y` are offsets in `ROOT` coordinates (may be negative for partially
+/// off-screen layers). `clip` rectangles are in `ROOT` coordinates; an empty
+/// `clip` leaves the layer unclipped (restricted only to `ROOT` bounds).
+/// Overlapping clip rects are unioned without double-blending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPlacement {
+    pub layer: Handle,
+    pub x: i16,
+    pub y: i16,
+    pub clip: Vec<Rect>,
+    pub opacity: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Create {
@@ -279,6 +334,34 @@ pub enum Op {
         rect: Rect,
         bgra: Vec<u8>,
     },
+    /// Define or replace an A8 coverage glyph in the 4096-entry glyph table.
+    DefineAlphaGlyph(AlphaGlyph),
+    /// Composite solid `fg` (`0x00RRGGBB`) modulated by cached A8 glyph masks
+    /// onto `dst` with exact XRender/Pixman premultiplied `PictOpOver`.
+    GlyphRun {
+        dst: Handle,
+        clip: Rect,
+        fg: u32,
+        glyphs: Vec<GlyphPlacement>,
+    },
+    /// Create a non-ROOT compositing layer surface with nonzero generation.
+    CreateLayer {
+        layer: Handle,
+        size: Size,
+        opaque: bool,
+    },
+    /// Upload premultiplied BGRA pixels to a live layer rectangle. Encoded
+    /// with XEDA v3 in live mode whenever strictly smaller, preserving alpha.
+    UpdateLayer {
+        layer: Handle,
+        rect: Rect,
+        data: Vec<u8>,
+    },
+    /// Destroy a live compositing layer surface.
+    DropLayer(Handle),
+    /// Replace the bottom-to-top compositing scene stack over `ROOT` without
+    /// modifying the `ROOT` surface pixels.
+    SetScene(Vec<LayerPlacement>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -466,3 +466,70 @@ fn live_codec_scratch_matches_stateless_wrappers_across_modes() {
     assert_eq!(pkt.flags, 0);
     assert_eq!(decode_live_with_scratch(&pkt, &mut scratch).unwrap(), small);
 }
+
+#[test]
+fn update_layer_uses_xeda_v3_lossless_alpha_and_recycles_buffer() {
+    let size = Size { w: 128, h: 64 };
+    let layer = Handle {
+        id: 7,
+        generation: 2,
+    };
+    // Premultiplied BGRA with varying alpha (0, semi-transparent gradient, 255).
+    let mut translucent = Vec::with_capacity(size.pixels().unwrap() * 4);
+    for y in 0..size.h as usize {
+        for x in 0..size.w as usize {
+            let a = match y {
+                0..=15 => 0u8,
+                16..=47 => ((x * 2) & 0xff) as u8,
+                _ => 255u8,
+            };
+            let b = ((a as u16 * 120) / 255) as u8;
+            let g = ((a as u16 * 180) / 255) as u8;
+            let r = ((a as u16 * 220) / 255) as u8;
+            translucent.extend([b, g, r, a]);
+        }
+    }
+    let frame = Frame {
+        stamp: BASE,
+        base: 7,
+        size,
+        ops: vec![Op::UpdateLayer {
+            layer,
+            rect: size.full(),
+            data: translucent,
+        }],
+    };
+    let mut scratch = LiveCodecScratch::new();
+    let pkt = encode_live_with_scratch(&frame, true, Compression::Lz4, &mut scratch).unwrap();
+    // Uncompressed raw would be > 32 KiB; XEDA v3 should shrink dramatically.
+    assert!(
+        pkt.body.len() < 4096,
+        "expected XEDA v3 compression on translucent UpdateLayer, got {} bytes",
+        pkt.body.len()
+    );
+    let first = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+    assert_eq!(first, frame);
+    let first_ptr = match &first.ops[0] {
+        Op::UpdateLayer { data, .. } => data.as_ptr(),
+        _ => panic!("expected UpdateLayer"),
+    };
+    scratch.recycle(first);
+    let second = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+    assert_eq!(second, frame);
+    let second_ptr = match &second.ops[0] {
+        Op::UpdateLayer { data, .. } => data.as_ptr(),
+        _ => panic!("expected UpdateLayer"),
+    };
+    assert_eq!(
+        first_ptr, second_ptr,
+        "expected recycled UpdateLayer buffer reuse"
+    );
+
+    // Also verify uncompressed XEDA payload rejects invalid length and corrupted payload.
+    let raw_pkt = encode_frame(&frame).unwrap();
+    assert_eq!(raw_pkt.body[20], OP_UPDATE_LAYER as u8);
+    assert_eq!(decode_live(&raw_pkt).unwrap(), frame);
+    let mut bad_xeda_len = raw_pkt.clone();
+    bad_xeda_len.body[40..44].copy_from_slice(&((size.pixels().unwrap() * 4) as u32).to_le_bytes());
+    assert_eq!(decode_live(&bad_xeda_len), Err(Error::Length));
+}
