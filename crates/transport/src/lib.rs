@@ -12,7 +12,10 @@ pub use endpoint::{
 use anyhow::{Result, bail, ensure};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -389,7 +392,18 @@ pub struct Writer(Arc<WriterInner>);
 struct WriterInner {
     high_lane: Mutex<()>,
     bulk_lane: Mutex<()>,
+    poisoned: AtomicBool,
     gate: StdMutex<Gate>,
+}
+
+impl WriterInner {
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
 }
 
 struct Gate {
@@ -417,16 +431,21 @@ impl Gate {
 
 struct Outbound {
     stream: WriteHalf<Box<dyn ByteStream>>,
-    interrupted: bool,
 }
 
 struct ChunkGuard {
     inner: Arc<WriterInner>,
     outbound: Option<Outbound>,
+    poison_on_drop: bool,
 }
 
 impl Drop for ChunkGuard {
     fn drop(&mut self) {
+        // Poison before returning `outbound` / waking any waiter so another
+        // task cannot observe `poisoned == false` after a failed or cancelled write.
+        if self.poison_on_drop {
+            self.inner.poison();
+        }
         if let Some(outbound) = self.outbound.take()
             && let Ok(mut gate) = self.inner.gate.lock()
         {
@@ -440,6 +459,7 @@ struct WaiterGuard<'a> {
     inner: &'a WriterInner,
     lane: Lane,
     id: u64,
+    poison_on_drop: bool,
     disarmed: bool,
 }
 
@@ -447,6 +467,11 @@ impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         if self.disarmed {
             return;
+        }
+        // If this packet already began chunk 0, poison before releasing the
+        // reservation or waking another waiter.
+        if self.poison_on_drop {
+            self.inner.poison();
         }
         if let Ok(mut gate) = self.inner.gate.lock() {
             if gate.reserved_for == Some(self.id) {
@@ -462,8 +487,21 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+struct PacketGuard<'a> {
+    inner: &'a WriterInner,
+    completed: bool,
+}
+
+impl Drop for PacketGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.inner.poison();
+        }
+    }
+}
+
 impl Writer {
-    async fn acquire_chunk(&self, lane: Lane) -> ChunkGuard {
+    async fn acquire_chunk(&self, lane: Lane, started: bool) -> ChunkGuard {
         let (id, notify) = {
             let mut gate = self.0.gate.lock().unwrap();
             if gate.reserved_for.is_none()
@@ -472,6 +510,7 @@ impl Writer {
                 return ChunkGuard {
                     inner: self.0.clone(),
                     outbound: Some(outbound),
+                    poison_on_drop: false,
                 };
             }
             let id = gate.next_id;
@@ -487,6 +526,7 @@ impl Writer {
             inner: &self.0,
             lane,
             id,
+            poison_on_drop: started,
             disarmed: false,
         };
         loop {
@@ -502,6 +542,7 @@ impl Writer {
                 return ChunkGuard {
                     inner: self.0.clone(),
                     outbound: Some(outbound),
+                    poison_on_drop: false,
                 };
             }
         }
@@ -515,6 +556,7 @@ impl Writer {
     pub async fn send(&self, p: &Packet) -> Result<()> {
         timeout(TRANSFER, async {
             ensure!(p.body.len() <= MAX_BODY, Error::Limit);
+            ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
             let lane = if is_bulk_tag(p.tag) {
                 Lane::Bulk
             } else {
@@ -527,14 +569,14 @@ impl Writer {
             if lane == Lane::High
                 && let Some(micro) = p.micro_header()
             {
-                let mut guard = self.acquire_chunk(lane).await;
+                let mut guard = self.acquire_chunk(lane, false).await;
+                ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
+                guard.poison_on_drop = true;
                 let outbound = guard.outbound.as_mut().unwrap();
-                ensure!(!outbound.interrupted, "previous packet write interrupted");
-                outbound.interrupted = true;
                 outbound.stream.write_all(&micro).await?;
                 outbound.stream.write_all(&p.body).await?;
                 outbound.stream.flush().await?;
-                outbound.interrupted = false;
+                guard.poison_on_drop = false;
                 return Ok(());
             }
             if p.body.is_empty() {
@@ -544,15 +586,16 @@ impl Writer {
                     0
                 };
                 let header = Packet::encode_full_header(p.tag, len_field, p.flags, p.stamp);
-                let mut guard = self.acquire_chunk(lane).await;
+                let mut guard = self.acquire_chunk(lane, false).await;
+                ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
+                guard.poison_on_drop = true;
                 let outbound = guard.outbound.as_mut().unwrap();
-                ensure!(!outbound.interrupted, "previous packet write interrupted");
-                outbound.interrupted = true;
                 outbound.stream.write_all(&header).await?;
                 outbound.stream.flush().await?;
-                outbound.interrupted = false;
+                guard.poison_on_drop = false;
                 return Ok(());
             }
+            let mut packet_guard = None;
             let mut offset = 0usize;
             while offset < p.body.len() {
                 let end = (offset + WIRE_CHUNK_SIZE).min(p.body.len());
@@ -566,19 +609,27 @@ impl Writer {
                     len_field |= WIRE_LANE_BULK;
                 }
                 let header = Packet::encode_full_header(p.tag, len_field, p.flags, p.stamp);
-                let mut guard = self.acquire_chunk(lane).await;
-                let outbound = guard.outbound.as_mut().unwrap();
-                ensure!(!outbound.interrupted, "previous packet write interrupted");
+                let mut guard = self.acquire_chunk(lane, packet_guard.is_some()).await;
+                ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
                 // Cancellation releases the guard, but cannot roll back bytes
-                // already sent. All writer clones must reject later packets,
-                // including best-effort Complete / Rejected on error paths.
-                outbound.interrupted = true;
+                // already sent. Once chunk 0 starts, this whole-packet guard
+                // (plus the per-chunk/waiter drop flags) permanently poisons
+                // all writer clones until the final chunk flushes.
+                packet_guard.get_or_insert_with(|| PacketGuard {
+                    inner: &self.0,
+                    completed: false,
+                });
+                guard.poison_on_drop = true;
+                let outbound = guard.outbound.as_mut().unwrap();
                 outbound.stream.write_all(&header).await?;
                 outbound.stream.write_all(chunk).await?;
                 outbound.stream.flush().await?;
-                outbound.interrupted = false;
+                guard.poison_on_drop = false;
                 drop(guard);
                 offset = end;
+            }
+            if let Some(mut pg) = packet_guard {
+                pg.completed = true;
             }
             Ok(())
         })
@@ -596,11 +647,9 @@ impl Wire {
             writer: Writer(Arc::new(WriterInner {
                 high_lane: Mutex::new(()),
                 bulk_lane: Mutex::new(()),
+                poisoned: AtomicBool::new(false),
                 gate: StdMutex::new(Gate {
-                    outbound: Some(Outbound {
-                        stream: writer,
-                        interrupted: false,
-                    }),
+                    outbound: Some(Outbound { stream: writer }),
                     reserved_for: None,
                     next_id: 0,
                     high_waiters: VecDeque::new(),
@@ -700,10 +749,13 @@ impl Wire {
     }
     pub async fn finish(mut self) -> Result<()> {
         timeout(HANDSHAKE, async {
-            let mut guard = self.writer.acquire_chunk(Lane::High).await;
+            let mut guard = self.writer.acquire_chunk(Lane::High, false).await;
+            ensure!(
+                !self.writer.0.is_poisoned(),
+                "previous packet write interrupted"
+            );
+            guard.poison_on_drop = true;
             let outbound = guard.outbound.as_mut().unwrap();
-            ensure!(!outbound.interrupted, "previous packet write interrupted");
-            outbound.interrupted = true;
             outbound.stream.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         })
@@ -875,7 +927,7 @@ mod tests {
     async fn cancelling_a_queued_write_keeps_the_active_writer_usable() -> Result<()> {
         let (mut sender, mut peer) = pair();
         let writer = sender.writer();
-        let held = writer.acquire_chunk(Lane::High).await;
+        let held = writer.acquire_chunk(Lane::High, false).await;
         tokio::select! {
             biased;
             result = sender.control(Control::WhoAmI) => panic!("unexpected write: {result:?}"),
@@ -1048,6 +1100,158 @@ mod tests {
         let mut wire_rx = Wire::new(std::io::Cursor::new(raw));
         assert_eq!(wire_rx.read(MAX_BODY).await?, urgent);
         assert_eq!(wire_rx.read(MAX_BODY).await?, frame);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gate1_cancel_between_chunks() -> Result<()> {
+        async fn step<F: std::future::Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+            std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
+        }
+        let (tx, rx) = tokio::io::duplex(WIRE_CHUNK_SIZE * 4);
+        let release = Arc::new(Notify::new());
+        let w = Wire::new(PauseFirstFlush {
+            inner: tx,
+            paused_once: false,
+            on_pause: Arc::new(Notify::new()),
+            release: release.clone(),
+            release_wait: None,
+        });
+        let mut reader = Wire::new(rx);
+        let wr = w.writer();
+        let frame = Packet {
+            tag: 1,
+            flags: 0,
+            stamp: Stamp { epoch: 2, frame: 9 },
+            body: vec![3; WIRE_CHUNK_SIZE * 2],
+        };
+        let urgent = xb_protocol::window::Receipt::new(Stamp { epoch: 2, frame: 8 }, 42, true, true)
+            .encode()?;
+        let mut bulk = Box::pin(wr.send(&frame));
+        assert!(step(bulk.as_mut()).await.is_pending());
+        let mut high = Box::pin(wr.send(&urgent));
+        assert!(step(high.as_mut()).await.is_pending());
+        assert!(wr.has_high_waiter());
+        release.notify_one();
+        assert!(step(bulk.as_mut()).await.is_pending());
+        drop(bulk);
+        let urgent_sent = high.await.is_ok();
+        let mut next = frame.clone();
+        next.stamp.frame += 1;
+        if w.writer().send(&next).await.is_ok() {
+            if urgent_sent {
+                assert_eq!(reader.read(MAX_BODY).await?, urgent);
+            }
+            panic!(
+                "accepted next frame after cancelling previous frame between chunks, receiver result = {:?}",
+                reader.read(MAX_BODY).await.err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cross_chunk_cancel_lifecycle_and_preemption() -> Result<()> {
+        async fn step<F: std::future::Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+            std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
+        }
+
+        // (a) Cancelling before chunk 0 begins (waiting on initial acquire_chunk
+        // or on the Bulk lane lock) leaves the writer usable and unpoisoned.
+        let (tx, rx) = tokio::io::duplex(WIRE_CHUNK_SIZE * 8);
+        let release = Arc::new(Notify::new());
+        let wire = Wire::new(PauseFirstFlush {
+            inner: tx,
+            paused_once: false,
+            on_pause: Arc::new(Notify::new()),
+            release: release.clone(),
+            release_wait: None,
+        });
+        let mut reader = Wire::new(rx);
+        let wr = wire.writer();
+        let other = wire.writer();
+        let frame1 = Packet {
+            tag: 1,
+            flags: 0,
+            stamp: Stamp { epoch: 4, frame: 1 },
+            body: vec![0x11; WIRE_CHUNK_SIZE * 2],
+        };
+        let frame2 = Packet {
+            tag: 1,
+            flags: 0,
+            stamp: Stamp { epoch: 4, frame: 2 },
+            body: vec![0x22; WIRE_CHUNK_SIZE * 2],
+        };
+        let urgent = xb_protocol::window::Receipt::new(Stamp { epoch: 4, frame: 3 }, 7, true, true)
+            .encode()?;
+        let held = wr.acquire_chunk(Lane::High, false).await;
+        let mut cancelled_before_start = Box::pin(other.send(&frame1));
+        assert!(step(cancelled_before_start.as_mut()).await.is_pending());
+        drop(cancelled_before_start);
+        drop(held);
+
+        let mut active_bulk = Box::pin(wr.send(&frame1));
+        assert!(step(active_bulk.as_mut()).await.is_pending());
+        let mut cancelled_lane_wait = Box::pin(other.send(&frame2));
+        assert!(step(cancelled_lane_wait.as_mut()).await.is_pending());
+        drop(cancelled_lane_wait);
+
+        // (c) Legitimate High preemption still overtakes Bulk and both arrive intact.
+        let mut high = Box::pin(other.send(&urgent));
+        assert!(step(high.as_mut()).await.is_pending());
+        assert!(wr.has_high_waiter());
+        release.notify_one();
+        let ((), (), (rx_first, rx_second)) = tokio::try_join!(
+            async {
+                active_bulk.await?;
+                Ok::<_, anyhow::Error>(())
+            },
+            async {
+                high.await?;
+                Ok::<_, anyhow::Error>(())
+            },
+            async {
+                let first = reader.read(MAX_BODY).await?;
+                let second = reader.read(MAX_BODY).await?;
+                Ok::<_, anyhow::Error>((first, second))
+            },
+        )?;
+        assert_eq!(rx_first, urgent);
+        assert_eq!(rx_second, frame1);
+        other.send(&frame2).await?;
+        assert_eq!(reader.read(MAX_BODY).await?, frame2);
+
+        // (b) Cancelling a High-lane multi-chunk message between chunks poisons
+        // all writer clones and finish().
+        let (tx2, rx2) = tokio::io::duplex(WIRE_CHUNK_SIZE * 4);
+        let release2 = Arc::new(Notify::new());
+        let wire2 = Wire::new(PauseFirstFlush {
+            inner: tx2,
+            paused_once: false,
+            on_pause: Arc::new(Notify::new()),
+            release: release2.clone(),
+            release_wait: None,
+        });
+        let wr2 = wire2.writer();
+        let clone2 = wire2.writer();
+        let high_big = Packet {
+            tag: 34,
+            flags: 0,
+            stamp: Stamp { epoch: 5, frame: 1 },
+            body: vec![0x33; WIRE_CHUNK_SIZE * 2],
+        };
+        let mut high_big_fut = Box::pin(wr2.send(&high_big));
+        assert!(step(high_big_fut.as_mut()).await.is_pending());
+        let mut bulk_waiter = Box::pin(clone2.send(&frame1));
+        assert!(step(bulk_waiter.as_mut()).await.is_pending());
+        release2.notify_one();
+        assert!(step(high_big_fut.as_mut()).await.is_pending());
+        drop(high_big_fut);
+        assert!(bulk_waiter.await.is_err());
+        assert!(clone2.send(&urgent).await.is_err());
+        assert!(wire2.writer().send(&frame2).await.is_err());
+        assert!(wire2.finish().await.is_err());
+        drop(rx2);
         Ok(())
     }
 
