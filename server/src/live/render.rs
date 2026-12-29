@@ -385,10 +385,58 @@ pub(super) mod progressive {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct PendingRect {
+        pub(super) rect: Rect,
+        pub(super) since: Instant,
+    }
+
+    fn shift_bounds(b: (i64, i64, i64, i64), dx: i64, dy: i64) -> (i64, i64, i64, i64) {
+        (b.0 + dx, b.1 + dy, b.2 + dx, b.3 + dy)
+    }
+
+    fn intersect_bounds(
+        a: (i64, i64, i64, i64),
+        b: (i64, i64, i64, i64),
+    ) -> Option<(i64, i64, i64, i64)> {
+        let x0 = a.0.max(b.0);
+        let y0 = a.1.max(b.1);
+        let x1 = a.2.min(b.2);
+        let y1 = a.3.min(b.3);
+        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+    }
+
+    fn extract_patch_from_root(canvas: Size, root_bgra: &[u8], rect: Rect) -> Option<Op> {
+        let x0 = rect.x.max(0);
+        let y0 = rect.y.max(0);
+        let x1 = (i64::from(rect.x) + i64::from(rect.size.w)).min(i64::from(canvas.w)) as i32;
+        let y1 = (i64::from(rect.y) + i64::from(rect.size.h)).min(i64::from(canvas.h)) as i32;
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let rw = (x1 - x0) as u32;
+        let rh = (y1 - y0) as u32;
+        let stride = canvas.w as usize * 4;
+        let row_bytes = rw as usize * 4;
+        let mut bgra = Vec::with_capacity(row_bytes * rh as usize);
+        for dy in 0..rh as usize {
+            let off = (y0 as usize + dy) * stride + x0 as usize * 4;
+            bgra.extend_from_slice(&root_bgra[off..off + row_bytes]);
+        }
+        Some(Op::Patch {
+            dst: ROOT,
+            rect: Rect {
+                x: x0,
+                y: y0,
+                size: Size { w: rw, h: rh },
+            },
+            bgra,
+        })
+    }
+
     #[derive(Debug, Default)]
     pub(super) struct PreviewState {
-        pending: Vec<Rect>,
-        last_preview_at: Option<Instant>,
+        pending: Vec<PendingRect>,
         last_frame_at: Option<Instant>,
         churn_streak: u32,
     }
@@ -396,21 +444,20 @@ pub(super) mod progressive {
     impl PreviewState {
         pub(super) fn clear(&mut self) {
             self.pending.clear();
-            self.last_preview_at = None;
             self.last_frame_at = None;
             self.churn_streak = 0;
         }
 
         #[cfg(test)]
-        pub(super) fn pending(&self) -> &[Rect] {
+        pub(super) fn pending(&self) -> &[PendingRect] {
             &self.pending
         }
 
         pub(super) fn convergence_deadline(&self) -> Option<Instant> {
-            if self.pending.is_empty() {
-                return None;
-            }
-            self.last_preview_at.map(|t| t + IDLE_CONVERGENCE_DELAY)
+            self.pending
+                .iter()
+                .map(|p| p.since + IDLE_CONVERGENCE_DELAY)
+                .min()
         }
 
         pub(super) fn convergence_due(&self, now: Instant) -> bool {
@@ -437,33 +484,43 @@ pub(super) mod progressive {
             }
         }
 
-        fn add_pending(&mut self, rect: Rect, now: Instant) {
+        fn add_pending(&mut self, rect: Rect, since: Instant) {
             if rect.size.w == 0 || rect.size.h == 0 {
                 return;
             }
             let nb = rect_bounds(rect);
-            if self.pending.iter().any(|&p| {
-                let pb = rect_bounds(p);
+            if let Some(existing) = self.pending.iter_mut().find(|p| {
+                let pb = rect_bounds(p.rect);
                 pb.0 <= nb.0 && pb.1 <= nb.1 && pb.2 >= nb.2 && pb.3 >= nb.3
             }) {
-                self.last_preview_at = Some(now);
+                // Keep the older deadline if `existing` already started waiting earlier.
+                existing.since = existing.since.min(since);
                 return;
             }
-            self.pending.retain(|&p| {
-                let pb = rect_bounds(p);
-                !(nb.0 <= pb.0 && nb.1 <= pb.1 && nb.2 >= pb.2 && nb.3 >= pb.3)
+            let mut merged_since = since;
+            self.pending.retain(|p| {
+                let pb = rect_bounds(p.rect);
+                if nb.0 <= pb.0 && nb.1 <= pb.1 && nb.2 >= pb.2 && nb.3 >= pb.3 {
+                    merged_since = merged_since.min(p.since);
+                    false
+                } else {
+                    true
+                }
             });
-            self.pending.push(rect);
+            self.pending.push(PendingRect {
+                rect,
+                since: merged_since,
+            });
             while self.pending.len() > MAX_PENDING_RECTS {
                 let mut best = (0usize, 1usize);
                 let mut best_waste = u64::MAX;
                 let mut best_area = u64::MAX;
                 for i in 0..self.pending.len() {
-                    let ai = rect_area(self.pending[i]);
+                    let ai = rect_area(self.pending[i].rect);
                     for j in (i + 1)..self.pending.len() {
-                        let u = union_rect(self.pending[i], self.pending[j]);
+                        let u = union_rect(self.pending[i].rect, self.pending[j].rect);
                         let ua = rect_area(u);
-                        let waste = ua.saturating_sub(ai + rect_area(self.pending[j]));
+                        let waste = ua.saturating_sub(ai + rect_area(self.pending[j].rect));
                         if (waste, ua) < (best_waste, best_area) {
                             best = (i, j);
                             best_waste = waste;
@@ -471,11 +528,14 @@ pub(super) mod progressive {
                         }
                     }
                 }
-                let joined = union_rect(self.pending[best.0], self.pending[best.1]);
-                self.pending[best.0] = joined;
+                let joined = union_rect(self.pending[best.0].rect, self.pending[best.1].rect);
+                let earliest = self.pending[best.0].since.min(self.pending[best.1].since);
+                self.pending[best.0] = PendingRect {
+                    rect: joined,
+                    since: earliest,
+                };
                 self.pending.swap_remove(best.1);
             }
-            self.last_preview_at = Some(now);
         }
 
         fn subtract_pending(&mut self, hole: Rect) {
@@ -483,37 +543,131 @@ pub(super) mod progressive {
                 return;
             }
             let mut next = Vec::with_capacity(self.pending.len());
-            for rect in self.pending.drain(..) {
-                subtract_into(rect, hole, &mut next);
+            let mut parts = Vec::with_capacity(4);
+            for entry in self.pending.drain(..) {
+                parts.clear();
+                subtract_into(entry.rect, hole, &mut parts);
+                for rect in parts.drain(..) {
+                    next.push(PendingRect {
+                        rect,
+                        since: entry.since,
+                    });
+                }
             }
             self.pending = next;
-            if self.pending.is_empty() {
-                self.last_preview_at = None;
-            }
         }
 
-        fn overlaps_pending(&self, r: Rect) -> bool {
+        fn earliest_overlapping_since(&self, r: Rect) -> Option<Instant> {
             let rb = rect_bounds(r);
             self.pending
                 .iter()
-                .any(|&p| bounds_intersect(rect_bounds(p), rb))
+                .filter(|p| bounds_intersect(rect_bounds(p.rect), rb))
+                .map(|p| p.since)
+                .min()
+        }
+
+        /// Capture exact lossless pre-frame repair patches for any prior-frame
+        /// `pending` region read by `Copy { src: ROOT, dst != ROOT }` in `ops`
+        /// (covering `Underlay` and `XB_SAVE` before `shadow.compact` mutates
+        /// `shadow`). Skips sub-rects already overwritten by an earlier lossless
+        /// `Patch` or `Fill` in the same frame.
+        pub(super) fn capture_readback_repairs(&self, shadow: &Desktop, ops: &[Op]) -> Vec<Op> {
+            if self.pending.is_empty() {
+                return Vec::new();
+            }
+            let Some((canvas, root_bgra)) = shadow.image() else {
+                return Vec::new();
+            };
+            let mut uncovered: Vec<Rect> = self.pending.iter().map(|p| p.rect).collect();
+            let mut repair_rects: Vec<Rect> = Vec::new();
+            let mut scratch = Vec::with_capacity(4);
+            for op in ops {
+                match op {
+                    Op::Patch {
+                        dst: ROOT, rect, ..
+                    }
+                    | Op::Fill {
+                        dst: ROOT, rect, ..
+                    } => {
+                        let mut next = Vec::with_capacity(uncovered.len());
+                        for u in uncovered.drain(..) {
+                            scratch.clear();
+                            subtract_into(u, *rect, &mut scratch);
+                            next.append(&mut scratch);
+                        }
+                        uncovered = next;
+                    }
+                    Op::Copy {
+                        src: ROOT,
+                        dst,
+                        rects,
+                    } if *dst != ROOT => {
+                        for b in rects {
+                            let sb = rect_bounds(Rect {
+                                x: b.sx,
+                                y: b.sy,
+                                size: b.to.size,
+                            });
+                            for &u in &uncovered {
+                                if let Some((x0, y0, x1, y1)) = intersect_bounds(sb, rect_bounds(u))
+                                    && let Some(r) = to_rect(x0, y0, x1, y1)
+                                    && !repair_rects.contains(&r)
+                                {
+                                    repair_rects.push(r);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            repair_rects
+                .into_iter()
+                .filter_map(|r| extract_patch_from_root(canvas, root_bgra, r))
+                .collect()
         }
 
         /// Downgrade eligible large `ROOT` `Op::Patch` ops to half-res
         /// `Op::PreviewPatch` while maintaining exact pending-lossless tracking
-        /// for all `ROOT`-mutating ops in order.
+        /// and enforcing a lossless barrier for any `Copy { src: ROOT, dst != ROOT }`.
         pub(super) fn apply_to_frame(
             &mut self,
             frame: &mut Frame,
             signal: PreviewSignal,
             now: Instant,
             allow_preview: bool,
+            pre_repairs: Vec<Op>,
+            max_body: usize,
         ) {
             if frame.base == 0 {
                 self.clear();
                 return;
             }
-            for op in &mut frame.ops {
+            // Collect source bounds of every `ROOT -> non-ROOT` readback along
+            // with the last op index at which it executes so earlier `Patch` ops
+            // overlapping it stay strictly lossless.
+            let mut barriers: Vec<(usize, (i64, i64, i64, i64))> = Vec::new();
+            for (idx, op) in frame.ops.iter().enumerate() {
+                if let Op::Copy {
+                    src: ROOT,
+                    dst,
+                    rects,
+                } = op
+                    && *dst != ROOT
+                {
+                    for b in rects {
+                        barriers.push((
+                            idx,
+                            rect_bounds(Rect {
+                                x: b.sx,
+                                y: b.sy,
+                                size: b.to.size,
+                            }),
+                        ));
+                    }
+                }
+            }
+            for (i, op) in frame.ops.iter_mut().enumerate() {
                 match op {
                     Op::Patch {
                         dst: ROOT,
@@ -521,7 +675,12 @@ pub(super) mod progressive {
                         bgra,
                     } => {
                         let r = *rect;
+                        let rb = rect_bounds(r);
+                        let hits_barrier = barriers
+                            .iter()
+                            .any(|&(j, bb)| j > i && bounds_intersect(rb, bb));
                         if allow_preview
+                            && !hits_barrier
                             && (signal.congested || signal.high_churn)
                             && r.size.w >= MIN_PREVIEW_SIDE
                             && r.size.h >= MIN_PREVIEW_SIDE
@@ -534,6 +693,8 @@ pub(super) mod progressive {
                                 sample_size,
                                 data,
                             };
+                            // Refreshing a region with a brand new preview starts a fresh 80 ms timer.
+                            self.subtract_pending(r);
                             self.add_pending(r, now);
                         } else {
                             self.subtract_pending(r);
@@ -542,7 +703,9 @@ pub(super) mod progressive {
                     Op::PreviewPatch {
                         dst: ROOT, rect, ..
                     } => {
-                        self.add_pending(*rect, now);
+                        let r = *rect;
+                        self.subtract_pending(r);
+                        self.add_pending(r, now);
                     }
                     Op::Fill {
                         dst: ROOT, rect, ..
@@ -560,19 +723,19 @@ pub(super) mod progressive {
                             }
                         } else {
                             // Evaluate source overlap against pre-Copy pending state.
-                            let flags: Vec<bool> = rects
+                            let sources: Vec<Option<Instant>> = rects
                                 .iter()
                                 .map(|b| {
-                                    self.overlaps_pending(Rect {
+                                    self.earliest_overlapping_since(Rect {
                                         x: b.sx,
                                         y: b.sy,
                                         size: b.to.size,
                                     })
                                 })
                                 .collect();
-                            for (b, copied_preview) in rects.iter().zip(flags) {
-                                if copied_preview {
-                                    self.add_pending(b.to, now);
+                            for (b, copied_since) in rects.iter().zip(sources) {
+                                if let Some(since) = copied_since {
+                                    self.add_pending(b.to, since);
                                 } else {
                                     self.subtract_pending(b.to);
                                 }
@@ -581,41 +744,127 @@ pub(super) mod progressive {
                     }
                     Op::Scroll(patch) => {
                         let r = patch.rect();
-                        if self.overlaps_pending(r) {
-                            self.add_pending(r, now);
+                        let rb = rect_bounds(r);
+                        let (dx, dy) = patch.offset();
+                        let shifted = shift_bounds(rb, i64::from(dx), i64::from(dy));
+                        let propagated: Vec<PendingRect> = match intersect_bounds(rb, shifted) {
+                            Some(src_box) => self
+                                .pending
+                                .iter()
+                                .filter_map(|p| {
+                                    let hit = intersect_bounds(rect_bounds(p.rect), src_box)?;
+                                    let dst_box = intersect_bounds(
+                                        shift_bounds(hit, -i64::from(dx), -i64::from(dy)),
+                                        rb,
+                                    )?;
+                                    let dst_rect =
+                                        to_rect(dst_box.0, dst_box.1, dst_box.2, dst_box.3)?;
+                                    Some(PendingRect {
+                                        rect: dst_rect,
+                                        since: p.since,
+                                    })
+                                })
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        self.subtract_pending(r);
+                        for pr in propagated {
+                            self.add_pending(pr.rect, pr.since);
                         }
                     }
                     _ => {}
                 }
             }
+            // Prepend exact pre-frame repairs for any prior-frame pending region
+            // read by `Copy { src: ROOT, dst != ROOT }`, keeping within MAX_OPS and max_body.
+            if !pre_repairs.is_empty() {
+                let body_limit = max_body.min(MAX_BODY);
+                let cur_ops: usize = frame
+                    .ops
+                    .iter()
+                    .map(|op| match op {
+                        Op::Copy { rects, .. } => rects.len().max(1),
+                        _ => 1,
+                    })
+                    .sum();
+                let cur_bytes: usize = 20usize
+                    + frame
+                        .ops
+                        .iter()
+                        .filter_map(|op| estimate_op_body_bytes(op).ok())
+                        .sum::<usize>();
+                let mut accepted = Vec::new();
+                let mut rem_ops = MAX_OPS.saturating_sub(cur_ops);
+                let mut rem_bytes = body_limit.saturating_sub(cur_bytes);
+                for rep in pre_repairs {
+                    if rem_ops == 0 {
+                        break;
+                    }
+                    let Ok(cost) = estimate_op_body_bytes(&rep) else {
+                        break;
+                    };
+                    if cost > rem_bytes {
+                        break;
+                    }
+                    if let Op::Patch {
+                        dst: ROOT, rect, ..
+                    } = &rep
+                    {
+                        self.subtract_pending(*rect);
+                    }
+                    rem_ops -= 1;
+                    rem_bytes -= cost;
+                    accepted.push(rep);
+                }
+                if !accepted.is_empty() {
+                    accepted.append(&mut frame.ops);
+                    frame.ops = accepted;
+                }
+            }
         }
 
-        /// Emit exact bit-exact `Op::Patch` ops from `shadow` covering pending
-        /// preview regions within `max_body.min(MAX_BODY)`, slicing large rects
-        /// into row strips when necessary so convergence never fails with Limit.
-        pub(super) fn take_convergence_frame(
+        /// Append exact lossless `Op::Patch` ops from `shadow` for pending
+        /// regions that have waited `>= IDLE_CONVERGENCE_DELAY` (`80 ms`) even
+        /// when unrelated small updates keep arriving, avoiding starvation.
+        pub(super) fn append_due_convergence_ops(
             &mut self,
             shadow: &Desktop,
-            epoch: u64,
-            base: u64,
-            next_seq: u64,
+            frame: &mut Frame,
+            now: Instant,
             max_body: usize,
-        ) -> Result<Option<Frame>> {
-            if self.pending.is_empty() {
-                return Ok(None);
+        ) -> Result<usize> {
+            if !self.convergence_due(now) {
+                return Ok(0);
             }
             let Some((canvas, root_bgra)) = shadow.image() else {
                 self.pending.clear();
-                self.last_preview_at = None;
-                return Ok(None);
+                return Ok(0);
             };
             let body_limit = max_body.min(MAX_BODY);
-            let mut remaining_bytes = body_limit.saturating_sub(20);
-            let stride = canvas.w as usize * 4;
-            let mut ops = Vec::new();
+            let cur_ops: usize = frame
+                .ops
+                .iter()
+                .map(|op| match op {
+                    Op::Copy { rects, .. } => rects.len().max(1),
+                    _ => 1,
+                })
+                .sum();
+            let cur_bytes: usize = 20usize
+                + frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| estimate_op_body_bytes(op).ok())
+                    .sum::<usize>();
+            let mut rem_ops = MAX_OPS.saturating_sub(cur_ops);
+            let mut rem_bytes = body_limit.saturating_sub(cur_bytes);
+            let mut emitted = 0usize;
             let mut leftover = Vec::new();
-
-            for rect in self.pending.drain(..) {
+            for entry in self.pending.drain(..) {
+                if now < entry.since + IDLE_CONVERGENCE_DELAY {
+                    leftover.push(entry);
+                    continue;
+                }
+                let rect = entry.rect;
                 let x0 = rect.x.max(0);
                 let y0 = rect.y.max(0);
                 let x1 =
@@ -628,62 +877,77 @@ pub(super) mod progressive {
                 let rw = (x1 - x0) as u32;
                 let rh = (y1 - y0) as u32;
                 let row_bytes = rw as usize * 4;
-                if ops.len() >= MAX_OPS || remaining_bytes < 24 + row_bytes {
-                    leftover.push(Rect {
-                        x: x0,
-                        y: y0,
-                        size: Size { w: rw, h: rh },
+                if rem_ops == 0 || rem_bytes < 24 + row_bytes {
+                    leftover.push(PendingRect {
+                        rect: Rect {
+                            x: x0,
+                            y: y0,
+                            size: Size { w: rw, h: rh },
+                        },
+                        since: entry.since,
                     });
                     continue;
                 }
-                let max_rows = ((remaining_bytes - 24) / row_bytes).min(rh as usize) as u32;
+                let max_rows = ((rem_bytes - 24) / row_bytes).min(rh as usize) as u32;
                 let emit_h = max_rows.max(1);
                 let emit_rect = Rect {
                     x: x0,
                     y: y0,
                     size: Size { w: rw, h: emit_h },
                 };
-                let mut bgra = Vec::with_capacity(row_bytes * emit_h as usize);
-                for dy in 0..emit_h as usize {
-                    let off = (y0 as usize + dy) * stride + x0 as usize * 4;
-                    bgra.extend_from_slice(&root_bgra[off..off + row_bytes]);
+                if let Some(op) = extract_patch_from_root(canvas, root_bgra, emit_rect) {
+                    let cost = estimate_op_body_bytes(&op)?;
+                    rem_ops = rem_ops.saturating_sub(1);
+                    rem_bytes = rem_bytes.saturating_sub(cost);
+                    frame.ops.push(op);
+                    emitted += 1;
                 }
-                let op = Op::Patch {
-                    dst: ROOT,
-                    rect: emit_rect,
-                    bgra,
-                };
-                let cost = estimate_op_body_bytes(&op)?;
-                remaining_bytes = remaining_bytes.saturating_sub(cost);
-                ops.push(op);
                 if emit_h < rh {
-                    leftover.push(Rect {
-                        x: x0,
-                        y: y0 + emit_h as i32,
-                        size: Size {
-                            w: rw,
-                            h: rh - emit_h,
+                    leftover.push(PendingRect {
+                        rect: Rect {
+                            x: x0,
+                            y: y0 + emit_h as i32,
+                            size: Size {
+                                w: rw,
+                                h: rh - emit_h,
+                            },
                         },
+                        since: entry.since,
                     });
                 }
             }
-
             self.pending = leftover;
-            if self.pending.is_empty() {
-                self.last_preview_at = None;
-            }
-            if ops.is_empty() {
+            Ok(emitted)
+        }
+
+        /// Emit exact bit-exact `Op::Patch` ops from `shadow` covering due
+        /// pending preview regions within `max_body.min(MAX_BODY)`, slicing
+        /// large rects into row strips when necessary so convergence never
+        /// fails with Limit.
+        pub(super) fn take_convergence_frame(
+            &mut self,
+            shadow: &Desktop,
+            epoch: u64,
+            base: u64,
+            next_seq: u64,
+            now: Instant,
+            max_body: usize,
+        ) -> Result<Option<Frame>> {
+            let Some((canvas, _)) = shadow.image() else {
+                self.pending.clear();
                 return Ok(None);
-            }
-            Ok(Some(Frame {
+            };
+            let mut conv = Frame {
                 stamp: Stamp {
                     epoch,
                     frame: next_seq,
                 },
                 base,
                 size: canvas,
-                ops,
-            }))
+                ops: Vec::new(),
+            };
+            let emitted = self.append_due_convergence_ops(shadow, &mut conv, now, max_body)?;
+            Ok((emitted > 0).then_some(conv))
         }
     }
 }
@@ -1693,6 +1957,7 @@ impl RenderCore {
     ) -> Result<(Option<Frame>, DeltaStats)> {
         let mut delta = DeltaStats::default();
         let mut changed = !frame.ops.is_empty();
+        let mut pre_readback_repairs = Vec::new();
         if changed {
             let n = self
                 .sequence
@@ -1731,6 +1996,11 @@ impl RenderCore {
             };
             if let Some(history) = &self.masks {
                 masks::reuse(&mut frame, history)?;
+            }
+            if frame.base != 0
+                && let Some(replica) = &self.shadow
+            {
+                pre_readback_repairs = self.preview.capture_readback_repairs(replica, &frame.ops);
             }
             if let Some(replica) = &mut self.shadow {
                 delta = if self.scroll {
@@ -1797,8 +2067,22 @@ impl RenderCore {
         );
         if changed {
             let signal = self.preview.observe_frame(now, base_signal);
-            self.preview
-                .apply_to_frame(&mut frame, signal, now, self.shadow.is_some());
+            self.preview.apply_to_frame(
+                &mut frame,
+                signal,
+                now,
+                self.shadow.is_some(),
+                pre_readback_repairs,
+                self.max_body,
+            );
+            // Flush any pending regions that have waited >= 80 ms even while
+            // unrelated small updates keep arriving (prevents starvation).
+            if frame.base != 0
+                && let Some(shadow) = &self.shadow
+            {
+                self.preview
+                    .append_due_convergence_ops(shadow, &mut frame, now, self.max_body)?;
+            }
             return Ok((Some(frame), delta));
         }
         if !resized
@@ -1816,11 +2100,15 @@ impl RenderCore {
                 previous.epoch,
                 previous.frame,
                 n,
+                now,
                 self.max_body,
             )? {
                 shadow.apply(&conv)?;
                 if has_reference {
                     self.audit.apply(&conv)?;
+                }
+                if let Some(layer) = &mut self.layer {
+                    layer.advance_convergence(&conv)?;
                 }
                 self.sequence = n;
                 return Ok((Some(conv), delta));
@@ -3443,15 +3731,15 @@ mod tests {
         };
         client.apply(&f6)?;
 
-        // Idle at +79 ms after last preview: no premature convergence yet.
-        let t_last_preview = t_prev + Duration::from_millis(10);
+        // Idle at +79 ms after original preview (Copy must NOT reset the timer!):
+        // no premature convergence yet.
         let (early, _) = server.plan_at(
             wrap(6, Vec::new()),
             None,
             f6.stamp,
             false,
             progressive::PreviewSignal::default(),
-            t_last_preview + Duration::from_millis(79),
+            t_prev + Duration::from_millis(79),
         )?;
         assert!(early.is_none());
 
@@ -3462,7 +3750,7 @@ mod tests {
             f6.stamp,
             false,
             progressive::PreviewSignal::default(),
-            t_last_preview + Duration::from_millis(80),
+            t_prev + Duration::from_millis(80),
         )?
         else {
             panic!("expected 80 ms lossless convergence frame");
@@ -3482,7 +3770,7 @@ mod tests {
         // High churn (4 fast frames <= 50ms) triggers PreviewPatch without congestion flag.
         let mut prev = conv.stamp;
         let mut saw_preview = false;
-        let churn_start = t_last_preview + Duration::from_millis(200);
+        let churn_start = t_prev + Duration::from_millis(200);
         for i in 0..4u32 {
             let (Some(f), _) = server.plan_at(
                 wrap(
@@ -3774,6 +4062,977 @@ mod tests {
             panic!("expected clean reset baseline");
         };
         assert!(!server.server_layer_fallback);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_readback_barrier_protects_residual_cache_and_prior_pending_saves() -> Result<()> {
+        use xb_protocol::{Blit, Handle, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(5).wrapping_add(y as u8),
+                        ((x.wrapping_mul(3) ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                40,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+
+        // Case 1: ResidualCache turns Patch(ROOT) into Patch(ROOT) -> Create -> Copy(ROOT -> cache).
+        // The barrier MUST keep Patch(ROOT) lossless so client's offscreen cache never holds preview pixels.
+        let mut server = RenderCore::new(
+            40,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                true,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(40)?;
+        let t0 = Instant::now();
+        let (Some(f1), _) = server.plan_at(
+            wrap(
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255u8; size.pixels()? * 4],
+                }],
+            ),
+            None,
+            Stamp {
+                epoch: 40,
+                frame: 0,
+            },
+            false,
+            progressive::PreviewSignal::default(),
+            t0,
+        )?
+        else {
+            panic!("expected reset");
+        };
+        client.apply(&f1)?;
+
+        let big = Rect {
+            x: 16,
+            y: 16,
+            size: Size { w: 160, h: 140 },
+        };
+        let (Some(f2), _) = server.plan_at(
+            wrap(
+                1,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: big,
+                    bgra: make_pattern(160, 140, 7),
+                }],
+            ),
+            None,
+            f1.stamp,
+            false,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: false,
+            },
+            t0 + Duration::from_millis(10),
+        )?
+        else {
+            panic!("expected cached patch frame");
+        };
+        // Must have stayed lossless Op::Patch (never PreviewPatch) because of trailing Copy(ROOT -> cache)!
+        assert!(
+            f2.ops
+                .iter()
+                .any(|op| matches!(op, Op::Copy { src: ROOT, dst, .. } if *dst != ROOT))
+        );
+        assert!(
+            !f2.ops
+                .iter()
+                .any(|op| matches!(op, Op::PreviewPatch { .. }))
+        );
+        assert!(server.preview.pending().is_empty());
+        client.apply(&f2)?;
+        assert_eq!(
+            client.image().unwrap().1,
+            server.shadow.as_ref().unwrap().image().unwrap().1
+        );
+
+        // Case 2: Prior-frame PreviewPatch region saved into an offscreen surface via Copy(ROOT -> non-ROOT).
+        // Pre-frame lossless repair Op::Patch MUST be prepended before the Copy so the saved copy is bit-exact!
+        let mut s2 = RenderCore::new(
+            41,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut c2 = Desktop::new(41)?;
+        let w2 = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                41,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+        let (Some(r1), _) = s2.plan_at(
+            w2(
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255u8; size.pixels()? * 4],
+                }],
+            ),
+            None,
+            Stamp {
+                epoch: 41,
+                frame: 0,
+            },
+            false,
+            progressive::PreviewSignal::default(),
+            t0,
+        )?
+        else {
+            panic!("expected reset");
+        };
+        c2.apply(&r1)?;
+        let (Some(p2), _) = s2.plan_at(
+            w2(
+                1,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: big,
+                    bgra: make_pattern(160, 140, 33),
+                }],
+            ),
+            None,
+            r1.stamp,
+            false,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: false,
+            },
+            t0 + Duration::from_millis(10),
+        )?
+        else {
+            panic!("expected preview");
+        };
+        assert!(matches!(p2.ops.as_slice(), [Op::PreviewPatch { .. }]));
+        c2.apply(&p2)?;
+
+        let saved = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let save_rect = Rect {
+            x: 32,
+            y: 32,
+            size: Size { w: 64, h: 64 },
+        };
+        let (Some(p3), _) = s2.plan_at(
+            w2(
+                2,
+                vec![
+                    Op::Create {
+                        dst: saved,
+                        size: save_rect.size,
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: saved,
+                        rects: vec![Blit {
+                            sx: save_rect.x,
+                            sy: save_rect.y,
+                            to: save_rect.size.full(),
+                        }],
+                    },
+                ],
+            ),
+            None,
+            p2.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(20),
+        )?
+        else {
+            panic!("expected save frame");
+        };
+        assert!(matches!(
+            p3.ops.first(),
+            Some(Op::Patch { dst: ROOT, rect, .. }) if *rect == save_rect
+        ));
+        c2.apply(&p3)?;
+        // Copy saved surface back onto a blank area and prove it is 100% bit-exact lossless!
+        let restored = Rect {
+            x: 220,
+            y: 120,
+            size: save_rect.size,
+        };
+        let (Some(p4), _) = s2.plan_at(
+            w2(
+                3,
+                vec![Op::Copy {
+                    src: saved,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: restored,
+                    }],
+                }],
+            ),
+            None,
+            p3.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(30),
+        )?
+        else {
+            panic!("expected restore frame");
+        };
+        c2.apply(&p4)?;
+        let (Some(conv), _) = s2.plan_at(
+            w2(4, Vec::new()),
+            None,
+            p4.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(100),
+        )?
+        else {
+            panic!("expected remaining convergence");
+        };
+        c2.apply(&conv)?;
+        assert_eq!(
+            c2.image().unwrap().1,
+            s2.shadow.as_ref().unwrap().image().unwrap().1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_propagation_shifts_pending_bounds_and_preserves_earliest_deadline() -> Result<()> {
+        use xb_protocol::{Op, ROOT, Rect, Scroll, Size};
+
+        let mut st = progressive::PreviewState::default();
+        let t0 = Instant::now();
+        let canvas = Size { w: 400, h: 300 };
+        let preview_rect = Rect {
+            x: 40,
+            y: 40,
+            size: Size { w: 140, h: 140 },
+        };
+        let mut init = Frame {
+            stamp: Stamp {
+                epoch: 50,
+                frame: 2,
+            },
+            base: 1,
+            size: canvas,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: preview_rect,
+                bgra: vec![255u8; preview_rect.size.pixels()? * 4],
+            }],
+        };
+        st.apply_to_frame(
+            &mut init,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: false,
+            },
+            t0,
+            true,
+            Vec::new(),
+            MAX_BODY,
+        );
+        assert_eq!(st.pending().len(), 1);
+        assert_eq!(st.pending()[0].since, t0);
+
+        // Scroll source `(x + 0, y + 20)` inside `(20, 20, 200, 200)` shifts pending UP by 20 px
+        // and preserves the original `t0` timestamp (no deadline reset / starvation).
+        let scroll_area = Rect {
+            x: 20,
+            y: 20,
+            size: Size { w: 200, h: 200 },
+        };
+        let mut s_frame = Frame {
+            stamp: Stamp {
+                epoch: 50,
+                frame: 3,
+            },
+            base: 2,
+            size: canvas,
+            ops: vec![Op::Scroll(Scroll::new(
+                scroll_area,
+                0,
+                20,
+                0x00ff_ffff,
+                vec![255u8; scroll_area.size.pixels()? * 4],
+            )?)],
+        };
+        st.apply_to_frame(
+            &mut s_frame,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(50),
+            true,
+            Vec::new(),
+            MAX_BODY,
+        );
+        assert_eq!(st.pending().len(), 1);
+        assert_eq!(
+            st.pending()[0].rect,
+            Rect {
+                x: 40,
+                y: 20,
+                size: Size { w: 140, h: 140 },
+            }
+        );
+        assert_eq!(st.pending()[0].since, t0);
+
+        // A scroll whose source box is completely disjoint from pending clears pending completely.
+        // Scroll area y: 20..220 with dy=199 has source box y: 219..220 (disjoint from y: 20..160).
+        let mut big_scroll = Frame {
+            stamp: Stamp {
+                epoch: 50,
+                frame: 4,
+            },
+            base: 3,
+            size: canvas,
+            ops: vec![Op::Scroll(Scroll::new(
+                Rect {
+                    x: 20,
+                    y: 20,
+                    size: Size { w: 200, h: 200 },
+                },
+                0,
+                199,
+                0x00ff_ffff,
+                vec![255u8; 200 * 200 * 4],
+            )?)],
+        };
+        st.apply_to_frame(
+            &mut big_scroll,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(60),
+            true,
+            Vec::new(),
+            MAX_BODY,
+        );
+        assert!(st.pending().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_small_updates_do_not_starve_80ms_convergence() -> Result<()> {
+        use xb_protocol::{Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                42,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+        let mut server = RenderCore::new(
+            42,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(42)?;
+        let t0 = Instant::now();
+        let (Some(f1), _) = server.plan_at(
+            wrap(
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255u8; size.pixels()? * 4],
+                }],
+            ),
+            None,
+            Stamp {
+                epoch: 42,
+                frame: 0,
+            },
+            false,
+            progressive::PreviewSignal::default(),
+            t0,
+        )?
+        else {
+            panic!("expected reset");
+        };
+        client.apply(&f1)?;
+
+        let big = Rect {
+            x: 10,
+            y: 10,
+            size: Size { w: 160, h: 140 },
+        };
+        let (Some(f2), _) = server.plan_at(
+            wrap(
+                1,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: big,
+                    bgra: make_pattern(160, 140, 19),
+                }],
+            ),
+            None,
+            f1.stamp,
+            false,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: false,
+            },
+            t0,
+        )?
+        else {
+            panic!("expected preview");
+        };
+        assert!(matches!(f2.ops.as_slice(), [Op::PreviewPatch { .. }]));
+        client.apply(&f2)?;
+
+        // Blinking 4x4 cursor updates every 16 ms (never idle!) must NOT starve 80 ms convergence.
+        let mut prev = f2.stamp;
+        for step in 1..=6u64 {
+            let (Some(f), _) = server.plan_at(
+                wrap(
+                    prev.frame,
+                    vec![Op::Fill {
+                        dst: ROOT,
+                        rect: Rect {
+                            x: 350,
+                            y: 250,
+                            size: Size { w: 4, h: 4 },
+                        },
+                        rgb: (step as u32 * 0x111111) & 0xffffff,
+                    }],
+                ),
+                None,
+                prev,
+                false,
+                progressive::PreviewSignal::default(),
+                t0 + Duration::from_millis(step * 16),
+            )?
+            else {
+                panic!("expected cursor frame {step}");
+            };
+            client.apply(&f)?;
+            prev = f.stamp;
+        }
+        // At step 5 (80 ms), convergence appended onto the active frame and cleared pending!
+        assert!(server.preview.pending().is_empty());
+        assert_eq!(
+            client.image().unwrap().1,
+            server.shadow.as_ref().unwrap().image().unwrap().1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_cache() -> Result<()> {
+        use xb_protocol::{Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                true,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+        let img = make_pattern(160, 132, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 160, h: 132 },
+        };
+        let shifted = Rect {
+            x: 175,
+            y: 8,
+            size: r.size,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        for (tick, ops) in [
+            (
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            (
+                100,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: r,
+                    bgra: img.clone(),
+                }],
+            ),
+            (200, vec![]),
+            (
+                300,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: shifted,
+                    bgra: img.clone(),
+                }],
+            ),
+            (500, vec![]),
+        ] {
+            let (f, _) = server.plan_at(
+                wrap(stamp.frame, ops),
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal {
+                    congested: tick == 100,
+                    high_churn: false,
+                },
+                t0 + Duration::from_millis(tick),
+            )?;
+            if let Some(f) = f {
+                stamp = client.apply(&f)?;
+            }
+            let diff = client
+                .image()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    server
+                        .shadow
+                        .as_ref()
+                        .unwrap()
+                        .image()
+                        .unwrap()
+                        .1
+                        .as_chunks::<4>()
+                        .0,
+                )
+                .filter(|(a, b)| a != b)
+                .count();
+            if tick == 500 {
+                assert_eq!(diff, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_saved() -> Result<()> {
+        use xb_protocol::{Blit, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+        let img = make_pattern(160, 132, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 160, h: 132 },
+        };
+        let shifted = Rect {
+            x: 175,
+            y: 8,
+            size: r.size,
+        };
+        let tmp = xb_protocol::Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        for (tick, ops) in [
+            (
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            (
+                100,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: r,
+                    bgra: img.clone(),
+                }],
+            ),
+            (
+                120,
+                vec![
+                    Op::Create {
+                        dst: tmp,
+                        size: r.size,
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: tmp,
+                        rects: vec![Blit {
+                            sx: r.x,
+                            sy: r.y,
+                            to: r.size.full(),
+                        }],
+                    },
+                ],
+            ),
+            (210, vec![]),
+            (
+                300,
+                vec![Op::Copy {
+                    src: tmp,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: shifted,
+                    }],
+                }],
+            ),
+            (500, vec![]),
+        ] {
+            let (f, _) = server.plan_at(
+                wrap(stamp.frame, ops),
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal {
+                    congested: tick == 100,
+                    high_churn: false,
+                },
+                t0 + Duration::from_millis(tick),
+            )?;
+            if let Some(f) = f {
+                stamp = client.apply(&f)?;
+            }
+            let diff = client
+                .image()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    server
+                        .shadow
+                        .as_ref()
+                        .unwrap()
+                        .image()
+                        .unwrap()
+                        .1
+                        .as_chunks::<4>()
+                        .0,
+                )
+                .filter(|(a, b)| a != b)
+                .count();
+            if tick == 500 {
+                assert_eq!(diff, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_underlay() -> Result<()> {
+        use xb_protocol::{Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            let mut c = phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            );
+            c.scene = Some(scene::Scene {
+                nodes: vec![scene::Node {
+                    id: scene::Identity {
+                        xid: 77,
+                        generation: 1,
+                    },
+                    parent: None,
+                    geometry: size.full(),
+                    border: 0,
+                    popup: false,
+                    shaped: false,
+                    visible: vec![size.full()],
+                }],
+            });
+            c
+        };
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+        let img = make_pattern(160, 132, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 160, h: 132 },
+        };
+        let shifted = Rect {
+            x: 175,
+            y: 8,
+            size: r.size,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        for (tick, ops) in [
+            (
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            (
+                100,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: r,
+                    bgra: img.clone(),
+                }],
+            ),
+            (200, vec![]),
+            (
+                300,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: shifted,
+                    bgra: img.clone(),
+                }],
+            ),
+            (500, vec![]),
+        ] {
+            let (f, _) = server.plan_at(
+                wrap(stamp.frame, ops),
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal {
+                    congested: tick == 100,
+                    high_churn: false,
+                },
+                t0 + Duration::from_millis(tick),
+            )?;
+            if let Some(f) = f {
+                stamp = client.apply(&f)?;
+            }
+            let diff = client
+                .image()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    server
+                        .shadow
+                        .as_ref()
+                        .unwrap()
+                        .image()
+                        .unwrap()
+                        .1
+                        .as_chunks::<4>()
+                        .0,
+                )
+                .filter(|(a, b)| a != b)
+                .count();
+            if tick == 500 {
+                assert_eq!(diff, 0);
+            }
+        }
         Ok(())
     }
 }

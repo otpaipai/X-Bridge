@@ -235,6 +235,42 @@ impl Underlay {
         Ok(())
     }
 
+    /// Advance the tracked baseline across a server-emitted lossless
+    /// convergence frame containing only `ROOT` `Op::Patch` operations,
+    /// preserving any active underlay object and baseline snapshot.
+    pub fn advance_convergence(&mut self, conv: &Frame) -> Result<()> {
+        if conv.base == 0
+            || conv.ops.is_empty()
+            || self.baseline
+                != Some((
+                    Stamp {
+                        frame: conv.base,
+                        ..conv.stamp
+                    },
+                    conv.size,
+                ))
+            || conv.base.checked_add(1) != Some(conv.stamp.frame)
+        {
+            return Err(Error::Sequence);
+        }
+        for op in &conv.ops {
+            let Op::Patch {
+                dst: ROOT,
+                rect,
+                bgra,
+            } = op
+            else {
+                return Err(Error::Unsupported);
+            };
+            let pixels = rect.checked(conv.size)?;
+            if bgra.len() != pixels * 4 {
+                return Err(Error::Length);
+            }
+        }
+        self.baseline = Some((conv.stamp, conv.size));
+        Ok(())
+    }
+
     /// Only call for ordered live frames, before optional delta compaction.
     /// A lost acknowledgement discards the connection. Invalidate is followed
     /// by a baseline and replaces both sides' entire resource catalogues.
