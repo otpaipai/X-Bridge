@@ -1,21 +1,44 @@
-//! Independently implemented, opaque XEDA v2 subset for root patches.
-//! Only 64x64 tiles and raw indices. Compression, if any, is applied once
-//! to the entire X-Bridge frame. This is not an Xpra transport.
+//! Independently implemented, lossless XEDA v3 tile codec.
+//! Uses 64x64 tiles with alpha-free opaque/constant-alpha paths, stamped
+//! 256-color hash palettes, `u64` 8-px batch bit-packing/unpacking,
+//! `PLANAR_RCT` (Y=G, U=B-G, V=R-G) with None/Left/Up row prediction, and
+//! deterministic `std::thread::scope` super-tiles for frames >= 512x512.
+//! Frame-level compression, if any, is applied once by the caller.
 #![forbid(unsafe_code)]
 
 mod decode;
 mod encode;
-pub use decode::decode;
-pub use encode::encode;
+
+pub use decode::{DecoderScratch, decode, decode_into, decode_into_with_scratch};
+pub use encode::{EncoderScratch, encode, encode_into, encode_with_scratch};
 
 const TILE: usize = 64;
-const MAGIC: &[u8] = b"XEDA\x02\x02";
+const HEADER_LEN: usize = 14;
+const MAGIC: &[u8] = b"XEDA\x03\x00";
+const PARALLEL_PIXELS: usize = 512 * 512;
+const MAX_THREADS: usize = 8;
+const MIN_PARALLEL_TILES: usize = 16;
+
 const SOLID: u8 = 0;
 const MONO: u8 = 1;
 const BYTE: u8 = 2;
 const RAW: u8 = 4;
 const TWO: u8 = 5;
 const FOUR: u8 = 6;
+const PLANAR_RCT: u8 = 7;
+
+const ALPHA_NONE: u8 = 0x00;
+const ALPHA_CONST: u8 = 0x40;
+const ALPHA_PLANE: u8 = 0x80;
+const ALPHA_MASK: u8 = 0xC0;
+const KIND_MASK: u8 = 0x3F;
+
+const FILTER_NONE: u8 = 0;
+const FILTER_LEFT: u8 = 1;
+const FILTER_UP: u8 = 2;
+
+const MIN_TILE_BYTES: usize = 4;
+
 type Color = [u8; 4];
 
 /// Require opaque BGRA throughout a patch. An AND reduction lets the
@@ -46,6 +69,8 @@ type Result<T> = std::result::Result<T, Error>;
 struct Geometry {
     width: usize,
     height: usize,
+    tiles_x: usize,
+    tiles_y: usize,
 }
 
 impl Geometry {
@@ -56,36 +81,62 @@ impl Geometry {
         {
             return Err(Error::Geometry);
         }
+        let width = width as usize;
+        let height = height as usize;
         Ok(Self {
-            width: width as usize,
-            height: height as usize,
+            width,
+            height,
+            tiles_x: width.div_ceil(TILE),
+            tiles_y: height.div_ceil(TILE),
         })
     }
+
+    #[inline]
     fn count(self) -> usize {
         self.width * self.height
     }
-    fn header(self) -> [u8; 14] {
-        let mut b = [0; 14];
+
+    #[inline]
+    fn tile_count(self) -> usize {
+        self.tiles_x * self.tiles_y
+    }
+
+    fn header(self) -> [u8; HEADER_LEN] {
+        let mut b = [0; HEADER_LEN];
         b[..6].copy_from_slice(MAGIC);
         for (pair, v) in b[6..].as_chunks_mut::<2>().0.iter_mut().zip([
             self.width,
             self.height,
-            self.width.div_ceil(TILE),
-            self.height.div_ceil(TILE),
+            self.tiles_x,
+            self.tiles_y,
         ]) {
             *pair = (v as u16).to_le_bytes();
         }
         b
     }
-    fn tiles(self) -> impl Iterator<Item = Tile> {
-        (0..self.height).step_by(TILE).flat_map(move |y| {
-            (0..self.width).step_by(TILE).map(move |x| Tile {
-                first: y * self.width + x,
-                stride: self.width,
-                w: TILE.min(self.width - x),
-                h: TILE.min(self.height - y),
-            })
-        })
+
+    #[inline]
+    fn tile_at(self, tx: usize, ty: usize) -> Tile {
+        let x = tx * TILE;
+        let y = ty * TILE;
+        Tile {
+            first: y * self.width + x,
+            stride: self.width,
+            w: TILE.min(self.width - x),
+            h: TILE.min(self.height - y),
+        }
+    }
+
+    #[inline]
+    fn tile_in_band(self, tx: usize, local_ty: usize, band_h: usize) -> Tile {
+        let x = tx * TILE;
+        let y = local_ty * TILE;
+        Tile {
+            first: y * self.width + x,
+            stride: self.width,
+            w: TILE.min(self.width - x),
+            h: TILE.min(band_h - y),
+        }
     }
 }
 
@@ -96,11 +147,25 @@ struct Tile {
     w: usize,
     h: usize,
 }
+
 impl Tile {
+    #[inline]
     fn rows(self) -> impl Iterator<Item = std::ops::Range<usize>> {
         (0..self.h).map(move |dy| {
             let begin = self.first + dy * self.stride;
             begin..begin + self.w
         })
     }
+}
+
+#[inline]
+fn swar_add_u8(a: u64, b: u64) -> u64 {
+    let low = (a & 0x7f7f_7f7f_7f7f_7f7f) + (b & 0x7f7f_7f7f_7f7f_7f7f);
+    low ^ ((a ^ b) & 0x8080_8080_8080_8080)
+}
+
+#[inline]
+fn swar_sub_u8(a: u64, b: u64) -> u64 {
+    let low = (a | 0x8080_8080_8080_8080) - (b & 0x7f7f_7f7f_7f7f_7f7f);
+    low ^ ((a ^ !b) & 0x8080_8080_8080_8080)
 }

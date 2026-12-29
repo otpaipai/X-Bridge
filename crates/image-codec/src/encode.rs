@@ -1,18 +1,33 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const PALETTE_SLOTS: usize = 1024;
+const PALETTE_PROBES: usize = 16;
+const STAMP_MAX: u32 = 0x7f_fffe;
 
 struct Palette {
     // Upper 23 bits hold `stamp`, low 9 bits hold `index` (0..=255).
-    // Avoids zeroing 2–4 KiB of hash slots on every 64x64 tile in a 4K frame.
-    slots: [u32; 1024],
+    // Avoids zeroing 4 KiB of hash slots on every 64x64 tile in a 4K frame.
+    slots: [u32; PALETTE_SLOTS],
     stamp: u32,
     table: [Color; 256],
     next: usize,
 }
+
 impl Palette {
+    fn new() -> Self {
+        Self {
+            slots: [0; PALETTE_SLOTS],
+            stamp: 0,
+            table: [[0; 4]; 256],
+            next: 0,
+        }
+    }
+
     #[inline]
     fn clear(&mut self) {
         self.next = 0;
-        if self.stamp >= 0x7f_fffe {
+        if self.stamp >= STAMP_MAX {
             self.slots.fill(0);
             self.stamp = 1;
         } else {
@@ -21,11 +36,20 @@ impl Palette {
     }
 
     #[inline]
+    fn insert_first(&mut self, pixel: Color) {
+        let tag = self.stamp << 9;
+        let key = u32::from_le_bytes(pixel).wrapping_mul(0x9e37_79b1) >> 22;
+        self.table[0] = pixel;
+        self.next = 1;
+        self.slots[key as usize] = tag;
+    }
+
+    #[inline]
     fn index(&mut self, pixel: Color) -> Option<u8> {
         let tag = self.stamp << 9;
-        let key = u32::from_le_bytes(pixel).wrapping_mul(0x9e3779b1) >> 22;
-        for probe in 0..16 {
-            let slot = &mut self.slots[(key as usize + probe) & 1023];
+        let key = u32::from_le_bytes(pixel).wrapping_mul(0x9e37_79b1) >> 22;
+        for probe in 0..PALETTE_PROBES {
+            let slot = &mut self.slots[(key as usize + probe) & (PALETTE_SLOTS - 1)];
             if (*slot & !0x1ff) != tag {
                 if self.next == 256 {
                     return None;
@@ -45,113 +69,665 @@ impl Palette {
     }
 }
 
+struct TileScratch {
+    palette: Palette,
+    indices: [u8; TILE * TILE],
+    plane_y: [u8; TILE * TILE],
+    plane_u: [u8; TILE * TILE],
+    plane_v: [u8; TILE * TILE],
+    filtered: [u8; TILE * TILE],
+    filters: [u8; TILE / 4],
+}
+
+impl TileScratch {
+    fn new() -> Self {
+        Self {
+            palette: Palette::new(),
+            indices: [0; TILE * TILE],
+            plane_y: [0; TILE * TILE],
+            plane_u: [0; TILE * TILE],
+            plane_v: [0; TILE * TILE],
+            filtered: [0; TILE * TILE],
+            filters: [0; TILE / 4],
+        }
+    }
+}
+
+/// Reusable scratch allocations for [`encode_with_scratch`] and [`encode_into`].
+/// Keeps palette hash tables, planar tile buffers, and parallel super-tile
+/// output buffers warm across frames without clearing hash tables per tile.
+pub struct EncoderScratch {
+    tile: Box<TileScratch>,
+    workers: Vec<Box<TileScratch>>,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl Default for EncoderScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EncoderScratch {
+    pub fn new() -> Self {
+        Self {
+            tile: Box::new(TileScratch::new()),
+            workers: Vec::new(),
+            chunks: Vec::new(),
+        }
+    }
+}
+
 /// Return a candidate only when the entire image, including its length
 /// prefix, is strictly smaller than raw. Never quantize or discard colors.
 pub fn encode(width: u32, height: u32, bgra: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut scratch = EncoderScratch::new();
+    encode_with_scratch(width, height, bgra, &mut scratch)
+}
+
+/// Same as [`encode`], reusing `scratch` across calls.
+pub fn encode_with_scratch(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    scratch: &mut EncoderScratch,
+) -> Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    if encode_into(width, height, bgra, scratch, &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Encode into caller-owned `out`, reusing both `scratch` and `out`.
+/// Returns `Ok(true)` when `out` holds a strictly smaller XEDA v3 payload
+/// (`out.len() + 4 < bgra.len()`), or `Ok(false)` with `out` cleared.
+pub fn encode_into(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    scratch: &mut EncoderScratch,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    out.clear();
     let g = Geometry::new(width, height)?;
     if bgra.len() != g.count() * 4 {
         return Err(Error::Length);
     }
     let input = bgra.as_chunks::<4>().0;
-    if !is_opaque(input) {
-        return Err(Error::Format);
+    let total_tiles = g.tile_count();
+    let limit = bgra.len().saturating_sub(4);
+
+    if g.count() >= PARALLEL_PIXELS && total_tiles >= MIN_PARALLEL_TILES {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_THREADS)
+            .min(total_tiles / 8);
+        if threads >= 2 {
+            return encode_parallel(g, input, limit, threads, scratch, out);
+        }
     }
-    let mut out = Vec::with_capacity((bgra.len() / 8).clamp(64, 1024 * 1024));
-    out.extend(g.header());
-    let mut palette = Palette {
-        slots: [0; 1024],
-        stamp: 0,
-        table: [[0; 4]; 256],
-        next: 0,
-    };
-    let mut indices = [0u8; TILE * TILE];
-    for tile in g.tiles() {
-        let count = tile.w * tile.h;
-        if !tile.pack(input, &mut palette, &mut indices[..count], &mut out) {
-            out.push(RAW);
-            for row in tile.rows() {
-                out.extend_from_slice(&bgra[4 * row.start..4 * row.end]);
+
+    out.reserve((bgra.len() / 8).clamp(64, 1024 * 1024));
+    out.extend_from_slice(&g.header());
+    for ty in 0..g.tiles_y {
+        for tx in 0..g.tiles_x {
+            g.tile_at(tx, ty).encode(input, &mut scratch.tile, out);
+            if out.len() >= limit {
+                out.clear();
+                return Ok(false);
             }
         }
-        if out.len() + 4 >= bgra.len() {
-            return Ok(None);
-        }
     }
-    Ok(Some(out))
+    Ok(true)
+}
+
+fn encode_parallel(
+    g: Geometry,
+    input: &[Color],
+    limit: usize,
+    threads: usize,
+    scratch: &mut EncoderScratch,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    // Fixed partition order: each tile row `ty` (or flat chunk when `tiles_y == 1`)
+    // writes into its own deterministic slot and is concatenated in row-major order.
+    // Interleaved worker assignment balances heavy/light bands across cores.
+    let use_row_bands = g.tiles_y >= threads;
+    let total_tiles = g.tile_count();
+    let band_count = if use_row_bands { g.tiles_y } else { threads };
+    let worker_count = threads.min(band_count);
+
+    if scratch.workers.len() < worker_count {
+        scratch
+            .workers
+            .resize_with(worker_count, || Box::new(TileScratch::new()));
+    }
+    if scratch.chunks.len() < band_count {
+        scratch.chunks.resize_with(band_count, Vec::new);
+    }
+    for buf in &mut scratch.chunks[..band_count] {
+        buf.clear();
+    }
+
+    let used_bytes = AtomicUsize::new(HEADER_LEN);
+    let worker_slice = &mut scratch.workers[..worker_count];
+    let chunk_slice = &mut scratch.chunks[..band_count];
+
+    let aborted = if use_row_bands {
+        // Assign interleaved tile rows to each worker while keeping each band's
+        // output slot keyed by `ty` for deterministic row-major assembly.
+        let per_worker_bands = band_count.div_ceil(worker_count);
+        let mut band_refs: Vec<(usize, &mut Vec<u8>)> = chunk_slice
+            .iter_mut()
+            .enumerate()
+            .collect();
+        let mut buckets: Vec<Vec<(usize, &mut Vec<u8>)>> =
+            (0..worker_count).map(|_| Vec::with_capacity(per_worker_bands)).collect();
+        for item in band_refs.drain(..) {
+            let idx = item.0 % worker_count;
+            buckets[idx].push(item);
+        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for (ws, mut my_bands) in worker_slice.iter_mut().zip(buckets) {
+                let used_ref = &used_bytes;
+                handles.push(scope.spawn(move || {
+                    for (ty, buf) in &mut my_bands {
+                        let before = buf.len();
+                        for tx in 0..g.tiles_x {
+                            g.tile_at(tx, *ty).encode(input, ws, buf);
+                        }
+                        let added = buf.len() - before;
+                        let prev = used_ref.fetch_add(added, Ordering::Relaxed);
+                        if prev.saturating_add(added) >= limit {
+                            return true;
+                        }
+                    }
+                    false
+                }));
+            }
+            let mut any_aborted = false;
+            for handle in handles {
+                any_aborted |= handle.join().unwrap_or(true);
+            }
+            any_aborted
+        })
+    } else {
+        let chunk_tiles = total_tiles.div_ceil(worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for (ci, (ws, buf)) in worker_slice
+                .iter_mut()
+                .zip(chunk_slice.iter_mut())
+                .enumerate()
+            {
+                let start = ci * chunk_tiles;
+                let end = (start + chunk_tiles).min(total_tiles);
+                let used_ref = &used_bytes;
+                handles.push(scope.spawn(move || {
+                    for tile_idx in start..end {
+                        let ty = tile_idx / g.tiles_x;
+                        let tx = tile_idx % g.tiles_x;
+                        let before = buf.len();
+                        g.tile_at(tx, ty).encode(input, ws, buf);
+                        let added = buf.len() - before;
+                        let prev = used_ref.fetch_add(added, Ordering::Relaxed);
+                        if prev.saturating_add(added) >= limit {
+                            return true;
+                        }
+                    }
+                    false
+                }));
+            }
+            let mut any_aborted = false;
+            for handle in handles {
+                any_aborted |= handle.join().unwrap_or(true);
+            }
+            any_aborted
+        })
+    };
+
+    if aborted {
+        return Ok(false);
+    }
+    let total_len = HEADER_LEN + chunk_slice.iter().map(Vec::len).sum::<usize>();
+    if total_len >= limit {
+        return Ok(false);
+    }
+    out.reserve(total_len);
+    out.extend_from_slice(&g.header());
+    for buf in chunk_slice.iter() {
+        out.extend_from_slice(buf);
+    }
+    Ok(true)
 }
 
 impl Tile {
-    fn pack(
-        self,
-        input: &[Color],
-        palette: &mut Palette,
-        indices: &mut [u8],
-        out: &mut Vec<u8>,
-    ) -> bool {
+    fn encode(self, input: &[Color], scratch: &mut TileScratch, out: &mut Vec<u8>) {
+        let count = self.w * self.h;
         let first = input[self.first];
-        if self
-            .rows()
-            .all(|row| input[row].iter().all(|p| *p == first))
-        {
-            out.push(SOLID);
-            out.extend(first);
-            return true;
+        let first_u32 = u32::from_le_bytes(first);
+        let first_a = first[3];
+
+        // Single-pass fused scanner (branch-free hot paths):
+        // 1. Vectorizable solid prefix scan (skips hashing and planar writes).
+        // 2. Tight palette + opacity/const-alpha scan; on overflow (>256 colors),
+        //    converts L1-resident tile pixels directly into Y/U/V RCT planes.
+        let mut pos = 0usize;
+        let mut first_diff = None;
+        for (dy, row) in self.rows().enumerate() {
+            let slice = &input[row];
+            if let Some(dx) = slice
+                .iter()
+                .position(|&p| u32::from_le_bytes(p) != first_u32)
+            {
+                pos += dx;
+                first_diff = Some((dy, dx));
+                break;
+            }
+            pos += slice.len();
         }
+
+        let Some((start_dy, start_dx)) = first_diff else {
+            if first_a == 255 {
+                out.push(SOLID | ALPHA_NONE);
+                out.extend_from_slice(&first[..3]);
+            } else {
+                out.push(SOLID | ALPHA_CONST);
+                out.extend_from_slice(&[first_a, first[0], first[1], first[2]]);
+            }
+            return;
+        };
+
+        scratch.indices[..pos].fill(0);
+
+        let palette = &mut scratch.palette;
         palette.clear();
-        let mut previous = [0; 4];
-        let mut index = 0;
-        for (row, dst) in self.rows().zip(indices.chunks_exact_mut(self.w)) {
-            for (slot, &p) in dst.iter_mut().zip(&input[row]) {
-                if p != previous {
-                    let Some(value) = palette.index(p) else {
-                        return false;
-                    };
-                    index = value;
-                    previous = p;
+        palette.insert_first(first);
+
+        let mut palette_ok = true;
+        let mut prev_u32 = first_u32;
+        let mut prev_idx = 0u8;
+        let mut alpha_diff = 0u8;
+
+        let mut cursor = pos;
+        'scan: for dy in start_dy..self.h {
+            let row_start = self.first + dy * self.stride;
+            let dx_start = if dy == start_dy { start_dx } else { 0 };
+            for &p in &input[row_start + dx_start..row_start + self.w] {
+                let pu = u32::from_le_bytes(p);
+                alpha_diff |= p[3] ^ first_a;
+                if pu != prev_u32 {
+                    if let Some(ix) = palette.index(p) {
+                        prev_idx = ix;
+                        prev_u32 = pu;
+                    } else {
+                        palette_ok = false;
+                        break 'scan;
+                    }
                 }
-                *slot = index;
+                scratch.indices[cursor] = prev_idx;
+                cursor += 1;
             }
         }
-        let (kind, bits) = match palette.next {
-            2 => (MONO, 1),
-            3..=4 => (TWO, 2),
-            5..=16 => (FOUR, 4),
-            _ => (BYTE, 8),
+
+        if !palette_ok {
+            // Check remaining opacity and fill Y/U/V planes in tight loops.
+            let mut c = cursor;
+            for dy in start_dy..self.h {
+                let row_start = self.first + dy * self.stride;
+                let row_end = row_start + self.w;
+                let row_len = self.w;
+                let row_base = dy * row_len;
+                let end_c = row_base + row_len;
+                if c >= end_c {
+                    continue;
+                }
+                let dx_start = c - row_base;
+                for &p in &input[row_start + dx_start..row_end] {
+                    alpha_diff |= p[3] ^ first_a;
+                    let g = p[1];
+                    scratch.plane_y[c] = g;
+                    scratch.plane_u[c] = p[0].wrapping_sub(g);
+                    scratch.plane_v[c] = p[2].wrapping_sub(g);
+                    c += 1;
+                }
+            }
+            if alpha_diff == 0 {
+                self.fill_rct_prefix(
+                    input,
+                    cursor,
+                    &mut scratch.plane_y,
+                    &mut scratch.plane_u,
+                    &mut scratch.plane_v,
+                );
+            }
+        }
+
+        let alpha_mode = if alpha_diff != 0 {
+            ALPHA_PLANE
+        } else if first_a != 255 {
+            ALPHA_CONST
+        } else {
+            ALPHA_NONE
         };
-        let bytes = (indices.len() * bits).div_ceil(8);
-        if 3 + palette.next * 4 + bytes > indices.len() * 4 {
-            return false;
+        let alpha_hdr = usize::from(alpha_mode == ALPHA_CONST);
+        let px_bytes = if alpha_mode == ALPHA_PLANE { 4 } else { 3 };
+        let filter_bytes = self.h.div_ceil(4);
+        let raw_bgra_bytes = count * 4;
+        let planar_size = 1 + alpha_hdr + filter_bytes + count * px_bytes;
+
+        if palette_ok && palette.next >= 2 {
+            let n = palette.next;
+            let (kind, bits) = match n {
+                2 => (MONO, 1),
+                3..=4 => (TWO, 2),
+                5..=16 => (FOUR, 4),
+                _ => (BYTE, 8),
+            };
+            let count_hdr = usize::from(kind != MONO);
+            let packed_bytes = (count * bits).div_ceil(8);
+            let pal_size = 1 + alpha_hdr + count_hdr + n * px_bytes + packed_bytes;
+            if pal_size < raw_bgra_bytes && pal_size <= planar_size {
+                out.reserve(pal_size);
+                out.push(kind | alpha_mode);
+                if alpha_mode == ALPHA_CONST {
+                    out.push(first_a);
+                }
+                if kind != MONO {
+                    out.push((n - 1) as u8);
+                }
+                if alpha_mode == ALPHA_PLANE {
+                    out.extend_from_slice(palette.table[..n].as_flattened());
+                } else {
+                    for c in &palette.table[..n] {
+                        out.extend_from_slice(&c[..3]);
+                    }
+                }
+                let idx = &scratch.indices[..count];
+                match bits {
+                    8 => out.extend_from_slice(idx),
+                    4 => pack_4bpp(idx, out),
+                    2 => pack_2bpp(idx, out),
+                    _ => pack_1bpp(idx, out),
+                }
+                return;
+            }
         }
-        out.push(kind);
-        if kind != MONO {
-            out.push((palette.next - 1) as u8);
+
+        // For opaque and constant-alpha tiles, PLANAR_RCT drops alpha and uses
+        // None/Left/Up prediction so downstream LZ4/Zstd compresses gradients and
+        // anti-aliased text cleanly while saving ~25% raw over BGRA.
+        if alpha_mode != ALPHA_PLANE && planar_size < raw_bgra_bytes {
+            if palette_ok {
+                // Rare small tile (e.g. edge strip) where palette fit <= 256 colors
+                // but exceeded planar size, so planes were skipped during the scan.
+                self.fill_rct_prefix(
+                    input,
+                    count,
+                    &mut scratch.plane_y,
+                    &mut scratch.plane_u,
+                    &mut scratch.plane_v,
+                );
+            }
+            let py = &scratch.plane_y[..count];
+            let pu = &scratch.plane_u[..count];
+            let pv = &scratch.plane_v[..count];
+            let filters = &mut scratch.filters[..filter_bytes];
+            filters.fill(0);
+            for dy in 0..self.h {
+                let f = select_row_filter(self.w, dy, py, pu, pv);
+                filters[dy / 4] |= f << ((dy % 4) * 2);
+            }
+            out.reserve(planar_size);
+            out.push(PLANAR_RCT | alpha_mode);
+            if alpha_mode == ALPHA_CONST {
+                out.push(first_a);
+            }
+            out.extend_from_slice(filters);
+            emit_filtered_plane(self.w, self.h, filters, py, &mut scratch.filtered[..count], out);
+            emit_filtered_plane(self.w, self.h, filters, pu, &mut scratch.filtered[..count], out);
+            emit_filtered_plane(self.w, self.h, filters, pv, &mut scratch.filtered[..count], out);
+            return;
         }
-        out.extend_from_slice(palette.table[..palette.next].as_flattened());
-        out.push(0); // unpacked by the frame's single LZ4 stage
-        match bits {
-            8 => out.extend_from_slice(indices),
-            4 => pack::<2>(indices, out),
-            2 => pack::<4>(indices, out),
-            _ => pack::<8>(indices, out),
+
+        let raw_size = 1 + alpha_hdr + count * px_bytes;
+        out.reserve(raw_size);
+        out.push(RAW | alpha_mode);
+        if alpha_mode == ALPHA_CONST {
+            out.push(first_a);
         }
-        true
+        if alpha_mode == ALPHA_PLANE {
+            for row in self.rows() {
+                out.extend_from_slice(input[row].as_flattened());
+            }
+        } else {
+            for row in self.rows() {
+                for p in &input[row] {
+                    out.extend_from_slice(&p[..3]);
+                }
+            }
+        }
+    }
+
+    fn fill_rct_prefix(
+        self,
+        input: &[Color],
+        limit: usize,
+        py: &mut [u8; TILE * TILE],
+        pu: &mut [u8; TILE * TILE],
+        pv: &mut [u8; TILE * TILE],
+    ) {
+        let mut cursor = 0usize;
+        for row in self.rows() {
+            let remaining = limit - cursor;
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(self.w);
+            for &p in &input[row.start..row.start + take] {
+                let g = p[1];
+                py[cursor] = g;
+                pu[cursor] = p[0].wrapping_sub(g);
+                pv[cursor] = p[2].wrapping_sub(g);
+                cursor += 1;
+            }
+        }
     }
 }
 
-fn pack<const GROUP: usize>(input: &[u8], out: &mut Vec<u8>) {
-    let bits = 8 / GROUP;
-    let (chunks, tail) = input.as_chunks::<GROUP>();
-    out.extend(chunks.iter().map(|chunk| {
-        chunk
-            .iter()
-            .enumerate()
-            .fold(0u8, |acc, (i, &p)| acc | (p << (i * bits)))
-    }));
+#[inline]
+fn abs_sum_u64(d: u64) -> u32 {
+    let sign = ((d & 0x8080_8080_8080_8080) >> 7) * 0xff;
+    let abs = swar_add_u8(d ^ sign, sign & 0x0101_0101_0101_0101);
+    let lo = abs & 0x00ff_00ff_00ff_00ff;
+    let hi = (abs >> 8) & 0x00ff_00ff_00ff_00ff;
+    let sum = lo + hi;
+    let sum = (sum & 0x0000_ffff_0000_ffff) + ((sum >> 16) & 0x0000_ffff_0000_ffff);
+    ((sum + (sum >> 32)) & 0xffff) as u32
+}
+
+fn plane_row_scores(row: &[u8], prev_row: Option<&[u8]>) -> (u32, u32, u32) {
+    let mut none = 0u32;
+    let mut left = 0u32;
+    let mut up = 0u32;
+
+    let (chunks, tail) = row.as_chunks::<8>();
+    let mut last_byte = 0u8;
+    if let Some(prev) = prev_row {
+        let (pchunks, ptail) = prev.as_chunks::<8>();
+        for (&c, &pc) in chunks.iter().zip(pchunks) {
+            let cur = u64::from_le_bytes(c);
+            let left_src = (cur << 8) | u64::from(last_byte);
+            last_byte = c[7];
+            none += abs_sum_u64(cur);
+            left += abs_sum_u64(swar_sub_u8(cur, left_src));
+            up += abs_sum_u64(swar_sub_u8(cur, u64::from_le_bytes(pc)));
+        }
+        for (&b, &pb) in tail.iter().zip(ptail) {
+            none += u32::from((b as i8).unsigned_abs());
+            left += u32::from((b.wrapping_sub(last_byte) as i8).unsigned_abs());
+            up += u32::from((b.wrapping_sub(pb) as i8).unsigned_abs());
+            last_byte = b;
+        }
+    } else {
+        for &c in chunks {
+            let cur = u64::from_le_bytes(c);
+            let left_src = (cur << 8) | u64::from(last_byte);
+            last_byte = c[7];
+            none += abs_sum_u64(cur);
+            left += abs_sum_u64(swar_sub_u8(cur, left_src));
+        }
+        for &b in tail {
+            none += u32::from((b as i8).unsigned_abs());
+            left += u32::from((b.wrapping_sub(last_byte) as i8).unsigned_abs());
+            last_byte = b;
+        }
+    }
+    (none, left, up)
+}
+
+fn select_row_filter(w: usize, dy: usize, py: &[u8], pu: &[u8], pv: &[u8]) -> u8 {
+    let start = dy * w;
+    let end = start + w;
+    let (py_prev, pu_prev, pv_prev) = if dy > 0 {
+        let pstart = start - w;
+        (
+            Some(&py[pstart..start]),
+            Some(&pu[pstart..start]),
+            Some(&pv[pstart..start]),
+        )
+    } else {
+        (None, None, None)
+    };
+    let (ny, ly, uy) = plane_row_scores(&py[start..end], py_prev);
+    let (nu, lu, uu) = plane_row_scores(&pu[start..end], pu_prev);
+    let (nv, lv, uv) = plane_row_scores(&pv[start..end], pv_prev);
+    let score_none = ny + nu + nv;
+    let score_left = ly + lu + lv;
+    if dy > 0 {
+        let score_up = uy + uu + uv;
+        if score_up <= score_left && score_up <= score_none {
+            return FILTER_UP;
+        }
+    }
+    if score_left < score_none {
+        FILTER_LEFT
+    } else {
+        FILTER_NONE
+    }
+}
+
+fn emit_filtered_plane(
+    w: usize,
+    h: usize,
+    filters: &[u8],
+    plane: &[u8],
+    dst: &mut [u8],
+    out: &mut Vec<u8>,
+) {
+    for dy in 0..h {
+        let start = dy * w;
+        let row = &plane[start..start + w];
+        let drow = &mut dst[start..start + w];
+        let filter = (filters[dy / 4] >> ((dy % 4) * 2)) & 3;
+        match filter {
+            FILTER_NONE => drow.copy_from_slice(row),
+            FILTER_LEFT => {
+                let (chunks, tail) = row.as_chunks::<8>();
+                let (dchunks, dtail) = drow.as_chunks_mut::<8>();
+                let mut last_byte = 0u8;
+                for (&c, dc) in chunks.iter().zip(dchunks) {
+                    let cur = u64::from_le_bytes(c);
+                    let left = (cur << 8) | u64::from(last_byte);
+                    last_byte = c[7];
+                    *dc = swar_sub_u8(cur, left).to_le_bytes();
+                }
+                for (&b, db) in tail.iter().zip(dtail) {
+                    *db = b.wrapping_sub(last_byte);
+                    last_byte = b;
+                }
+            }
+            _ => {
+                let prev = &plane[start - w..start];
+                let (chunks, tail) = row.as_chunks::<8>();
+                let (pchunks, ptail) = prev.as_chunks::<8>();
+                let (dchunks, dtail) = drow.as_chunks_mut::<8>();
+                for ((&c, &pc), dc) in chunks.iter().zip(pchunks).zip(dchunks) {
+                    let diff = swar_sub_u8(u64::from_le_bytes(c), u64::from_le_bytes(pc));
+                    *dc = diff.to_le_bytes();
+                }
+                for ((&b, &pb), db) in tail.iter().zip(ptail).zip(dtail) {
+                    *db = b.wrapping_sub(pb);
+                }
+            }
+        }
+    }
+    out.extend_from_slice(dst);
+}
+
+fn pack_1bpp(indices: &[u8], out: &mut Vec<u8>) {
+    let (chunks, tail) = indices.as_chunks::<8>();
+    let (row_chunks, byte_tail) = chunks.as_chunks::<8>();
+    for eight in row_chunks {
+        let mut word = 0u64;
+        for (i, &c) in eight.iter().enumerate() {
+            let byte = (u64::from_le_bytes(c).wrapping_mul(0x0102_0408_1020_4080)) >> 56;
+            word |= byte << (i * 8);
+        }
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    for &c in byte_tail {
+        let byte = ((u64::from_le_bytes(c).wrapping_mul(0x0102_0408_1020_4080)) >> 56) as u8;
+        out.push(byte);
+    }
     if !tail.is_empty() {
         out.push(
             tail.iter()
                 .enumerate()
-                .fold(0u8, |acc, (i, &p)| acc | (p << (i * bits))),
+                .fold(0u8, |acc, (i, &p)| acc | (p << i)),
         );
+    }
+}
+
+fn pack_2bpp(indices: &[u8], out: &mut Vec<u8>) {
+    let (chunks, tail) = indices.as_chunks::<8>();
+    for &c in chunks {
+        let mut x = u64::from_le_bytes(c);
+        x = (x | (x >> 6)) & 0x000f_000f_000f_000f;
+        x |= x >> 12;
+        let packed = ((x & 0xff) | ((x >> 24) & 0xff00)) as u16;
+        out.extend_from_slice(&packed.to_le_bytes());
+    }
+    let (t4, rem) = tail.as_chunks::<4>();
+    for &c in t4 {
+        let mut x = u32::from_le_bytes(c);
+        x = (x | (x >> 6)) & 0x000f_000f;
+        x |= x >> 12;
+        out.push(x as u8);
+    }
+    if !rem.is_empty() {
+        out.push(
+            rem.iter()
+                .enumerate()
+                .fold(0u8, |acc, (i, &p)| acc | (p << (i * 2))),
+        );
+    }
+}
+
+fn pack_4bpp(indices: &[u8], out: &mut Vec<u8>) {
+    let (chunks, tail) = indices.as_chunks::<8>();
+    for &c in chunks {
+        let mut x = u64::from_le_bytes(c);
+        x = (x | (x >> 4)) & 0x00ff_00ff_00ff_00ff;
+        x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff;
+        let packed = (x | (x >> 16)) as u32;
+        out.extend_from_slice(&packed.to_le_bytes());
+    }
+    for pair in tail.chunks(2) {
+        let b = pair[0] | (pair.get(1).copied().unwrap_or(0) << 4);
+        out.push(b);
     }
 }

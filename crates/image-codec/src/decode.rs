@@ -1,131 +1,589 @@
 use super::*;
 
-struct Input<'a>(&'a [u8]);
+struct Input<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
 impl<'a> Input<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    #[inline]
     fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (value, rest) = self.0.split_at_checked(n).ok_or(Error::Length)?;
-        self.0 = rest;
+        let rest_slice = self.data.get(self.offset..).ok_or(Error::Length)?;
+        let (value, _) = rest_slice.split_at_checked(n).ok_or(Error::Length)?;
+        self.offset += n;
         Ok(value)
     }
+
+    #[inline]
     fn byte(&mut self) -> Result<u8> {
         Ok(self.bytes(1)?[0])
     }
-    fn colors(&mut self, n: usize) -> Result<&'a [Color]> {
-        let colors = self.bytes(n * 4)?.as_chunks::<4>().0;
-        if !is_opaque(colors) {
-            return Err(Error::Format);
-        }
-        Ok(colors)
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.offset == self.data.len()
     }
 }
 
-/// The caller supplies the enclosing patch dimensions and remaining budget.
+#[derive(Clone, Copy)]
+struct TileSpan {
+    payload_offset: usize,
+    payload_len: usize,
+    tag: u8,
+    const_alpha: u8,
+    palette_count: usize,
+}
+
+/// Reusable scratch buffer for [`decode_into_with_scratch`].
+/// Stores validated tile spans from the pre-scan pass so decoding repeated
+/// frames avoids reallocating metadata vectors.
+#[derive(Default)]
+pub struct DecoderScratch {
+    tiles: Vec<TileSpan>,
+}
+
+impl DecoderScratch {
+    pub fn new() -> Self {
+        Self { tiles: Vec::new() }
+    }
+}
+
 /// Validate the entire grid before allocating, including a lower bound of
-/// five bytes for every tile. X-Bridge never uses nested compressed tiles.
+/// four bytes for every tile (opaque `SOLID`). X-Bridge never uses nested
+/// compressed tiles.
 pub fn decode(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>> {
     let g = Geometry::new(width, height)?;
-    let mut input = Input(data);
-    if input.bytes(14)? != g.header() {
-        return Err(Error::Format);
-    }
-    if input.0.len() < g.width.div_ceil(TILE) * g.height.div_ceil(TILE) * 5
-        || data.len() + 4 >= g.count() * 4
-    {
-        return Err(Error::Length);
-    }
+    validate_frame_header(g, data)?;
+    let mut scratch = DecoderScratch::new();
+    prescan_tiles(g, data, &mut scratch.tiles)?;
     let mut bytes = vec![0; g.count() * 4];
-    let dst = bytes.as_chunks_mut::<4>().0;
-    for tile in g.tiles() {
-        let kind = input.byte()?;
-        match kind {
-            SOLID => {
-                let value = input.colors(1)?[0];
-                for row in tile.rows() {
-                    dst[row].fill(value);
-                }
-            }
-            RAW => {
-                for row in tile.rows() {
-                    dst[row].copy_from_slice(input.colors(tile.w)?);
-                }
-            }
-            MONO | TWO | FOUR | BYTE => {
-                let n = if kind == MONO {
-                    2
-                } else {
-                    usize::from(input.byte()?) + 1
-                };
-                let bits = match kind {
-                    MONO => 1,
-                    TWO if (3..=4).contains(&n) => 2,
-                    FOUR if (5..=16).contains(&n) => 4,
-                    BYTE if n >= 3 => 8,
-                    _ => return Err(Error::Palette),
-                };
-                let colors = input.colors(n)?;
-                if input.byte()? != 0 {
-                    return Err(Error::Format);
-                }
-                let count = tile.w * tile.h * bits;
-                let encoded = input.bytes(count.div_ceil(8))?;
-                if count % 8 != 0 && encoded[encoded.len() - 1] >> (count % 8) != 0 {
-                    return Err(Error::Palette);
-                }
-                match bits {
-                    1 => tile.unpack::<1>(dst, colors, encoded)?,
-                    2 => tile.unpack::<2>(dst, colors, encoded)?,
-                    4 => tile.unpack::<4>(dst, colors, encoded)?,
-                    _ => tile.unpack::<8>(dst, colors, encoded)?,
-                }
-            }
-            _ => return Err(Error::Format),
-        }
-    }
-    if !input.0.is_empty() {
-        return Err(Error::Length);
-    }
+    decode_prescanned(g, data, &scratch.tiles, &mut bytes)?;
     Ok(bytes)
 }
 
+/// Decode directly into caller-allocated `dst` (`width * height * 4` bytes).
+/// Header and tile structure are fully validated before writing to `dst`.
+pub fn decode_into(width: u32, height: u32, data: &[u8], dst: &mut [u8]) -> Result<()> {
+    let mut scratch = DecoderScratch::new();
+    decode_into_with_scratch(width, height, data, dst, &mut scratch)
+}
+
+/// Same as [`decode_into`], reusing `scratch` across frames.
+pub fn decode_into_with_scratch(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    dst: &mut [u8],
+    scratch: &mut DecoderScratch,
+) -> Result<()> {
+    let g = Geometry::new(width, height)?;
+    let expected = g.count() * 4;
+    if dst.len() != expected {
+        return Err(Error::Length);
+    }
+    validate_frame_header(g, data)?;
+    prescan_tiles(g, data, &mut scratch.tiles)?;
+    decode_prescanned(g, data, &scratch.tiles, dst)
+}
+
+fn validate_frame_header(g: Geometry, data: &[u8]) -> Result<()> {
+    if data.len() < HEADER_LEN {
+        return Err(Error::Length);
+    }
+    if data[..HEADER_LEN] != g.header() {
+        return Err(Error::Format);
+    }
+    let min_body = g
+        .tile_count()
+        .checked_mul(MIN_TILE_BYTES)
+        .ok_or(Error::Length)?;
+    if data.len() - HEADER_LEN < min_body || data.len() + 4 >= g.count() * 4 {
+        return Err(Error::Length);
+    }
+    Ok(())
+}
+
+fn prescan_tiles(g: Geometry, data: &[u8], out: &mut Vec<TileSpan>) -> Result<()> {
+    let tile_count = g.tile_count();
+    out.clear();
+    out.reserve(tile_count);
+    let mut input = Input::new(data);
+    input.bytes(HEADER_LEN)?;
+
+    for ty in 0..g.tiles_y {
+        for tx in 0..g.tiles_x {
+            let tile = g.tile_at(tx, ty);
+            let count = tile.w * tile.h;
+            let tag = input.byte()?;
+            let kind = tag & KIND_MASK;
+            let alpha_mode = tag & ALPHA_MASK;
+            if alpha_mode == ALPHA_MASK {
+                return Err(Error::Format);
+            }
+            let const_alpha = match alpha_mode {
+                ALPHA_NONE => 255,
+                ALPHA_CONST => {
+                    let a = input.byte()?;
+                    if a == 255 {
+                        return Err(Error::Format);
+                    }
+                    a
+                }
+                _ => 255,
+            };
+            let px_bytes = if alpha_mode == ALPHA_PLANE { 4 } else { 3 };
+            let payload_offset = input.offset;
+            let (payload_len, palette_count) = match kind {
+                SOLID => {
+                    if alpha_mode == ALPHA_PLANE {
+                        return Err(Error::Format);
+                    }
+                    (px_bytes, 0)
+                }
+                RAW => (count * px_bytes, 0),
+                MONO | TWO | FOUR | BYTE => {
+                    let n = if kind == MONO {
+                        2
+                    } else {
+                        usize::from(input.byte()?) + 1
+                    };
+                    let bits = match kind {
+                        MONO => 1,
+                        TWO if (3..=4).contains(&n) => 2,
+                        FOUR if (5..=16).contains(&n) => 4,
+                        BYTE if (17..=256).contains(&n) => 8,
+                        _ => return Err(Error::Palette),
+                    };
+                    let bit_count = count * bits;
+                    let idx_bytes = bit_count.div_ceil(8);
+                    let len = n * px_bytes + idx_bytes;
+                    let start = input.offset;
+                    if !bit_count.is_multiple_of(8) {
+                        let last = *data.get(start + len - 1).ok_or(Error::Length)?;
+                        if last >> (bit_count % 8) != 0 {
+                            return Err(Error::Palette);
+                        }
+                    }
+                    (len, n)
+                }
+                PLANAR_RCT => {
+                    let filter_bytes = tile.h.div_ceil(4);
+                    let end = payload_offset.checked_add(filter_bytes).ok_or(Error::Length)?;
+                    let filters = data.get(payload_offset..end).ok_or(Error::Length)?;
+                    for dy in 0..tile.h {
+                        let f = (filters[dy / 4] >> ((dy % 4) * 2)) & 3;
+                        if f == 3 || (dy == 0 && f == FILTER_UP) {
+                            return Err(Error::Format);
+                        }
+                    }
+                    if !tile.h.is_multiple_of(4)
+                        && filters[filter_bytes - 1] >> ((tile.h % 4) * 2) != 0
+                    {
+                        return Err(Error::Format);
+                    }
+                    let channels = if alpha_mode == ALPHA_PLANE { 4 } else { 3 };
+                    (filter_bytes + count * channels, 0)
+                }
+                _ => return Err(Error::Format),
+            };
+            // Re-sync offset to handle BYTE header byte already read above.
+            let payload_offset = input.offset;
+            input.bytes(payload_len)?;
+            out.push(TileSpan {
+                payload_offset,
+                payload_len,
+                tag,
+                const_alpha,
+                palette_count,
+            });
+        }
+    }
+    if !input.is_empty() {
+        return Err(Error::Length);
+    }
+    Ok(())
+}
+
+fn decode_prescanned(g: Geometry, data: &[u8], spans: &[TileSpan], dst_bytes: &mut [u8]) -> Result<()> {
+    let dst = dst_bytes.as_chunks_mut::<4>().0;
+    if g.count() >= PARALLEL_PIXELS && g.tiles_y >= 2 {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_THREADS)
+            .min(g.tiles_y);
+        if threads >= 2 {
+            let band_tile_rows = g.tiles_y.div_ceil(threads);
+            let band_px_stride = band_tile_rows * TILE * g.width;
+            let bands: Vec<&mut [Color]> = dst.chunks_mut(band_px_stride).collect();
+            return std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(bands.len());
+                for (bi, band) in bands.into_iter().enumerate() {
+                    let ty_start = bi * band_tile_rows;
+                    let ty_end = (ty_start + band_tile_rows).min(g.tiles_y);
+                    let band_h = band.len() / g.width;
+                    let span_start = ty_start * g.tiles_x;
+                    let span_end = ty_end * g.tiles_x;
+                    let band_spans = &spans[span_start..span_end];
+                    handles.push(scope.spawn(move || {
+                        for local_ty in 0..(ty_end - ty_start) {
+                            for tx in 0..g.tiles_x {
+                                let tile = g.tile_in_band(tx, local_ty, band_h);
+                                let span = band_spans[local_ty * g.tiles_x + tx];
+                                decode_tile(tile, span, data, band)?;
+                            }
+                        }
+                        Ok::<(), Error>(())
+                    }));
+                }
+                let mut first_err = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(Error::Format);
+                            }
+                        }
+                    }
+                }
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            });
+        }
+    }
+
+    for ty in 0..g.tiles_y {
+        for tx in 0..g.tiles_x {
+            let tile = g.tile_at(tx, ty);
+            let span = spans[ty * g.tiles_x + tx];
+            decode_tile(tile, span, data, dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_colors(raw: &[u8], n: usize, alpha_mode: u8, const_alpha: u8, table: &mut [Color]) {
+    if alpha_mode == ALPHA_PLANE {
+        for (slot, chunk) in table[..n].iter_mut().zip(raw.as_chunks::<4>().0) {
+            *slot = *chunk;
+        }
+    } else {
+        for (slot, chunk) in table[..n].iter_mut().zip(raw.as_chunks::<3>().0) {
+            *slot = [chunk[0], chunk[1], chunk[2], const_alpha];
+        }
+    }
+}
+
+fn decode_tile(tile: Tile, span: TileSpan, data: &[u8], dst: &mut [Color]) -> Result<()> {
+    let payload = &data[span.payload_offset..span.payload_offset + span.payload_len];
+    let kind = span.tag & KIND_MASK;
+    let alpha_mode = span.tag & ALPHA_MASK;
+    let const_alpha = span.const_alpha;
+
+    match kind {
+        SOLID => {
+            let value = [payload[0], payload[1], payload[2], const_alpha];
+            for row in tile.rows() {
+                dst[row].fill(value);
+            }
+            Ok(())
+        }
+        RAW => {
+            if alpha_mode == ALPHA_PLANE {
+                let mut src = payload.as_chunks::<4>().0;
+                for row in tile.rows() {
+                    let (line, rest) = src.split_at(tile.w);
+                    dst[row].copy_from_slice(line);
+                    src = rest;
+                }
+            } else {
+                let mut src = payload.as_chunks::<3>().0;
+                for row in tile.rows() {
+                    let (line, rest) = src.split_at(tile.w);
+                    for (p, &c) in dst[row].iter_mut().zip(line) {
+                        *p = [c[0], c[1], c[2], const_alpha];
+                    }
+                    src = rest;
+                }
+            }
+            Ok(())
+        }
+        MONO | TWO | FOUR | BYTE => {
+            let n = span.palette_count;
+            let px_bytes = if alpha_mode == ALPHA_PLANE { 4 } else { 3 };
+            let pal_bytes = n * px_bytes;
+            let (pal_raw, packed) = payload.split_at(pal_bytes);
+            match kind {
+                MONO => {
+                    let mut table = [[0; 4]; 2];
+                    read_colors(pal_raw, 2, alpha_mode, const_alpha, &mut table);
+                    tile.unpack_1bpp(dst, &table, packed);
+                    Ok(())
+                }
+                TWO => {
+                    let mut table = [[0; 4]; 4];
+                    read_colors(pal_raw, n, alpha_mode, const_alpha, &mut table);
+                    tile.unpack_2bpp(dst, &table, n, packed)
+                }
+                FOUR => {
+                    let mut table = [[0; 4]; 16];
+                    read_colors(pal_raw, n, alpha_mode, const_alpha, &mut table);
+                    tile.unpack_4bpp(dst, &table, n, packed)
+                }
+                _ => {
+                    let mut table = [[0; 4]; 256];
+                    read_colors(pal_raw, n, alpha_mode, const_alpha, &mut table);
+                    tile.unpack_8bpp(dst, &table, n, packed)
+                }
+            }
+        }
+        PLANAR_RCT => {
+            decode_planar_rct(tile, payload, alpha_mode, const_alpha, dst);
+            Ok(())
+        }
+        _ => Err(Error::Format),
+    }
+}
+
 impl Tile {
-    fn unpack<const BITS: usize>(
-        self,
-        dst: &mut [Color],
-        colors: &[Color],
-        packed: &[u8],
-    ) -> Result<()> {
-        let mask = (1usize << BITS) - 1;
+    fn unpack_1bpp(self, dst: &mut [Color], table: &[Color; 2], packed: &[u8]) {
         if self.w == TILE {
-            // Full rows start on a byte boundary, even for the one-bit
-            // palette. Decode complete bytes, checking the largest index
-            // before the private result can escape to a caller.
-            let mut table = [[0; 4]; 256];
-            table[..colors.len()].copy_from_slice(colors);
-            let mut largest = 0u8;
-            for (row, bytes) in self.rows().zip(packed.chunks_exact(TILE * BITS / 8)) {
-                let dst = &mut dst[row];
-                for (&b, group) in bytes.iter().zip(dst.chunks_exact_mut(8 / BITS)) {
-                    for (offset, p) in group.iter_mut().enumerate() {
-                        let ix = (b >> (offset * BITS)) & mask as u8;
-                        largest = largest.max(ix);
-                        *p = table[usize::from(ix)];
+            for (row, bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 8 }>().0) {
+                let word = u64::from_le_bytes(*bytes);
+                let out = &mut dst[row];
+                for (bi, group) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let b = (word >> (bi * 8)) as u8;
+                    for (bit, p) in group.iter_mut().enumerate() {
+                        *p = table[((b >> bit) & 1) as usize];
                     }
                 }
             }
-            return if usize::from(largest) < colors.len() {
+            return;
+        }
+        let mut bit = 0usize;
+        for row in self.rows() {
+            for p in &mut dst[row] {
+                let ix = usize::from(packed[bit / 8] >> (bit % 8)) & 1;
+                *p = table[ix];
+                bit += 1;
+            }
+        }
+    }
+
+    fn unpack_2bpp(
+        self,
+        dst: &mut [Color],
+        table: &[Color; 4],
+        n: usize,
+        packed: &[u8],
+    ) -> Result<()> {
+        if self.w == TILE {
+            let mut largest = 0usize;
+            for (row, bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 4 }>().0) {
+                let out = &mut dst[row];
+                for (pair, group) in bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<8>().0)
+                {
+                    let w = u16::from_le_bytes(*pair);
+                    for (i, p) in group.iter_mut().enumerate() {
+                        let ix = usize::from((w >> (i * 2)) & 3);
+                        largest = largest.max(ix);
+                        *p = table[ix];
+                    }
+                }
+            }
+            return if largest < n {
                 Ok(())
             } else {
                 Err(Error::Palette)
             };
         }
-        let mut bit = 0;
+        let mut bit = 0usize;
         for row in self.rows() {
             for p in &mut dst[row] {
-                let ix = usize::from(packed[bit / 8] >> (bit % 8)) & mask;
-                *p = *colors.get(ix).ok_or(Error::Palette)?;
-                bit += BITS;
+                let ix = usize::from(packed[bit / 8] >> (bit % 8)) & 3;
+                if ix >= n {
+                    return Err(Error::Palette);
+                }
+                *p = table[ix];
+                bit += 2;
             }
         }
         Ok(())
+    }
+
+    fn unpack_4bpp(
+        self,
+        dst: &mut [Color],
+        table: &[Color; 16],
+        n: usize,
+        packed: &[u8],
+    ) -> Result<()> {
+        if self.w == TILE {
+            let mut largest = 0usize;
+            for (row, bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 2 }>().0) {
+                let out = &mut dst[row];
+                for (quad, group) in bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<8>().0)
+                {
+                    let w = u32::from_le_bytes(*quad);
+                    for (i, p) in group.iter_mut().enumerate() {
+                        let ix = ((w >> (i * 4)) & 15) as usize;
+                        largest = largest.max(ix);
+                        *p = table[ix];
+                    }
+                }
+            }
+            return if largest < n {
+                Ok(())
+            } else {
+                Err(Error::Palette)
+            };
+        }
+        let mut bit = 0usize;
+        for row in self.rows() {
+            for p in &mut dst[row] {
+                let ix = usize::from(packed[bit / 8] >> (bit % 8)) & 15;
+                if ix >= n {
+                    return Err(Error::Palette);
+                }
+                *p = table[ix];
+                bit += 4;
+            }
+        }
+        Ok(())
+    }
+
+    fn unpack_8bpp(
+        self,
+        dst: &mut [Color],
+        table: &[Color; 256],
+        n: usize,
+        packed: &[u8],
+    ) -> Result<()> {
+        let mut largest = 0usize;
+        for (row, bytes) in self.rows().zip(packed.chunks_exact(self.w)) {
+            let (chunks, tail) = bytes.as_chunks::<8>();
+            let (dst_chunks, dst_tail) = dst[row].as_chunks_mut::<8>();
+            for (&c, out) in chunks.iter().zip(dst_chunks) {
+                let word = u64::from_le_bytes(c);
+                for (i, p) in out.iter_mut().enumerate() {
+                    let ix = ((word >> (i * 8)) & 0xff) as usize;
+                    largest = largest.max(ix);
+                    *p = table[ix];
+                }
+            }
+            for (&b, p) in tail.iter().zip(dst_tail) {
+                let ix = usize::from(b);
+                largest = largest.max(ix);
+                *p = table[ix];
+            }
+        }
+        if n == 256 || largest < n {
+            Ok(())
+        } else {
+            Err(Error::Palette)
+        }
+    }
+}
+
+fn unfilter_row(filter: u8, src: &[u8], prev: &[u8], out: &mut [u8]) {
+    match filter {
+        FILTER_NONE => out.copy_from_slice(src),
+        FILTER_LEFT => {
+            let mut acc = 0u8;
+            for (&s, o) in src.iter().zip(out.iter_mut()) {
+                acc = acc.wrapping_add(s);
+                *o = acc;
+            }
+        }
+        _ => {
+            let (schunks, stail) = src.as_chunks::<8>();
+            let (pchunks, ptail) = prev.as_chunks::<8>();
+            let (ochunks, otail) = out.as_chunks_mut::<8>();
+            for ((&sc, &pc), oc) in schunks.iter().zip(pchunks).zip(ochunks) {
+                let sum = swar_add_u8(u64::from_le_bytes(sc), u64::from_le_bytes(pc));
+                *oc = sum.to_le_bytes();
+            }
+            for ((&s, &p), o) in stail.iter().zip(ptail).zip(otail) {
+                *o = s.wrapping_add(p);
+            }
+        }
+    }
+}
+
+fn decode_planar_rct(
+    tile: Tile,
+    payload: &[u8],
+    alpha_mode: u8,
+    const_alpha: u8,
+    dst: &mut [Color],
+) {
+    let count = tile.w * tile.h;
+    let filter_bytes = tile.h.div_ceil(4);
+    let (filters, planes) = payload.split_at(filter_bytes);
+    let (y_plane, rest) = planes.split_at(count);
+    let (u_plane, rest) = rest.split_at(count);
+    let (v_plane, a_plane) = rest.split_at(count);
+
+    let mut prev_y = [0u8; TILE];
+    let mut prev_u = [0u8; TILE];
+    let mut prev_v = [0u8; TILE];
+    let mut prev_a = [0u8; TILE];
+    let mut cur_y = [0u8; TILE];
+    let mut cur_u = [0u8; TILE];
+    let mut cur_v = [0u8; TILE];
+    let mut cur_a = [0u8; TILE];
+
+    let has_alpha_plane = alpha_mode == ALPHA_PLANE;
+    for (dy, row) in tile.rows().enumerate() {
+        let start = dy * tile.w;
+        let end = start + tile.w;
+        let filter = (filters[dy / 4] >> ((dy % 4) * 2)) & 3;
+        let ys = &mut cur_y[..tile.w];
+        let us = &mut cur_u[..tile.w];
+        let vs = &mut cur_v[..tile.w];
+        unfilter_row(filter, &y_plane[start..end], &prev_y[..tile.w], ys);
+        unfilter_row(filter, &u_plane[start..end], &prev_u[..tile.w], us);
+        unfilter_row(filter, &v_plane[start..end], &prev_v[..tile.w], vs);
+
+        if has_alpha_plane {
+            let as_ = &mut cur_a[..tile.w];
+            unfilter_row(filter, &a_plane[start..end], &prev_a[..tile.w], as_);
+            for (dx, p) in dst[row].iter_mut().enumerate() {
+                let g = ys[dx];
+                let b = us[dx].wrapping_add(g);
+                let r = vs[dx].wrapping_add(g);
+                *p = [b, g, r, as_[dx]];
+            }
+            prev_a[..tile.w].copy_from_slice(as_);
+        } else {
+            for (dx, p) in dst[row].iter_mut().enumerate() {
+                let g = ys[dx];
+                let b = us[dx].wrapping_add(g);
+                let r = vs[dx].wrapping_add(g);
+                *p = [b, g, r, const_alpha];
+            }
+        }
+        prev_y[..tile.w].copy_from_slice(ys);
+        prev_u[..tile.w].copy_from_slice(us);
+        prev_v[..tile.w].copy_from_slice(vs);
     }
 }
