@@ -11,25 +11,21 @@ import subprocess as sp
 from capture import BUILD
 from desktop import source
 from links import CLIENT, service, certificates, require, cli, tls
-from v09_commercial_readiness import FEATURES_V09, MAX_BODY, pack_hello
+from v08_architecture_security import pack_hello
+from xbr2 import HEADER, MAX_BODY, NEGOTIATE, recv_packet, send_packet
 
-FEATURES=FEATURES_V09 | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22)  # DesktopInfo, pages, folder batches, resume, management
-HEADER = struct.Struct('<4sHHIIQQ')
+FEATURES=NEGOTIATE
 VERSION=sp.check_output([CLIENT,'--version'],timeout=5).split()[1]
 HELLO=pack_hello(FEATURES,MAX_BODY,VERSION.decode("ascii"))
 
 
 def send(conn, tag, epoch=0, frame=0, body=b''):
-    conn.sendall(HEADER.pack(b'XBR1',1,tag,len(body),0,epoch,frame)+body)
+    return send_packet(conn,tag,body,epoch,frame)
 
 
 def reply(conn, tag):
-    header=conn.recv(HEADER.size,socket.MSG_WAITALL)
-    require(len(header)==HEADER.size,'partial header')
-    magic,version,kind,size,flags,epoch,frame=HEADER.unpack(header)
-    require((magic,version,kind,flags)==(b'XBR1',1,tag,0) and size<=65536,(kind,size,tag))
-    data=conn.recv(size,socket.MSG_WAITALL) if size else b''
-    require(len(data)==size,'partial message')
+    kind,flags,epoch,frame,data,_=recv_packet(conn,65536)
+    require((kind,flags)==(tag,0) and len(data)<=65536,(kind,len(data),tag))
     return epoch,frame,data
 
 
@@ -56,7 +52,9 @@ def incompatible(path):
     previous=struct.pack('<IIB',127,36*1024*1024,5)+b'0.1.0'
     other=(b'0.2.0',255)
     adjacent=struct.pack('<IIB',other[1],36*1024*1024,len(other[0]))+other[0]
-    for request in (previous,adjacent,struct.pack('<I',FEATURES^4096)+HELLO[4:],
+    for request in (previous,adjacent,struct.pack('<I',0x3ffff)+HELLO[4:],
+                    struct.pack('<I',FEATURES^(1<<22))+HELLO[4:],
+                    struct.pack('<I',FEATURES^4096)+HELLO[4:],
                     struct.pack('<I',FEATURES^1024)+HELLO[4:],
                     struct.pack('<I',FEATURES^512)+HELLO[4:],
                     struct.pack('<I',FEATURES^256)+HELLO[4:],HELLO[:4]+bytes(4)+HELLO[8:]):

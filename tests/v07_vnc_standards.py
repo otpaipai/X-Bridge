@@ -22,17 +22,19 @@ import struct
 import subprocess as sp
 import tempfile
 import time
+import tomllib
 
-from capture import BUILD, process
+from capture import BUILD, ROOT, process
 from desktop import source, xenv
 from links import CLIENT, SERVER, require
+from xbr2 import (
+    HEADER, MAGIC, MAX_BODY, NEGOTIATE, VERSION as PROTO_VERSION,
+    LaneState, recv_packet, send_packet,
+)
 
-HEADER_FMT = '<4sHHIIQQ'
-HEADER_LEN = 32
-MAGIC = b'XBR1'
-PROTO_VERSION = 1
-NEGOTIATE = (1 << 16) - 1  # bits 0..15 including v0.7.0 bit 32768
-MAX_BODY = 72 * 1024 * 1024
+HEADER_FMT = HEADER.format
+HEADER_LEN = HEADER.size
+PROTO_VER_BYTES = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version'].encode('ascii')
 
 TAG_FRAME = 1
 TAG_APPLIED = 2
@@ -131,6 +133,7 @@ class RawWire:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         self.sock.connect(str(sock_path))
+        self.state = LaneState()
 
     def close(self):
         try:
@@ -154,19 +157,14 @@ class RawWire:
         return bytes(chunks)
 
     def send_pkt(self, tag, body=b'', epoch=0, frame=0, flags=0):
-        hdr = struct.pack(HEADER_FMT, MAGIC, PROTO_VERSION, tag, len(body), flags, epoch, frame)
-        self.sock.sendall(hdr + body)
+        return send_packet(self.sock, tag, body, epoch, frame, flags)
 
     def recv_pkt(self):
-        hdr = self._recv_exact(HEADER_LEN)
-        magic, ver, tag, length, flags, epoch, frame = struct.unpack(HEADER_FMT, hdr)
-        require(magic == MAGIC and ver == PROTO_VERSION, ('bad packet header', magic, ver))
-        body = self._recv_exact(length) if length else b''
+        tag, flags, epoch, frame, body, _ = recv_packet(self.sock, MAX_BODY, self.state)
         return tag, flags, epoch, frame, body
 
     def hello(self):
-        ver = b'0.7.0'
-        body = struct.pack('<IIB', NEGOTIATE, MAX_BODY, len(ver)) + ver
+        body = struct.pack('<IIB', NEGOTIATE, MAX_BODY, len(PROTO_VER_BYTES)) + PROTO_VER_BYTES
         self.send_pkt(TAG_HELLO, body)
         tag, _, _, _, _ = self.recv_pkt()
         require(tag == TAG_WELCOME, ('expected Welcome(17), got', tag))

@@ -13,7 +13,7 @@ import subprocess as sp
 import tempfile
 import time
 
-from auxiliary import HEADER, primary
+from auxiliary import primary
 from capture import BUILD, on_termination, process, sha
 from cursor import cursor
 from desktop import desktop_ready, source, state, terminal, windows, xenv
@@ -43,8 +43,7 @@ class Observer:
         self.frame=n
         self.serial+=1
         self.stats['frames' if changed else 'idle']+=1
-        ack(self.conn,self.epoch,n,self.serial,renew=renew)
-        self.stats['up_bytes']+=HEADER.size+10
+        self.stats['up_bytes']+=ack(self.conn,self.epoch,n,self.serial,renew=renew)
         return changed
 
     def until(self,deadline):

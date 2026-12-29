@@ -44,11 +44,10 @@ from capture import BUILD, ROOT, process
 from desktop import desktop_ready, source
 from links import CLIENT, SERVER, require
 from v08_architecture_security import (
-    MAX_BODY, TAG_ATTACH, TAG_ATTACHED, TAG_DENIED, TAG_HELLO, TAG_WELCOME,
+    FEATURES, MAX_BODY, TAG_ATTACH, TAG_ATTACHED, TAG_DENIED, TAG_HELLO, TAG_WELCOME,
     pack_hello, recv_pkt, send_pkt, wait_ready_tls, wait_socket,
 )
 
-FEATURES_V09 = 0x3FFFF
 TAG_AUTHORIZE = 35
 TAG_GRANTED = 36
 TAG_BIND = 37
@@ -202,7 +201,7 @@ def test_item1_packaging(work: Path) -> None:
 # --------------------------------------------------------------------------
 
 def hello(sock):
-    send_pkt(sock, TAG_HELLO, pack_hello(FEATURES_V09, MAX_BODY, VERSION))
+    send_pkt(sock, TAG_HELLO, pack_hello(FEATURES, MAX_BODY, VERSION))
     tag, _f, _e, _fr, body = recv_pkt(sock)
     require(tag == TAG_WELCOME, ('expected Welcome', tag, body))
     return sock

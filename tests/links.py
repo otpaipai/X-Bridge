@@ -14,6 +14,7 @@ import subprocess as sp
 import tempfile
 import time
 from capture import BUILD, ROOT, process
+from xbr2 import HEADER, MAGIC, VERSION
 
 BIN_DIR = Path(os.environ.get('XBRIDGE_TEST_LINUX', ROOT/'target/release'))
 SERVER = BIN_DIR/'xb-server'
@@ -185,11 +186,17 @@ def portable(work,jump=False,wrong='none'):
 
 def negative_packets(path):
     # No account, secret, or session ID on this pre-negotiation path.
-    for tag, count, flags in [(16, 0xffffffff, 0), (18, 0, 0), (16, 0, 1)]:
+    cases = [
+        (MAGIC, VERSION, 16, 0xffffffff, 0),
+        (MAGIC, VERSION, 18, 0, 0),
+        (MAGIC, VERSION, 16, 0, 1),
+        (b'XBR1', 1, 16, 0, 0),
+    ]
+    for magic, version, tag, count, flags in cases:
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(3)
             s.connect(str(path))
-            s.sendall(struct.pack('<4sHHIIQQ', b'XBR1',1,tag,count,flags,0,0))
+            s.sendall(HEADER.pack(magic, version, tag, count, flags, 0, 0))
             require(s.recv(1)==b'', 'accepted malformed negotiation')
 
 

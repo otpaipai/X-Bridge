@@ -11,41 +11,40 @@ import subprocess as sp
 import tempfile
 import time
 
-from auxiliary import HEADER,primary,send,reply,wait
+from auxiliary import primary,send,reply,wait
 from capture import BUILD,process,on_termination,sha
 from desktop import source,desktop_ready,state,terminal,windows,xenv
-from duplex import exact,frame_header,baseline,batch,button,MOVE,SHIFT,UP,available
+from duplex import frame_header,drain_frame,baseline,batch,button,MOVE,SHIFT,UP,available
 from grab import line
 from links import CLIENT,SERVER,certificates,cli,require,service,tls
+from xbr2 import MAX_BODY,pack_receipt,recv_packet
 
 
 def grant(conn,epoch,base,depth=4,tick=16):
     send(conn,64,epoch,base,bytes([depth,tick]))
 
 
-def ack(conn,epoch,frame,serial,ok=True,renew=False):
-    send(conn,65,epoch,frame,struct.pack('<QBB',serial,ok,renew))
+def ack(conn,epoch,frame,serial,ok=True,renew=False,server_send_us=0,client_recv_us=0,client_apply_us=0):
+    return send(conn,65,epoch,frame,pack_receipt(serial,ok,renew,server_send_us,client_recv_us,client_apply_us))
 
 
 def consume(conn,epoch,previous,stats=None,cursors=None):
     for i in range(2):
-        magic,ver,tag,size,flags,e,n=HEADER.unpack(exact(conn,HEADER.size))
-        require((magic,ver,e)==(b'XBR1',1,epoch) and size<=36*1024**2,'header')
+        tag,flags,e,n,body,wire_bytes=recv_packet(conn,MAX_BODY)
+        require(e==epoch and len(body)<=MAX_BODY,'header')
         if stats is not None:
-            stats['down_bytes']+=HEADER.size+size
+            stats['down_bytes']+=wire_bytes
         if i==0 and tag==34:
-            require(n==previous and size<=65544 and not flags,'cursor')
-            body=exact(conn,size)
+            require(n==previous and len(body)<=65544 and not flags,'cursor')
             if cursors is not None:
                 shape=struct.unpack_from('<4H',body)
-                require(size==8+4*shape[0]*shape[1],'invalid cursor length')
+                require(len(body)==8+4*shape[0]*shape[1],'invalid cursor length')
                 cursors.append((shape,body[8:]))
             continue
         if tag==33:
-            require(size==flags==0 and n==previous,'wrong idle')
+            require(not body and flags==0 and n==previous,'wrong idle')
         else:
-            require(tag==1 and n==previous+1 and flags<=1 and size>0,(tag,n,flags))
-            exact(conn,size)
+            require(tag==1 and n==previous+1 and flags<=1 and len(body)>0,(tag,n,flags))
         return n
     raise AssertionError('no response')
 
@@ -67,17 +66,19 @@ def blocked(conn,epoch,home,sink,noise):
     noise.stdin.flush()
     require(line(noise)==b'ready','noise failed')
     grant(conn,epoch,base)
-    n,size=frame_header(conn,epoch,base)
+    n,info=frame_header(conn,epoch,base)
+    chunk_len,has_more=info[2],info[6]
     time.sleep(.07)
     waiting=available(conn)
-    require(0<waiting<size and size>1_000_000,(waiting,size))
+    require(waiting>0 and (has_more or waiting<chunk_len),(waiting,chunk_len,has_more))
     start=time.monotonic()
     batch(conn,epoch,2,button(8,False)+UP)
     require(line(sink,2)==b'R8','delayed release')
     wait(lambda:state(home)[2:]==(0,0),'held shift')
     elapsed=round(1000*(time.monotonic()-start),3)
-    require(available(conn)<size,'body drained')
-    exact(conn,size)
+    before_drain=available(conn)
+    size,_=drain_frame(conn,info)
+    require(size>1_000_000 and waiting<size and before_drain<size,(waiting,before_drain,size))
     no_reply(conn)  # Large image must occupy the window alone.
     ack(conn,epoch,n,1,False)
     for k in range(2,5):

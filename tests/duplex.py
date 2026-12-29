@@ -14,39 +14,44 @@ import tempfile
 import termios
 import time
 
-from auxiliary import HEADER,primary,send,reply,wait
+from auxiliary import primary,send,reply,wait
 from capture import BUILD,process,on_termination
 from desktop import source,desktop_ready,state,terminal,windows,xenv
 from grab import line
 from links import certificates,cli,require,service,tls
+from xbr2 import MAX_BODY,drain_chunked,read_chunk_header,recv_exact
 
 
 def exact(conn,count):
-    result=bytearray()
-    while len(result)<count:
-        block=conn.recv(count-len(result))
-        require(block,'truncated')
-        result.extend(block)
-    return result
+    try:
+        return recv_exact(conn,count)
+    except EOFError:
+        raise RuntimeError('truncated')
 
 
 def frame_header(conn,epoch,base):
     for i in range(2):
-        magic,ver,tag,size,flags,e,n=HEADER.unpack(exact(conn,HEADER.size))
-        require((magic,ver,e)==(b'XBR1',1,epoch) and size<=36*1024**2,'header')
+        lane,tag,chunk_len,flags,e,n,has_more,hdr_len=read_chunk_header(conn,MAX_BODY)
+        require(e==epoch,'header')
         if i==0 and tag==34:
-            require(n==base and size<=65544 and not flags,'cursor')
-            exact(conn,size)
+            require(n==base and not flags and chunk_len<=65544,'cursor')
+            cursor_body,_=drain_chunked(conn,lane,tag,chunk_len,flags,e,n,has_more,hdr_len,65544)
+            require(cursor_body<=65544,'cursor')
             continue
-        require(tag==1 and n>base and flags<=1 and size>0,(tag,n,flags))
-        return n,size
+        require(tag==1 and n>base and flags<=1 and (chunk_len>0 or has_more),(tag,n,flags,chunk_len,has_more))
+        return n,(lane,tag,chunk_len,flags,e,n,has_more,hdr_len)
     raise AssertionError('missing frame')
+
+
+def drain_frame(conn,info):
+    lane,tag,chunk_len,flags,e,n,has_more,hdr_len=info
+    return drain_chunked(conn,lane,tag,chunk_len,flags,e,n,has_more,hdr_len,MAX_BODY)
 
 
 def baseline(conn,epoch,base=0):
     send(conn,32,epoch,base)
-    n,size=frame_header(conn,epoch,base)
-    exact(conn,size)
+    n,info=frame_header(conn,epoch,base)
+    drain_frame(conn,info)
     send(conn,2,epoch,n)
     return n
 
@@ -79,10 +84,11 @@ def pressure(conn,epoch,home,sink,noise,b,crash):
     noise.stdin.flush()
     require(line(noise)==b'ready','noise failed')
     send(conn,32,epoch,base)
-    n,size=frame_header(conn,epoch,base)
+    n,info=frame_header(conn,epoch,base)
+    chunk_len,has_more=info[2],info[6]
     time.sleep(.075)
     pending=available(conn)
-    require(0<pending<size and size>1_000_000,(pending,size))
+    require(pending>0 and (has_more or pending<chunk_len),(pending,chunk_len,has_more))
     start=time.monotonic()
     if crash:
         conn.close()
@@ -91,9 +97,11 @@ def pressure(conn,epoch,home,sink,noise,b,crash):
     require(line(sink,2)==f'R{b}'.encode(),'release delayed by frame')
     wait(lambda:state(home)[2:]==(0,0),'held shift')
     elapsed=round(1000*(time.monotonic()-start),3)
+    size=None
     if not crash:
-        require(available(conn)<size,'frame unexpectedly drained')
-        exact(conn,size)
+        before_drain=available(conn)
+        size,_=drain_frame(conn,info)
+        require(size>1_000_000 and pending<size and before_drain<size,(pending,before_drain,size))
         send(conn,2,epoch,n)
         send(conn,25,epoch,n)
         require(reply(conn,26)==(epoch,n,b''),'detach')

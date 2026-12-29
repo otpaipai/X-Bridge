@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end v0.8.0 architecture, compatibility, and security verification suite:
 
-1. P0-1: Cross-version Hello/Welcome negotiation (0.6.0, 0.7.0, 0.8.0) and
-   Incompatible (tag 47) rejection for missing baseline / undersized max_body.
+1. P0-1: Clean-slate XBR2 Hello/Welcome negotiation (requiring full 0x7FFFFF
+   baseline) and Incompatible (tag 47) rejection for legacy partial feature
+   masks (0.6-0.9), missing bits, or undersized max_body.
 2. P0-2 & P1-4: Non-admin "(管理员)" badge-spoof stripping across ingress &
    RouteNode, plus shadow Control::Detach immediate splice termination blocking
    post-detach Control::PairDevice takeover.
@@ -36,20 +37,24 @@ import subprocess as sp
 import tempfile
 import threading
 import time
+import tomllib
 
 from capture import BUILD, ROOT, process
 from desktop import source, xenv
 from links import CLIENT, SERVER, certificates, require
+from xbr2 import (
+    HEADER, MAGIC, MAX_BODY, NEGOTIATE as FEATURES, VERSION as PROTO_VERSION,
+    recv_exact as _xbr2_recv_exact, recv_packet, send_packet,
+)
 
-HEADER_FMT = '<4sHHIIQQ'
-HEADER_LEN = 32
-MAGIC = b'XBR1'
-PROTO_VERSION = 1
+HEADER_FMT = HEADER.format
+HEADER_LEN = HEADER.size
 MAX_BODY_V06 = 36 * 1024 * 1024
-MAX_BODY = 72 * 1024 * 1024
 FEATURES_V06 = 0x7FFF
 FEATURES_V07 = 0xFFFF
 FEATURES_V08 = 0x1FFFF
+FEATURES_V09 = 0x3FFFF
+VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 
 TAG_FRAME = 1
 TAG_HELLO = 16
@@ -109,27 +114,16 @@ def unpack_req(body: bytes) -> tuple[int, int, str]:
 
 
 def send_pkt(sock: socket.socket, tag: int, body: bytes = b'', epoch: int = 0, frame: int = 0, flags: int = 0) -> None:
-    head = struct.pack(HEADER_FMT, MAGIC, PROTO_VERSION, tag, len(body), flags, epoch, frame)
-    sock.sendall(head + body)
+    send_packet(sock, tag, body, epoch, frame, flags)
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise EOFError(f'EOF after {len(buf)}/{n} bytes')
-        buf.extend(chunk)
-    return bytes(buf)
+    return _xbr2_recv_exact(sock, n)
 
 
 def recv_pkt(sock: socket.socket, timeout: float = 10.0) -> tuple[int, int, int, int, bytes]:
     sock.settimeout(timeout)
-    head = recv_exact(sock, HEADER_LEN)
-    magic, ver, tag, length, flags, epoch, frame = struct.unpack(HEADER_FMT, head)
-    require(magic == MAGIC and ver == PROTO_VERSION, ('bad frame header', magic, ver, tag))
-    require(length <= MAX_BODY, ('oversized frame', length))
-    body = recv_exact(sock, length) if length else b''
+    tag, flags, epoch, frame, body, _ = recv_packet(sock, MAX_BODY)
     return tag, flags, epoch, frame, body
 
 
@@ -140,7 +134,7 @@ def unix_connect(path: Path) -> socket.socket:
     return s
 
 
-def unix_hello(path: Path, features: int = FEATURES_V08, max_body: int = MAX_BODY, version: str = '0.8.0'):
+def unix_hello(path: Path, features: int = FEATURES, max_body: int = MAX_BODY, version: str = VERSION):
     s = unix_connect(path)
     send_pkt(s, TAG_HELLO, pack_hello(features, max_body, version))
     tag, _flags, _epoch, _frame, body = recv_pkt(s)
@@ -242,12 +236,10 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
     with process([str(SERVER), 'serve', '--socket', str(sock), *source(profiles)], stdout=sp.PIPE, stderr=sp.PIPE, text=True) as srv:
         wait_socket(sock, proc=srv)
 
-        # 0.6.0, 0.7.0, 0.8.0 must all succeed and echo compatible Requirements.
+        # Unified XBR2 baseline (0x7FFFFF) succeeds for any max_body >= 4 MiB.
         for feat, mbody, ver in [
-            (FEATURES_V06, MAX_BODY_V06, '0.6.0'),
-            (FEATURES_V07, MAX_BODY, '0.7.0'),
-            (FEATURES_V08, MAX_BODY, '0.8.0'),
-            (0x3FFFF, MAX_BODY, '0.9.0'),
+            (FEATURES, MAX_BODY, VERSION),
+            (FEATURES, 4 * 1024 * 1024, VERSION),
         ]:
             s, tag, body = unix_hello(sock, feat, mbody, ver)
             try:
@@ -260,18 +252,25 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
             finally:
                 s.close()
 
-        # Missing baseline bit (0x1ffe drops bit 0) -> Incompatible (tag 47).
-        s, tag, body = unix_hello(sock, 0x1FFE, MAX_BODY, '0.4.0')
-        try:
-            require(tag == TAG_INCOMPATIBLE, ('missing baseline must reject with Incompatible', tag))
-            got_f, got_m, _got_v = unpack_req(body)
-            # The server advertises its own feature set: 0.8 bits plus any newer ones (0.9 adds FEAT_MFA_DLP).
-            require(got_f & FEATURES_V08 == FEATURES_V08 and got_m == MAX_BODY, ('bad Incompatible payload', got_f, got_m))
-        finally:
-            s.close()
+        # Legacy v0.6-v0.9 partial feature masks and missing bits -> Incompatible (tag 47).
+        for feat, mbody, ver in [
+            (FEATURES_V06, MAX_BODY_V06, '0.6.0'),
+            (FEATURES_V07, MAX_BODY, '0.7.0'),
+            (FEATURES_V08, MAX_BODY, '0.8.0'),
+            (FEATURES_V09, MAX_BODY, '0.9.0'),
+            (0x1FFE, MAX_BODY, '0.4.0'),
+            (FEATURES ^ (1 << 22), MAX_BODY, VERSION),
+        ]:
+            s, tag, body = unix_hello(sock, feat, mbody, ver)
+            try:
+                require(tag == TAG_INCOMPATIBLE, ('partial feature mask must reject with Incompatible', ver, hex(feat), tag))
+                got_f, got_m, _got_v = unpack_req(body)
+                require(got_f == FEATURES and got_m == MAX_BODY, ('bad Incompatible payload', got_f, got_m))
+            finally:
+                s.close()
 
         # Undersized max_body (1 MiB < 4 MiB floor) -> Incompatible (tag 47).
-        s, tag, _body = unix_hello(sock, FEATURES_V08, 1024 * 1024, '0.8.0')
+        s, tag, _body = unix_hello(sock, FEATURES, 1024 * 1024, VERSION)
         try:
             require(tag == TAG_INCOMPATIBLE, ('undersized max_body must reject with Incompatible', tag))
         finally:
@@ -353,7 +352,7 @@ def test_p0_2_and_p1_4_badge_strip_and_shadow_detach(work: Path) -> None:
         shadow = ctx.wrap_socket(raw_tcp, server_hostname='localhost')
         stack.callback(shadow.close)
 
-        send_pkt(shadow, TAG_HELLO, pack_hello(FEATURES_V08, MAX_BODY, '0.8.0'))
+        send_pkt(shadow, TAG_HELLO, pack_hello(FEATURES, MAX_BODY, VERSION))
         stag, _, _, _, _ = recv_pkt(shadow)
         require(stag == TAG_WELCOME, ('shadow hello via ingress failed', stag))
 
@@ -812,7 +811,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix='xb-v08-sec-') as td:
         work = Path(td)
         tests = [
-            ('P0-1 cross-version Hello/Welcome negotiation', lambda: test_p0_1_cross_version_negotiation(work)),
+            ('P0-1 XBR2 unified Hello/Welcome negotiation', lambda: test_p0_1_cross_version_negotiation(work)),
             ('P0-2 & P1-4 badge spoof strip & post-detach PairDevice block', lambda: test_p0_2_and_p1_4_badge_strip_and_shadow_detach(work)),
             ('P0-3 & P0-4 single-authority revocation & 02750/0640 store', lambda: test_p0_3_and_p0_4_device_revocation_and_shared_perms(work)),
             ('P1-3 & P1-2 PAM broker socket & LDAP UID >= 100000', lambda: test_p1_3_and_p1_2_pam_broker_and_activate_uid(work)),
