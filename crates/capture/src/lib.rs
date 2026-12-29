@@ -1,6 +1,8 @@
 //! Translate the private X server slot into portable drawing operations.
 #![forbid(unsafe_code)]
 use xb_protocol::*;
+pub mod alpha;
+pub mod composite;
 pub mod layers;
 pub mod masks;
 pub mod metrics;
@@ -30,6 +32,10 @@ pub struct Capture {
     pub scene: Option<scene::Scene>,
     pub redirected_subtrees: u32,
     pub stopped_after: u32,
+    pub alpha_glyphs: Vec<alpha::AlphaGlyphDef>,
+    pub alpha_runs: Vec<alpha::AlphaGlyphRun>,
+    pub layers: Option<composite::LayerFrame>,
+    pub layer_flags: u32,
 }
 
 impl Capture {
@@ -102,7 +108,25 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
     }
     let metrics_tag = r.u32()?;
     let metrics_bytes = r.u32()? as usize;
-    r.take(HEADER_SIZE - 96)?;
+    let alpha_tag = r.u32()?;
+    let alpha_bytes = r.u32()? as usize;
+    let alpha_defs_hdr = r.u32()? as usize;
+    let layers_tag = r.u32()?;
+    let layers_bytes = r.u32()? as usize;
+    let layer_count_hdr = r.u32()? as usize;
+    let layer_flags = r.u32()?;
+    let reserved_zero = r.u32()?;
+    if reserved_zero != 0
+        || (layer_flags & !(composite::LAYER_FLAG_FALLBACK | composite::LAYER_FLAG_ACTIVE)) != 0
+        || (layer_flags == (composite::LAYER_FLAG_FALLBACK | composite::LAYER_FLAG_ACTIVE))
+    {
+        return Err(Error::Unsupported);
+    }
+    if alpha_bytes > alpha::MAX_ALPHA_GLYPH_BYTES
+        || layers_bytes > composite::MAX_LAYER_SECTION_BYTES
+    {
+        return Err(Error::Limit);
+    }
     let mut records = Reader::new(r.take(n * OP_SIZE)?);
     let mut payload = Reader::new(r.take(read)?);
     let scene = match (tag, tree_bytes, nodes) {
@@ -114,8 +138,39 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
     };
     let mut bitmaps = Reader::new(r.take(mask_bytes)?);
     let metrics = metrics::read(&mut r, metrics_tag, metrics_bytes)?;
+    let (alpha_glyphs, raw_alpha_runs) = match (alpha_tag, alpha_bytes, alpha_defs_hdr) {
+        (0, 0, 0) => (Vec::new(), Vec::new()),
+        (alpha::TAG, 8..=alpha::MAX_ALPHA_GLYPH_BYTES, 1..=alpha::MAX_ALPHA_GLYPHS) => {
+            if flags & (RESET | PIXELS) != 0 {
+                return Err(Error::Unsupported);
+            }
+            alpha::parse_section(r.take(alpha_bytes)?, alpha_defs_hdr)?
+        }
+        _ => return Err(Error::Unsupported),
+    };
+    let layers = match (layers_tag, layers_bytes, layer_count_hdr, layer_flags) {
+        (0, 0, 0, 0) | (0, 0, 0, composite::LAYER_FLAG_FALLBACK) => None,
+        (
+            composite::TAG,
+            16..=composite::MAX_LAYER_SECTION_BYTES,
+            0..=composite::MAX_COMPOSITE_LAYERS,
+            composite::LAYER_FLAG_ACTIVE,
+        ) => {
+            if flags & (RESET | PIXELS) != 0 {
+                return Err(Error::Unsupported);
+            }
+            Some(composite::parse_section(
+                r.take(layers_bytes)?,
+                layer_count_hdr,
+                size,
+            )?)
+        }
+        _ => return Err(Error::Unsupported),
+    };
     r.end()?;
     let mut ops = Vec::with_capacity(n);
+    let mut alpha_runs = Vec::with_capacity(raw_alpha_runs.len());
+    let mut raw_alpha_iter = raw_alpha_runs.into_iter();
     let mut masks = masks::Dictionary::default();
     let mut group = 0;
     let mut moved = 0;
@@ -153,6 +208,35 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
                 rect.checked(size)?;
                 let rows = (0..h).map(|_| bitmaps.u32()).collect::<Result<_>>()?;
                 masks.paint(&mut ops, Bitmap { width: w, rows }, rect, arg, None)?;
+            }
+            11 => {
+                if flags & (RESET | PIXELS) != 0
+                    || arg > 0xffffff
+                    || sx != 0
+                    || sy != 0
+                    || src.id as usize != alpha_runs.len()
+                {
+                    return Err(Error::Unsupported);
+                }
+                let target_size = if dst == ROOT {
+                    size
+                } else if let Some((lsize, _)) = layers.as_ref().and_then(|lf| lf.find(dst)) {
+                    lsize
+                } else {
+                    return Err(Error::Missing);
+                };
+                rect.checked(target_size)?;
+                let glyphs = raw_alpha_iter.next().ok_or(Error::Sequence)?;
+                if src.generation as usize != glyphs.len() {
+                    return Err(Error::Length);
+                }
+                alpha_runs.push(alpha::AlphaGlyphRun {
+                    after_op: ops.len(),
+                    dst,
+                    clip: rect,
+                    fg: arg,
+                    glyphs,
+                });
             }
             1 => ops.push(Op::Create {
                 dst,
@@ -262,6 +346,9 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
     records.end()?;
     payload.end()?;
     bitmaps.end()?;
+    if raw_alpha_iter.next().is_some() {
+        return Err(Error::Sequence);
+    }
     if ops.len() > MAX_OPS {
         return Err(Error::Limit);
     }
@@ -280,6 +367,10 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
         redirected_subtrees,
         stopped_after,
         scene,
+        alpha_glyphs,
+        alpha_runs,
+        layers,
+        layer_flags,
         flags,
         read,
         dirty,
