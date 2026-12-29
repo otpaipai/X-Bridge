@@ -14,8 +14,8 @@ pub mod window;
 pub use codec::{
     APPLIED, FRAME, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
     OP_ALPHA_GLYPH_DEF, OP_CREATE_LAYER, OP_DROP_LAYER, OP_GLYPH_RUN, OP_PREVIEW_PATCH,
-    OP_SET_SCENE, OP_UPDATE_LAYER, Packet, Reader, applied, check_frame_body_limit, decode_frame,
-    encode_frame, estimate_frame_body_bytes, estimate_op_body_bytes, parse_applied,
+    OP_SET_SCENE, OP_UPDATE_LAYER, PREVIEW_FRAME, Packet, Reader, applied, check_frame_body_limit,
+    decode_frame, encode_frame, estimate_frame_body_bytes, estimate_op_body_bytes, parse_applied,
 };
 
 pub const MAX_SIDE: u32 = 8192;
@@ -241,13 +241,19 @@ impl Bitmap {
     }
 }
 
-/// A8 coverage glyph mask (`0` = transparent, `255` = full foreground coverage).
-/// Row-major layout with `alpha.len() == usize::from(width) * usize::from(height)`.
+/// A8 coverage or subpixel LCD component-alpha glyph mask.
+///
+/// Row-major layout:
+/// - `subpixel == false`: A8 coverage (`0` = transparent, `255` = full foreground),
+///   `alpha.len() == usize::from(width) * usize::from(height)`.
+/// - `subpixel == true`: BGRA component coverage `(cb, cg, cr, ca)` per pixel,
+///   `alpha.len() == usize::from(width) * usize::from(height) * 4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlphaGlyph {
     pub index: u16,
     pub width: u8,
     pub height: u8,
+    pub subpixel: bool,
     pub alpha: Vec<u8>,
 }
 
@@ -261,7 +267,9 @@ impl AlphaGlyph {
         {
             return Err(Error::Bounds);
         }
-        if self.alpha.len() != usize::from(self.width) * usize::from(self.height) {
+        let pixels = usize::from(self.width) * usize::from(self.height);
+        let expected = if self.subpixel { pixels * 4 } else { pixels };
+        if self.alpha.len() != expected {
             return Err(Error::Length);
         }
         Ok(())

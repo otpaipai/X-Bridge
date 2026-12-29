@@ -320,10 +320,7 @@ impl Tile {
         let mut first_diff = None;
         for (dy, row) in self.rows().enumerate() {
             let slice = &input[row];
-            if let Some(dx) = slice
-                .iter()
-                .position(|&p| u32::from_le_bytes(p) != first_u32)
-            {
+            if let Some(dx) = find_first_diff_pixel(slice, first) {
                 pos += dx;
                 first_diff = Some((dy, dx));
                 break;
@@ -387,16 +384,12 @@ impl Tile {
                     continue;
                 }
                 let dx_start = c - row_base;
-                for &p in &input[row_start + dx_start..row_start + row_len] {
-                    alpha_diff |= p[3] ^ first_a;
-                    c += 1;
-                    if alpha_diff != 0 {
-                        break;
-                    }
-                }
-                if alpha_diff != 0 {
+                let rem = &input[row_start + dx_start..row_start + row_len];
+                if alpha_differs(rem, first_a) {
+                    alpha_diff = 1;
                     break;
                 }
+                c += rem.len();
             }
         }
 
@@ -521,12 +514,10 @@ impl Tile {
             let mut dst = 0usize;
             let raw_bgr = &mut scratch.raw_bgr[..count * 3];
             for row in self.rows() {
-                for p in &input[row] {
-                    raw_bgr[dst] = p[0];
-                    raw_bgr[dst + 1] = p[1];
-                    raw_bgr[dst + 2] = p[2];
-                    dst += 3;
-                }
+                let src = &input[row];
+                let out_len = src.len() * 3;
+                pack_bgra_to_bgr(src, &mut raw_bgr[dst..dst + out_len]);
+                dst += out_len;
             }
             out.extend_from_slice(raw_bgr);
         }
@@ -595,6 +586,66 @@ impl Tile {
             }
             cursor += w;
         }
+    }
+}
+
+/// Branchless 32-byte (8-pixel) chunked solid-prefix scanner.
+#[inline]
+fn find_first_diff_pixel(slice: &[Color], first: Color) -> Option<usize> {
+    let first_u32 = u32::from_le_bytes(first);
+    let (chunks, tail) = slice.as_chunks::<8>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let mut diff = 0u32;
+        for &p in chunk {
+            diff |= u32::from_le_bytes(p) ^ first_u32;
+        }
+        if diff != 0 {
+            let off = chunk
+                .iter()
+                .position(|&p| u32::from_le_bytes(p) != first_u32)
+                .unwrap();
+            return Some(ci * 8 + off);
+        }
+    }
+    tail.iter()
+        .position(|&p| u32::from_le_bytes(p) != first_u32)
+        .map(|i| chunks.len() * 8 + i)
+}
+
+/// Branchless 32-byte (8-pixel) chunked check for any alpha byte != `first_a`.
+#[inline]
+fn alpha_differs(slice: &[Color], first_a: u8) -> bool {
+    let (chunks, tail) = slice.as_chunks::<8>();
+    for chunk in chunks {
+        let mut diff = 0u8;
+        for &p in chunk {
+            diff |= p[3] ^ first_a;
+        }
+        if diff != 0 {
+            return true;
+        }
+    }
+    let mut diff = 0u8;
+    for &p in tail {
+        diff |= p[3] ^ first_a;
+    }
+    diff != 0
+}
+
+/// Branchless 32-byte-in (8 BGRA pixels) -> 24-byte-out packed BGR conversion.
+#[inline]
+fn pack_bgra_to_bgr(src: &[Color], dst: &mut [u8]) {
+    let (in_chunks, in_tail) = src.as_chunks::<8>();
+    let (out_chunks, out_tail) = dst.as_chunks_mut::<24>();
+    for (ic, oc) in in_chunks.iter().zip(out_chunks) {
+        *oc = [
+            ic[0][0], ic[0][1], ic[0][2], ic[1][0], ic[1][1], ic[1][2], ic[2][0], ic[2][1],
+            ic[2][2], ic[3][0], ic[3][1], ic[3][2], ic[4][0], ic[4][1], ic[4][2], ic[5][0],
+            ic[5][1], ic[5][2], ic[6][0], ic[6][1], ic[6][2], ic[7][0], ic[7][1], ic[7][2],
+        ];
+    }
+    for (p, o) in in_tail.iter().zip(out_tail.as_chunks_mut::<3>().0) {
+        *o = [p[0], p[1], p[2]];
     }
 }
 

@@ -451,8 +451,53 @@ fn phase2_ops_12_to_17_roundtrip_and_reject_bad_bounds() {
         index: 4095,
         width: 2,
         height: 3,
+        subpixel: false,
         alpha: vec![0, 64, 128, 192, 254, 255],
     };
+    let lcd_glyph = AlphaGlyph {
+        index: 4094,
+        width: 2,
+        height: 2,
+        subpixel: true,
+        alpha: vec![0, 64, 128, 255, 10, 20, 30, 40, 255, 128, 64, 0, 1, 2, 3, 4],
+    };
+    let lcd_pkt = encode_frame(&Frame {
+        stamp: Stamp { epoch: 5, frame: 2 },
+        base: 1,
+        size,
+        ops: vec![Op::DefineAlphaGlyph(lcd_glyph.clone())],
+    })
+    .unwrap();
+    // Width byte sits at body[20 frame hdr + 12 op hdr + 2 index = 34], with 0x80 bit set.
+    assert_eq!(lcd_pkt.body[34], 0x80 | 2);
+    assert_eq!(
+        decode_frame(&lcd_pkt).unwrap().ops,
+        vec![Op::DefineAlphaGlyph(lcd_glyph.clone())]
+    );
+    // Reject bad LCD width (0x80 | 0 and 0x80 | 65) and mismatched A8/BGRA lengths.
+    for raw_w in [0x80u8, 0x80 | (MAX_ALPHA_GLYPH_SIDE + 1)] {
+        let mut bad = lcd_pkt.clone();
+        bad.body[34] = raw_w;
+        assert_eq!(decode_frame(&bad), Err(Error::Bounds));
+    }
+    assert_eq!(
+        AlphaGlyph {
+            subpixel: true,
+            alpha: vec![0; 4], // A8 length instead of BGRA 16
+            ..lcd_glyph.clone()
+        }
+        .check(),
+        Err(Error::Length)
+    );
+    assert_eq!(
+        AlphaGlyph {
+            subpixel: false,
+            alpha: vec![0; 16], // BGRA length instead of A8 4
+            ..lcd_glyph
+        }
+        .check(),
+        Err(Error::Length)
+    );
     let run = Op::GlyphRun {
         dst: ROOT,
         clip: Rect {
@@ -738,6 +783,7 @@ fn estimate_frame_body_bytes_bounds_encoded_size_and_enforces_limit() {
                 index: 0,
                 width: 2,
                 height: 2,
+                subpixel: false,
                 alpha: vec![1, 2, 3, 4],
             }),
             Op::CreateLayer {
