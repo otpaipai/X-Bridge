@@ -682,3 +682,90 @@ async fn wrong_reliable_lane_and_wrong_body_budget_are_rejected() -> Result<()> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn paired_preview_delivers_tag4_intact_without_self_cancel() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
+    let conn = connection(&client);
+    let before_resets = conn.stats().frame_rx.reset_stream;
+
+    let pv = preview(8192);
+    let marker = frame(20);
+    let opened = wr.send_paired_preview(&pv, &marker).await?;
+    assert!(opened);
+
+    let mut got_preview = None;
+    let mut got_marker = None;
+    for _ in 0..2 {
+        let p = timeout(HANDSHAKE, client.read(MAX_BODY)).await??;
+        if p.tag == PREVIEW_FRAME_TAG {
+            got_preview = Some(p);
+        } else {
+            got_marker = Some(p);
+        }
+    }
+    assert_eq!(got_preview, Some(pv));
+    assert_eq!(got_marker, Some(marker));
+    assert_eq!(conn.stats().frame_rx.reset_stream - before_resets, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconsumed_768k_paired_preview_does_not_stall_reliable_frame() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
+    let conn = connection(&client);
+
+    // 768 KiB exceeds Quinn's default per-stream send window.
+    let big = preview(768 * 1024);
+    let marker = frame(20);
+    let (opened, got_marker) = timeout(Duration::from_millis(150), async {
+        tokio::try_join!(wr.send_paired_preview(&big, &marker), client.read(MAX_BODY),)
+    })
+    .await
+    .expect("paired preview must not stall reliable marker > 150ms")?;
+    assert!(opened);
+    assert_eq!(got_marker, marker);
+
+    // Peer opens uni-stream WITHOUT reading/draining it.
+    let mut uni = timeout(HANDSHAKE, conn.accept_uni()).await??;
+
+    // Subsequent reliable FRAME must finish promptly and reset the stalled preview.
+    let reliable = frame(8192);
+    let ((), got_reliable) = timeout(Duration::from_millis(150), async {
+        tokio::try_join!(wr.send(&reliable), client.read(MAX_BODY))
+    })
+    .await
+    .expect("stalled 768 KiB preview must not stall following reliable FRAME > 150ms")?;
+    assert_eq!(got_reliable, reliable);
+    assert_eq!(
+        timeout(HANDSHAKE, uni.received_reset()).await??,
+        Some(1u32.into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_ephemeral_preview_leaves_no_dangling_uni_stream_on_drain() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
+    let conn = connection(&client);
+
+    let big = preview(768 * 1024);
+    let marker = frame(20);
+    assert!(wr.send_paired_preview(&big, &marker).await?);
+    assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, marker);
+    let mut uni = timeout(HANDSHAKE, conn.accept_uni()).await??;
+
+    // Transition out of window back to resize/control.
+    wr.cancel_ephemeral_preview();
+    assert_eq!(
+        timeout(HANDSHAKE, uni.received_reset()).await??,
+        Some(1u32.into())
+    );
+    Ok(())
+}

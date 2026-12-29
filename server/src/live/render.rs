@@ -105,6 +105,7 @@ impl Update {
 
     pub fn bytes(&self) -> usize {
         Self::packet_wire_bytes(&self.image)
+            + self.preview.as_ref().map_or(0, Self::packet_wire_bytes)
             + self.cursor.as_ref().map_or(0, Self::packet_wire_bytes)
             + self.assist.as_ref().map_or(0, Self::packet_wire_bytes)
     }
@@ -117,6 +118,12 @@ impl Update {
             writer.send(cursor).await?;
         }
         if let Some(preview) = &self.preview {
+            if self.image.tag == xb_protocol::FRAME {
+                // Paired pure-preview delivery: start tag=4 non-blockingly and send
+                // the zero-op reliable FRAME marker without cancelling this preview.
+                let _ = writer.send_paired_preview(preview, &self.image).await?;
+                return Ok(());
+            }
             // Best-effort ephemeral overlay: skip cleanly on busy TCP or legacy single-stream.
             let _ = writer.send_ephemeral_preview(preview).await?;
         }
@@ -126,7 +133,11 @@ impl Update {
 
 pub(super) enum Sample {
     Poll(oneshot::Sender<()>),
-    Window { arm: bool, flow: stats::Flow },
+    Window {
+        arm: bool,
+        flow: stats::Flow,
+        ephemeral_preview: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1369,6 +1380,32 @@ impl RenderCore {
             .map_err(Into::into)
     }
 
+    fn encode_update_packets(
+        &mut self,
+        frame: &Frame,
+        ephemeral_preview: bool,
+    ) -> Result<(Option<Packet>, Packet)> {
+        let is_pure_preview = frame.base != 0
+            && !frame.ops.is_empty()
+            && frame
+                .ops
+                .iter()
+                .all(|op| matches!(op, Op::PreviewPatch { .. }));
+        if ephemeral_preview
+            && is_pure_preview
+            && let Ok(preview_pkt) = self.encode_ephemeral_preview(frame)
+        {
+            let marker = Frame {
+                stamp: frame.stamp,
+                base: frame.base,
+                size: frame.size,
+                ops: Vec::new(),
+            };
+            return Ok((Some(preview_pkt), self.encode_reliable_frame(&marker)?));
+        }
+        Ok((None, self.encode_reliable_frame(frame)?))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_frame(
         &mut self,
@@ -1740,41 +1777,23 @@ impl RenderCore {
             s.planned(delta, moves)?;
         }
         ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
-        let reset = planned.as_ref().is_some_and(|frame| frame.base == 0);
-        let is_window_sample = matches!(sample, Sample::Window { .. });
-        let preview = if is_window_sample
-            && let Some(frame) = &planned
-            && frame.base != 0
-        {
-            let ops: Vec<Op> = frame
-                .ops
-                .iter()
-                .filter(|op| matches!(op, Op::PreviewPatch { .. }))
-                .cloned()
-                .collect();
-            if ops.is_empty() {
-                None
-            } else {
-                let preview_frame = Frame {
-                    stamp: frame.stamp,
-                    base: frame.base,
-                    size: frame.size,
-                    ops,
-                };
-                self.encode_ephemeral_preview(&preview_frame).ok()
+        let ephemeral_preview = matches!(
+            sample,
+            Sample::Window {
+                ephemeral_preview: true,
+                ..
             }
-        } else {
-            None
-        };
-        let image = if let Some(frame) = &planned {
+        );
+        let reset = planned.as_ref().is_some_and(|frame| frame.base == 0);
+        let (preview, image) = if let Some(frame) = &planned {
             // The ordinary Poll path must read input while encoding,
             // including when the downstream packet is not ready yet.
             if let Sample::Poll(ack) = sample {
                 let _ = ack.send(());
             }
-            self.encode_reliable_frame(frame)?
+            self.encode_update_packets(frame, ephemeral_preview)?
         } else {
-            idle(previous)
+            (None, idle(previous))
         };
         let update = Update {
             preview,
@@ -2591,6 +2610,27 @@ mod tests {
             motion: false,
         };
         assert_eq!(bulk_small.bytes(), HEADER + 16);
+
+        let paired_u = Update {
+            preview: Some(Packet {
+                tag: xb_protocol::PREVIEW_FRAME,
+                flags: 1,
+                stamp: Stamp { epoch: 1, frame: 9 },
+                body: vec![0u8; 8192],
+            }),
+            image: Packet {
+                tag: xb_protocol::FRAME,
+                flags: 0,
+                stamp: Stamp { epoch: 1, frame: 9 },
+                body: vec![0u8; 20],
+            },
+            cursor: None,
+            assist: None,
+            reset: false,
+            move_groups: 0,
+            motion: false,
+        };
+        assert_eq!(paired_u.bytes(), HEADER + 20 + HEADER + 8192);
     }
 
     #[test]
@@ -6097,6 +6137,58 @@ mod tests {
         assert_eq!(cont_pkt.flags & ZSTD_STREAM_RESET, 0);
         let decoded_cont = decode_live_with_scratch(&cont_pkt, &mut view_scratch)?;
         assert_eq!(decoded_cont, cont);
+
+        // Pure-preview split helper encodes ephemeral tag=4 plus zero-op reliable marker FRAME.
+        let (pv_opt, img_pkt) =
+            core.encode_update_packets(&preview, /* ephemeral_preview */ true)?;
+        let pv_pkt = pv_opt.expect("pure preview over multistream QUIC emits tag=4");
+        assert_eq!(pv_pkt.tag, xb_protocol::PREVIEW_FRAME);
+        let marker_decoded = decode_live_with_scratch(&img_pkt, &mut view_scratch)?;
+        assert!(marker_decoded.ops.is_empty());
+        assert_eq!(marker_decoded.stamp, preview.stamp);
+        assert_eq!(marker_decoded.base, preview.base);
+        view_scratch.recycle(marker_decoded);
+
+        // Non-QUIC / single-stream keeps pure preview inside the reliable FRAME only.
+        let (pv_none, single_pkt) =
+            core.encode_update_packets(&preview, /* ephemeral_preview */ false)?;
+        assert!(pv_none.is_none());
+        let single_decoded = decode_live_with_scratch(&single_pkt, &mut view_scratch)?;
+        assert_eq!(single_decoded.ops, preview.ops);
+        view_scratch.recycle(single_decoded);
+
+        // Mixed frames always stay reliable-only even when multistream QUIC is active.
+        let mixed = Frame {
+            stamp: Stamp {
+                epoch: 21,
+                frame: 7,
+            },
+            base: 6,
+            size,
+            ops: vec![
+                Op::Fill {
+                    dst: ROOT,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        size: Size { w: 4, h: 4 },
+                    },
+                    rgb: 0x010203,
+                },
+                Op::PreviewPatch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    sample_size: Size { w: 64, h: 48 },
+                    data: [12, 34, 56, 255].repeat(64 * 48),
+                },
+            ],
+        };
+        let (mixed_pv, mixed_pkt) =
+            core.encode_update_packets(&mixed, /* ephemeral_preview */ true)?;
+        assert!(mixed_pv.is_none());
+        let mixed_decoded = decode_live_with_scratch(&mixed_pkt, &mut view_scratch)?;
+        assert_eq!(mixed_decoded.ops.len(), 2);
+        view_scratch.recycle(mixed_decoded);
         Ok(())
     }
 }

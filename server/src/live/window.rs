@@ -494,7 +494,11 @@ impl Stream {
                     // Arm as part of publication, before the server can draw
                     // again. A stale hint can only cause an extra sample.
                     armed = renderer.wake.is_some() && !draining;
-                    let sample = Sample::Window { arm: armed, flow };
+                    let sample = Sample::Window {
+                        arm: armed,
+                        flow,
+                        ephemeral_preview: writer.supports_ephemeral_preview() && !draining,
+                    };
                     let update;
                     (renderer, update) = renderer
                         .prepare(lease, previous, false, Vec::new(), sample)
@@ -573,6 +577,7 @@ impl Stream {
                 biased;
                 changed = active_watch.changed() => {
                     if changed.is_err() || !*active_watch.borrow() {
+                        writer.cancel_ephemeral_preview();
                         return Ok(WindowOutcome::Evicted);
                     }
                 }
@@ -599,6 +604,7 @@ impl Stream {
                                         q.tail
                                     }
                                 };
+                                writer.cancel_ephemeral_preview();
                                 let _ = writer
                                     .send(&Control::Complete(final_stamp).encode()?)
                                     .await;
@@ -623,6 +629,8 @@ impl Stream {
             }
         }
         let (confirmed, serial) = conf_done.unwrap();
+        // Ensure no dangling out-of-band preview uni-stream survives into resize/control.
+        writer.cancel_ephemeral_preview();
         Ok(WindowOutcome::Drained(
             Box::new(prod_renderer.unwrap()),
             confirmed,

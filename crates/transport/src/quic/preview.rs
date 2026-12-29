@@ -6,7 +6,7 @@ use quinn::{Connection, RecvStream, SendStream, WriteError};
 use std::{
     future::poll_fn,
     pin::{Pin, pin},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 use tokio::time::{Instant, timeout, timeout_at};
@@ -35,18 +35,18 @@ impl Slot {
 
 pub(crate) struct Sender {
     conn: Connection,
-    slot: Mutex<Slot>,
+    slot: Arc<Mutex<Slot>>,
 }
 
 // The stream stays in the slot, even while blocked on flow control. Another
 // writer can RESET_STREAM immediately without waiting for this task to run.
-struct Attempt<'a> {
-    slot: &'a Mutex<Slot>,
+struct Attempt {
+    slot: Arc<Mutex<Slot>>,
     seq: u64,
     finished: bool,
 }
 
-impl Drop for Attempt<'_> {
+impl Drop for Attempt {
     fn drop(&mut self) {
         if !self.finished {
             let mut slot = self.slot.lock().unwrap();
@@ -61,7 +61,7 @@ impl Sender {
     pub(super) fn new(conn: Connection) -> Self {
         Self {
             conn,
-            slot: Mutex::default(),
+            slot: Arc::default(),
         }
     }
 
@@ -74,6 +74,124 @@ impl Sender {
         let mut slot = self.slot.lock().unwrap();
         slot.cancel();
         slot.seq
+    }
+
+    /// Start sending a best-effort preview on a fresh uni-stream without
+    /// blocking on QUIC flow control. Returns `(opened, obsolete_floor)` where
+    /// `obsolete_floor` discards all prior previews while keeping this one
+    /// alive when written into a paired reliable `FRAME` fence.
+    pub(crate) fn start(&self, p: &Packet) -> Result<(bool, u64)> {
+        ensure!(
+            self.conn.side().is_server(),
+            "only the server may send QUIC previews"
+        );
+        let (mut attempt, seq, floor) = {
+            let mut slot = self.slot.lock().unwrap();
+            slot.cancel();
+            let floor = slot.seq;
+            // Never queue a preview waiting for another MAX_STREAMS grant.
+            let mut open = pin!(self.conn.open_uni());
+            let Poll::Ready(result) = open.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                return Ok((false, floor));
+            };
+            let stream = result?;
+            stream.set_priority(-1)?;
+            slot.seq = slot
+                .seq
+                .checked_add(1)
+                .ok_or(xb_protocol::Error::Sequence)?;
+            let seq = slot.seq;
+            slot.stream = Some(stream);
+            (
+                Attempt {
+                    slot: Arc::clone(&self.slot),
+                    seq,
+                    finished: false,
+                },
+                seq,
+                floor,
+            )
+        };
+        let seq_bytes = seq.to_le_bytes();
+        let header = p.header()?;
+        let parts: [&[u8]; 3] = [seq_bytes.as_slice(), &header, &p.body];
+        let mut part_idx = 0usize;
+        let mut off = 0usize;
+        let pending_tail = {
+            let mut slot = self.slot.lock().unwrap();
+            if slot.seq != attempt.seq || slot.stream.is_none() {
+                return Ok((false, seq));
+            }
+            let stream = slot.stream.as_mut().unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if part_idx >= parts.len() {
+                    stream.finish()?;
+                    slot.waiter = None;
+                    attempt.finished = true;
+                    return Ok((true, floor));
+                }
+                let buf = &parts[part_idx][off..];
+                if buf.is_empty() {
+                    part_idx += 1;
+                    off = 0;
+                    continue;
+                }
+                match Pin::new(&mut *stream).poll_write(&mut cx, buf) {
+                    Poll::Ready(Ok(n)) => off += n,
+                    Poll::Ready(Err(WriteError::Stopped(_) | WriteError::ClosedStream)) => {
+                        slot.cancel();
+                        return Ok((false, seq));
+                    }
+                    Poll::Ready(Err(e)) => return Err(e.into()),
+                    Poll::Pending => {
+                        let rem_len: usize = parts[part_idx][off..].len()
+                            + parts[part_idx + 1..].iter().map(|s| s.len()).sum::<usize>();
+                        let mut rem = Vec::with_capacity(rem_len);
+                        rem.extend_from_slice(&parts[part_idx][off..]);
+                        for tail in &parts[part_idx + 1..] {
+                            rem.extend_from_slice(tail);
+                        }
+                        break rem;
+                    }
+                }
+            }
+        };
+        let slot = Arc::clone(&self.slot);
+        tokio::spawn(async move {
+            let mut attempt = attempt;
+            let mut offset = 0usize;
+            let writing = poll_fn(|cx| {
+                let mut guard = slot.lock().unwrap();
+                if guard.seq != attempt.seq || guard.stream.is_none() {
+                    return Poll::Ready(Ok::<_, anyhow::Error>(false));
+                }
+                let stream = guard.stream.as_mut().unwrap();
+                loop {
+                    let buf = &pending_tail[offset..];
+                    if buf.is_empty() {
+                        stream.finish()?;
+                        guard.waiter = None;
+                        attempt.finished = true;
+                        return Poll::Ready(Ok(true));
+                    }
+                    match Pin::new(&mut *stream).poll_write(cx, buf) {
+                        Poll::Ready(Ok(n)) => offset += n,
+                        Poll::Ready(Err(WriteError::Stopped(_) | WriteError::ClosedStream)) => {
+                            return Poll::Ready(Ok(false));
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                        Poll::Pending => {
+                            guard.waiter = Some(cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            });
+            let _ = timeout(TRANSFER, writing).await;
+        });
+        Ok((true, floor))
     }
 
     pub(crate) async fn send(&self, p: &Packet) -> Result<bool> {
@@ -98,7 +216,7 @@ impl Sender {
                 .ok_or(xb_protocol::Error::Sequence)?;
             slot.stream = Some(stream);
             Attempt {
-                slot: &self.slot,
+                slot: Arc::clone(&self.slot),
                 seq: slot.seq,
                 finished: false,
             }

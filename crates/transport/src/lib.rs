@@ -611,6 +611,44 @@ impl Writer {
         Ok(())
     }
 
+    /// True when this writer supports independent out-of-band QUIC preview uni-streams.
+    pub fn supports_ephemeral_preview(&self) -> bool {
+        self.0.lanes.get().is_some()
+    }
+
+    /// Cancel any in-flight ephemeral preview uni-stream (e.g. when a window
+    /// drains before transitioning to resize/control).
+    pub fn cancel_ephemeral_preview(&self) {
+        if let Some(tx) = self.0.lanes.get() {
+            tx.preview.cancel();
+        }
+    }
+
+    /// Send an ephemeral `PREVIEW_FRAME` paired with a reliable `FRAME` (such
+    /// as a zero-op marker carrying the same `stamp` & `base`). On multi-stream
+    /// QUIC the preview is started non-blockingly and the paired `FRAME` fence
+    /// preserves it while still discarding any older preview.
+    pub async fn send_paired_preview(&self, preview: &Packet, frame: &Packet) -> Result<bool> {
+        ensure!(
+            preview.tag == PREVIEW_FRAME_TAG,
+            "expected a preview packet"
+        );
+        ensure!(
+            frame.tag == xb_protocol::FRAME,
+            "expected a reliable frame packet"
+        );
+        self.check_send(preview)?;
+        self.check_send(frame)?;
+        if let Some(tx) = self.0.lanes.get() {
+            let (sent, floor) = tx.preview.start(preview)?;
+            self.send_reliable(frame, floor).await?;
+            return Ok(sent);
+        }
+        let sent = self.send_ephemeral_preview(preview).await?;
+        self.send_reliable(frame, 0).await?;
+        Ok(sent)
+    }
+
     /// An overlay may be skipped, even on success. It must never participate
     /// in the reliable frame, compression or acknowledgement history.
     pub async fn send_ephemeral_preview(&self, p: &Packet) -> Result<bool> {
@@ -661,6 +699,10 @@ impl Writer {
         } else {
             0
         };
+        self.send_reliable(p, floor).await
+    }
+
+    async fn send_reliable(&self, p: &Packet, floor: u64) -> Result<()> {
         timeout(TRANSFER, async {
             let lane = if is_bulk_tag(p.tag) {
                 Lane::Bulk

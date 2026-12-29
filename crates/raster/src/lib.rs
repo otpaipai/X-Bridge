@@ -976,6 +976,9 @@ pub struct Desktop {
     /// excluded from state equality so dropped `PREVIEW_FRAME`s produce 0% divergence.
     preview_overlay: Vec<PreviewRegion>,
     layer_previews: BTreeMap<u32, (Handle, Vec<PreviewRegion>)>,
+    /// Monotonic visible-image revision incremented on every committed frame,
+    /// accepted ephemeral preview, and overlay clear; excluded from state equality.
+    visible_revision: u64,
 }
 
 impl PartialEq for Desktop {
@@ -1119,10 +1122,16 @@ impl Desktop {
             pending_dirty: Vec::new(),
             preview_overlay: Vec::new(),
             layer_previews: BTreeMap::new(),
+            visible_revision: 0,
         })
     }
     pub fn stamp(&self) -> Stamp {
         self.stamp
+    }
+    /// Monotonic revision of the visible (composited) image, advancing on every
+    /// committed frame, applied ephemeral preview, and preview overlay clear.
+    pub fn visible_revision(&self) -> u64 {
+        self.visible_revision
     }
     pub fn needs_reset(&self) -> bool {
         self.needs_reset
@@ -1211,6 +1220,7 @@ impl Desktop {
             self.composited_valid = false;
             self.cache_dirty.clear();
         }
+        self.visible_revision = self.visible_revision.wrapping_add(1);
     }
 
     /// Apply a droppable ephemeral `PREVIEW_FRAME` strictly into the
@@ -1232,6 +1242,7 @@ impl Desktop {
             return Ok(());
         };
         let canvas = root.info.size;
+        let mut updated = false;
         for op in &frame.ops {
             let Op::PreviewPatch {
                 dst,
@@ -1271,6 +1282,7 @@ impl Desktop {
                     push_dirty(&mut self.cache_dirty, canvas, *rect);
                 }
                 push_dirty(&mut self.pending_dirty, canvas, *rect);
+                updated = true;
             } else {
                 let Some(layer) = self.layers.get(&dst.id) else {
                     continue;
@@ -1314,7 +1326,11 @@ impl Desktop {
                     layer_size,
                     *rect,
                 );
+                updated = true;
             }
+        }
+        if updated {
+            self.visible_revision = self.visible_revision.wrapping_add(1);
         }
         Ok(())
     }
@@ -2168,6 +2184,7 @@ impl Desktop {
         self.max_generation = tx.generation;
         self.needs_reset = false;
         self.stamp = f.stamp;
+        self.visible_revision = self.visible_revision.wrapping_add(1);
         Ok(self.stamp)
     }
 }

@@ -16,7 +16,7 @@ use xb_client::{
     connection::Connection,
     damage::{Damage, LayerDirty, source_clip, unscaled},
     interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button, x11_key},
-    live::View,
+    live::{AdvanceEvent, View},
     reconnect::{
         BACKOFF_MS as RECONNECT_BACKOFF_MS, ErrorClass, classify_error, should_yield_to_takeover,
     },
@@ -1222,6 +1222,7 @@ impl Window {
                         if has_preview {
                             if let Ok(mut guard) = active_desktop.write() {
                                 let stamp = guard.stamp();
+                                let rev = guard.visible_revision();
                                 if let Some((size, pixels)) = guard.composited_bgra()
                                     && size == v.source
                                 {
@@ -1253,7 +1254,7 @@ impl Window {
                                     match renderer.upload_desktop(
                                         size,
                                         pixels,
-                                        (stamp.epoch, stamp.frame),
+                                        (stamp.epoch, rev),
                                         up_root,
                                         up_scene,
                                     ) {
@@ -1277,6 +1278,7 @@ impl Window {
                                 self.scaled.borrow_mut().clear();
                                 *self.scaled_dirty.borrow_mut() = None;
                                 let stamp = guard.stamp();
+                                let rev = guard.visible_revision();
                                 let mut renderer = self.renderer.borrow_mut();
                                 if preview_transition {
                                     renderer.invalidate_full_stamp();
@@ -1300,7 +1302,7 @@ impl Window {
                                 match renderer.upload_desktop(
                                     size,
                                     pixels,
-                                    (stamp.epoch, stamp.frame),
+                                    (stamp.epoch, rev),
                                     up_root,
                                     up_scene,
                                 ) {
@@ -1386,7 +1388,7 @@ impl Window {
                             .ok()
                             .is_some_and(|g| !g.scene().is_empty() || g.has_preview_overlay());
                         let mut handle_gdi_frame =
-                            |size: Size, pixels: &[u8], stamp: xb_protocol::Stamp| {
+                            |size: Size, pixels: &[u8], stamp: xb_protocol::Stamp, rev: u64| {
                                 if size != v.source {
                                     return;
                                 }
@@ -1445,7 +1447,7 @@ impl Window {
                                     let scaled_buf = scaler.resample_viewport(
                                         size,
                                         pixels,
-                                        (stamp.epoch, stamp.frame),
+                                        (stamp.epoch, rev),
                                         v.width as u32,
                                         v.height as u32,
                                         vp_x as u32,
@@ -1461,15 +1463,21 @@ impl Window {
                             // Zero-copy fast path when no compositing layers are active.
                             if let Ok(guard) = active_desktop.read() {
                                 if let Some((size, pixels)) = guard.image() {
-                                    handle_gdi_frame(size, pixels, guard.stamp());
+                                    handle_gdi_frame(
+                                        size,
+                                        pixels,
+                                        guard.stamp(),
+                                        guard.visible_revision(),
+                                    );
                                 }
                                 // Explicitly release Desktop RwLock read guard before any GDI call.
                                 drop(guard);
                             }
                         } else if let Ok(mut guard) = active_desktop.write() {
                             let stamp = guard.stamp();
+                            let rev = guard.visible_revision();
                             if let Some((size, pixels)) = guard.composited_bgra() {
-                                handle_gdi_frame(size, pixels, stamp);
+                                handle_gdi_frame(size, pixels, stamp, rev);
                             }
                             // Explicitly release Desktop RwLock write guard before any GDI call.
                             drop(guard);
@@ -2128,20 +2136,24 @@ async fn frames(
             Vec::new()
         };
         let minimized = shared.minimized.load(Ordering::Acquire);
-        let mut changed = if lane.is_none() {
-            view.step(wire, &input).await?
+        let (mut changed, is_preview) = if lane.is_none() {
+            (view.step(wire, &input).await?, false)
         } else {
             let config = if minimized || resize.is_some() {
                 None
             } else {
                 shared.updates
             };
-            view.advance(wire, config, u64::MAX).await?
+            match view.advance_or_preview(wire, config, u64::MAX).await? {
+                AdvanceEvent::Idle => (false, false),
+                AdvanceEvent::Frame => (true, false),
+                AdvanceEvent::Preview => (true, true),
+            }
         };
         if view.completed() {
             return Ok(());
         }
-        if let Some(log) = &shared.log {
+        if !is_preview && let Some(log) = &shared.log {
             log.frame(view);
         }
         sync_view_stats(

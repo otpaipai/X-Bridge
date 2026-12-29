@@ -40,6 +40,17 @@ fn packet_wire_bytes(p: &Packet) -> usize {
 /// the peer or network path as stalled (`Window` sends ~128 ms idle heartbeats).
 pub const LIVE_READ_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Outcome of reading from a live [`View`] via [`View::advance_or_preview`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceEvent {
+    /// Reliable `IDLE` heartbeat (or rejected non-baseline frame); consumes credit if windowed.
+    Idle,
+    /// Reliable `FRAME` committed; consumes credit if windowed.
+    Frame,
+    /// Ephemeral `PREVIEW_FRAME` applied strictly to the overlay; does NOT consume credit or ack.
+    Preview,
+}
+
 /// Local monotonic timestamps only. No input, server identity or pixels.
 pub struct FrameTiming {
     pub frame: u64,
@@ -302,22 +313,52 @@ impl View {
         ensure!(self.pending == 0, "poll during update window");
         let start = self.measure.then(Instant::now);
         wire.send(&poll(self.base, events)?).await?;
-        self.receive(wire, start, false).await
+        Ok(matches!(
+            self.receive(wire, start, false, false).await?,
+            AdvanceEvent::Frame
+        ))
     }
 
     pub fn pending(&self) -> u8 {
         self.pending
     }
 
-    /// Consume a single response. Set window to None to drain without
+    /// Consume a single **reliable** response. Set window to None to drain without
     /// replenishing. Never leave unread responses before a control command.
     /// Remaining includes this response, or may be u64::MAX for a viewer.
+    /// Ephemeral `PREVIEW_FRAME` packets arriving ahead of the reliable response
+    /// are applied to the overlay without returning early or touching credit.
     pub async fn advance(
         &mut self,
         wire: &mut Wire,
         window: Option<Window>,
         remaining: u64,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.advance_inner(wire, window, remaining, false).await?,
+            AdvanceEvent::Frame
+        ))
+    }
+
+    /// Same as [`Self::advance`] except accepted ephemeral `PREVIEW_FRAME`
+    /// overlays return [`AdvanceEvent::Preview`] immediately so the GUI can
+    /// repaint without consuming response credit or sending `Receipt`/`Applied`.
+    pub async fn advance_or_preview(
+        &mut self,
+        wire: &mut Wire,
+        window: Option<Window>,
+        remaining: u64,
+    ) -> Result<AdvanceEvent> {
+        self.advance_inner(wire, window, remaining, true).await
+    }
+
+    async fn advance_inner(
+        &mut self,
+        wire: &mut Wire,
+        window: Option<Window>,
+        remaining: u64,
+        return_on_preview: bool,
+    ) -> Result<AdvanceEvent> {
         ensure!(
             remaining > 0 && remaining >= u64::from(self.pending),
             "response budget below outstanding window"
@@ -327,7 +368,11 @@ impl View {
             let Some(config) =
                 window.filter(|w| self.base.frame != 0 && remaining >= u64::from(w.depth))
             else {
-                return self.step(wire, &[]).await;
+                return if self.step(wire, &[]).await? {
+                    Ok(AdvanceEvent::Frame)
+                } else {
+                    Ok(AdvanceEvent::Idle)
+                };
             };
             wire.send(&config.open(self.base)?).await?;
             self.pending = config.depth;
@@ -335,7 +380,7 @@ impl View {
             self.draining = false;
         }
         let renew = window.is_some() && !self.draining && remaining > u64::from(self.pending);
-        self.receive(wire, start, renew).await
+        self.receive(wire, start, renew, return_on_preview).await
     }
 
     async fn confirm(
@@ -409,7 +454,8 @@ impl View {
         wire: &mut Wire,
         start: Option<Instant>,
         renew: bool,
-    ) -> Result<bool> {
+        return_on_preview: bool,
+    ) -> Result<AdvanceEvent> {
         self.timing = None;
         let read_started = Instant::now();
         let windowed = self.pending > 0;
@@ -440,10 +486,11 @@ impl View {
                         && self.base.frame != 0
                         && self.session.epoch != 0
                         && self.apply_ephemeral_preview_packet(&p)?
+                        && return_on_preview
                     {
                         // Wake the UI immediately to display the preview overlay
                         // without sending an ack or advancing reliable state.
-                        return Ok(true);
+                        return Ok(AdvanceEvent::Preview);
                     }
                 }
                 _ => break p,
@@ -454,7 +501,7 @@ impl View {
             self.completed = true;
             self.pending = 0;
             self.draining = false;
-            return Ok(false);
+            return Ok(AdvanceEvent::Idle);
         }
         let wire_bytes = packet_wire_bytes(&p);
         self.bytes += wire_bytes;
@@ -477,7 +524,7 @@ impl View {
                 )
                 .await?;
             }
-            return Ok(false);
+            return Ok(AdvanceEvent::Idle);
         }
         let received = self.measure.then(Instant::now);
         let frame = decode_live_with_scratch(&p, &mut self.codec_scratch)?;
@@ -498,7 +545,7 @@ impl View {
             self.codec_scratch.recycle(frame);
             self.confirm(wire, stamp, false, false, client_recv_us, client_apply_us)
                 .await?;
-            return Ok(false);
+            return Ok(AdvanceEvent::Idle);
         }
         let result = {
             let mut desktop = self.desktop.write().unwrap();
@@ -522,7 +569,7 @@ impl View {
                 return Err(e.into());
             }
             self.base.frame = 0;
-            return Ok(false);
+            return Ok(AdvanceEvent::Idle);
         }
         self.session.size = frame.size;
         self.base = frame.stamp;
@@ -594,7 +641,7 @@ impl View {
             }
         }
         self.codec_scratch.recycle(frame);
-        Ok(true)
+        Ok(AdvanceEvent::Frame)
     }
     pub async fn detach(self, wire: &mut Wire) -> Result<()> {
         ensure!(self.pending == 0, "detach during update window");
@@ -1444,12 +1491,12 @@ mod tests {
             .unwrap();
         let changed = tokio::time::timeout(
             Duration::from_secs(2),
-            view.receive(&mut client_wire, None, false),
+            view.receive(&mut client_wire, None, false, true),
         )
         .await
         .expect("receive must return immediately on PREVIEW_FRAME")
         .unwrap();
-        assert!(changed);
+        assert_eq!(changed, AdvanceEvent::Preview);
         // Zero Receipt/Applied ack sent; reliable state untouched; overlay active.
         assert_eq!(view.base, Stamp { epoch: 7, frame: 1 });
         assert_eq!(view.tail, Stamp { epoch: 7, frame: 1 });
@@ -1493,8 +1540,11 @@ mod tests {
         )
         .unwrap();
         server_wire.send(&reliable_pkt).await.unwrap();
-        let changed = view.receive(&mut client_wire, None, false).await.unwrap();
-        assert!(changed);
+        let changed = view
+            .receive(&mut client_wire, None, false, true)
+            .await
+            .unwrap();
+        assert_eq!(changed, AdvanceEvent::Frame);
         assert!(!view.desktop.read().unwrap().has_preview_overlay());
         assert_eq!(view.base, Stamp { epoch: 7, frame: 2 });
         assert_eq!(view.frames, 2);
@@ -1502,5 +1552,279 @@ mod tests {
         let corner = (16 * 200 + 16) * 4;
         assert_eq!(&comp[corner..corner + 4], &[7, 8, 9, 255]);
         assert_eq!(&comp[off..off + 4], &[50, 60, 240, 255]);
+    }
+
+    #[tokio::test]
+    async fn advance_keeps_credit_budget_across_preview_and_zero_op_marker_converges() {
+        use xb_protocol::live::{
+            Compression, encode_live_with_scratch, encode_preview_live_with_scratch,
+        };
+
+        let size = Size { w: 200, h: 160 };
+        let rect = Rect {
+            x: 16,
+            y: 16,
+            size: Size { w: 128, h: 128 },
+        };
+        let mut desktop = Desktop::new(7).unwrap();
+        let initial_px = [0, 0, 0, 255].repeat(size.pixels().unwrap());
+        let reset = xb_protocol::Frame {
+            stamp: Stamp { epoch: 7, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: initial_px.clone(),
+            }],
+        };
+        desktop.apply(&reset).unwrap();
+        let rev0 = desktop.visible_revision();
+        let damage = Arc::new(std::sync::Mutex::new(crate::damage::Damage::default()));
+        damage.lock().unwrap().committed(&reset);
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut client_wire = Wire::new(client_io);
+        let mut server_wire = Wire::new(server_io);
+        let mut view = View {
+            session: Info {
+                id: Id([2; 16]),
+                name: "observe-budget".into(),
+                epoch: 7,
+                busy: false,
+                live: true,
+                size,
+            },
+            desktop: Arc::new(RwLock::new(desktop)),
+            damage: Some(damage),
+            base: Stamp { epoch: 7, frame: 1 },
+            tail: Stamp { epoch: 7, frame: 1 },
+            pending: 2,
+            draining: false,
+            receipt_serial: 0,
+            frames: 1,
+            resets: 1,
+            bytes: 0,
+            compressed: 0,
+            lz4_frames: 0,
+            zstd_frames: 0,
+            delta_frames: 0,
+            copies: 0,
+            copied_pixels: 0,
+            patched_pixels: 0,
+            restored_pixels: 0,
+            last_flags: 0,
+            last_preview_frame: 0,
+            rate: RateEstimator::default(),
+            codec_scratch: LiveCodecScratch::new(),
+            cursor: None,
+            assist: AssistNotice::default(),
+            shadow_access: None,
+            dlp: DlpPolicy::default(),
+            cursor_changes: 0,
+            cursor_bytes: 0,
+            measure: false,
+            timing: None,
+            completed: false,
+        };
+
+        let sample_size = Size { w: 64, h: 64 };
+        let mut enc_scratch = LiveCodecScratch::new();
+        let mk_preview = |frame: u64, px: [u8; 4], scratch: &mut LiveCodecScratch| {
+            encode_preview_live_with_scratch(
+                &xb_protocol::Frame {
+                    stamp: Stamp { epoch: 7, frame },
+                    base: frame - 1,
+                    size,
+                    ops: vec![Op::PreviewPatch {
+                        dst: ROOT,
+                        rect,
+                        sample_size,
+                        data: px.repeat(sample_size.pixels().unwrap()),
+                    }],
+                },
+                true,
+                Compression::Lz4,
+                scratch,
+            )
+            .unwrap()
+        };
+
+        // Astra's exact repro: remaining=2, pending=2, PREVIEW_FRAME before zero-op reliable FRAME.
+        let p1 = mk_preview(2, [10, 200, 30, 255], &mut enc_scratch);
+        let marker = xb_protocol::Frame {
+            stamp: Stamp { epoch: 7, frame: 2 },
+            base: 1,
+            size,
+            ops: Vec::new(),
+        };
+        let marker_pkt =
+            encode_live_with_scratch(&marker, true, Compression::Lz4, &mut enc_scratch).unwrap();
+        server_wire
+            .writer()
+            .send_ephemeral_preview(&p1)
+            .await
+            .unwrap();
+        server_wire.send(&marker_pkt).await.unwrap();
+
+        let window = Some(Window {
+            depth: 2,
+            period_ms: 16,
+        });
+        // `advance` must NOT return early on PREVIEW_FRAME; it applies preview,
+        // waits for the reliable marker FRAME, and consumes 1 credit cleanly.
+        assert!(view.advance(&mut client_wire, window, 2).await.unwrap());
+        assert_eq!(view.pending(), 1);
+        assert_eq!(view.base, Stamp { epoch: 7, frame: 2 });
+        assert_eq!(view.receipt_serial, 1);
+        assert!(view.desktop.read().unwrap().has_preview_overlay());
+        assert_eq!(view.desktop.read().unwrap().image().unwrap().1, initial_px);
+        let rev_after_p1 = view.desktop.read().unwrap().visible_revision();
+        assert!(rev_after_p1 > rev0);
+        // Drain server receipt for tick 1.
+        let ack1 = Receipt::parse(&server_wire.read(MAX_BODY).await.unwrap()).unwrap();
+        assert_eq!(ack1.stamp, Stamp { epoch: 7, frame: 2 });
+        assert!(ack1.applied && !ack1.renew);
+
+        // ScaledSurface with dirty_dst == None invalidates across baseline -> preview 1 -> preview 2.
+        let mut cache = crate::scaler::ScaledSurface::default();
+        let initial_scaled = cache
+            .resample(size, &initial_px, (7, rev0), 150, 120, None)
+            .to_vec();
+        let overlay1 = view.composited_bgra().unwrap().1;
+        let scaled1 = cache
+            .resample(size, &overlay1, (7, rev_after_p1), 150, 120, None)
+            .to_vec();
+        assert_ne!(initial_scaled, scaled1);
+
+        // Second preview sharing the same reliable stamp advances visible_revision.
+        let p2 = mk_preview(3, [220, 40, 20, 255], &mut enc_scratch);
+        server_wire
+            .writer()
+            .send_ephemeral_preview(&p2)
+            .await
+            .unwrap();
+        // Exact lossless convergence frame for tick 2 (remaining=1, pending=1).
+        let mut canonical_bgra = [50, 60, 240, 255].repeat(rect.size.pixels().unwrap());
+        canonical_bgra[0..4].copy_from_slice(&[7, 8, 9, 255]);
+        let conv_pkt = encode_live_with_scratch(
+            &xb_protocol::Frame {
+                stamp: Stamp { epoch: 7, frame: 3 },
+                base: 2,
+                size,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect,
+                    bgra: canonical_bgra,
+                }],
+            },
+            true,
+            Compression::Lz4,
+            &mut enc_scratch,
+        )
+        .unwrap();
+        server_wire.send(&conv_pkt).await.unwrap();
+
+        assert!(view.advance(&mut client_wire, window, 1).await.unwrap());
+        assert_eq!(view.pending(), 0);
+        assert_eq!(view.base, Stamp { epoch: 7, frame: 3 });
+        assert_eq!(view.receipt_serial, 2);
+        assert!(!view.desktop.read().unwrap().has_preview_overlay());
+        let rev_final = view.desktop.read().unwrap().visible_revision();
+        assert!(rev_final > rev_after_p1);
+        let final_comp = view.composited_bgra().unwrap().1;
+        let scaled_final = cache
+            .resample(size, &final_comp, (7, rev_final), 150, 120, None)
+            .to_vec();
+        assert_ne!(scaled1, scaled_final);
+        let corner = (16 * 200 + 16) * 4;
+        assert_eq!(&final_comp[corner..corner + 4], &[7, 8, 9, 255]);
+        let ack2 = Receipt::parse(&server_wire.read(MAX_BODY).await.unwrap()).unwrap();
+        assert_eq!(ack2.stamp, Stamp { epoch: 7, frame: 3 });
+        assert!(ack2.applied && !ack2.renew);
+    }
+
+    #[tokio::test]
+    async fn visible_revision_invalidates_consecutive_same_stamp_previews() {
+        use xb_protocol::live::{Compression, encode_preview_live_with_scratch};
+
+        let size = Size { w: 200, h: 160 };
+        let rect = Rect {
+            x: 16,
+            y: 16,
+            size: Size { w: 128, h: 128 },
+        };
+        let mut desktop = Desktop::new(7).unwrap();
+        let initial_px = [0, 0, 0, 255].repeat(size.pixels().unwrap());
+        desktop
+            .apply(&xb_protocol::Frame {
+                stamp: Stamp { epoch: 7, frame: 1 },
+                base: 0,
+                size,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: initial_px.clone(),
+                }],
+            })
+            .unwrap();
+        let rev_base = desktop.visible_revision();
+        let mut cache = crate::scaler::ScaledSurface::default();
+        let s0 = cache
+            .resample(size, &initial_px, (7, rev_base), 150, 120, None)
+            .to_vec();
+
+        let sample_size = Size { w: 64, h: 64 };
+        let mut scratch = LiveCodecScratch::new();
+        for (idx, px) in [[10, 200, 30, 255], [200, 20, 220, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            let p = encode_preview_live_with_scratch(
+                &xb_protocol::Frame {
+                    stamp: Stamp {
+                        epoch: 7,
+                        frame: 2 + idx as u64,
+                    },
+                    base: 1,
+                    size,
+                    ops: vec![Op::PreviewPatch {
+                        dst: ROOT,
+                        rect,
+                        sample_size,
+                        data: px.repeat(sample_size.pixels().unwrap()),
+                    }],
+                },
+                true,
+                Compression::Lz4,
+                &mut scratch,
+            )
+            .unwrap();
+            let decoded =
+                xb_protocol::live::decode_preview_live_with_scratch(&p, &mut scratch).unwrap();
+            desktop.apply_ephemeral_preview(&decoded).unwrap();
+            scratch.recycle(decoded);
+        }
+        // Reliable stamp did NOT advance across either preview, yet visible_revision did.
+        assert_eq!(desktop.stamp(), Stamp { epoch: 7, frame: 1 });
+        let rev_p2 = desktop.visible_revision();
+        assert_eq!(rev_p2, rev_base + 2);
+        let comp2 = desktop.composited_bgra().unwrap().1.to_vec();
+        let s2 = cache
+            .resample(size, &comp2, (7, rev_p2), 150, 120, None)
+            .to_vec();
+        let mut fresh = crate::scaler::ScaledSurface::default();
+        let ref2 = fresh
+            .resample(size, &comp2, (7, rev_p2), 150, 120, None)
+            .to_vec();
+        assert_eq!(s2, ref2);
+        assert_ne!(s0, s2);
+
+        desktop.clear_preview_overlay();
+        let rev_cleared = desktop.visible_revision();
+        assert_eq!(rev_cleared, rev_p2 + 1);
+        let s_cleared = cache
+            .resample(size, &initial_px, (7, rev_cleared), 150, 120, None)
+            .to_vec();
+        assert_eq!(s_cleared, s0);
     }
 }
