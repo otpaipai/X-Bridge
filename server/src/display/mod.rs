@@ -221,6 +221,22 @@ impl Display {
         let target = config
             .desktop
             .resolve_target(&run_dir, real_user.is_none())?;
+        // gnome-session can keep running with only its welcome window when
+        // Shell cannot start. Check the actual Xvfb, not the host display.
+        if let LaunchTarget::Xsession(spec) = &target
+            && spec.uses_gnome_shell()
+        {
+            let glx = conn.query_extension(b"GLX")?;
+            let composite = conn.query_extension(b"Composite")?;
+            ensure!(
+                glx.reply()?.present,
+                "GNOME Shell needs GLX on Xvfb. Check swrast_dri.so (mesa-dri-drivers on EL, libgl1-mesa-dri on Debian)"
+            );
+            ensure!(
+                composite.reply()?.present,
+                "GNOME Shell needs Composite on Xvfb. Enable composite=on for this profile"
+            );
+        }
         // Only a custom xstartup needs the longer probation. Built-in
         // desktop entries and generated profiles keep their usual latency.
         let startup_check = match (&target, &config.desktop) {

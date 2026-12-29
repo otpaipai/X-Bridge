@@ -107,6 +107,21 @@ pub struct XsessionSpec {
     pub exec_args: Vec<String>,
 }
 
+impl XsessionSpec {
+    pub(super) fn uses_gnome_shell(&self) -> bool {
+        // Flashback also advertises GNOME, but uses Metacity instead of Shell.
+        matches!(
+            self.desktop_session.as_str(),
+            "gnome" | "gnome-xorg" | "gnome-classic" | "gnome-classic-xorg"
+        ) || self
+            .xdg_current_desktop
+            .split(':')
+            .any(|d| d == "GNOME-Classic")
+            || (matches!(self.desktop_session.as_str(), "ubuntu" | "ubuntu-xorg")
+                && self.xdg_current_desktop.split(':').any(|d| d == "GNOME"))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DesktopSession {
     Auto {
@@ -1565,6 +1580,24 @@ pub(super) fn temp_test_dir(tag: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::display::numa::NumaMode;
+
+    #[test]
+    fn shell_graphics_check_excludes_flashback_and_unrelated_desktops() {
+        for (session, label, expected) in [
+            ("gnome-classic", "GNOME-Classic:GNOME", true),
+            ("gnome-classic-xorg", "GNOME", true),
+            ("gnome-xorg", "GNOME", true),
+            ("gnome", "GNOME", true),
+            ("ubuntu-xorg", "ubuntu:GNOME", true),
+            ("ubuntu", "Unity", false),
+            ("gnome-flashback-metacity", "GNOME-Flashback:GNOME", false),
+            ("xfce", "XFCE", false),
+            ("xterm", "X-Bridge", false),
+        ] {
+            let spec = make_builtin_spec("Test", session, label, "/bin/sh");
+            assert_eq!(spec.uses_gnome_shell(), expected, "{session}");
+        }
+    }
 
     #[test]
     fn xsession_desktop_parser_handles_desktop_names_exec_and_hidden() {

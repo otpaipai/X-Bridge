@@ -446,3 +446,17 @@
  }
  
  Bool
+--- a/glx/glxdricommon.c
++++ b/glx/glxdricommon.c
+@@ -281 +281,5 @@
+-static const char dri_driver_path[] = DRI_DRIVER_PATH;
++/* The portable Xvfb is built against Debian multiarch headers. EL and
++ * SUSE ship swrast in lib64 instead. Keep explicit LIBGL_DRIVERS_PATH
++ * authoritative and never add the working directory to the search. */
++static const char dri_driver_path[] =
++    DRI_DRIVER_PATH ":/usr/lib64/dri:/usr/lib/dri";
+@@ -330,2 +334,2 @@
+-        LogMessage(X_ERROR, "AIGLX error: dlopen of %s failed (%s)\n",
+-                   filename, dlerror());
++        LogMessageVerb(next ? X_INFO : X_ERROR, next ? 3 : 0,
++                       "AIGLX: dlopen of %s failed (%s)\n", filename, dlerror());
