@@ -16,6 +16,7 @@ thiserror.workspace = true
 tokio.workspace = true
 clap.workspace = true
 tokio-rustls.workspace = true
+quinn.workspace = true
 ring.workspace = true
 sha2.workspace = true
 pem-rfc7468.workspace = true

@@ -256,6 +256,9 @@ pub struct Serve {
     pub capture_stats: Option<PathBuf>,
     #[arg(long)]
     pub listen: Option<std::net::SocketAddr>,
+    /// Also accept QUIC on the same UDP address and port as --listen.
+    #[arg(long, requires = "listen")]
+    pub quic: bool,
     /// Automatically generate/load server TLS credentials and enable hot-reloaded device pairing.
     #[arg(long, requires = "listen")]
     pub auto_tls: bool,

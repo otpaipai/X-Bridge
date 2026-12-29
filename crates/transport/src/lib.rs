@@ -1,7 +1,9 @@
-//! Framing shared by an authenticated TLS stream, Unix stream or SSH subsystem.
+//! Framing shared by an authenticated TLS or QUIC stream, Unix stream or SSH subsystem.
 #![forbid(unsafe_code)]
 pub mod cert;
 mod endpoint;
+mod quic;
+pub use quic::{NativeIncoming, NativeListener};
 #[cfg(feature = "portable-ssh")]
 pub mod portable;
 pub mod transfer;

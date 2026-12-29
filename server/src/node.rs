@@ -61,6 +61,9 @@ use xb_transport::{
 pub struct Options {
     #[arg(long)]
     pub listen: SocketAddr,
+    /// Also accept QUIC on the same UDP address and port as --listen.
+    #[arg(long, requires = "listen")]
+    pub quic: bool,
     /// Automatically generate/load server TLS credentials under --tls-dir.
     #[arg(long)]
     pub auto_tls: bool,
@@ -412,7 +415,8 @@ fn parse_peers(specs: &[String]) -> Result<BTreeMap<String, String>> {
         let (name, endpoint) = match spec.split_once('=') {
             Some((n, ep)) => (n.trim(), ep.trim()),
             None => {
-                let host = spec.rsplit_once(':').map_or(spec.as_str(), |(h, _)| h);
+                let address = spec.strip_prefix("quic://").unwrap_or(spec);
+                let host = address.rsplit_once(':').map_or(address, |(h, _)| h);
                 (host.trim(), spec.trim())
             }
         };
@@ -536,7 +540,7 @@ pub async fn run(args: Options) -> Result<()> {
         },
     )?;
 
-    let listener = TcpListener::bind(args.listen).await?;
+    let listener = gate.listen(TcpListener::bind(args.listen).await?, args.quic)?;
     let local_addr = listener.local_addr()?;
     if let Some(pub_out) = &args.public_cert_out {
         if let Some(parent) = pub_out.parent() {

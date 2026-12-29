@@ -31,7 +31,7 @@ struct Options {
     /// Account for a TLS password login. Read one UTF-8 line, never an argument.
     #[arg(long, requires = "password_stdin")]
     user: Option<String>,
-    #[arg(long, requires_all=["user","tls"], conflicts_with="cert")]
+    #[arg(long, requires_all=["user","native"], conflicts_with="cert")]
     password_stdin: bool,
     /// Pair this computer during login. Without this option no key is created.
     #[arg(long, requires = "password_stdin", value_name = "DIR")]
@@ -684,6 +684,37 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_transport_is_explicit_and_shares_tls_login_options() {
+        for (option, address, quic) in [
+            ("--tls", "lab:14500", false),
+            ("--tls", "quic://lab:14500", true),
+            ("--quic", "lab:14500", true),
+        ] {
+            let parsed = Options::try_parse_from([
+                "xb-client",
+                option,
+                address,
+                "--tofu",
+                "--password-stdin",
+                "--user",
+                "user",
+                "whoami",
+            ])
+            .unwrap();
+            assert_eq!(parsed.endpoint.native_address(), Some("lab:14500"));
+            assert_eq!(parsed.endpoint.uses_quic(), quic);
+        }
+        assert!(Options::try_parse_from(["xb-client", "--ssh", "lab", "list"]).is_ok());
+        for other in ["--ssh", "--tls"] {
+            assert!(
+                Options::try_parse_from(["xb-client", other, "lab", "--quic", "lab", "list"])
+                    .is_err()
+            );
+        }
+        assert!(Options::try_parse_from(["xb-client", "list"]).is_err());
+    }
 
     #[test]
     fn one_line_preserves_spaces_rejects_truncation_and_never_reads_a_second_line() {
