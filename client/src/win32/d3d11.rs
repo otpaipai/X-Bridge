@@ -1195,8 +1195,10 @@ impl DeviceState {
             self.context.OMSetBlendState(None, None, u32::MAX);
             self.context.RSSetState(None);
         }
+        // Keep device-owned desktop/layer/scene resources (`src_tex`, `layers`,
+        // `active_scene`, `scene_target`, `pending_scene_dirty`) intact so
+        // first-time swapchain creation and HWND rebuilds do not drop active layers.
         self.clear_mid_resources();
-        self.clear_scene_resources();
         self.rtv = None;
         self.swapchain1 = None;
         self.swapchain = None;
@@ -1206,6 +1208,19 @@ impl DeviceState {
         self.last_view = None;
         self.swap_size = (0, 0);
         self.swap_hwnd = 0;
+        unsafe {
+            self.context.Flush();
+        }
+    }
+
+    fn teardown_device(&mut self) {
+        self.detach_swapchain();
+        self.clear_scene_resources();
+        self.src_tex = None;
+        self.src_srv = None;
+        self.src_size = Size { w: 0, h: 0 };
+        self.uploaded_epoch = None;
+        self.full_stamp = None;
         unsafe {
             self.context.Flush();
         }
@@ -1440,16 +1455,10 @@ impl DeviceState {
         self.src_tex = Some(tex);
         self.src_srv = Some(srv);
         self.src_size = size;
-        self.layers.clear();
-        self.layers_epoch = None;
-        self.active_scene.clear();
-        self.scene_target = None;
-        self.scene_valid = false;
-        self.scene_was_active = false;
+        self.clear_scene_resources();
         self.mid_valid = false;
         self.mid_valid_vp = None;
         self.invalidate_swap_baseline();
-        self.pending_scene_dirty = None;
         self.uploaded_epoch = Some(stamp.0);
         self.full_stamp = Some(stamp);
         Ok(true)
@@ -1492,10 +1501,7 @@ impl DeviceState {
         let epoch_changed = self.uploaded_epoch != Some(stamp.0);
         let need_full = epoch_changed || root_dirty.is_none();
         if epoch_changed {
-            self.layers.clear();
-            self.layers_epoch = None;
-            self.active_scene.clear();
-            self.scene_valid = false;
+            self.clear_scene_resources();
         }
         if need_full {
             self.pending_scene_dirty = None;
@@ -2371,7 +2377,7 @@ impl Renderer {
 
     pub fn shutdown(&mut self) {
         if let Some(mut state) = self.state.take() {
-            state.detach_swapchain();
+            state.teardown_device();
         }
     }
 
@@ -2878,5 +2884,339 @@ mod tests {
                 next_prev_dirty: Vec::new(),
             }
         );
+    }
+
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new(w: i32, h: i32) -> Self {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    super::super::wide("STATIC").as_ptr(),
+                    super::super::wide("xb-d3d11-test").as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    w,
+                    h,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn build_layered_desktop(
+        epoch: u64,
+        root_bgra: [u8; 4],
+        layer_bgra: [u8; 4],
+    ) -> (Desktop, Handle) {
+        use xb_protocol::{Frame, Op, ROOT, Stamp};
+        let canvas = Size { w: 64, h: 64 };
+        let layer_handle = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let layer_size = Size { w: 16, h: 16 };
+        let mut root_px = Vec::with_capacity((canvas.w * canvas.h * 4) as usize);
+        for _ in 0..(canvas.w * canvas.h) {
+            root_px.extend_from_slice(&root_bgra);
+        }
+        let mut layer_px = Vec::with_capacity((layer_size.w * layer_size.h * 4) as usize);
+        for _ in 0..(layer_size.w * layer_size.h) {
+            layer_px.extend_from_slice(&layer_bgra);
+        }
+        let reset = Frame {
+            stamp: Stamp { epoch, frame: 1 },
+            base: 0,
+            size: canvas,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: canvas,
+                },
+                bgra: root_px,
+            }],
+        };
+        let layer_frame = Frame {
+            stamp: Stamp { epoch, frame: 2 },
+            base: 1,
+            size: canvas,
+            ops: vec![
+                Op::CreateLayer {
+                    layer: layer_handle,
+                    size: layer_size,
+                    opaque: layer_bgra[3] == 255,
+                },
+                Op::UpdateLayer {
+                    layer: layer_handle,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        size: layer_size,
+                    },
+                    data: layer_px,
+                },
+                Op::SetScene(vec![LayerPlacement {
+                    layer: layer_handle,
+                    x: 24,
+                    y: 24,
+                    clip: Vec::new(),
+                    opacity: 255,
+                }]),
+            ],
+        };
+        let mut desktop = Desktop::new(epoch).unwrap();
+        desktop.apply(&reset).unwrap();
+        desktop.apply(&layer_frame).unwrap();
+        (desktop, layer_handle)
+    }
+
+    fn read_backbuffer_pixel(state: &DeviceState, x: u32, y: u32) -> [u8; 4] {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+        };
+        let sc = state.swapchain.as_ref().expect("swapchain present");
+        let backbuf: ID3D11Texture2D = unsafe { sc.GetBuffer(0) }.expect("GetBuffer");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { backbuf.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.MiscFlags = 0;
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe {
+            state
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .expect("CreateTexture2D(staging)");
+        }
+        let staging = staging.expect("staging texture");
+        unsafe {
+            state.context.CopyResource(&staging, &backbuf);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            state
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("Map(staging)");
+            let row = mapped
+                .pData
+                .cast::<u8>()
+                .add(y as usize * mapped.RowPitch as usize);
+            let px = std::slice::from_raw_parts(row.add(x as usize * 4), 4);
+            let out = [px[0], px[1], px[2], px[3]];
+            state.context.Unmap(&staging, 0);
+            out
+        }
+    }
+
+    fn viewport(src: Size, dst_w: i32, dst_h: i32) -> Viewport {
+        Viewport {
+            source: src,
+            left: 0,
+            top: 0,
+            width: dst_w,
+            height: dst_h,
+        }
+    }
+
+    fn present_and_settle(state: &mut DeviceState, hwnd: HWND, w: u32, h: u32, vp: Viewport) {
+        state
+            .present(hwnd, w, h, vp, 0, 0, w as i32, h as i32, None)
+            .unwrap();
+        if state.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
+            // FLIP_SEQUENTIAL exposes the untouched second buffer after Present #1;
+            // a second present fills it so GetBuffer(0) holds rendered frame contents.
+            state
+                .present(hwnd, w, h, vp, 0, 0, w as i32, h as i32, None)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn first_present_swapchain_detach_and_hwnd_rebuild_preserve_layers() {
+        let mut state = create_device(true).expect("D3D11-WARP device");
+        let (desktop, layer_handle) = build_layered_desktop(1, [255, 0, 0, 255], [0, 0, 255, 255]);
+        let (size, root_pixels) = desktop.image().unwrap();
+        let hwnd1 = TestWindow::new(64, 64);
+        let hwnd2 = TestWindow::new(64, 64);
+
+        // First frame: sync layers BEFORE swapchain exists, then present (which
+        // calls detach_swapchain inside ensure_swapchain).
+        state
+            .upload_desktop(size, root_pixels, (1, 2), None, None)
+            .unwrap();
+        state.sync_layers(1, &desktop, None).unwrap();
+        assert_eq!(state.layers.len(), 1);
+        assert_eq!(state.layers_epoch, Some(1));
+        assert_eq!(state.active_scene, desktop.scene());
+
+        let vp = viewport(size, 64, 64);
+        present_and_settle(&mut state, hwnd1.0, 64, 64, vp);
+        assert_eq!(state.layers.len(), 1);
+        assert_eq!(state.layers_epoch, Some(1));
+        assert_eq!(state.active_scene, desktop.scene());
+        assert_eq!(read_backbuffer_pixel(&state, 4, 4), [255, 0, 0, 255]);
+        assert_eq!(read_backbuffer_pixel(&state, 32, 32), [0, 0, 255, 255]);
+
+        // Partial update followed by explicit detach_swapchain keeps layers,
+        // active_scene, and pending_scene_dirty intact while clearing swapchain state.
+        let dirty_rect = Rect {
+            x: 24,
+            y: 24,
+            size: Size { w: 16, h: 16 },
+        };
+        state
+            .upload_desktop(size, root_pixels, (1, 3), Some(&[]), Some(&[dirty_rect]))
+            .unwrap();
+        assert_eq!(
+            state.pending_scene_dirty.as_deref(),
+            Some(&[dirty_rect][..])
+        );
+        state.detach_swapchain();
+        assert!(state.swapchain.is_none());
+        assert!(state.swapchain1.is_none());
+        assert!(state.rtv.is_none());
+        assert!(!state.swap_baseline_valid);
+        assert!(state.prev_dirty.is_none());
+        assert_eq!(state.layers.len(), 1);
+        assert!(state.layers.contains_key(&layer_handle.id));
+        assert_eq!(state.layers_epoch, Some(1));
+        assert_eq!(state.active_scene, desktop.scene());
+        assert_eq!(
+            state.pending_scene_dirty.as_deref(),
+            Some(&[dirty_rect][..])
+        );
+
+        // Recreate swapchain on a different HWND and then ResizeBuffers (mode == 0).
+        present_and_settle(&mut state, hwnd1.0, 64, 64, vp);
+        assert_eq!(read_backbuffer_pixel(&state, 32, 32), [0, 0, 255, 255]);
+        present_and_settle(&mut state, hwnd2.0, 64, 64, vp);
+        assert_eq!(state.layers.len(), 1);
+        assert_eq!(state.active_scene, desktop.scene());
+        assert_eq!(read_backbuffer_pixel(&state, 4, 4), [255, 0, 0, 255]);
+        assert_eq!(read_backbuffer_pixel(&state, 32, 32), [0, 0, 255, 255]);
+
+        // Scaled mode (mode == 1) allocates scene_target; HWND change keeps
+        // scene_target and layers intact and ResizeBuffers preserves output.
+        let vp_scaled = viewport(size, 128, 128);
+        present_and_settle(&mut state, hwnd2.0, 128, 128, vp_scaled);
+        assert!(state.scene_target.is_some());
+        assert!(state.scene_valid);
+        assert_eq!(read_backbuffer_pixel(&state, 8, 8), [255, 0, 0, 255]);
+        assert_eq!(read_backbuffer_pixel(&state, 64, 64), [0, 0, 255, 255]);
+
+        state.detach_swapchain();
+        assert!(state.mid.is_none());
+        assert!(!state.mid_valid);
+        assert!(state.scene_target.is_some());
+        assert!(state.scene_valid);
+        assert_eq!(state.layers.len(), 1);
+        assert_eq!(state.active_scene, desktop.scene());
+
+        present_and_settle(&mut state, hwnd1.0, 128, 128, vp_scaled);
+        assert_eq!(read_backbuffer_pixel(&state, 8, 8), [255, 0, 0, 255]);
+        assert_eq!(read_backbuffer_pixel(&state, 64, 64), [0, 0, 255, 255]);
+
+        state.teardown_device();
+        assert!(state.swapchain.is_none());
+        assert!(state.layers.is_empty());
+        assert!(state.layers_epoch.is_none());
+        assert!(state.active_scene.is_empty());
+        assert!(state.scene_target.is_none());
+        assert!(!state.scene_valid);
+        assert!(!state.scene_was_active);
+        assert!(state.pending_scene_dirty.is_none());
+        assert!(state.src_tex.is_none());
+        assert!(state.src_srv.is_none());
+        assert!(state.uploaded_epoch.is_none());
+        assert!(state.full_stamp.is_none());
+    }
+
+    #[test]
+    fn epoch_change_and_fallback_reset_clear_layers_and_resync_cleanly() {
+        let mut renderer = Renderer::new(RenderPreference::D3d11Warp);
+        assert!(renderer.ensure_ready());
+        let (desktop, _) = build_layered_desktop(1, [255, 0, 0, 255], [0, 255, 0, 255]);
+        let (size, root_pixels) = desktop.image().unwrap();
+        let hwnd = TestWindow::new(64, 64);
+        let vp = viewport(size, 64, 64);
+
+        renderer
+            .upload_desktop(size, root_pixels, (1, 2), None, None)
+            .unwrap();
+        renderer.sync_layers(1, &desktop, None).unwrap();
+        present_and_settle(renderer.state.as_mut().unwrap(), hwnd.0, 64, 64, vp);
+        assert_eq!(
+            read_backbuffer_pixel(renderer.state.as_ref().unwrap(), 32, 32),
+            [0, 255, 0, 255]
+        );
+
+        // Epoch change releases all scene/layer state before the new sync.
+        let (desktop2, _) = build_layered_desktop(2, [255, 0, 0, 255], [0, 0, 255, 255]);
+        let (_, root_pixels2) = desktop2.image().unwrap();
+        renderer
+            .upload_desktop(size, root_pixels2, (2, 2), None, None)
+            .unwrap();
+        {
+            let st = renderer.state.as_ref().unwrap();
+            assert!(st.layers.is_empty());
+            assert!(st.layers_epoch.is_none());
+            assert!(st.active_scene.is_empty());
+            assert!(st.scene_target.is_none());
+            assert!(!st.scene_valid);
+            assert!(!st.scene_was_active);
+            assert!(st.pending_scene_dirty.is_none());
+        }
+        renderer.sync_layers(2, &desktop2, None).unwrap();
+        present_and_settle(renderer.state.as_mut().unwrap(), hwnd.0, 64, 64, vp);
+        assert_eq!(
+            read_backbuffer_pixel(renderer.state.as_ref().unwrap(), 32, 32),
+            [0, 0, 255, 255]
+        );
+
+        // Runtime error fallback tears down the entire device cleanly, and
+        // switching back via set_preference recreates and renders layers.
+        renderer.handle_runtime_error("simulated device loss".to_owned());
+        assert!(!renderer.is_ready());
+        assert!(renderer.state.is_none());
+
+        renderer.set_preference(RenderPreference::Gdi);
+        assert!(!renderer.is_ready());
+        renderer.set_preference(RenderPreference::D3d11Warp);
+        assert!(renderer.is_ready());
+        renderer
+            .upload_desktop(size, root_pixels2, (2, 2), None, None)
+            .unwrap();
+        renderer.sync_layers(2, &desktop2, None).unwrap();
+        present_and_settle(renderer.state.as_mut().unwrap(), hwnd.0, 64, 64, vp);
+        assert_eq!(
+            read_backbuffer_pixel(renderer.state.as_ref().unwrap(), 4, 4),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            read_backbuffer_pixel(renderer.state.as_ref().unwrap(), 32, 32),
+            [0, 0, 255, 255]
+        );
+
+        renderer.shutdown();
+        assert!(!renderer.is_ready());
     }
 }
