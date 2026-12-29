@@ -340,10 +340,7 @@ impl<R: Clone> TlsGate<R> {
         NativeListener::new(tcp, &self.acceptor, quic)
     }
 
-    pub async fn accept(
-        &self,
-        stream: impl Into<NativeIncoming>,
-    ) -> Result<(Box<dyn ByteStream>, R)> {
+    pub async fn accept(&self, stream: impl Into<NativeIncoming>) -> Result<(NativeStream, R)> {
         let (tls, peer) = stream.into().handshake(&self.acceptor).await?;
         let peer = peer.context("missing client certificate")?;
         let route = self
@@ -514,7 +511,7 @@ impl<R: Clone + Send + Sync + 'static> DynamicTlsGate<R> {
     pub async fn accept(
         &self,
         stream: impl Into<NativeIncoming>,
-    ) -> Result<(Box<dyn ByteStream>, Option<(R, String)>)> {
+    ) -> Result<(NativeStream, Option<(R, String)>)> {
         let (tls, peer_cert) = stream.into().handshake(&self.acceptor).await?;
         match peer_cert {
             Some(leaf) => {

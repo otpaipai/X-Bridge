@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    ClientEndpoint, ClientServerTrust, DynamicTlsGate, UntrustedServerCert, Wire,
+    ClientEndpoint, ClientServerTrust, DynamicTlsGate, PREVIEW_FRAME_TAG, UntrustedServerCert,
+    Wire,
     cert::{GeneratedIdentity, generate_client_identity, generate_server_identity},
 };
 use std::{
@@ -94,7 +95,12 @@ impl Fixture {
 
     async fn pair(&self, quic: bool, paired: bool) -> Result<(Wire, Wire)> {
         let ep = self.endpoint(quic, paired);
-        tokio::try_join!(ep.connect(), self.accept(quic, paired))
+        let (client, server) = tokio::try_join!(ep.connect(), self.accept(quic, paired))?;
+        for wire in [&client, &server] {
+            assert_eq!(wire.lanes.is_some(), quic);
+            assert_eq!(wire.negotiated().features, xb_protocol::control::NEGOTIATE);
+        }
+        Ok((client, server))
     }
 }
 
@@ -202,12 +208,17 @@ async fn quic_negotiation_limits_both_directions_and_last_reply_drains() -> Resu
         wire.apply_negotiated(Requirements::local().negotiate(&req).unwrap());
         wire.control(Control::Welcome(req)).await?;
         assert!(writer.send(&frame(cap + 1)).await.is_err());
+        assert!(!writer.send_ephemeral_preview(&preview(19)).await?);
         assert_eq!(wire.read(MAX_BODY).await?, frame(4096));
         writer.send(&frame(128 * 1024)).await?;
         Ok::<_, anyhow::Error>(())
     };
     let client = async {
         let mut wire = f.endpoint(true, false).connect().await?;
+        assert!(
+            wire.lanes.is_none(),
+            "legacy Welcome must retain one stream"
+        );
         assert_eq!(wire.negotiated().max_body as usize, cap);
         assert!(wire.send(&frame(cap + 1)).await.is_err());
         wire.send(&frame(4096)).await?;
@@ -270,5 +281,404 @@ async fn basic_udp_client_carries_authenticated_multichunk_quic() -> Result<()> 
         wire.send(&message).await
     };
     timeout(HANDSHAKE, async { tokio::try_join!(client, server) }).await??;
+    Ok(())
+}
+
+fn connection(w: &Wire) -> Connection {
+    w.writer.0.lanes.get().unwrap().preview.connection().clone()
+}
+
+fn preview(bytes: usize) -> Packet {
+    Packet {
+        tag: PREVIEW_FRAME_TAG,
+        ..frame(bytes)
+    }
+}
+
+#[tokio::test]
+async fn backpressured_bulk_can_remain_unpolled_until_high_arrives() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, mut server) = f.pair(true, false).await?;
+    let (down, up) = (server.writer(), client.writer());
+    for (sender, receiver) in [(down, &mut client), (up, &mut server)] {
+        let bulk = frame(STREAM_WINDOW as usize * 3);
+        let mut blocked = Box::pin(sender.send(&bulk));
+        tokio::select! {
+            biased;
+            r = &mut blocked => panic!("Bulk did not reach backpressure {r:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        // Deliberately do not poll the pending write. With a shared stream
+        // even the next 12-byte packet cannot pass this unfinished chunk.
+        timeout(HANDSHAKE, async {
+            for tag in [
+                xb_protocol::live::INPUT,
+                xb_protocol::live::CURSOR,
+                xb_protocol::window::RECEIPT,
+            ] {
+                let p = Packet { tag, ..frame(12) };
+                sender.send(&p).await?;
+                assert_eq!(receiver.read(MAX_BODY).await?, p);
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        tokio::try_join!(blocked, async {
+            assert_eq!(receiver.read(MAX_BODY).await?, bulk);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_stream_fences_preserve_cursor_frame_idle_order() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
+    let a = frame(WIRE_CHUNK_SIZE * 3);
+    let b = Packet {
+        stamp: Stamp { epoch: 8, frame: 2 },
+        ..frame(65)
+    };
+    let messages = [
+        Packet {
+            tag: xb_protocol::live::ASSIST,
+            ..frame(10)
+        },
+        a.clone(),
+        Packet {
+            tag: xb_protocol::live::CURSOR,
+            ..frame(10)
+        },
+        xb_protocol::live::idle(a.stamp),
+        b.clone(),
+        xb_protocol::live::idle(b.stamp),
+    ];
+    for p in &messages {
+        wr.send(p).await?;
+    }
+    for p in messages {
+        assert_eq!(client.read_stream(MAX_BODY).await?, p);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn newer_preview_and_reliable_frame_reset_inflight_streams() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
+    let incoming = connection(&client);
+    let big = preview(STREAM_WINDOW as usize * 2);
+    let new = preview(41);
+    let reliable = frame(91);
+    for replacement in [&new, &reliable] {
+        let mut old = Box::pin(wr.send_ephemeral_preview(&big));
+        tokio::select! {
+            biased;
+            r = &mut old => panic!("expected flow-control stall {r:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut stream = timeout(HANDSHAKE, incoming.accept_uni()).await??;
+        wr.send(replacement).await?;
+        // Verify the peer sees the application reset before polling the
+        // cancelled sender. Merely dropping the sender would send FIN.
+        assert_eq!(
+            timeout(HANDSHAKE, stream.received_reset()).await??,
+            Some(1u32.into())
+        );
+        assert!(!old.await?);
+        assert_eq!(
+            timeout(HANDSHAKE, client.read(MAX_BODY)).await??,
+            *replacement
+        );
+    }
+    // Also reset a finished but not yet acknowledged record.
+    assert!(wr.send_ephemeral_preview(&preview(89)).await?);
+    assert!(wr.send_ephemeral_preview(&new).await?);
+    assert_eq!(client.read(MAX_BODY).await?, new);
+    wr.send(&reliable).await?;
+    assert_eq!(client.read(MAX_BODY).await?, reliable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_preview_does_not_poison_and_uni_credit_is_one_way() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let conn = connection(&client);
+    let wr = server.writer();
+    let big = preview(STREAM_WINDOW as usize * 2);
+    assert!(client.writer().send_ephemeral_preview(&big).await.is_err());
+    tokio::select! {
+        biased;
+        r = conn.open_uni() => panic!("unexpected client uni credit {r:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    tokio::select! {
+        biased;
+        r = wr.send_ephemeral_preview(&big) => panic!("expected blocked preview {r:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let mut cancelled = timeout(HANDSHAKE, conn.accept_uni()).await??;
+    assert_eq!(
+        timeout(HANDSHAKE, cancelled.received_reset()).await??,
+        Some(1u32.into())
+    );
+    let msg = frame(1024);
+    wr.send(&msg).await?;
+    assert_eq!(client.read(MAX_BODY).await?, msg);
+    let mut held = Vec::new();
+    for _ in 0..PREVIEWS {
+        held.push(timeout(HANDSHAKE, connection(&server).open_uni()).await??);
+    }
+    assert!(!wr.send_ephemeral_preview(&preview(12)).await?);
+    wr.send(&msg).await?;
+    assert_eq!(client.read(MAX_BODY).await?, msg);
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_preview_reassembly_drops_bad_records_without_losing_reliable_state() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
+    let conn = connection(&server);
+    let initial = preview(24);
+    assert!(wr.send_ephemeral_preview(&initial).await?);
+    assert_eq!(client.read(256).await?, initial);
+
+    // Withhold FIN for these records. The server must get STOP_SENDING(1)
+    // before sending the High marker, not merely have its bytes ACKed.
+    for (seq, packet) in [
+        (1u64, preview(32)),
+        (0, preview(8)),
+        (2, frame(16)),
+        (3, preview(512)),
+    ] {
+        let mut stream = conn.open_uni().await?;
+        stream.write_all(&seq.to_le_bytes()).await?;
+        stream.write_all(&packet.header()?).await?;
+        let high = xb_protocol::live::idle(packet.stamp);
+        let drain = async {
+            assert_eq!(stream.stopped().await?, Some(1u32.into()));
+            wr.send(&high).await
+        };
+        let ((), p) = timeout(HANDSHAKE, async {
+            tokio::try_join!(drain, client.read(256))
+        })
+        .await??;
+        assert_eq!(p, high);
+    }
+    for (seq, bytes) in [(4u64, 10), (5, 12)] {
+        let mut stream = conn.open_uni().await?;
+        stream.write_all(&seq.to_le_bytes()).await?;
+        stream.write_all(&preview(11).header()?).await?;
+        stream.write_all(&[0; 12][..bytes]).await?;
+        stream.finish()?;
+        let high = xb_protocol::live::idle(initial.stamp);
+        let drain = async {
+            stream.stopped().await?;
+            wr.send(&high).await
+        };
+        let ((), p) = timeout(HANDSHAKE, async {
+            tokio::try_join!(drain, client.read(256))
+        })
+        .await??;
+        assert_eq!(p, high);
+    }
+
+    let expected = preview(STREAM_WINDOW as usize * 2);
+    let mut stream = conn.open_uni().await?;
+    stream.write_all(&6u64.to_le_bytes()).await?;
+    stream.write_all(&expected.header()?).await?;
+    let marker = xb_protocol::live::idle(expected.stamp);
+    let split = STREAM_WINDOW as usize + 17;
+    let interrupt = async {
+        // More than one window cannot be written until the receiver has
+        // consumed some of this body. High then cancels the pending read.
+        stream.write_all(&expected.body[..split]).await?;
+        wr.send(&marker).await
+    };
+    let ((), p) = timeout(HANDSHAKE, async {
+        tokio::try_join!(interrupt, client.read(MAX_BODY))
+    })
+    .await??;
+    assert_eq!(p, marker);
+    let finish = async {
+        stream.write_all(&expected.body[split..]).await?;
+        stream.finish()?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), p) = timeout(HANDSHAKE, async {
+        tokio::try_join!(finish, client.read(MAX_BODY))
+    })
+    .await??;
+    assert_eq!(p, expected);
+    let reliable = frame(37);
+    wr.send(&reliable).await?;
+    assert_eq!(client.read(MAX_BODY).await?, reliable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn relayed_hello_limits_all_three_streams_and_keeps_quic_local() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let cap = 4 * 1024 * 1024;
+    let (a, b) = tokio::io::duplex(1024);
+    let mut backend = Wire::new(a);
+    let mut service = Wire::new(b);
+    let server = async {
+        let (incoming, _) = f.listener.accept().await?;
+        let (stream, _) = f.gate.accept(incoming).await?;
+        let mut front = Wire::new(stream);
+        let writer = front.writer();
+        front.relay_hello(&mut backend).await?;
+        assert!(front.lanes.is_some() && backend.lanes.is_none());
+        assert_eq!(front.negotiated(), backend.negotiated());
+        assert_eq!(front.negotiated().max_body as usize, cap);
+        for tag in [FRAME, xb_protocol::live::CURSOR, PREVIEW_FRAME_TAG] {
+            assert!(
+                writer
+                    .send(&Packet {
+                        tag,
+                        ..frame(cap + 1)
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+        let p = backend.read(MAX_BODY).await?;
+        assert!(writer.send_ephemeral_preview(&p).await?);
+        assert_eq!(front.read(MAX_BODY).await?, frame(77));
+        writer.send(&frame(81)).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let app = async {
+        let Control::Hello(hello) = service.recv().await? else {
+            anyhow::bail!("expected Hello")
+        };
+        assert_eq!(hello.features, xb_protocol::control::NEGOTIATE);
+        service
+            .control(Control::Welcome(Requirements {
+                max_body: cap as u32,
+                ..hello
+            }))
+            .await?;
+        service.send(&preview(70)).await
+    };
+    let client = async {
+        let mut wire = f.endpoint(true, false).connect().await?;
+        assert_eq!(wire.negotiated().max_body as usize, cap);
+        assert!(wire.send(&frame(cap + 1)).await.is_err());
+        assert_eq!(wire.read(MAX_BODY).await?, preview(70));
+        wire.send(&frame(77)).await?;
+        assert_eq!(wire.read(MAX_BODY).await?, frame(81));
+        Ok(())
+    };
+    timeout(HANDSHAKE, async { tokio::try_join!(server, app, client) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_stream_preview_is_opportunistic_on_both_locks() -> Result<()> {
+    let (a, b) = tokio::io::duplex(1024);
+    let writer = Wire::new(a).writer();
+    let mut receiver = Wire::new(b);
+    let p = preview(127);
+    for lane in [crate::Lane::High, crate::Lane::Bulk] {
+        let lock = match lane {
+            crate::Lane::High => None,
+            crate::Lane::Bulk => Some(writer.0.bulk_lane.lock().await),
+        };
+        let write = if lock.is_none() {
+            Some(writer.acquire_chunk(lane, false).await)
+        } else {
+            None
+        };
+        tokio::select! {
+            biased;
+            res = writer.send_ephemeral_preview(&p) => assert!(!res?),
+            _ = std::future::ready(()) => panic!("preview waited for {lane:?}"),
+        }
+        drop(write);
+        drop(lock);
+    }
+    assert!(writer.send_ephemeral_preview(&frame(14)).await.is_err());
+    assert!(writer.send_ephemeral_preview(&p).await?);
+    assert_eq!(receiver.read(MAX_BODY).await?, p);
+    let big = preview(WIRE_CHUNK_SIZE * 2 + 10);
+    let (sent, got) =
+        tokio::try_join!(writer.send_ephemeral_preview(&big), receiver.read(MAX_BODY))?;
+    assert!(sent);
+    assert_eq!(got, big);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_preview_after_reliable_frame_is_stopped_even_if_reset_was_too_late() -> Result<()>
+{
+    let f = Fixture::new(true).await?;
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
+    let conn = connection(&server);
+    let big = preview(STREAM_WINDOW as usize * 2);
+    let mut pending = Box::pin(wr.send_ephemeral_preview(&big));
+    tokio::select! {
+        biased;
+        r = &mut pending => panic!("expected blocked preview {r:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let reliable = frame(67);
+    wr.send(&reliable).await?;
+    assert!(!pending.await?);
+    assert_eq!(client.read(MAX_BODY).await?, reliable);
+    // Sequencing is separate from RESET_STREAM: a late record from
+    // before that frame must be thrown away on the sequence alone.
+    let mut late = conn.open_uni().await?;
+    late.write_all(&1u64.to_le_bytes()).await?;
+    let send = async {
+        assert_eq!(late.stopped().await?, Some(1u32.into()));
+        assert!(wr.send_ephemeral_preview(&preview(16)).await?);
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), p) = timeout(HANDSHAKE, async {
+        tokio::try_join!(send, client.read(MAX_BODY))
+    })
+    .await??;
+    assert_eq!(p, preview(16));
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_reliable_lane_and_wrong_body_budget_are_rejected() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let f = Fixture::new(true).await?;
+    for tag in [xb_protocol::live::CURSOR, PREVIEW_FRAME_TAG, FRAME] {
+        let (mut client, server) = f.pair(true, false).await?;
+        let mut cap = client.negotiated();
+        cap.max_body = 4096;
+        client.apply_negotiated(cap);
+        let tx = server.writer.0.lanes.get().unwrap();
+        let mut bulk = tx.bulk.lock().await;
+        let n = if tag == FRAME { cap.max_body + 1 } else { 0 };
+        let hdr = Packet::encode_full_header(tag, crate::WIRE_LANE_BULK | n, 0, frame(0).stamp);
+        bulk.write_all(&[0u8; 16]).await?;
+        bulk.write_all(&hdr).await?;
+        let err = timeout(HANDSHAKE, client.read(MAX_BODY))
+            .await?
+            .unwrap_err();
+        if tag == FRAME {
+            assert!(
+                err.to_string()
+                    .contains(&xb_protocol::Error::Limit.to_string()),
+                "{err}"
+            );
+        } else {
+            assert!(err.to_string().contains("invalid QUIC lane"), "{err}");
+        }
+        assert!(client.read(MAX_BODY).await.is_err());
+    }
     Ok(())
 }

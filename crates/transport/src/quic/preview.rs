@@ -1,0 +1,287 @@
+//! Best-effort overlays on separate server-initiated uni streams. A stalled
+//! overlay never owns a reliable lane lock or poisons the reliable writers.
+use crate::{PREVIEW_FRAME_TAG, TRANSFER};
+use anyhow::{Result, ensure};
+use quinn::{Connection, RecvStream, SendStream, WriteError};
+use std::{
+    future::poll_fn,
+    pin::{Pin, pin},
+    sync::Mutex,
+    task::{Context, Poll, Waker},
+};
+use tokio::time::{Instant, timeout, timeout_at};
+use xb_protocol::{HEADER, MICRO_HEADER, MICRO_MAGIC, Packet};
+
+const OBSOLETE: u32 = 1;
+
+#[derive(Default)]
+struct Slot {
+    seq: u64,
+    stream: Option<SendStream>,
+    waiter: Option<Waker>,
+}
+
+impl Slot {
+    fn cancel(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            // Also works after finish while unacknowledged data remains.
+            let _ = stream.reset(OBSOLETE.into());
+        }
+        if let Some(waker) = self.waiter.take() {
+            waker.wake();
+        }
+    }
+}
+
+pub(crate) struct Sender {
+    conn: Connection,
+    slot: Mutex<Slot>,
+}
+
+// The stream stays in the slot, even while blocked on flow control. Another
+// writer can RESET_STREAM immediately without waiting for this task to run.
+struct Attempt<'a> {
+    slot: &'a Mutex<Slot>,
+    seq: u64,
+    finished: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut slot = self.slot.lock().unwrap();
+            if slot.seq == self.seq {
+                slot.cancel();
+            }
+        }
+    }
+}
+
+impl Sender {
+    pub(super) fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            slot: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn cancel(&self) -> u64 {
+        let mut slot = self.slot.lock().unwrap();
+        slot.cancel();
+        slot.seq
+    }
+
+    pub(crate) async fn send(&self, p: &Packet) -> Result<bool> {
+        ensure!(
+            self.conn.side().is_server(),
+            "only the server may send QUIC previews"
+        );
+        let mut attempt = {
+            let mut slot = self.slot.lock().unwrap();
+            slot.cancel();
+            // Never queue a preview waiting for another MAX_STREAMS grant.
+            let mut open = pin!(self.conn.open_uni());
+            let Poll::Ready(result) = open.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                return Ok(false);
+            };
+            let stream = result?;
+            stream.set_priority(-1)?;
+            slot.seq = slot
+                .seq
+                .checked_add(1)
+                .ok_or(xb_protocol::Error::Sequence)?;
+            slot.stream = Some(stream);
+            Attempt {
+                slot: &self.slot,
+                seq: slot.seq,
+                finished: false,
+            }
+        };
+        let seq = attempt.seq.to_le_bytes();
+        let header = p.header()?;
+        let mut parts = [seq.as_slice(), &header, &p.body].into_iter();
+        let mut buf = parts.next().unwrap();
+        let writing = poll_fn(|cx| {
+            let mut slot = self.slot.lock().unwrap();
+            if slot.seq != attempt.seq || slot.stream.is_none() {
+                return Poll::Ready(Ok(false));
+            }
+            let stream = slot.stream.as_mut().unwrap();
+            loop {
+                if buf.is_empty() {
+                    let Some(next) = parts.next() else {
+                        stream.finish()?;
+                        slot.waiter = None;
+                        attempt.finished = true;
+                        return Poll::Ready(Ok(true));
+                    };
+                    buf = next;
+                    continue;
+                }
+                match Pin::new(&mut *stream).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => buf = &buf[n..],
+                    Poll::Ready(Err(WriteError::Stopped(_) | WriteError::ClosedStream)) => {
+                        return Poll::Ready(Ok(false));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                    Poll::Pending => {
+                        slot.waiter = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                }
+            }
+        });
+        timeout(TRANSFER, writing).await.unwrap_or(Ok(false))
+    }
+}
+
+// Keep offsets in the Wire, not in the read future. Every await can be
+// cancelled by High, Bulk, an input timer or the caller's own select.
+struct Candidate {
+    recv: RecvStream,
+    deadline: Instant,
+    cap: usize,
+    header: [u8; 8 + HEADER],
+    filled: usize,
+    packet: Option<Packet>,
+    body: usize,
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        let _ = self.recv.stop(OBSOLETE.into());
+    }
+}
+
+impl Candidate {
+    fn new(recv: RecvStream, cap: usize) -> Self {
+        Self {
+            recv,
+            deadline: Instant::now() + TRANSFER,
+            cap,
+            header: [0; 8 + HEADER],
+            filled: 0,
+            packet: None,
+            body: 0,
+        }
+    }
+
+    async fn fill(&mut self, end: usize) -> Option<()> {
+        while self.filled < end {
+            self.filled += self
+                .recv
+                .read(&mut self.header[self.filled..end])
+                .await
+                .ok()??;
+        }
+        Some(())
+    }
+
+    fn sequence(&self) -> u64 {
+        u64::from_le_bytes(self.header[..8].try_into().unwrap())
+    }
+
+    async fn read(&mut self, floor: u64) -> Option<Packet> {
+        self.fill(8).await?;
+        if self.sequence() <= floor {
+            return None;
+        }
+        if self.packet.is_none() {
+            self.fill(8 + MICRO_HEADER).await?;
+            let p = if &self.header[8..10] == MICRO_MAGIC {
+                Packet::from_micro_header(
+                    self.header[8..8 + MICRO_HEADER].try_into().unwrap(),
+                    self.cap,
+                )
+            } else {
+                self.fill(8 + HEADER).await?;
+                let h = self.header[8..].try_into().unwrap();
+                if Packet::parse_header_fields(h).ok()?.0 != PREVIEW_FRAME_TAG {
+                    return None;
+                }
+                Packet::from_header(h, self.cap)
+            }
+            .ok()?;
+            if p.tag != PREVIEW_FRAME_TAG {
+                return None;
+            }
+            self.packet = Some(p);
+        }
+        let p = self.packet.as_mut().unwrap();
+        if p.body.len() > self.cap {
+            return None;
+        }
+        while self.body < p.body.len() {
+            self.body += self.recv.read(&mut p.body[self.body..]).await.ok()??;
+        }
+        // FIN is part of the record: no truncated, reset or trailing data.
+        if self.recv.read(&mut [0]).await.ok()?.is_some() {
+            return None;
+        }
+        self.packet.take()
+    }
+}
+
+pub(super) struct Receiver {
+    conn: Connection,
+    last: u64,
+    pending: Option<Candidate>,
+}
+
+impl Receiver {
+    pub(super) fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            last: 0,
+            pending: None,
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.conn.side().is_client()
+    }
+
+    pub(super) fn discard_through(&mut self, floor: u64) {
+        self.last = self.last.max(floor);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|c| c.filled >= 8 && c.sequence() <= self.last)
+        {
+            self.pending = None;
+        }
+    }
+
+    pub(super) async fn receive(&mut self, limit: usize) -> Result<Packet> {
+        loop {
+            let Some(c) = &mut self.pending else {
+                self.pending = Some(Candidate::new(self.conn.accept_uni().await?, limit));
+                continue;
+            };
+            c.cap = c.cap.min(limit);
+            tokio::select! {
+                biased;
+                // Quinn exposes peer streams in increasing stream ID order.
+                // Keep a single body even if a superseded RESET is delayed.
+                stream = self.conn.accept_uni() => {
+                    self.pending = Some(Candidate::new(stream?, limit));
+                }
+                result = timeout_at(c.deadline, c.read(self.last)) => {
+                    let seq = c.sequence();
+                    self.pending = None;
+                    if let Ok(Some(packet)) = result {
+                        self.last = seq;
+                        return Ok(packet);
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+}
