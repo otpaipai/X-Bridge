@@ -501,7 +501,9 @@ async fn open_xbridge_channel(hops: Vec<Connection>) -> Result<Wire> {
         match session.wait().await {
             Some(ChannelMsg::Success) => break,
             Some(ChannelMsg::WindowAdjusted { .. }) => continue,
-            _ => bail!("SSH target rejected xbridge subsystem. Ask the administrator to run sudo /opt/xbridge/check-runtime.sh --ssh"),
+            _ => bail!(
+                "SSH target rejected xbridge subsystem. Ask the administrator to run sudo /opt/xbridge/check-runtime.sh --ssh"
+            ),
         }
     }
     let mut wire = Wire::new(session.into_stream());

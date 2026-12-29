@@ -342,7 +342,9 @@ fn dirty_rects_for_frame(frame: &Frame) -> Vec<Rect> {
             {
                 rects.push(*rect);
             }
-            Op::Copy { dst, rects: blits, .. } if *dst == ROOT => {
+            Op::Copy {
+                dst, rects: blits, ..
+            } if *dst == ROOT => {
                 for b in blits {
                     rects.push(b.to);
                 }
@@ -397,7 +399,12 @@ impl MirrorState {
         self.record_snapshot_rects(&[dirty], dirty, full_reset);
     }
 
-    fn record_snapshot_rects(&mut self, dirty_rects: &[Rect], dirty_bounds: Rect, full_reset: bool) {
+    fn record_snapshot_rects(
+        &mut self,
+        dirty_rects: &[Rect],
+        dirty_bounds: Rect,
+        full_reset: bool,
+    ) {
         let Some((size, bgra)) = self.desktop.as_ref().and_then(Desktop::image) else {
             self.snapshot = None;
             return;

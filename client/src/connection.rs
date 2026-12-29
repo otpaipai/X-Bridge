@@ -729,7 +729,7 @@ mod tests {
         let () = srv;
         assert_eq!(pol, expected);
 
-        // Legacy v0.8 server without FEAT_MFA_DLP: client must not send QueryPolicy
+        // Legacy v0.8 server without unified XBR2 baseline features is rejected.
         let (a, b) = tokio::io::duplex(4096);
         let mut client = Wire::new(a);
         let mut server = Wire::new(b);
@@ -738,16 +738,14 @@ mod tests {
             max_body: 72 * 1024 * 1024,
             version: "0.8.0".into(),
         };
-        tokio::try_join!(client.hello(), async {
+        let (cli_res, srv_res) = tokio::join!(client.hello(), async {
             let Control::Hello(_) = server.recv().await? else {
                 bail!("expected Hello");
             };
             server.control(Control::Welcome(v08.clone())).await
-        })?;
-        assert!(!client.negotiated().has(FEAT_MFA_DLP));
-        assert!(canvas_limits(&mut client).await?.is_none());
-        assert!(desktop_info(&mut client, Id([1; 16])).await?.is_none());
-        assert_eq!(query_policy(&mut client).await?, DlpPolicy::default());
+        });
+        srv_res?;
+        assert!(xb_transport::is_incompatible(&cli_res.unwrap_err()));
         Ok(())
     }
 }

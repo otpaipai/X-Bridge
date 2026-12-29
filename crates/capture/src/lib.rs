@@ -56,6 +56,18 @@ impl Capture {
     }
 }
 
+/// Host-only XBC1/XBG1 slots always store four 32-bit rectangle fields,
+/// independent of XBR2's compact 8-byte wire rectangles.
+pub(crate) fn read_rect(r: &mut Reader<'_>) -> Result<Rect> {
+    let x = r.u32()? as i32;
+    let y = r.u32()? as i32;
+    let size = r.size()?;
+    if size.pixels()? > MAX_PIXELS {
+        return Err(Error::Bounds);
+    }
+    Ok(Rect { x, y, size })
+}
+
 /// A compact slot has no padding between the last record and first pixel.
 pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
     let mut r = Reader::new(data);
@@ -114,7 +126,7 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
         let kind = records.u32()?;
         let dst = records.handle()?;
         let src = records.handle()?;
-        let rect = records.rect()?;
+        let rect = read_rect(&mut records)?;
         let sx = records.u32()? as i32;
         let sy = records.u32()? as i32;
         let arg = records.u32()?;

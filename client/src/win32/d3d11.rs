@@ -43,11 +43,11 @@ use windows::{
                     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
-                DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT,
-                DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
-                IDXGIDevice, IDXGIFactory2, IDXGISwapChain, IDXGISwapChain1,
+                DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_DISCARD,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_EFFECT_SEQUENTIAL,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2,
+                IDXGISwapChain, IDXGISwapChain1,
             },
         },
     },
@@ -424,7 +424,9 @@ fn build_filter_lut_data(src_len: u32, dst_len: u32) -> Result<FilterLutData, St
         let s1 = right.clamp(0, max_src).max(s0 as isize) as usize;
         let tap_count = s1 - s0 + 1;
         if tap_count > LUT_MAX_TAPS {
-            return Err(format!("filter tap count {tap_count} exceeds {LUT_MAX_TAPS}"));
+            return Err(format!(
+                "filter tap count {tap_count} exceeds {LUT_MAX_TAPS}"
+            ));
         }
         raw.clear();
         raw.resize(tap_count, 0.0f64);
@@ -481,9 +483,16 @@ struct FilterLut {
 }
 
 impl FilterLut {
-    fn create(device: &ID3D11Device, max_dim: u32, src_len: u32, dst_len: u32) -> Result<Self, String> {
+    fn create(
+        device: &ID3D11Device,
+        max_dim: u32,
+        src_len: u32,
+        dst_len: u32,
+    ) -> Result<Self, String> {
         if dst_len > max_dim {
-            return Err(format!("LUT width {dst_len} exceeds device limit {max_dim}"));
+            return Err(format!(
+                "LUT width {dst_len} exceeds device limit {max_dim}"
+            ));
         }
         let data = build_filter_lut_data(src_len, dst_len)?;
         let desc = D3D11_TEXTURE1D_DESC {
@@ -972,9 +981,7 @@ impl DeviceState {
                     DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES,
                 );
             }
-            let sc: IDXGISwapChain = sc_raw
-                .cast()
-                .map_err(|e| format!("IDXGISwapChain: {e}"))?;
+            let sc: IDXGISwapChain = sc_raw.cast().map_err(|e| format!("IDXGISwapChain: {e}"))?;
             // Dynamically QI IDXGISwapChain1; only enable Present1 dirty rects on
             // swap effects that preserve backbuffer contents across presents.
             let sc1 = sc.cast::<IDXGISwapChain1>().ok();
@@ -1063,7 +1070,12 @@ impl DeviceState {
             .as_ref()
             .is_none_or(|l| l.src_len != src_w || l.dst_len != dst_w)
         {
-            self.h_lut = Some(FilterLut::create(&self.device, self.max_tex1d, src_w, dst_w)?);
+            self.h_lut = Some(FilterLut::create(
+                &self.device,
+                self.max_tex1d,
+                src_w,
+                dst_w,
+            )?);
             rebuilt = true;
         }
         if self
@@ -1071,7 +1083,12 @@ impl DeviceState {
             .as_ref()
             .is_none_or(|l| l.src_len != src_h || l.dst_len != dst_h)
         {
-            self.v_lut = Some(FilterLut::create(&self.device, self.max_tex1d, src_h, dst_h)?);
+            self.v_lut = Some(FilterLut::create(
+                &self.device,
+                self.max_tex1d,
+                src_h,
+                dst_h,
+            )?);
             rebuilt = true;
         }
         if rebuilt {
@@ -1551,7 +1568,8 @@ impl DeviceState {
             None
         };
 
-        let expose_rect = paint_rect.and_then(|r| rect_within(r, client_bounds.x1, client_bounds.y1));
+        let expose_rect =
+            paint_rect.and_then(|r| rect_within(r, client_bounds.x1, client_bounds.y1));
         let expose_hits_margin = expose_rect.is_some_and(|r| !vp_bounds.contains(r));
         let flip_ready = self.swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL
             || (self.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && self.prev_dirty.is_some());
@@ -1771,7 +1789,13 @@ mod tests {
 
     #[test]
     fn filter_lut_normalized_and_monotonic() {
-        for (src, dst) in [(1920, 1920), (1920, 1280), (1920, 480), (1920, 200), (640, 1280)] {
+        for (src, dst) in [
+            (1920, 1920),
+            (1920, 1280),
+            (1920, 480),
+            (1920, 200),
+            (640, 1280),
+        ] {
             let data = build_filter_lut_data(src, dst).unwrap();
             assert_eq!(data.starts.len(), dst as usize);
             assert_eq!(data.ends.len(), dst as usize);
@@ -1789,7 +1813,10 @@ mod tests {
                 for t in 0..count as usize {
                     sum += data.slices[1 + (t >> 2)][d][t & 3];
                 }
-                assert!((sum - 1.0).abs() < 1e-4, "src={src} dst={dst} d={d} sum={sum}");
+                assert!(
+                    (sum - 1.0).abs() < 1e-4,
+                    "src={src} dst={dst} d={d} sum={sum}"
+                );
             }
         }
     }
@@ -1816,13 +1843,43 @@ mod tests {
     #[test]
     fn merge_rects_coalesces_overlaps_and_touches() {
         let out = merge_rects(vec![
-            PixelRect { x0: 0, y0: 0, x1: 10, y1: 10 },
-            PixelRect { x0: 10, y0: 0, x1: 20, y1: 10 },
-            PixelRect { x0: 50, y0: 50, x1: 60, y1: 60 },
-            PixelRect { x0: 5, y0: 5, x1: 5, y1: 15 },
+            PixelRect {
+                x0: 0,
+                y0: 0,
+                x1: 10,
+                y1: 10,
+            },
+            PixelRect {
+                x0: 10,
+                y0: 0,
+                x1: 20,
+                y1: 10,
+            },
+            PixelRect {
+                x0: 50,
+                y0: 50,
+                x1: 60,
+                y1: 60,
+            },
+            PixelRect {
+                x0: 5,
+                y0: 5,
+                x1: 5,
+                y1: 15,
+            },
         ]);
         assert_eq!(out.len(), 2);
-        assert!(out.contains(&PixelRect { x0: 0, y0: 0, x1: 20, y1: 10 }));
-        assert!(out.contains(&PixelRect { x0: 50, y0: 50, x1: 60, y1: 60 }));
+        assert!(out.contains(&PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 20,
+            y1: 10
+        }));
+        assert!(out.contains(&PixelRect {
+            x0: 50,
+            y0: 50,
+            x1: 60,
+            y1: 60
+        }));
     }
 }

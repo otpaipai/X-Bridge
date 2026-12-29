@@ -23,8 +23,8 @@ use xb_capture::{Capture, layers::Underlay, masks};
 use xb_protocol::{
     Frame, HEADER, MaskHistory, Packet, Stamp,
     live::{
-        AssistNotice, Compression, CursorShape, Input, RateEstimator, encode_live_with_compression,
-        idle,
+        AssistNotice, Compression, CursorShape, Input, LiveCodecScratch, RateEstimator,
+        encode_live_with_scratch, idle,
     },
 };
 use xb_raster::{DeltaStats, Desktop};
@@ -289,6 +289,7 @@ struct RenderCore {
     merge_moves: bool,
     xeda: bool,
     compression: CompressionMode,
+    codec_scratch: LiveCodecScratch,
     rate: Option<Arc<Mutex<RateEstimator>>>,
 }
 
@@ -398,6 +399,7 @@ impl RenderCore {
             scroll: options.scroll,
             xeda: options.xeda,
             compression: options.compression,
+            codec_scratch: LiveCodecScratch::new(),
             rate,
         })
     }
@@ -464,9 +466,9 @@ impl RenderCore {
             (sampled.capture, sampled.reference, sampled.cursor, assist)
         };
         ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
-        let size_changed = self.last_size.is_some_and(|prev_sz| {
-            !capture.frame.ops.is_empty() && prev_sz != capture.frame.size
-        });
+        let size_changed = self
+            .last_size
+            .is_some_and(|prev_sz| !capture.frame.ops.is_empty() && prev_sz != capture.frame.size);
         if !capture.frame.ops.is_empty() {
             self.last_size = Some(capture.frame.size);
         }
@@ -503,7 +505,7 @@ impl RenderCore {
                 let _ = ack.send(());
             }
             let tier = self.active_compression();
-            encode_live_with_compression(frame, self.xeda, tier)?
+            encode_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)?
         } else {
             idle(previous)
         };
@@ -920,12 +922,10 @@ mod tests {
         assert!(msg.contains("render worker panicked"), "got: {msg}");
         assert!(msg.contains("boom during encode"), "got: {msg}");
         // Subsequent call after worker exit returns an error promptly instead of hanging.
-        let follow = tokio::time::timeout(
-            Duration::from_secs(2),
-            worker.execute(|seq, _| Ok(*seq)),
-        )
-        .await
-        .expect("must not hang after worker exit");
+        let follow =
+            tokio::time::timeout(Duration::from_secs(2), worker.execute(|seq, _| Ok(*seq)))
+                .await
+                .expect("must not hang after worker exit");
         assert!(follow.is_err());
         Ok(())
     }

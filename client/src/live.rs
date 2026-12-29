@@ -17,8 +17,8 @@ use xb_protocol::{
         Control, Denial, DlpPolicy, FEAT_MFA_DLP, Id, Info, MAX_CONTROL, ShadowAccess, Ticket,
     },
     live::{
-        ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, RateEstimator, decode_live,
-        idle, poll,
+        ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, LiveCodecScratch,
+        RateEstimator, decode_live_with_scratch, idle, poll,
     },
     window::{Receipt, Window},
 };
@@ -38,6 +38,13 @@ pub struct FrameTiming {
     pub decoded: Instant,
     pub applied: Instant,
     pub acknowledged: Instant,
+}
+
+fn wall_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
 }
 
 pub struct View {
@@ -62,6 +69,7 @@ pub struct View {
     pub delta_frames: u64,
     pub last_flags: u32,
     pub rate: RateEstimator,
+    codec_scratch: LiveCodecScratch,
     pub cursor: Option<CursorShape>,
     pub assist: AssistNotice,
     pub shadow_access: Option<ShadowAccess>,
@@ -160,6 +168,7 @@ impl View {
             delta_frames: 0,
             last_flags: 0,
             rate: RateEstimator::default(),
+            codec_scratch: LiveCodecScratch::new(),
             cursor: None,
             assist: AssistNotice::default(),
             shadow_access: access,
@@ -277,6 +286,8 @@ impl View {
         stamp: Stamp,
         ok: bool,
         renew: bool,
+        client_recv_us: u64,
+        client_apply_us: u64,
     ) -> Result<()> {
         if self.pending == 0 {
             return wire.send(&applied(stamp, ok)).await;
@@ -285,12 +296,11 @@ impl View {
             .receipt_serial
             .checked_add(1)
             .context("receipt sequence exhausted")?;
-        let ack = Receipt {
-            stamp,
-            serial,
-            applied: ok,
-            renew: renew && ok,
-        };
+        let ack = Receipt::new(stamp, serial, ok, renew && ok).with_timestamps(
+            0,
+            client_recv_us,
+            client_apply_us,
+        );
         wire.send(&ack.encode()?).await?;
         self.receipt_serial = serial;
         self.tail = stamp;
@@ -345,15 +355,27 @@ impl View {
         self.bytes += wire_bytes;
         self.rate
             .observe(wire_bytes, read_started.elapsed().as_micros() as u64);
+        let client_recv_us = wall_us();
+        let client_recv_at = Instant::now();
         if p == idle(previous) {
             ensure!(previous.frame != 0, "missing baseline");
             if windowed {
-                self.confirm(wire, previous, !invalid, renew).await?;
+                let client_apply_us =
+                    client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
+                self.confirm(
+                    wire,
+                    previous,
+                    !invalid,
+                    renew,
+                    client_recv_us,
+                    client_apply_us,
+                )
+                .await?;
             }
             return Ok(false);
         }
         let received = self.measure.then(Instant::now);
-        let frame = decode_live(&p)?;
+        let frame = decode_live_with_scratch(&p, &mut self.codec_scratch)?;
         let decoded = self.measure.then(Instant::now);
         ensure!(
             frame.stamp.epoch == self.session.epoch
@@ -365,7 +387,17 @@ impl View {
             // The previously displayed desktop stays untouched until a new
             // complete baseline. Never apply a queued successor to it.
             ensure!(frame.stamp.frame > previous.frame, "stale dependent frame");
-            self.confirm(wire, frame.stamp, false, false).await?;
+            let client_apply_us =
+                client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
+            self.confirm(
+                wire,
+                frame.stamp,
+                false,
+                false,
+                client_recv_us,
+                client_apply_us,
+            )
+            .await?;
             return Ok(false);
         }
         let result = {
@@ -379,7 +411,17 @@ impl View {
             res
         };
         if let Err(e) = result {
-            self.confirm(wire, frame.stamp, false, false).await?;
+            let client_apply_us =
+                client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
+            self.confirm(
+                wire,
+                frame.stamp,
+                false,
+                false,
+                client_recv_us,
+                client_apply_us,
+            )
+            .await?;
             if frame.base == 0 {
                 return Err(e.into());
             }
@@ -389,7 +431,17 @@ impl View {
         self.session.size = frame.size;
         self.base = frame.stamp;
         let replayed = self.measure.then(Instant::now);
-        self.confirm(wire, self.base, true, renew).await?;
+        let client_apply_us =
+            client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
+        self.confirm(
+            wire,
+            self.base,
+            true,
+            renew,
+            client_recv_us,
+            client_apply_us,
+        )
+        .await?;
         if let (Some(start), Some(received), Some(decoded), Some(applied)) =
             (start, received, decoded, replayed)
         {

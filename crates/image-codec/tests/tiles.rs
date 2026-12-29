@@ -55,7 +55,9 @@ fn noisy(w: u32, h: u32, seed: u64, alpha_fn: impl Fn(u32, u32, u64) -> u8) -> V
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let b = (s >> 16) as u8;
             let g = (s >> 24) as u8;
             let r = (s >> 32) as u8;
@@ -221,9 +223,11 @@ fn planar_rct_opaque_const_alpha_and_noisy() {
     assert_eq!(enc_v[14], 7);
     assert_eq!(decode(64, 64, &enc_v).unwrap(), vgrad);
     // At least one row filter byte should carry FILTER_UP (0b10).
-    assert!(enc_v[15..31].iter().any(|&fb| {
-        (0..4).any(|k| ((fb >> (k * 2)) & 3) == 2)
-    }));
+    assert!(
+        enc_v[15..31]
+            .iter()
+            .any(|&fb| { (0..4).any(|k| ((fb >> (k * 2)) & 3) == 2) })
+    );
 }
 
 #[test]
@@ -271,11 +275,7 @@ fn crafted_planar_rct_with_varying_alpha_plane_round_trips() {
     // Mix NONE (0), LEFT (1), UP (2) across rows.
     let mut filters = [0u8; 16];
     for dy in 0..64usize {
-        let f = if dy == 0 {
-            dy % 2
-        } else {
-            dy % 3
-        } as u8;
+        let f = if dy == 0 { dy % 2 } else { dy % 3 } as u8;
         filters[dy / 4] |= f << ((dy % 4) * 2);
     }
     stream.extend_from_slice(&filters);
@@ -334,7 +334,11 @@ fn translucent_solid_palette_and_mixed_tiles() {
 
     // Tile 0: varying-alpha >256 colors (RAW | ALPHA_PLANE), Tile 1: opaque SOLID.
     let mut mixed = noisy(128, 64, 0xfeed_face, |x, y, s| {
-        if x < 64 { ((s >> 8) ^ x as u64 ^ y as u64) as u8 } else { 255 }
+        if x < 64 {
+            ((s >> 8) ^ x as u64 ^ y as u64) as u8
+        } else {
+            255
+        }
     });
     for row in mixed.chunks_mut(512) {
         row[256..].fill(255);
@@ -407,17 +411,17 @@ fn reject_truncation_corrupt_headers_alpha_flags_palette_overrun_and_padding() {
         assert!(decode(17, 13, &b[..len]).is_err(), "truncated len {len}");
     }
     for (pos, value) in [
-        (3, 0),    // bad magic
-        (4, 2),    // reject v2 magic
-        (5, 1),    // reject bad minor
-        (6, 0),    // wrong width
-        (10, 2),   // wrong tiles_x
-        (14, 3),   // unknown tile kind
-        (14, 0xc5), // invalid alpha mode 0xC0
-        (14, 0x80), // ALPHA_PLANE forbidden on SOLID
-        (15, 4),   // TWO with n=5 out of range
-        (15, 1),   // TWO with n=2 out of range
-        (25, 0xff), // palette index out of range
+        (3, 0),              // bad magic
+        (4, 2),              // reject v2 magic
+        (5, 1),              // reject bad minor
+        (6, 0),              // wrong width
+        (10, 2),             // wrong tiles_x
+        (14, 3),             // unknown tile kind
+        (14, 0xc5),          // invalid alpha mode 0xC0
+        (14, 0x80),          // ALPHA_PLANE forbidden on SOLID
+        (15, 4),             // TWO with n=5 out of range
+        (15, 1),             // TWO with n=2 out of range
+        (25, 0xff),          // palette index out of range
         (b.len() - 1, 0xfc), // non-zero trailing padding bits
     ] {
         let mut bad = b.clone();

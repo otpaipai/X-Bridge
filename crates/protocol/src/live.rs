@@ -87,7 +87,12 @@ impl RateEstimator {
     /// from `window::Receipt`. Constant clock offset, negative skew, `u64`
     /// wrap-around, and non-monotonic backward jumps are handled safely with
     /// pure integer arithmetic (never panics or produces NaN).
-    pub fn observe_one_way(&mut self, write_bytes: usize, server_send_us: u64, client_recv_us: u64) {
+    pub fn observe_one_way(
+        &mut self,
+        write_bytes: usize,
+        server_send_us: u64,
+        client_recv_us: u64,
+    ) {
         if write_bytes == 0 || server_send_us == 0 || client_recv_us == 0 {
             return;
         }
@@ -347,12 +352,16 @@ fn should_row_delta(frame: &Frame) -> bool {
     sampled_channels >= 96 && smooth_channels > flat_channels + sampled_channels / 16
 }
 
-/// Reusable buffers and Zstd contexts for live frame encoding and decoding.
+/// Reusable buffers, image-codec scratch arenas, and Zstd contexts for live
+/// frame encoding and decoding.
 #[derive(Default)]
 pub struct LiveCodecScratch {
     frame_buf: Vec<u8>,
     compress_buf: Vec<u8>,
     decode_buf: Vec<u8>,
+    tile_buf: Vec<u8>,
+    image_enc: Option<xb_image_codec::EncoderScratch>,
+    image_dec: Option<xb_image_codec::DecoderScratch>,
     zstd_enc_l1: Option<zstd_native::Compressor>,
     zstd_enc_l4: Option<zstd_native::Compressor>,
     zstd_dec: Option<zstd_native::Decompressor>,
@@ -367,6 +376,7 @@ impl LiveCodecScratch {
         self.frame_buf.clear();
         self.compress_buf.clear();
         self.decode_buf.clear();
+        self.tile_buf.clear();
     }
 }
 
@@ -394,12 +404,25 @@ pub fn encode_live_with_scratch(
     scratch: &mut LiveCodecScratch,
 ) -> Result<Packet> {
     let want_delta = compression != Compression::Lz4 && should_row_delta(frame);
-    let used_delta =
-        super::codec::encode_frame_options_into(frame, xeda, want_delta, &mut scratch.frame_buf)?;
+    let used_delta = super::codec::encode_frame_options_into(
+        frame,
+        xeda,
+        want_delta,
+        &mut scratch.frame_buf,
+        &mut scratch.image_enc,
+        &mut scratch.tile_buf,
+    )?;
     let raw_len = scratch.frame_buf.len();
     if raw_len < 1024 {
         if used_delta {
-            super::codec::encode_frame_options_into(frame, xeda, false, &mut scratch.frame_buf)?;
+            super::codec::encode_frame_options_into(
+                frame,
+                xeda,
+                false,
+                &mut scratch.frame_buf,
+                &mut scratch.image_enc,
+                &mut scratch.tile_buf,
+            )?;
         }
         return Ok(Packet {
             tag: super::codec::FRAME,
@@ -455,6 +478,8 @@ pub fn encode_live_with_scratch(
                     xeda,
                     false,
                     &mut scratch.frame_buf,
+                    &mut scratch.image_enc,
+                    &mut scratch.tile_buf,
                 )?;
             }
         }
@@ -474,7 +499,10 @@ pub fn decode_live(p: &Packet) -> Result<Frame> {
 
 pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> Result<Frame> {
     if p.flags == 0 {
-        return decode_frame(p);
+        if p.tag != super::codec::FRAME {
+            return Err(Error::Unsupported);
+        }
+        return super::codec::decode_frame_body(p.stamp, &p.body, false, &mut scratch.image_dec);
     }
     if p.tag != super::codec::FRAME || p.flags & !(CODEC_MASK | ROW_DELTA) != 0 {
         return Err(Error::Unsupported);
@@ -520,7 +548,12 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
         }
         _ => unreachable!(),
     }
-    super::codec::decode_frame_body(p.stamp, &scratch.decode_buf, row_delta)
+    super::codec::decode_frame_body(
+        p.stamp,
+        &scratch.decode_buf,
+        row_delta,
+        &mut scratch.image_dec,
+    )
 }
 
 /// At most one cursor update may precede the response to a Poll. The frame

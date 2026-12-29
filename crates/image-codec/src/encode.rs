@@ -219,12 +219,11 @@ fn encode_parallel(
         // Assign interleaved tile rows to each worker while keeping each band's
         // output slot keyed by `ty` for deterministic row-major assembly.
         let per_worker_bands = band_count.div_ceil(worker_count);
-        let mut band_refs: Vec<(usize, &mut Vec<u8>)> = chunk_slice
-            .iter_mut()
-            .enumerate()
+        let mut band_refs: Vec<(usize, &mut Vec<u8>)> =
+            chunk_slice.iter_mut().enumerate().collect();
+        let mut buckets: Vec<Vec<(usize, &mut Vec<u8>)>> = (0..worker_count)
+            .map(|_| Vec::with_capacity(per_worker_bands))
             .collect();
-        let mut buckets: Vec<Vec<(usize, &mut Vec<u8>)>> =
-            (0..worker_count).map(|_| Vec::with_capacity(per_worker_bands)).collect();
         for item in band_refs.drain(..) {
             let idx = item.0 % worker_count;
             buckets[idx].push(item);
@@ -487,9 +486,30 @@ impl Tile {
                 out.push(first_a);
             }
             out.extend_from_slice(filters);
-            emit_filtered_plane(self.w, self.h, filters, py, &mut scratch.filtered[..count], out);
-            emit_filtered_plane(self.w, self.h, filters, pu, &mut scratch.filtered[..count], out);
-            emit_filtered_plane(self.w, self.h, filters, pv, &mut scratch.filtered[..count], out);
+            emit_filtered_plane(
+                self.w,
+                self.h,
+                filters,
+                py,
+                &mut scratch.filtered[..count],
+                out,
+            );
+            emit_filtered_plane(
+                self.w,
+                self.h,
+                filters,
+                pu,
+                &mut scratch.filtered[..count],
+                out,
+            );
+            emit_filtered_plane(
+                self.w,
+                self.h,
+                filters,
+                pv,
+                &mut scratch.filtered[..count],
+                out,
+            );
             return;
         }
 

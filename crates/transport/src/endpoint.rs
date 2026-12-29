@@ -615,12 +615,10 @@ impl ClientEndpoint {
         trust: ClientServerTrust,
         client_identity: Option<(&Path, &Path)>,
     ) -> Result<(Wire, String, Vec<u8>)> {
-        let (mut wire, fp, der) = timeout(
-            HANDSHAKE,
-            Self::dial_tls(endpoint, trust, client_identity),
-        )
-        .await
-        .context("TLS connection timeout")??;
+        let (mut wire, fp, der) =
+            timeout(HANDSHAKE, Self::dial_tls(endpoint, trust, client_identity))
+                .await
+                .context("TLS connection timeout")??;
         wire.hello().await.with_context(Self::negotiation_error)?;
         Ok((wire, fp, der))
     }

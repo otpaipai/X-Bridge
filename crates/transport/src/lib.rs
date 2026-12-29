@@ -20,7 +20,7 @@ use tokio::process::Child;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::{Instant, timeout, timeout_at};
 use xb_protocol::{
-    Error, HEADER, MAX_BODY, MICRO_HEADER, MICRO_MAGIC, MAGIC, Packet,
+    Error, HEADER, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC, Packet,
     control::{Control, Denial, MAX_CONTROL, NEGOTIATE, Negotiated, Requirements},
 };
 
@@ -175,15 +175,20 @@ impl Incoming {
             None => (Instant::now() + TRANSFER, limit),
         };
         if let ActiveRead::Body { end, .. } = self.active {
-            ensure!(end <= cap.min(MAX_BODY), "partial packet exceeds read limit");
+            ensure!(
+                end <= cap.min(MAX_BODY),
+                "partial packet exceeds read limit"
+            );
         }
         loop {
             match self.active {
                 ActiveRead::Prefix => {
                     if self.filled < 2 {
-                        let n =
-                            timeout_at(deadline, reader.read(&mut self.header[self.filled..MICRO_HEADER]))
-                                .await??;
+                        let n = timeout_at(
+                            deadline,
+                            reader.read(&mut self.header[self.filled..MICRO_HEADER]),
+                        )
+                        .await??;
                         if n == 0 {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::UnexpectedEof,
@@ -215,9 +220,11 @@ impl Incoming {
                 }
                 ActiveRead::Header(target) => {
                     if self.filled < target {
-                        let n =
-                            timeout_at(deadline, reader.read(&mut self.header[self.filled..target]))
-                                .await??;
+                        let n = timeout_at(
+                            deadline,
+                            reader.read(&mut self.header[self.filled..target]),
+                        )
+                        .await??;
                         if n == 0 {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::UnexpectedEof,
@@ -233,7 +240,8 @@ impl Incoming {
                     }
                     let max_allowed = cap.min(MAX_BODY);
                     if target == MICRO_HEADER {
-                        let micro: [u8; MICRO_HEADER] = self.header[..MICRO_HEADER].try_into().unwrap();
+                        let micro: [u8; MICRO_HEADER] =
+                            self.header[..MICRO_HEADER].try_into().unwrap();
                         let pkt = Packet::from_micro_header(&micro, max_allowed)?;
                         if self.high_assembly.is_some() {
                             return Err(bad(Error::Sequence).into());
@@ -330,7 +338,10 @@ impl Incoming {
                     end,
                     has_more,
                 } => {
-                    ensure!(end <= cap.min(MAX_BODY), "partial packet exceeds read limit");
+                    ensure!(
+                        end <= cap.min(MAX_BODY),
+                        "partial packet exceeds read limit"
+                    );
                     let pos = start + self.filled;
                     if pos < end {
                         let buf = &mut self.slot_mut(lane).as_mut().unwrap().body[pos..end];
@@ -483,7 +494,10 @@ impl Writer {
             let mut gate = self.0.gate.lock().unwrap();
             if gate.reserved_for == Some(id) {
                 gate.reserved_for = None;
-                let outbound = gate.outbound.take().expect("outbound present when reserved");
+                let outbound = gate
+                    .outbound
+                    .take()
+                    .expect("outbound present when reserved");
                 waiter.disarmed = true;
                 return ChunkGuard {
                     inner: self.0.clone(),
@@ -784,7 +798,8 @@ mod tests {
                 hdr_len + packet.body.len(),
                 "expected header length {hdr_len}"
             );
-            for (prefix, initial, resumed) in [(hdr_len - 1, 1, MAX_BODY), (hdr_len + 1, MAX_BODY, 1)]
+            for (prefix, initial, resumed) in
+                [(hdr_len - 1, 1, MAX_BODY), (hdr_len + 1, MAX_BODY, 1)]
             {
                 let (mut tx, rx) = tokio::io::duplex(512);
                 let mut wire = Wire::new(rx);
@@ -829,7 +844,13 @@ mod tests {
         let mut bytes = Vec::new();
         packet.write(&mut bytes)?;
         assert_eq!(&bytes[..2], MICRO_MAGIC);
-        for cut in [1, MICRO_HEADER - 1, MICRO_HEADER, MICRO_HEADER + 1, bytes.len() - 1] {
+        for cut in [
+            1,
+            MICRO_HEADER - 1,
+            MICRO_HEADER,
+            MICRO_HEADER + 1,
+            bytes.len() - 1,
+        ] {
             let (tx, mut rx) = tokio::io::duplex(cut);
             let mut wire = Wire::new(tx);
             let writer = wire.writer();
@@ -931,10 +952,7 @@ mod tests {
             Pin::new(&mut self.inner).poll_write(cx, buf)
         }
 
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             if !self.paused_once {
                 self.paused_once = true;
                 self.on_pause.notify_one();
@@ -958,7 +976,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn high_priority_message_overtakes_inflight_512kib_frame_deterministically() -> Result<()> {
+    async fn high_priority_message_overtakes_inflight_512kib_frame_deterministically() -> Result<()>
+    {
         use xb_protocol::window::Receipt;
 
         let (tx, rx) = tokio::io::duplex(2 * 1024 * 1024);
@@ -1012,13 +1031,15 @@ mod tests {
         let c0_hdr: [u8; HEADER] = raw[..HEADER].try_into().unwrap();
         let (tag0, len0, flags0, stamp0) = Packet::parse_header_fields(&c0_hdr)?;
         assert_eq!((tag0, flags0, stamp0), (1, 0, frame.stamp));
-        assert_eq!(len0, WIRE_LANE_BULK | WIRE_CHUNK_MORE | (WIRE_CHUNK_SIZE as u32));
+        assert_eq!(
+            len0,
+            WIRE_LANE_BULK | WIRE_CHUNK_MORE | (WIRE_CHUNK_SIZE as u32)
+        );
 
         let after_c0 = HEADER + WIRE_CHUNK_SIZE;
         assert_eq!(&raw[after_c0..after_c0 + 2], MICRO_MAGIC);
-        let micro_hdr: [u8; MICRO_HEADER] = raw[after_c0..after_c0 + MICRO_HEADER]
-            .try_into()
-            .unwrap();
+        let micro_hdr: [u8; MICRO_HEADER] =
+            raw[after_c0..after_c0 + MICRO_HEADER].try_into().unwrap();
         let parsed_hdr = Packet::from_micro_header(&micro_hdr, MAX_BODY)?;
         assert_eq!(parsed_hdr.tag, urgent.tag);
         assert_eq!(parsed_hdr.body.len(), urgent.body.len());

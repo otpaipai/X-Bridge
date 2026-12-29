@@ -97,14 +97,12 @@ async fn server(mut wire: Wire) -> Result<()> {
     for (serial, frame) in [(1, 2), (2, 3), (3, 4), (4, 4), (5, 4)] {
         let ack = Receipt::parse(&wire.read(8192).await?)?;
         assert_eq!(
-            ack,
-            Receipt {
-                stamp: stamp(frame),
-                serial,
-                applied: serial == 1,
-                renew: serial == 1
-            }
+            (ack.stamp, ack.serial, ack.applied, ack.renew),
+            (stamp(frame), serial, serial == 1, serial == 1)
         );
+        assert_eq!(ack.server_send_us, 0);
+        assert!(ack.client_recv_us > 0);
+        assert!(ack.client_apply_us >= ack.client_recv_us);
     }
     assert_eq!(wire.read(8192).await?, poll(stamp(0), &[])?);
     wire.send(&encode_live(&full(5, 92))?).await?;
@@ -112,15 +110,14 @@ async fn server(mut wire: Wire) -> Result<()> {
     assert_eq!(wire.read(8192).await?, CONFIG.open(stamp(5))?);
     for serial in 6..=9 {
         wire.send(&idle(stamp(5))).await?;
+        let ack = Receipt::parse(&wire.read(8192).await?)?;
         assert_eq!(
-            Receipt::parse(&wire.read(8192).await?)?,
-            Receipt {
-                stamp: stamp(5),
-                serial,
-                applied: true,
-                renew: false
-            }
+            (ack.stamp, ack.serial, ack.applied, ack.renew),
+            (stamp(5), serial, true, false)
         );
+        assert_eq!(ack.server_send_us, 0);
+        assert!(ack.client_recv_us > 0);
+        assert!(ack.client_apply_us >= ack.client_recv_us);
     }
     assert_eq!(wire.recv().await?, Control::Detach(stamp(5)));
     wire.control(Control::Detached(stamp(5))).await
@@ -470,7 +467,7 @@ async fn view_attach_discovers_dlp_and_skips_query_on_legacy_servers() -> Result
     assert_ne!(menus[0], menus[1]);
     assert_eq!(menus[0], menus[2]);
 
-    // v0.8 server: without FEAT_MFA_DLP, client skips QueryPolicy and defaults to bidirectional
+    // Legacy v0.8 server: missing XBR2 unified baseline features must fail closed.
     let (a, b) = tokio::io::duplex(8192);
     let mut client = Wire::new(a);
     let mut server = Wire::new(b);
@@ -479,26 +476,11 @@ async fn view_attach_discovers_dlp_and_skips_query_on_legacy_servers() -> Result
         max_body: 72 * 1024 * 1024,
         version: "0.8.0".into(),
     };
-    tokio::try_join!(client.hello(), async {
+    let (cli_res, srv_res) = tokio::join!(client.hello(), async {
         assert!(matches!(server.recv().await?, Control::Hello(_)));
         server.control(Control::Welcome(v08.clone())).await
-    })?;
-    let ((), view) = tokio::try_join!(
-        async {
-            assert_eq!(server.recv().await?, Control::Attach(ID));
-            server
-                .control(Control::Attached(Info {
-                    id: ID,
-                    name: "legacy-test".into(),
-                    size: SIZE,
-                    epoch: 2,
-                    busy: true,
-                    live: true,
-                }))
-                .await
-        },
-        View::attach(&mut client, ID)
-    )?;
-    assert_eq!(view.dlp, DlpPolicy::default());
+    });
+    srv_res?;
+    assert!(xb_transport::is_incompatible(&cli_res.unwrap_err()));
     Ok(())
 }

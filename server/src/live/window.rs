@@ -128,6 +128,13 @@ async fn await_sample(
     Ok(if resting { Instant::now() } else { due })
 }
 
+fn wall_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
 #[derive(Clone, Copy)]
 struct Flight {
     stamp: Stamp,
@@ -135,6 +142,7 @@ struct Flight {
     reset: bool,
     changed: bool,
     issued: Option<Instant>,
+    send_us: u64,
 }
 
 struct Queue {
@@ -260,6 +268,7 @@ impl Queue {
         // Record admission, never the time spent waiting for a free slot.
         // The interval includes writing and receiver replay, not scanout.
         flight.issued = (self.feedback.is_some() || self.rate.is_some()).then(Instant::now);
+        flight.send_us = if self.rate.is_some() { wall_us() } else { 0 };
         self.inflight.push_back(flight);
         Ok(true)
     }
@@ -288,11 +297,24 @@ impl Queue {
             && let (Some(rate), Some(start)) = (&self.rate, next.issued)
             && let Ok(mut r) = rate.lock()
         {
-            let us = now
+            let rtt_us = now
                 .saturating_duration_since(start)
                 .as_micros()
                 .min(u128::from(u64::MAX)) as u64;
-            r.observe(next.bytes, us);
+            let server_send_us = if ack.server_send_us != 0 {
+                ack.server_send_us
+            } else {
+                next.send_us
+            };
+            if server_send_us != 0 && ack.client_recv_us != 0 {
+                if next.bytes <= 1024 {
+                    // Keep unloaded RTT floor calibrated for BDP soft-water sizing.
+                    r.observe(next.bytes, rtt_us);
+                }
+                r.observe_one_way(next.bytes, server_send_us, ack.client_recv_us);
+            } else {
+                r.observe(next.bytes, rtt_us);
+            }
         }
         if ack.renew
             && !next.reset
@@ -457,6 +479,7 @@ impl Stream {
                     reset: update.reset,
                     changed: update.image.stamp != previous,
                     issued: None,
+                    send_us: 0,
                 };
                 shift = Duration::ZERO;
                 // Schedule from the start of this sample, never from the
@@ -644,15 +667,11 @@ mod tests {
             reset: false,
             changed: true,
             issued: None,
+            send_us: 0,
         }
     }
     fn ack(frame: u64, serial: u64, applied: bool, renew: bool) -> Receipt {
-        Receipt {
-            stamp: Stamp { frame, ..BASE },
-            serial,
-            applied,
-            renew,
-        }
+        Receipt::new(Stamp { frame, ..BASE }, serial, applied, renew)
     }
 
     #[test]
@@ -862,5 +881,38 @@ mod tests {
             assert!(adaptive_enabled(false, cfg));
             assert!(adaptive_enabled(true, cfg));
         }
+    }
+
+    #[test]
+    fn receipt_timestamps_feed_one_way_rate_estimator() {
+        let mut q = queue();
+        let rate = Arc::new(Mutex::new(RateEstimator::default()));
+        q.rate = Some(rate.clone());
+
+        // First sample with client_recv_us calibrates min_owd_us (client lags server by 500 ms).
+        assert!(q.enqueue(flight(2, 65_536)).unwrap());
+        q.inflight.front_mut().unwrap().send_us = 10_000_000;
+        q.acknowledge(ack(2, 11, true, true).with_timestamps(0, 9_510_000, 9_510_500))
+            .unwrap();
+        assert_eq!(rate.lock().unwrap().min_owd_us(), Some(-490_000));
+        assert_eq!(rate.lock().unwrap().estimated_bytes_per_sec(), None);
+
+        // Subsequent samples with +6.5 ms transfer delay estimate ~10 MB/s -> Zstd1,
+        // ignoring client_apply_us overhead.
+        for n in 0..4u64 {
+            assert!(q.enqueue(flight(3 + n, 65_536)).unwrap());
+            let base_send = 10_100_000 + n * 20_000;
+            q.inflight.back_mut().unwrap().send_us = base_send;
+            q.acknowledge(ack(3 + n, 12 + n, true, true).with_timestamps(
+                base_send,
+                base_send - 490_000 + 6_500,
+                base_send - 490_000 + 50_000,
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            rate.lock().unwrap().select(),
+            xb_protocol::live::Compression::Zstd1
+        );
     }
 }

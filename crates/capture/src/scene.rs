@@ -52,7 +52,7 @@ impl Scene {
             if flags & !3 != 0 {
                 return Err(Error::Unsupported);
             }
-            let geometry = r.rect()?;
+            let geometry = crate::read_rect(&mut r)?;
             let border = u16::try_from(r.u32()?).map_err(|_| Error::Bounds)?;
             if index == 0 && geometry != size.full()
                 || i16::try_from(geometry.x).is_err()
@@ -68,7 +68,7 @@ impl Scene {
             }
             let mut visible = Vec::with_capacity(clips);
             for _ in 0..clips {
-                let rect = r.rect()?;
+                let rect = crate::read_rect(&mut r)?;
                 rect.checked(size)?;
                 visible.push(rect);
             }

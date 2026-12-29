@@ -642,23 +642,22 @@ pub async fn run(args: Options) -> Result<()> {
 impl NodeGateway {
     async fn connect_user_backend(&self, acct: &NssAccount) -> Result<Wire> {
         let addr = ingress::address(acct.uid, &acct.channel)?;
-        Wire::connect_compatible(|| async {
-            let socket = timeout(HANDSHAKE, UnixStream::connect(&addr))
-                .await
-                .context("user service connect timeout")?
-                .with_context(|| {
-                    format!(
-                        "user '{}' has no active X-Bridge service on this node",
-                        acct.user
-                    )
-                })?;
-            ensure!(
-                socket.peer_cred()?.uid() == acct.uid,
-                "unexpected backend UID on user socket"
-            );
-            Ok(Wire::new(socket))
-        })
-        .await
+        let socket = timeout(HANDSHAKE, UnixStream::connect(&addr))
+            .await
+            .context("user service connect timeout")?
+            .with_context(|| {
+                format!(
+                    "user '{}' has no active X-Bridge service on this node",
+                    acct.user
+                )
+            })?;
+        ensure!(
+            socket.peer_cred()?.uid() == acct.uid,
+            "unexpected backend UID on user socket"
+        );
+        let mut wire = Wire::new(socket);
+        wire.hello().await?;
+        Ok(wire)
     }
 
     fn activation_lock(&self, uid: u32) -> Arc<AsyncMutex<()>> {

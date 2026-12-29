@@ -150,12 +150,12 @@ fn indexed_patch_roundtrips_and_has_a_cumulative_expansion_bound() {
     }
     let mut hostile = p.clone();
     let size = Size { w: 2048, h: 2048 };
-    let mut tile = b"XEDA\x02\x02".to_vec();
+    let mut tile = b"XEDA\x03\x00".to_vec();
     for i in [2048u16, 2048, 32, 32] {
         tile.extend(i.to_le_bytes());
     }
     for _ in 0..1024 {
-        tile.extend([0, 0, 0, 0, 255]);
+        tile.extend([0, 0, 0, 0]);
     }
     hostile.body.truncate(8);
     for i in [size.w, size.h, 5] {
@@ -261,18 +261,27 @@ fn zstd_and_row_delta_roundtrip_with_strict_single_frame_bounds() {
             },
         ],
     };
-    let lz4_pkt = encode_live_with_compression(&frame, true, Compression::Lz4).unwrap();
-    let z1_pkt = encode_live_with_compression(&frame, true, Compression::Zstd1).unwrap();
-    let z4_pkt = encode_live_with_compression(&frame, true, Compression::Zstd4).unwrap();
+    let lz4_pkt = encode_live_with_compression(&frame, false, Compression::Lz4).unwrap();
+    let z1_pkt = encode_live_with_compression(&frame, false, Compression::Zstd1).unwrap();
+    let z4_pkt = encode_live_with_compression(&frame, false, Compression::Zstd4).unwrap();
     assert!(matches!(lz4_pkt.flags, 0 | 1));
-    // Zstd + ROW_DELTA (2 | 4 = 6) triggered on smooth continuous-tone patch,
-    // shrinking a gradient that raw LZ4 cannot compress effectively.
+    // With raw BGRA patches (xeda=false), Zstd + ROW_DELTA (2 | 4 = 6) triggers on
+    // the smooth continuous-tone patch and shrinks it dramatically relative to LZ4.
     assert_eq!(z1_pkt.flags, 6);
     assert_eq!(z4_pkt.flags, 6);
     assert!(z1_pkt.body.len() * 4 < lz4_pkt.body.len());
     assert_eq!(decode_live(&lz4_pkt).unwrap(), frame);
     assert_eq!(decode_live(&z1_pkt).unwrap(), frame);
     assert_eq!(decode_live(&z4_pkt).unwrap(), frame);
+
+    // With XEDA v3 enabled, PLANAR_RCT encodes the smooth gradient as tag 10 so
+    // Zstd compresses the frame directly without tag-5 ROW_DELTA (flags = 2).
+    let z1_xeda = encode_live_with_compression(&frame, true, Compression::Zstd1).unwrap();
+    let z4_xeda = encode_live_with_compression(&frame, true, Compression::Zstd4).unwrap();
+    assert_eq!(z1_xeda.flags, 2);
+    assert_eq!(z4_xeda.flags, 2);
+    assert_eq!(decode_live(&z1_xeda).unwrap(), frame);
+    assert_eq!(decode_live(&z4_xeda).unwrap(), frame);
 
     // Truncation, bad magic, trailing bytes, and forged ROW_DELTA flags must fail closed.
     for n in 0..z1_pkt.body.len() {
@@ -417,11 +426,16 @@ fn live_codec_scratch_matches_stateless_wrappers_across_modes() {
         }],
     };
     let mut scratch = LiveCodecScratch::new();
-    for mode in [Compression::Lz4, Compression::Zstd1, Compression::Zstd4] {
-        let with_scratch = encode_live_with_scratch(&frame, false, mode, &mut scratch).unwrap();
-        let stateless = encode_live_with_compression(&frame, false, mode).unwrap();
-        assert_eq!(with_scratch, stateless);
-        assert_eq!(decode_live_with_scratch(&with_scratch, &mut scratch).unwrap(), frame);
+    for xeda in [false, true] {
+        for mode in [Compression::Lz4, Compression::Zstd1, Compression::Zstd4] {
+            let with_scratch = encode_live_with_scratch(&frame, xeda, mode, &mut scratch).unwrap();
+            let stateless = encode_live_with_compression(&frame, xeda, mode).unwrap();
+            assert_eq!(with_scratch, stateless);
+            assert_eq!(
+                decode_live_with_scratch(&with_scratch, &mut scratch).unwrap(),
+                frame
+            );
+        }
     }
     scratch.clear();
     let small = Frame {

@@ -56,9 +56,20 @@ impl DecoderScratch {
 /// four bytes for every tile (opaque `SOLID`). X-Bridge never uses nested
 /// compressed tiles.
 pub fn decode(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>> {
+    let mut scratch = DecoderScratch::new();
+    decode_with_scratch(width, height, data, &mut scratch)
+}
+
+/// Same as [`decode`], validating and pre-scanning into reusable `scratch`
+/// before allocating the output image.
+pub fn decode_with_scratch(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    scratch: &mut DecoderScratch,
+) -> Result<Vec<u8>> {
     let g = Geometry::new(width, height)?;
     validate_frame_header(g, data)?;
-    let mut scratch = DecoderScratch::new();
     prescan_tiles(g, data, &mut scratch.tiles)?;
     let mut bytes = vec![0; g.count() * 4];
     decode_prescanned(g, data, &scratch.tiles, &mut bytes)?;
@@ -172,7 +183,9 @@ fn prescan_tiles(g: Geometry, data: &[u8], out: &mut Vec<TileSpan>) -> Result<()
                 }
                 PLANAR_RCT => {
                     let filter_bytes = tile.h.div_ceil(4);
-                    let end = payload_offset.checked_add(filter_bytes).ok_or(Error::Length)?;
+                    let end = payload_offset
+                        .checked_add(filter_bytes)
+                        .ok_or(Error::Length)?;
                     let filters = data.get(payload_offset..end).ok_or(Error::Length)?;
                     for dy in 0..tile.h {
                         let f = (filters[dy / 4] >> ((dy % 4) * 2)) & 3;
@@ -208,7 +221,12 @@ fn prescan_tiles(g: Geometry, data: &[u8], out: &mut Vec<TileSpan>) -> Result<()
     Ok(())
 }
 
-fn decode_prescanned(g: Geometry, data: &[u8], spans: &[TileSpan], dst_bytes: &mut [u8]) -> Result<()> {
+fn decode_prescanned(
+    g: Geometry,
+    data: &[u8],
+    spans: &[TileSpan],
+    dst_bytes: &mut [u8],
+) -> Result<()> {
     let dst = dst_bytes.as_chunks_mut::<4>().0;
     if g.count() >= PARALLEL_PIXELS && g.tiles_y >= 2 {
         let threads = std::thread::available_parallelism()

@@ -242,7 +242,9 @@ fn rect(v: &mut Vec<u8>, r: Rect) -> Result<()> {
 
 pub fn encode_frame(f: &Frame) -> Result<Packet> {
     let mut body = Vec::new();
-    encode_frame_options_into(f, false, false, &mut body)?;
+    let mut image_enc = None;
+    let mut tile_buf = Vec::new();
+    encode_frame_options_into(f, false, false, &mut body, &mut image_enc, &mut tile_buf)?;
     Ok(Packet {
         tag: FRAME,
         flags: 0,
@@ -256,6 +258,8 @@ pub(crate) fn encode_frame_options_into(
     xeda: bool,
     row_delta: bool,
     v: &mut Vec<u8>,
+    image_enc: &mut Option<xb_image_codec::EncoderScratch>,
+    tile_buf: &mut Vec<u8>,
 ) -> Result<bool> {
     if f.ops.len() > MAX_OPS {
         return Err(Error::Limit);
@@ -358,17 +362,23 @@ pub(crate) fn encode_frame_options_into(
                 rect(v, r)?;
                 words(v, &[dx as u32, dy as u32, patch.key()]);
                 if xeda
-                    && let Some(image) = match xb_image_codec::encode(r.size.w, r.size.h, bgra) {
-                        Ok(img) => img,
-                        Err(xb_image_codec::Error::Geometry) => None,
+                    && match xb_image_codec::encode_into(
+                        r.size.w,
+                        r.size.h,
+                        bgra,
+                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
+                        tile_buf,
+                    ) {
+                        Ok(written) => written,
+                        Err(xb_image_codec::Error::Geometry) => false,
                         Err(_) => return Err(Error::Pixels),
                     }
                 {
-                    if 4 + image.len() > MAX_BODY.saturating_sub(v.len()) {
+                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
                         return Err(Error::Limit);
                     }
-                    words(v, &[image.len() as u32]);
-                    v.extend_from_slice(&image);
+                    words(v, &[tile_buf.len() as u32]);
+                    v.extend_from_slice(tile_buf);
                 } else {
                     words(v, &[0]);
                     if bgra.len() > MAX_BODY.saturating_sub(v.len()) {
@@ -385,19 +395,25 @@ pub(crate) fn encode_frame_options_into(
                 if xeda
                     && *dst == ROOT
                     && bgra.len() >= 4096
-                    && let Some(image) = match xb_image_codec::encode(r.size.w, r.size.h, bgra) {
-                        Ok(img) => img,
-                        Err(xb_image_codec::Error::Geometry) => None,
+                    && match xb_image_codec::encode_into(
+                        r.size.w,
+                        r.size.h,
+                        bgra,
+                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
+                        tile_buf,
+                    ) {
+                        Ok(written) => written,
+                        Err(xb_image_codec::Error::Geometry) => false,
                         Err(_) => return Err(Error::Pixels),
                     }
                 {
                     op_header(v, 10, *dst);
                     rect(v, *r)?;
-                    if 4 + image.len() > MAX_BODY.saturating_sub(v.len()) {
+                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
                         return Err(Error::Limit);
                     }
-                    words(v, &[image.len() as u32]);
-                    v.extend_from_slice(&image);
+                    words(v, &[tile_buf.len() as u32]);
+                    v.extend_from_slice(tile_buf);
                     continue;
                 }
                 op_header(v, 5, *dst);
@@ -431,10 +447,16 @@ pub fn decode_frame(p: &Packet) -> Result<Frame> {
     if p.tag != FRAME || p.flags != 0 {
         return Err(Error::Unsupported);
     }
-    decode_frame_body(p.stamp, &p.body, false)
+    let mut image_dec = None;
+    decode_frame_body(p.stamp, &p.body, false, &mut image_dec)
 }
 
-pub(crate) fn decode_frame_body(stamp: Stamp, body: &[u8], row_delta: bool) -> Result<Frame> {
+pub(crate) fn decode_frame_body(
+    stamp: Stamp,
+    body: &[u8],
+    row_delta: bool,
+    image_dec: &mut Option<xb_image_codec::DecoderScratch>,
+) -> Result<Frame> {
     if body.len() > MAX_BODY {
         return Err(Error::Limit);
     }
@@ -523,7 +545,8 @@ pub(crate) fn decode_frame_body(stamp: Stamp, body: &[u8], row_delta: bool) -> R
                     if len >= bytes {
                         return Err(Error::Length);
                     }
-                    xb_image_codec::decode(area.size.w, area.size.h, r.take(len)?)
+                    let dec = image_dec.get_or_insert_with(xb_image_codec::DecoderScratch::new);
+                    xb_image_codec::decode_with_scratch(area.size.w, area.size.h, r.take(len)?, dec)
                         .map_err(|_| Error::Pixels)?
                 };
                 Op::Scroll(Scroll::new(area, dx, dy, key, data)?)
@@ -538,7 +561,8 @@ pub(crate) fn decode_frame_body(stamp: Stamp, body: &[u8], row_delta: bool) -> R
                     }
                     rect.checked(size)?;
                     let len = r.u32()? as usize;
-                    xb_image_codec::decode(rect.size.w, rect.size.h, r.take(len)?)
+                    let dec = image_dec.get_or_insert_with(xb_image_codec::DecoderScratch::new);
+                    xb_image_codec::decode_with_scratch(rect.size.w, rect.size.h, r.take(len)?, dec)
                         .map_err(|_| Error::Pixels)?
                 } else {
                     let raw = r.take(bytes)?;

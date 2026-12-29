@@ -384,15 +384,9 @@ mod tests {
     #[tokio::test]
     async fn routed_idle_and_receipt_can_cross_mid_packet() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-        use xb_protocol::{HEADER, Stamp, live::idle, window::Receipt};
+        use xb_protocol::{HEADER, MICRO_HEADER, Stamp, live::idle, window::Receipt};
         let stamp = Stamp { epoch: 1, frame: 1 };
-        let receipt = Receipt {
-            stamp,
-            serial: 1,
-            applied: true,
-            renew: true,
-        }
-        .encode()?;
+        let receipt = Receipt::new(stamp, 1, true, true).encode()?;
         let heartbeat = idle(stamp);
 
         for upstream in [true, false] {
@@ -403,7 +397,7 @@ mod tests {
             let (front, back, first, reverse, cut) = if upstream {
                 (near, far, &receipt, &heartbeat, HEADER + 1)
             } else {
-                (far, near, &heartbeat, &receipt, HEADER / 2)
+                (far, near, &heartbeat, &receipt, MICRO_HEADER / 2)
             };
             let mut other = Wire::new(other);
             let relay = tokio::spawn(async move {
@@ -505,90 +499,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_downgrades_resume_for_retained_desktop() -> Result<()> {
-        use xb_protocol::control::Requirements;
-        use xb_protocol::exchange::FileMessage::{Batch, Download, Ready, Upload};
-        for req in [
-            Upload("chip.gds".into(), 12),
-            Download("chip.gds".into(), 4),
-            Batch(Direction::Upload),
-            Batch(Direction::Download),
-        ] {
-            let (c, gateway_in) = tokio::io::duplex(4096);
+    async fn gateway_rejects_partial_capability_backends() -> Result<()> {
+        use xb_protocol::control::{FEAT_FILE_PAGES, Requirements};
+        for missing_bit in [FEAT_FILE_RESUME, FEAT_FILE_PAGES] {
             let (gateway_out, b) = tokio::io::duplex(4096);
-            let (mut client, mut backend) = (Wire::new(c), Wire::new(b));
+            let mut backend = Wire::new(b);
             let mut upstream = Wire::new(gateway_out);
             let mut legacy = Requirements::local();
-            legacy.features &= !FEAT_FILE_RESUME;
-            tokio::try_join!(
+            legacy.features &= !missing_bit;
+            let (srv_res, cli_res) = tokio::join!(
                 upstream.accept_hello(),
                 backend.request(Control::Hello(legacy))
-            )?;
-            let audit = DlpAuditContext::noop();
-            let relay = proxy_bound_channel(
-                Wire::new(gateway_in),
-                upstream,
-                4,
-                Channel::Files,
-                DlpPolicy::default(),
-                &audit,
             );
-            let test = async move {
-                client.send(&req.clone().encode_open(4, true)?).await?;
-                assert_eq!(FileMessage::decode(backend.read(CHUNK).await?, 4)?, req);
-                backend.send(&Ready(0).encode(4)?).await?;
-                assert_eq!(FileMessage::decode(client.read(CHUNK).await?, 4)?, Ready(0));
-                Ok::<_, anyhow::Error>(())
-            };
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                tokio::try_join!(relay, test)
-            })
-            .await??;
+            assert!(xb_transport::is_incompatible(&srv_res.unwrap_err()));
+            assert_eq!(cli_res?, Control::Incompatible(Requirements::local()));
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn gateway_downgrades_paging_for_retained_desktop() -> Result<()> {
-        use xb_protocol::control::{FEAT_FILE_PAGES, Requirements};
-        let (c, gateway_in) = tokio::io::duplex(4096);
-        let (gateway_out, b) = tokio::io::duplex(4096);
-        let (mut client, mut backend) = (Wire::new(c), Wire::new(b));
-        let mut upstream = Wire::new(gateway_out);
-        let mut legacy = Requirements::local();
-        legacy.features &= !FEAT_FILE_PAGES;
-        let (_, _) = tokio::try_join!(
-            upstream.accept_hello(),
-            backend.request(Control::Hello(legacy))
-        )?;
-        let epoch = 4;
-        let audit = DlpAuditContext::noop();
-        let relay = proxy_bound_channel(
-            Wire::new(gateway_in),
-            upstream,
-            epoch,
-            Channel::Files,
-            DlpPolicy::default(),
-            &audit,
-        );
-        let exchange = async move {
-            client.send(&FileMessage::ListPages.encode(epoch)?).await?;
-            assert_eq!(
-                FileMessage::decode(backend.read(CHUNK).await?, epoch)?,
-                FileMessage::List
-            );
-            let names = FileMessage::Names(vec!["old.log".into()]);
-            backend.send(&names.clone().encode(epoch)?).await?;
-            assert_eq!(
-                FileMessage::decode(client.read(CHUNK).await?, epoch)?,
-                names
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::try_join!(relay, exchange)
-        })
-        .await??;
         Ok(())
     }
 

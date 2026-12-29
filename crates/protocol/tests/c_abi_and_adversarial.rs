@@ -406,7 +406,7 @@ fn adversarial_xeda_image_decoder_never_panics() {
             let mut b = vec![0u8; len];
             rng.fill(&mut b);
             if round % 4 == 0 && b.len() >= 6 {
-                b[..6].copy_from_slice(b"XEDA\x02\x02");
+                b[..6].copy_from_slice(b"XEDA\x03\x00");
             }
             b
         };
