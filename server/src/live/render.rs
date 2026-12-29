@@ -34,7 +34,7 @@ use xb_protocol::{
     },
 };
 use xb_raster::{DeltaStats, Desktop};
-use xb_transport::Writer;
+use xb_transport::{WIRE_CHUNK_SIZE, Writer, is_bulk_tag};
 
 struct LeaseRef {
     allows_input: bool,
@@ -91,12 +91,13 @@ impl Update {
     }
 
     fn packet_wire_bytes(p: &Packet) -> usize {
-        let hdr = if p.can_use_micro_header() {
-            MICRO_HEADER
-        } else {
+        if !is_bulk_tag(p.tag) && p.can_use_micro_header() {
+            MICRO_HEADER + p.body.len()
+        } else if p.body.is_empty() {
             HEADER
-        };
-        hdr + p.body.len()
+        } else {
+            p.body.len().div_ceil(WIRE_CHUNK_SIZE) * HEADER + p.body.len()
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -1314,6 +1315,37 @@ mod tests {
             motion: false,
         };
         assert_eq!(big_u.bytes(), HEADER + 40 + MICRO_HEADER + 8);
+
+        let chunked_len = WIRE_CHUNK_SIZE + 123;
+        let chunked_u = Update {
+            image: Packet {
+                tag: xb_protocol::FRAME,
+                flags: 0,
+                stamp: Stamp { epoch: 1, frame: 7 },
+                body: vec![0u8; chunked_len],
+            },
+            cursor: None,
+            assist: None,
+            reset: false,
+            move_groups: 0,
+            motion: false,
+        };
+        assert_eq!(chunked_u.bytes(), 2 * HEADER + chunked_len);
+
+        let bulk_small = Update {
+            image: Packet {
+                tag: xb_protocol::FRAME,
+                flags: 0,
+                stamp: Stamp { epoch: 1, frame: 8 },
+                body: vec![0u8; 16],
+            },
+            cursor: None,
+            assist: None,
+            reset: false,
+            move_groups: 0,
+            motion: false,
+        };
+        assert_eq!(bulk_small.bytes(), HEADER + 16);
     }
 
     #[test]

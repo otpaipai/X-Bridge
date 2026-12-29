@@ -631,20 +631,27 @@ fn marker_hit(view: &View, points: &[Marker]) -> usize {
     if points.is_empty() {
         return 0;
     }
-    let guard = view.desktop.read().unwrap();
-    let Some((size, bgra)) = guard.image() else {
-        return 0;
+    let check = |size: Size, bgra: &[u8]| {
+        points
+            .iter()
+            .position(|m| {
+                if u32::from(m.x) >= size.w || u32::from(m.y) >= size.h {
+                    return false;
+                }
+                let i = (m.y as usize * size.w as usize + m.x as usize) * 4;
+                bgra[i..i + 3] == m.rgb.to_le_bytes()[..3]
+            })
+            .map_or(0, |i| i + 1)
     };
-    points
-        .iter()
-        .position(|m| {
-            if u32::from(m.x) >= size.w || u32::from(m.y) >= size.h {
-                return false;
-            }
-            let i = (m.y as usize * size.w as usize + m.x as usize) * 4;
-            bgra[i..i + 3] == m.rgb.to_le_bytes()[..3]
-        })
-        .map_or(0, |i| i + 1)
+    let guard = view.desktop.read().unwrap();
+    if guard.scene().is_empty() {
+        return guard.image().map_or(0, |(size, bgra)| check(size, bgra));
+    }
+    drop(guard);
+    let mut guard = view.desktop.write().unwrap();
+    guard
+        .composited_bgra()
+        .map_or(0, |(size, bgra)| check(size, bgra))
 }
 
 fn state(s: &str) -> Result<bool> {
@@ -831,13 +838,20 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
         log.flush()?;
     }
     if let Some(path) = args.out {
-        let guard = view.desktop.read().unwrap();
-        let (_, image) = guard.image().context("missing visible image")?;
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(path)?;
-        file.write_all(image)?;
+        let guard = view.desktop.read().unwrap();
+        if guard.scene().is_empty() {
+            let (_, image) = guard.image().context("missing visible image")?;
+            file.write_all(image)?;
+        } else {
+            drop(guard);
+            let mut guard = view.desktop.write().unwrap();
+            let (_, image) = guard.composited_bgra().context("missing visible image")?;
+            file.write_all(image)?;
+        }
     }
     let mut summary = json!({"id":view.session.id.to_string(),"epoch":view.session.epoch,"frames":view.frames,
         "idle":idle,"bytes":view.bytes,"resets":view.resets,"compressed":view.compressed,

@@ -337,7 +337,7 @@ layer_pixmap_ok(WindowPtr win, PixmapPtr pix)
     if (!win || !pix || !objects[0].pix || pix == objects[0].pix)
         return FALSE;
     if (!win->parent || win->parent != win->drawable.pScreen->root ||
-        win->drawable.class == InputOnly || win->redirectDraw == RedirectDrawNone)
+        win->drawable.class == InputOnly || win->redirectDraw != RedirectDrawManual)
         return FALSE;
     unsigned d = pix->drawable.depth;
     if ((d != 24 && d != 32) || pix->drawable.bitsPerPixel != 32)
@@ -419,7 +419,7 @@ xb_layer_alloc(WindowPtr win)
         return;
     PixmapPtr pix = win->drawable.pScreen->GetWindowPixmap(win);
     if (!layer_pixmap_ok(win, pix)) {
-        if (win->redirectDraw != RedirectDrawNone && win->drawable.class != InputOnly)
+        if (win->redirectDraw == RedirectDrawManual && win->drawable.class != InputOnly)
             layers_need_fallback = TRUE;
         return;
     }
@@ -438,7 +438,7 @@ xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap)
     if (!win->parent || win->parent != win->drawable.pScreen->root)
         return;
     if (!layer_pixmap_ok(win, new_pixmap)) {
-        if (win->redirectDraw != RedirectDrawNone && win->drawable.class != InputOnly)
+        if (win->redirectDraw == RedirectDrawManual && win->drawable.class != InputOnly)
             layers_need_fallback = TRUE;
         return;
     }
@@ -1935,7 +1935,7 @@ layers_can_resume(WindowPtr root)
     size_t budget = 0;
     for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
         if (!win->viewable || win->drawable.class == InputOnly ||
-            win->redirectDraw == RedirectDrawNone)
+            win->redirectDraw != RedirectDrawManual)
             continue;
         PixmapPtr pix = screen->GetWindowPixmap(win);
         if (!layer_pixmap_ok(win, pix))
@@ -1970,7 +1970,7 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
     for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
         if (!win->viewable || win->drawable.class == InputOnly)
             continue;
-        if (win->redirectDraw == RedirectDrawNone) {
+        if (win->redirectDraw != RedirectDrawManual) {
             if (scene_count)
                 unredir_above = TRUE;
             continue;
@@ -2248,8 +2248,8 @@ publish(WindowPtr root, CARD32 frame)
     }
     /* Check whether XB_LAYERS needs to enter or stay in fallback BEFORE reading root. */
     uint32_t layers_bytes = 0, layers_count = 0, layer_flags = 0;
-    Bool try_layers = with_layers && !(flags & (RESET | PIXELS));
-    if (with_layers && layers_in_fallback) {
+    Bool try_layers = with_layers && !noCompositeExtension && !(flags & (RESET | PIXELS));
+    if (with_layers && !noCompositeExtension && layers_in_fallback) {
         if (!layers_root_draw_seen && layers_can_resume(root)) {
             layers_in_fallback = FALSE;
             layers_need_fallback = FALSE;
@@ -2342,6 +2342,16 @@ publish(WindowPtr root, CARD32 frame)
             forget_all_layers(FALSE);
             clear_alpha_state();
             mask_count = mask_rows = 0;
+            nlearns = 0;
+            for (unsigned i = 1; i < object_limit(); ++i) {
+                Object *o = &objects[i];
+                if (o->pix && visible_pixmaps && tracked_bytes <= pixmap_budget()) {
+                    o->gen = 0;
+                    invalidate_pixmap(o);
+                } else {
+                    forget(o);
+                }
+            }
             count = 0;
             BoxRec full = { 0, 0, w, h };
             force_reset(UNPROVEN);
@@ -2353,9 +2363,16 @@ publish(WindowPtr root, CARD32 frame)
                              ZPixmap, RGB, (char *)slot->pixels);
             bytes = (size_t)op->w * op->h * 4;
             snapshot_tree(root, bytes);
+            /* Make RESET header invariants explicit even if snapshot_tree changes. */
+            slot->reserved[8] = 0;
+            slot->reserved[9] = 0;
+            slot->reserved[10] = 0;
+            slot->reserved[11] = 0;
+            slot->reserved[12] = 0;
+            slot->reserved[13] = 0;
             slot->reserved[14] = XB_LAYERS_FALLBACK;
         }
-    } else if (with_layers) {
+    } else if (with_layers && !noCompositeExtension) {
         slot->reserved[14] = layer_flags;
     }
     if (with_metrics) {
