@@ -21,7 +21,7 @@ All Linux binaries are built against **glibc 2.28+**, so one set of binaries cov
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.0.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.0.0.preview-2.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.0.0.preview-2.el8.x86_64.rpm` |
 | Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.0.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.0.0.preview-1_amd64.deb` |
 | Other Linux (portable) | `X-Bridge-1.0.0-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
 | Windows x64 | `X-Bridge-1.0.0-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |

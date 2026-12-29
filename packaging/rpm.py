@@ -8,7 +8,7 @@ reproducible from SOURCE_DATE_EPOCH, so dist/xbridge-<ver>.el8.x86_64.rpm only
 changes when its inputs change.
 
     python3 packaging/rpm.py                       # build from build/compat/bin (default)
-    python3 packaging/rpm.py --verify dist/xbridge-1.0.0.preview-1.el8.x86_64.rpm
+    python3 packaging/rpm.py --verify dist/xbridge-1.0.0.preview-2.el8.x86_64.rpm
 """
 from pathlib import Path
 import argparse
@@ -33,7 +33,7 @@ _spec.loader.exec_module(deb)
 
 NAME = 'xbridge'
 VERSION = f'{deb.VERSION}~preview'
-RELEASE = '1.el8'
+RELEASE = '2.el8'
 EVR = f'{VERSION}-{RELEASE}'
 ARCH = 'x86_64'
 # Keep `~preview` inside RPM header VERSION/EVR for proper sorting while using

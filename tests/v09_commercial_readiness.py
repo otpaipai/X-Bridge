@@ -67,7 +67,7 @@ COMPAT_BIN = ROOT / 'build' / 'compat' / 'bin'
 DIST = ROOT / 'dist'
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 DEB = DIST / f'xbridge_{VERSION}.preview-1_amd64.deb'
-RPM = DIST / f'xbridge-{VERSION}.preview-1.el8.x86_64.rpm'
+RPM = DIST / f'xbridge-{VERSION}.preview-2.el8.x86_64.rpm'
 TARBALL = DIST / f'X-Bridge-{VERSION}-preview-linux-glibc2.28-x64.tar.gz'
 WINZIP = DIST / f'X-Bridge-{VERSION}-preview-windows-x64.zip'
 

@@ -80,7 +80,7 @@ test:
 	$(CARGO) clippy --locked --target x86_64-pc-windows-gnu -p xb-client --all-targets -- -D warnings
 	for f in tests/systemd_guest.sh packaging/build_compat.sh packaging/cc-compat.sh packaging/build.sh packaging/check-runtime.sh packaging/release.sh packaging/assets/bin/xb-gateway packaging/assets/bin/xb-user-serve packaging/assets/bin/xb-session-serve packaging/assets/bin/xb-node-serve; do bash -n "$$f" || exit 1; done
 	for f in packaging/assets/debian/postinst packaging/assets/debian/prerm packaging/assets/debian/postrm packaging/assets/rpm/postin.sh packaging/assets/rpm/preun.sh packaging/assets/rpm/postun.sh; do sh -n "$$f" || exit 1; done
-	for f in packaging/assets/bin/xb-activate-daemon.py packaging/assets/bin/xb-sssd-ad.py packaging/deb.py packaging/rpm.py packaging/bundle.py tests/packaged.py tests/v091_packaging.py; do $(PYTHON) -B -m py_compile "$$f" || exit 1; done
+	for f in packaging/assets/bin/xb-activate-daemon.py packaging/assets/bin/xb-sssd-ad.py packaging/assets/bin/xb-restart-self.py packaging/deb.py packaging/rpm.py packaging/bundle.py tests/packaged.py tests/v091_packaging.py; do $(PYTHON) -B -m py_compile "$$f" || exit 1; done
 
 check: test suite
 

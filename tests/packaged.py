@@ -79,7 +79,7 @@ def verify_installation(root,linux):
     copyright_file=(root/'usr/share/doc/xbridge/copyright').read_bytes()
     for name in ('LICENSE','COMMERCIAL.md','notices/cargo.txt'):
         require((opt/name).read_bytes() in copyright_file,('missing installed notice',root,name))
-    python_helpers={'xb-activate-daemon','xb-sssd-ad'}
+    python_helpers={'xb-activate-daemon','xb-sssd-ad','xb-restart-self'}
     helpers={'xb-gateway','xb-user-serve','xb-session-serve','xb-node-serve'}|python_helpers
     portable={p.relative_to(linux).as_posix() for p in linux.rglob('*') if p.is_file()}-{'SHA256SUMS'}
     require(installed==portable|helpers,('installed files',root,installed^(portable|helpers)))
@@ -89,6 +89,7 @@ def verify_installation(root,linux):
         source=ROOT/'packaging/assets/bin'/(name+'.py' if name in python_helpers else name)
         require((opt/name).read_bytes()==source.read_bytes() and os.access(opt/name,os.X_OK),
                 ('installed helper',root,name))
+    sp.run([opt/'xb-restart-self','--help'],check=True,stdout=sp.DEVNULL,timeout=5)
     sp.run([opt/'xb-sssd-ad','--help'],check=True,stdout=sp.DEVNULL,timeout=5)
     require(not (root/'etc/sssd').exists(), 'SSSD policy must not be installed by default')
     for role in ('user','node'):
@@ -280,12 +281,13 @@ def verify_rpm_package(dist,work,linux_archive,extracted_linux):
         require(rules==expected, f'unexpected remote PAM rules in {name}: {rules}')
     rebuilt=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm',epoch=epoch)
     require(candidate.read_bytes()==rebuilt.read_bytes(),'.rpm differs from its deterministic rebuild')
-    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el8.x86_64.rpm','unexpected .rpm name')
+    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-2.el8.x86_64.rpm','unexpected .rpm name')
     require(rpm_mod.VERSION==rpm_mod.deb.VERSION+'~preview','unexpected internal .rpm VERSION')
     data=candidate.read_bytes()
     require(data[:4]==bytes.fromhex('edabeedb'),'.rpm lead magic')
     _,_,end=rpm_mod.parse_header(data,96,rpm_mod.REGION_SIG)
     tags,_,_=rpm_mod.parse_header(data,end+(-end % 8),rpm_mod.REGION_IMMUTABLE)
+    require(tags[rpm_mod.TAG['RELEASE']]==rpm_mod.RELEASE,'unexpected RPM release in header')
     require('AGPL-3.0-only' in tags[rpm_mod.TAG['LICENSE']].split(' AND '),'missing RPM public license')
     system_rpm=shutil.which('rpm')
     if system_rpm:

@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess as sp
 import sys
 import tarfile
@@ -121,8 +122,8 @@ def test_github_safe_preview_filenames_and_defaults() -> None:
     assert ver == bundle.VERSION
     assert '~' not in deb.DEB_NAME and deb.DEB_NAME == f'xbridge_{ver}.preview-1_amd64.deb'
     assert deb.DEB_VERSION == f'{ver}~preview-1'
-    assert '~' not in rpm.RPM_NAME and rpm.RPM_NAME == f'xbridge-{ver}.preview-1.el8.x86_64.rpm'
-    assert rpm.VERSION == f'{ver}~preview' and rpm.EVR == f'{ver}~preview-1.el8'
+    assert '~' not in rpm.RPM_NAME and rpm.RPM_NAME == f'xbridge-{ver}.preview-2.el8.x86_64.rpm'
+    assert rpm.VERSION == f'{ver}~preview' and rpm.EVR == f'{ver}~preview-2.el8'
 
     # Default compat mode on both .deb and .rpm builders (#06).
     assert 'compat: bool = True' in (ROOT / 'packaging/deb.py').read_text(encoding='utf-8')
@@ -238,6 +239,61 @@ def test_auth_preflight() -> None:
         assert 'inspect-sssd' in ok.stdout and 'fresh password login' in ok.stdout
         (root / 'system').mkdir()
         assert 'systemctl start sssd' in probe('unknown').stderr
+
+
+def test_restart_self() -> None:
+    """No signals, systemctl actions or host services in these tests."""
+    path = ROOT / 'packaging/assets/bin/xb-restart-self.py'
+    _assert_python36_ast(path.read_text(), str(path))
+    helper = load_module('xb_restart_self_test', path)
+    uid = 10750
+    unit = 'xbridge-session@10750.service'
+    sock = '/run/xbridge-10750/service.sock'
+    active = ('active', 431)
+    new = ('active', 512)
+
+    def run(states, lists=(), check=False, fail='', user=uid, argv=None):
+        if argv is None:
+            argv = [helper.SERVER, 'serve', '--managed', '--socket', sock]
+        with patch.object(helper.os, 'getuid', return_value=user), \
+             patch.object(helper.os, 'geteuid', return_value=user), \
+             patch.object(helper.os, 'lstat', return_value=SimpleNamespace(st_mode=stat.S_IFSOCK)), \
+             patch.object(helper.os, 'pidfd_open', create=True, side_effect=OSError(helper.errno.ENOSYS, 'EL8')), \
+             patch.object(helper.os, 'kill') as stop, \
+             patch.object(Path, 'exists', return_value=False), \
+             patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=uid)), \
+             patch.object(Path, 'read_bytes', return_value=b'\0'.join(os.fsencode(a) for a in argv)), \
+             patch.object(helper, 'state', side_effect=states) as state, \
+             patch.object(helper, 'activate') as start, \
+             patch.object(helper.subprocess, 'check_output', side_effect=lists) as query, \
+             redirect_stdout(io.StringIO()):
+            try:
+                helper.restart(check)
+            except helper.Refused as exc:
+                assert fail and fail in str(exc), exc
+            else:
+                assert not fail
+            assert all(args == (unit,) for args, _ in state.call_args_list)
+            assert all(args[0] == [helper.SERVER, 'list', '--socket', sock, '--json']
+                       for args, _ in query.call_args_list)
+            assert all(args == (uid,) for args, _ in start.call_args_list)
+            if fail or check:
+                stop.assert_not_called()
+                if check or len(lists) <= 1:
+                    start.assert_not_called()
+            else:
+                stop.assert_called_once_with(active[1], helper.signal.SIGTERM)
+                assert start.call_count == 2
+
+    run([], user=0, fail='without sudo')
+    run([active], argv=['other-process'], fail='MainPID')
+    run([active], argv=[helper.SERVER, 'serve', '--managed', '--socket', '/run/xbridge-1001/service.sock'],
+        fail='MainPID')
+    run([active], [b'[]'], check=True)
+    run([active], [b'[{"busy":false}]'], fail='Desktops still exist')
+    run([active, active], [b'[]', b'[{"busy":true}]'], fail='Desktops still exist')
+    run([active, new], [b'[]', b'[]'], fail='Service changed')
+    run([active, active, ('inactive', 0), new], [b'[]', b'[]'])
 
 
 def test_sssd_install_check() -> None:
@@ -851,6 +907,7 @@ def main() -> int:
     test_github_safe_preview_filenames_and_defaults()
     test_runtime_on_minimal_desktops()
     test_auth_preflight()
+    test_restart_self()
     test_sssd_install_check()
     test_sssd_ad_policy()
     test_service_preflight()

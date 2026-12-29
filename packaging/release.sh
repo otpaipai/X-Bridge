@@ -3,7 +3,7 @@
 #   1. X-Bridge-<ver>-preview-linux-glibc2.28-x64.tar.gz
 #   2. X-Bridge-<ver>-preview-windows-x64.zip
 #   3. xbridge_<ver>.preview-1_amd64.deb     (control Version: <ver>~preview-1)
-#   4. xbridge-<ver>.preview-1.el8.x86_64.rpm (RPM EVR: <ver>~preview-1.el8)
+#   4. xbridge-<ver>.preview-2.el8.x86_64.rpm (RPM EVR: <ver>~preview-2.el8)
 # Plus a unified 4-entry SHA256SUMS matching the exact GitHub Release filenames.
 #
 # Always builds fresh binaries, stages into a brand-new empty directory on the
@@ -91,7 +91,7 @@ python3 packaging/bundle.py \
 TAR_NAME="X-Bridge-${VERSION}-preview-linux-glibc2.28-x64.tar.gz"
 WIN_NAME="X-Bridge-${VERSION}-preview-windows-x64.zip"
 DEB_NAME="xbridge_${VERSION}.preview-1_amd64.deb"
-RPM_NAME="xbridge-${VERSION}.preview-1.el8.x86_64.rpm"
+RPM_NAME="$(cd packaging && python3 -B -c 'import rpm; print(rpm.RPM_NAME)')"
 
 python3 packaging/deb.py --compat --linux-tar "$STAGE/$TAR_NAME" --out-dir "$STAGE"
 python3 packaging/rpm.py --compat --linux-tar "$STAGE/$TAR_NAME" --out-dir "$STAGE"

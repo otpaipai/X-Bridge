@@ -19,7 +19,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.0.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.0.0.preview-2.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.0.0.preview-2.el8.x86_64.rpm` |
 | Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.0.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.0.0.preview-1_amd64.deb` |
 | 其他 Linux（便携） | `X-Bridge-1.0.0-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
 | Windows x64 | `X-Bridge-1.0.0-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |

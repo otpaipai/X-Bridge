@@ -145,7 +145,7 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
     # Standalone helper scripts from packaging/assets/bin/
     for script_name in ('xb-gateway', 'xb-user-serve', 'xb-session-serve', 'xb-node-serve'):
         copy_asset(ASSETS / 'bin' / script_name, opt / script_name, 0o755)
-    for tool in ('xb-activate-daemon', 'xb-sssd-ad'):
+    for tool in ('xb-activate-daemon', 'xb-sssd-ad', 'xb-restart-self'):
         copy_asset(ASSETS / 'bin' / (tool + '.py'), opt / tool, 0o755)
 
     # Keep the source digest on the final line for older readers. Standalone
