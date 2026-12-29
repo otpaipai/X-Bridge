@@ -125,6 +125,7 @@ impl Drop for RuntimeFiles {
             "xbridge-xsession.sh",
             "xbridge-exec.sh",
             "xbridge-profile.sh",
+            "xbridge-vgl.sh",
         ] {
             let _ = unlinkat(&self.0, name, AtFlags::empty());
         }
@@ -276,6 +277,9 @@ pub(super) fn command(
         .env("ICEAUTHORITY", session_dir.join(".run/ICEauthority"))
         .env("ERRFILE", session_dir.join(".run/xsession-errors"))
         .env("XDG_SESSION_TYPE", "x11")
+        // Keep software GLX for Xvfb and `opengl=auto` fallbacks; `xbridge-vgl.sh`
+        // unsets these when VirtualGL is active and re-exports LIBGL_ALWAYS_SOFTWARE=1
+        // for explicit `opengl=software`.
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
         .env("NO_AT_BRIDGE", "1")

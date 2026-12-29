@@ -1341,4 +1341,83 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn real_user_session_scripts_chain_cleanly_with_opengl_wrappers() {
+        use crate::display::catalog::{OpenGlLaunch, apply_opengl_to_target};
+
+        let root = temp_test_dir("vgl-seed");
+        let run_dir = root.join(".run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(root.join(".config")).unwrap();
+        fs::create_dir_all(root.join(".cache")).unwrap();
+        let auth = run_dir.join("Xauthority");
+        fs::write(&auth, b"").unwrap();
+        let user = RealUser {
+            user: "edauser".into(),
+            home: root.clone(),
+            shell: PathBuf::from("/bin/sh"),
+            lang: "C.UTF-8".into(),
+        };
+
+        let base_spec = make_builtin_spec("Xfce Session", "xfce", "XFCE", "/usr/bin/xfce4-session");
+        let vgl_launch = OpenGlLaunch::VirtualGl {
+            vglrun: PathBuf::from("/opt/VirtualGL/bin/vglrun"),
+            render_node: PathBuf::from("/dev/dri/renderD128"),
+        };
+        let vgl_target =
+            apply_opengl_to_target(LaunchTarget::Xsession(base_spec), &vgl_launch, &run_dir)
+                .unwrap();
+        let (_, login_sh) =
+            build_real_user_session_scripts(&root, &user, 78, &auth, &vgl_target, false).unwrap();
+        let xs_text = fs::read_to_string(run_dir.join("xbridge-xsession.sh")).unwrap();
+        let vgl_wrapper = run_dir.join("xbridge-vgl.sh");
+        let vgl_text = fs::read_to_string(&vgl_wrapper).unwrap();
+        assert!(xs_text.contains(&vgl_wrapper.to_string_lossy().into_owned()));
+        assert!(vgl_text.contains("unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER"));
+        assert!(vgl_text.contains(
+            "exec '/opt/VirtualGL/bin/vglrun' '-d' '/dev/dri/renderD128' '/usr/bin/xfce4-session'"
+        ));
+        for script in [
+            &login_sh,
+            &run_dir.join("xbridge-xsession.sh"),
+            &vgl_wrapper,
+        ] {
+            assert!(
+                Command::new("/bin/sh")
+                    .arg("-n")
+                    .arg(script)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "sh -n failed for {}",
+                script.display()
+            );
+        }
+
+        let sw_target = apply_opengl_to_target(
+            LaunchTarget::Script {
+                label: "X-Bridge".into(),
+                desktop_session: "xbridge".into(),
+                path: PathBuf::from("/bin/true"),
+            },
+            &OpenGlLaunch::Software,
+            &run_dir,
+        )
+        .unwrap();
+        build_real_user_session_scripts(&root, &user, 78, &auth, &sw_target, false).unwrap();
+        let sw_text = fs::read_to_string(&vgl_wrapper).unwrap();
+        assert!(sw_text.contains("export LIBGL_ALWAYS_SOFTWARE='1'"));
+        assert!(!sw_text.contains("vglrun"));
+        assert!(
+            Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&vgl_wrapper)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
