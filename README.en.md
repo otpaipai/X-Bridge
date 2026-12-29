@@ -34,7 +34,7 @@ After installing, run `/opt/xbridge/check-runtime.sh --desktop auto --real-home`
 
 The packaged gateway and personal service default to Linux login through the dedicated `xbridge` PAM service. Paired devices need account approval on each new connection without another password prompt. The portable archive defaults to the separate password set with `xb-server passwd`.
 
-For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. Installations and upgrades check SSSD mappings read-only if configuration files are present. Run `sudo /opt/xbridge/xb-sssd-ad` to repeat the check. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权) before applying a change.
+For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. Installations and upgrades check SSSD mappings without changing them by default. With site approval, set `XBRIDGE_SSSD_AD=example.com` on the RPM command to add a missing mapping and restart an active SSSD in the same transaction. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权).
 
 ## `v1.0.0-preview` highlights
 

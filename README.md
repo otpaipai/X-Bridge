@@ -32,7 +32,7 @@ SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.pr
 
 系统包的网关和个人服务默认以独立的 `xbridge` PAM 服务校验 Linux 账号。已配对的设备每次新建连接都要通过账户权限检查，无需重输密码。便携包默认使用 `xb-server passwd` 设置的独立密码。
 
-AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装或升级时若检测到 SSSD 配置，安装器会只读检查 PAM 服务映射。若 SSSD 缺少服务映射，请按[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)检查并配置。
+AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装或升级时默认只读检查 SSSD 的 PAM 服务映射。经站点批准，管理员可在 RPM 安装命令中设置 `XBRIDGE_SSSD_AD=域名`，一次补齐缺失映射并重启运行中的 SSSD。详见[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)。
 
 ## `v1.0.0-preview` 亮点
 

@@ -397,7 +397,7 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 **复现构建**　0.9.2 起，构建脚本在编译前固定一次 `SOURCE_DATE_EPOCH` 并写入四个包各自的 `BUILD.txt`。Windows 程序的 PE 文件头时间戳固定为 0，避免复用编译缓存时混入前次构建时间。优先使用显式设置的 Unix 秒数，默认取当前 Git 提交时间，解压的无 Git 源码树默认取 0。复现时使用同一提交、相同工具链和打包依赖，将记录的值作为环境变量传给 `make release-packages`。0.9.1 沿用了最后一次代码提交的时间，之后还有一次文档提交。复现该版时，在 `v0.9.1-preview` 源码树运行 `SOURCE_DATE_EPOCH=1798367252 make release-packages`。单独从新版 Linux 便携包重打 DEB 或 RPM 时，未显式指定时间则沿用包内记录。
 
-**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。EL 的 RPM 版用 `password-auth` 完成口令认证和账号授权，启动桌面的 `session` 阶段保留 `system-auth`。其他发行版安装前应确认本机有对应的 PAM 栈。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`（启用 `--quic` 时另放行 `14500/udp`）。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
+**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，默认升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。EL 的 RPM 版用 `password-auth` 完成口令认证和账号授权，启动桌面的 `session` 阶段保留 `system-auth`。其他发行版安装前应确认本机有对应的 PAM 栈。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`（启用 `--quic` 时另放行 `14500/udp`）。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
 
 **`v1.0.0-preview`（`XBR2`）发布说明与升级提示**　**破坏性协议变更**：`v1.0.0-preview` 升级至 **`XBR2`（`VERSION = 2`）** 字节流并移除历史 `XBR1`（`0.6.x–0.9.x`）兼容层（`LegacyInput`、`connect_compatible` 与旧版回显垫片），统一 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x7fffff`。**升级时请同步更新全部转发网关、桌面服务与查看器**（混用 `XBR1` 与 `XBR2` 将被拒绝）。本版主要变化：
 - **`XBR2` 传输与编解码**：`12 B` `b"XM"` 微首部 + `32 B` `b"XBR2"` 完整首部、`48 KiB` High/Bulk 优先级分片多路复用与 `PacketGuard` 取消毒化、紧凑 `i16`/`u16` `Rect`/`Blit`、`34 B` 微秒 `Receipt`（含时钟跳变恢复）、`LiveCodecScratch` + `image_pool`；升级至 **`XEDA v3`（`b"XEDA\x03\x00"`）**（单遍融合 `64×64` 扫描、带戳 256 色哈希表、平滑度门控 `PLANAR_RCT`、Alpha 平面、`u64` 位打包与并行超瓦片）。
@@ -458,9 +458,19 @@ sudo journalctl -u xbridge-node -u xbridge-pam --since "10 minutes ago" --no-pag
 
 `pam_sss(xbridge:auth): authentication success` 后紧接 `pam_sss(xbridge:account): Access denied` 表示该次密码验证已成功，账户授权被拒。单独执行 `sssctl user-checks -a acct` 可能成功。请对照登录时间、用户名、来源 IP 和对应域的 `/var/log/sssd/sssd_*.log` 查明原因。若 SSSD 已停止，先按站点部署恢复服务。
 
-安装或升级 RPM 和 DEB 时，检测到 `/etc/sssd/sssd.conf` 或 `/etc/sssd/conf.d/*.conf` 会自动只读检查服务映射。检测异常会给出提示，不阻断安装，也不重启 SSSD。可运行 `sudo /opt/xbridge/xb-sssd-ad` 重看报告。以 root 运行 `--auth` 且 SSSD 身份与网关一致时也会显示此报告。报告检查磁盘配置，不能证明某次拒绝来自 GPO，也不会更改正在运行的 SSSD。安装、升级和卸载均不代改 SSSD 或 AD。
+安装或升级 RPM 和 DEB 时，检测到 `/etc/sssd/sssd.conf` 或 `/etc/sssd/conf.d/*.conf` 会默认只读检查服务映射。可运行 `sudo /opt/xbridge/xb-sssd-ad` 重看报告。以 root 运行 `--auth` 且 SSSD 身份与网关一致时也会显示此报告。报告只反映磁盘配置，不能证明某次拒绝来自 GPO。
 
-在 AD 强制执行 GPO 且未映射的服务默认被拒绝时，SSSD 可能已识别 `sshd`，仍未识别两个 X-Bridge 服务。**仅当报告显示 `Unmapped under AD default deny`、域日志支持此判断，且站点已批准两个服务使用远程交互式登录权限时**，才执行下面的命令。用报告中的域名替换 `example.com`，单域可省略 `--domain example.com`。需要 `sssd-tools` 提供的 `sssctl`。重启 SSSD 会短暂影响本机其他目录服务用户，保留可用的管理员终端，在维护窗口执行。
+在 AD 强制执行 GPO 且未映射的服务默认被拒绝时，SSSD 可能已识别 `sshd`，仍未识别两个 X-Bridge 服务。**请先取得站点对两个服务使用远程交互式登录权限的批准**。以下方式均需要 `sssd-tools` 提供的 `sssctl`。重启 SSSD 会短暂影响本机其他目录服务用户，请保留管理员终端，在维护窗口执行。
+
+**随 RPM 安装、升级或同版本重装自动配置**。依赖已满足时，用活动域名替换 `example.com`，仅在本次安装命令中传入选项。将域名换成 `auto` 时必须恰好有一个活动域。
+
+~~~bash
+sudo env XBRIDGE_SSSD_AD=example.com rpm -Uvh --replacepkgs ./xbridge-1.0.0.preview-1.el8.x86_64.rpm
+~~~
+
+脚本仅在检测到 `Unmapped under AD default deny` 且没有冲突策略时添加映射。已映射时报告 `Both PAM services use remote interactive rights`，不重复写入或重启。新建映射后，原本运行的 SSSD 会重启并检查状态，成功时显示 `SSSD restarted and active`。已停止的 SSSD 保持停止，下次启动时生效。若重启失败，脚本撤回本次新增文件并尝试恢复原服务。若看到 `WARNING`，请检查前面的诊断信息，RPM 安装成功不代表映射成功。卸载不会删除站点已启用的映射。
+
+**已安装时手动配置**。先检查报告和域日志。确认缺少映射后，可将写入和重启分开执行。单域可省略 `--domain example.com`。
 
 ~~~bash
 sudo /opt/xbridge/xb-sssd-ad --domain example.com --apply
@@ -468,7 +478,7 @@ sudo sssctl config-check && sudo systemctl restart sssd
 sudo /opt/xbridge/check-runtime.sh --auth alice 192.0.2.1
 ~~~
 
-工具在写入前后执行配置校验，仅新建 root 专用的 `/etc/sssd/conf.d/90-xbridge-<域名>.conf`，写入后校验失败则撤回。映射为 `ad_gpo_map_remote_interactive = +xbridge, +xbridge-session`，账号仍受 AD 的允许和拒绝规则约束。工具不会重启服务。若已有自定义远程交互列表，按报告在原配置中只追加缺项，保留原有加减项。遇到明确拒绝、服务已归入其他类别、域配置冲突或使用其他访问提供者时，交由站点管理员检查相应策略。参见 [SSSD 服务映射](https://manpages.debian.org/trixie/sssd-ad/sssd-ad.5.en.html)及[配置片段优先级](https://manpages.debian.org/trixie/sssd-common/sssd.conf.5.en.html)。
+工具在写入前后执行配置校验，仅新建 root 专用的 `/etc/sssd/conf.d/90-xbridge-<域名>.conf`，写入后校验失败则撤回。映射为 `ad_gpo_map_remote_interactive = +xbridge, +xbridge-session`，账号仍受 AD 的允许和拒绝规则约束。手动 `--apply` 不会重启服务。若已有自定义远程交互列表，按报告在原配置中只追加缺项，保留原有加减项。遇到明确拒绝、服务已归入其他类别、域配置冲突或使用其他访问提供者时，交由站点管理员检查相应策略。参见 [SSSD 服务映射](https://manpages.debian.org/trixie/sssd-ad/sssd-ad.5.en.html)及[配置片段优先级](https://manpages.debian.org/trixie/sssd-common/sssd.conf.5.en.html)。
 
 最后用 Windows 客户端选择临时登录，从原客户端重新验证密码登录和启动桌面两步。已配对设备的免密连接不会测试网关口令流程。若仍被拒绝，检查账号状态、域访问过滤和远程交互登录权。要撤销本工具生成的未修改片段，在卸载软件前执行 `sudo /opt/xbridge/xb-sssd-ad --domain example.com --remove`，再按上面的步骤校验、重启并复查。
 

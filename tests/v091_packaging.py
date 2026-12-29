@@ -4,7 +4,7 @@
 Runs quickly with zero network, root, systemd, or pre-existing dist/ inputs.
 """
 import ast
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.machinery
 import importlib.util
 import io
@@ -244,22 +244,35 @@ def test_sssd_install_check() -> None:
     """Exercise both scriptlets without systemd or a host SSSD installation."""
     for rel in ('debian/postinst', 'rpm/postin.sh'):
         script = (ROOT / 'packaging/assets' / rel).read_text()
-        section = script.split('# Read-only SSSD preflight', 1)[1].split('# End SSSD preflight', 1)[0]
+        marker = '# SSSD preflight' if rel.startswith('rpm/') else '# Read-only SSSD preflight'
+        section = script.split(marker, 1)[1].split('# End SSSD preflight', 1)[0]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             probe = root / 'probe'
-            probe.write_text('#!/bin/sh\necho "probe $#"; exit 1\n')
+            probe.write_text('#!/bin/sh\necho "probe $#"\nfor arg; do echo "arg=$arg"; done\nexit 1\n')
             probe.chmod(0o755)
             section = section.replace('/etc/sssd', tmp).replace('/opt/xbridge/xb-sssd-ad', str(probe))
-            def check():
-                return sp.run(['sh', '-eu', '-c', section], capture_output=True, text=True, check=True)
+            def check(domain=''):
+                return sp.run(['sh', '-eu', '-c', section], capture_output=True, text=True, check=True,
+                              env=dict(os.environ, XBRIDGE_SSSD_AD=domain))
             assert 'probe' not in check().stdout
+            if rel.startswith('rpm/'):
+                assert 'no SSSD configuration' in check('auto').stderr
             (root / 'conf.d').mkdir()
             for path in (root / 'conf.d/01-site.conf', root / 'sssd.conf'):
                 path.write_text('[sssd]\n')
                 result = check()
                 assert result.stdout.splitlines().count('probe 0') == 1
                 assert '--auth USER CLIENT_IP' in result.stderr
+                for domain in ('auto', 'hpc.test', 'invalid --remove'):
+                    result = check(domain)
+                    if rel.startswith('rpm/'):
+                        extra = [] if domain == 'auto' else ['arg=--domain=' + domain]
+                        assert result.stdout.splitlines()[1:] == [
+                            'probe ' + str(1 + len(extra)), 'arg=--apply-and-restart', *extra]
+                        assert 'SSSD setup failed' in result.stderr
+                    else:
+                        assert 'probe 0' in result.stdout
                 assert path.read_text() == '[sssd]\n'
 
 
@@ -279,18 +292,26 @@ def test_sssd_ad_policy() -> None:
         conf.write_text(base)
         managed = snippets / '90-xbridge-hpc.test.conf'
 
-        def run(action='', domain=None, fail='', checks=()):
-            args = SimpleNamespace(apply=action == 'apply', remove=action == 'remove', domain=domain)
+        def run(action='', domain=None, fail='', checks=(), ctl=()):
+            args = SimpleNamespace(apply=action == 'apply', activate=action == 'install',
+                                   remove=action == 'remove', domain=domain)
             output = io.StringIO()
             calls = []
+            service_calls = []
             existed = managed.exists()
 
-            def validate(*argv, **kw):
-                assert argv[0] == ['/usr/sbin/sssctl', 'config-check']
+            def command(argv, **kw):
+                if argv[0] == '/usr/bin/systemctl':
+                    op, code, state, published = ctl[len(service_calls)]
+                    assert argv[1:] == [*op.split(), 'sssd.service']
+                    assert managed.exists() == published
+                    service_calls.append(op)
+                    return SimpleNamespace(returncode=code, stdout=state)
+                assert argv == ['/usr/sbin/sssctl', 'config-check']
                 calls.append(managed.exists())
                 return SimpleNamespace(returncode=checks[len(calls) - 1])
 
-            with patch.object(ad.subprocess, 'run', validate), redirect_stdout(output):
+            with patch.object(ad.subprocess, 'run', command), redirect_stdout(output), redirect_stderr(output):
                 try:
                     status = ad.run(root, args)
                 except (OSError, ad.PolicyError) as exc:
@@ -300,7 +321,27 @@ def test_sssd_ad_policy() -> None:
                     assert not fail and (status == 0 or not action)
             assert 'DO-NOT-PRINT' not in output.getvalue()
             assert calls == [existed, True][:len(checks)]
+            assert len(service_calls) == len(ctl)
             return output.getvalue()
+
+        show = 'show --property=ActiveState --value'
+        active = (show, 0, b'active\n', False)
+        restart = ('restart', 0, b'', True)
+        ready = ('is-active --quiet', 0, b'', True)
+        restore = (('restart', 0, b'', False), ('is-active --quiet', 0, b'', False))
+        assert 'restarted and active' in run('install', checks=(0, 0), ctl=(active, restart, ready))
+        assert 'Both PAM services' in run('install', domain='hpc.test')
+        run('remove')
+        assert 'next SSSD start' in run('install', checks=(0, 0), ctl=((show, 0, b'inactive', False),))
+        run('remove')
+        run('install', checks=(0,), ctl=((show, 0, b'failed', False),), fail='stable state')
+        run('install', checks=(0, 1), ctl=(active,), fail='validation failed')
+        failure = ('restart', 1, b'', True)
+        for failed in ((failure,), (restart, ('is-active --quiet', 3, b'', True))):
+            result = run('install', checks=(0, 0), ctl=(active, *failed, *restore), fail='systemctl')
+            assert 'active again' in result and not managed.exists()
+        run('install', checks=(0, 0), ctl=(active, failure, ('restart', 1, b'', False)), fail='recovery failed')
+        assert not list(snippets.iterdir()) and conf.read_text() == base
 
         # EL8 ships service-owned directories, but private files belong to
         # root. Never authorize a same-named user returned by remote NSS.
@@ -385,6 +426,7 @@ def test_sssd_ad_policy() -> None:
         ):
             conf.write_text(base + '    ' + key + '\n')
             run('apply', fail=err)
+            run('install', fail=err)
             assert not managed.exists()
         conf.write_text(base.replace('access_provider = ad', 'access_provider = simple'))
         run('apply', fail='simple access provider')
@@ -393,8 +435,9 @@ def test_sssd_ad_policy() -> None:
         conf.write_text(base.replace('domains = hpc.test', 'domains = hpc.test, second.test') +
                         '[domain/second.test]\nid_provider=ad\naccess_provider=ad\n')
         run('apply', fail='Multiple domains')
+        run('install', fail='Multiple domains')
         run('apply', domain='../other', fail='active domain')
-        run('apply', domain='hpc.test', checks=(0, 0))
+        run('install', domain='hpc.test', checks=(0, 0), ctl=(active, restart, ready))
         assert 'second.test' not in managed.read_text()
         conf.write_text(base + 'ad_gpo_map_remote_interactive = +custom\n')
         run('apply', domain='hpc.test', fail='Ambiguous')
@@ -405,6 +448,7 @@ def test_sssd_ad_policy() -> None:
         custom.touch(mode=0o600)
         custom.write_text('[domain/hpc.test]\nad_gpo_map_remote_interactive = +site, +xbridge, -cockpit\n')
         assert 'append only: +xbridge-session' in run('apply', fail='append only')
+        run('install', fail='append only')
         assert '+site, +xbridge, -cockpit' in custom.read_text() and not managed.exists()
         custom.write_text('[domain/hpc.test]\nDO-NOT-PRINT malformed line\n')
         run('apply', fail='parse')

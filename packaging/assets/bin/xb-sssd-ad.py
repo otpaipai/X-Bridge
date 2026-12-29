@@ -176,6 +176,19 @@ def validate():
         raise PolicyError('SSSD validation failed. Run sudo sssctl config-check for details.')
 
 
+def systemctl(*args):
+    proc = subprocess.run(['/usr/bin/systemctl', *args, 'sssd.service'], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, timeout=120)
+    if proc.returncode:
+        raise PolicyError('systemctl {} sssd.service failed.'.format(' '.join(args)))
+    return proc.stdout.strip()
+
+
+def restart_sssd():
+    systemctl('restart')
+    systemctl('is-active', '--quiet')
+
+
 def unlink_own_file(parent, name, stream):
     st = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if not os.path.samestat(st, os.fstat(stream.fileno())):
@@ -183,7 +196,7 @@ def unlink_own_file(parent, name, stream):
     os.unlink(name, dir_fd=parent)
 
 
-def change(snippets, fd, name, remove):
+def change(snippets, fd, name, remove, activate=False):
     """Publish a new root-only file without replacing one, or undo exactly our file."""
     path = snippets / ('90-xbridge-' + name + '.conf')
     data = contents(name)
@@ -195,6 +208,12 @@ def change(snippets, fd, name, remove):
         print('Removed', path)
     else:
         validate()
+        restart = False
+        if activate:
+            state = systemctl('show', '--property=ActiveState', '--value')
+            if state not in (b'active', b'inactive'):
+                raise PolicyError('SSSD is not in a stable state. No policy change.')
+            restart = state == b'active'
         with tempfile.NamedTemporaryFile(dir='/proc/self/fd/{}'.format(fd), prefix='.xb-') as f:
             f.write(data)
             f.flush()
@@ -202,12 +221,29 @@ def change(snippets, fd, name, remove):
             # Publish the open inode, not a name that the directory owner can swap.
             os.link('/proc/self/fd/{}'.format(f.fileno()), path.name, dst_dir_fd=fd,
                     follow_symlinks=True)
+            restarting = False
             try:
                 validate()
+                if restart:
+                    restarting = True
+                    restart_sssd()
             except BaseException:
                 unlink_own_file(fd, path.name, f)
+                if restarting:
+                    print('SSSD activation failed. Removed the new mapping. Restoring SSSD.', file=sys.stderr)
+                    try:
+                        restart_sssd()
+                    except (OSError, PolicyError, subprocess.TimeoutExpired) as exc:
+                        raise PolicyError('SSSD recovery failed. Check systemctl status sssd immediately.') from exc
+                    print('SSSD is active again with the previous configuration.', file=sys.stderr)
                 raise
         print('Installed', path)
+        if activate:
+            if restart:
+                print('X-Bridge SSSD mapping installed. SSSD restarted and active.')
+            else:
+                print('SSSD was inactive. Mapping will take effect on the next SSSD start.')
+            return
     print('SSSD has NOT been restarted. Keep an administrator session open. In a maintenance window run:')
     print('  sudo sssctl config-check && sudo systemctl restart sssd')
     print('  sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP')
@@ -216,7 +252,7 @@ def change(snippets, fd, name, remove):
 
 def run(root, args):
     service = local_sssd_account()
-    modifying = args.apply or args.remove
+    modifying = args.apply or args.activate or args.remove
     with checked_dir(root, service) as root_fd:
         with checked_dir(root / 'conf.d', service, root_fd, optional=not modifying) as snippets_fd:
             if modifying:
@@ -239,7 +275,8 @@ def inspect_domains(root, root_fd, snippets_fd, args):
         domains = {args.domain: domains[args.domain]}
     if not domains:
         raise PolicyError('No active SSSD domain found. Check /etc/sssd and sssctl domain-list.')
-    if (args.apply or args.remove) and len(domains) != 1:
+    apply = args.apply or args.activate
+    if (apply or args.remove) and len(domains) != 1:
         raise PolicyError('Multiple domains. Select one with --domain NAME.')
     status = 0
     for name, values in sorted(domains.items()):
@@ -250,14 +287,14 @@ def inspect_domains(root, root_fd, snippets_fd, args):
         try:
             needed = plan(name, values)
         except PolicyError as exc:
-            if args.apply:
+            if apply:
                 raise
             print(exc)
             status = 1
             continue
         if needed:
-            if args.apply:
-                change(root / 'conf.d', snippets_fd, name, False)
+            if apply:
+                change(root / 'conf.d', snippets_fd, name, False, activate=args.activate)
             else:
                 print('If confirmed by SSSD logs and approved by the site administrator:')
                 print('  sudo /opt/xbridge/xb-sssd-ad --domain {} --apply'.format(name))
@@ -266,11 +303,13 @@ def inspect_domains(root, root_fd, snippets_fd, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__ + ' Read-only unless --apply or --remove is given.',
+    parser = argparse.ArgumentParser(description=__doc__ + ' Read-only by default.',
                                      allow_abbrev=False)
     parser.add_argument('--domain', help='exact SSSD domain name, required for changes on multi-domain hosts')
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--apply', action='store_true', help='add both services to AD remote interactive policy')
+    actions.add_argument('--apply-and-restart', dest='activate', action='store_true',
+                         help='apply and restart an active SSSD only if a new mapping was added')
     actions.add_argument('--remove', action='store_true', help='remove the unchanged X-Bridge snippet')
     args = parser.parse_args()
     if os.geteuid() != 0:

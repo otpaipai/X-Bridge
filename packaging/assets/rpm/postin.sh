@@ -45,13 +45,30 @@ if [ -d /run/systemd/system ]; then
     done
 fi
 
-# Read-only SSSD preflight
+# SSSD preflight
+# The administrator can authorize this transaction only. Never source a
+# persistent X-Bridge config or infer consent from the presence of SSSD.
+ad_domain=${XBRIDGE_SSSD_AD:-}
+sssd_found=no
 for cfg in /etc/sssd/sssd.conf /etc/sssd/conf.d/*.conf; do
     [ -f "$cfg" ] || continue
-    echo "X-Bridge detected SSSD configuration. Checking PAM service mappings without changing policy."
-    /opt/xbridge/xb-sssd-ad || echo "Review the SSSD report and test with sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP." >&2
+    sssd_found=yes
+    echo "X-Bridge detected SSSD configuration."
+    if [ -z "$ad_domain" ]; then
+        /opt/xbridge/xb-sssd-ad || echo "Review the SSSD report and test with sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP." >&2
+    else
+        # Leave the RPM transaction intact if site policy requires manual review.
+        if [ "$ad_domain" = auto ]; then
+            /opt/xbridge/xb-sssd-ad --apply-and-restart
+        else
+            /opt/xbridge/xb-sssd-ad --apply-and-restart --domain="$ad_domain"
+        fi || echo "WARNING: X-Bridge installed, but SSSD setup failed. Review the report above before testing AD login." >&2
+    fi
     break
 done
+if [ -n "$ad_domain" ] && [ "$sssd_found" = no ]; then
+    echo "WARNING: X-Bridge installed, but no SSSD configuration was found. No mapping added." >&2
+fi
 # End SSSD preflight
 
 if [ "$1" -eq 1 ]; then
@@ -75,7 +92,7 @@ Install footprints (on headless nodes):
     Check account policy without a password using
     sudo /opt/xbridge/check-runtime.sh --auth USER [CLIENT_IP]
     AD with SSSD: review both PAM service mappings with sudo /opt/xbridge/xb-sssd-ad
-    No AD or SSSD configuration is changed by the installer.
+    SSSD checks are read-only unless XBRIDGE_SSSD_AD was set for this RPM transaction.
     Connect to HOST:14500. SSH uses HOST when the subsystem is configured.
 
   Personal service (local TLS 127.0.0.1:14501, SSH or a tunnel for remote use):
