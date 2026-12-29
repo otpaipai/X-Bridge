@@ -17,7 +17,7 @@ use tokio::{
     sync::Semaphore,
     time::timeout,
 };
-use xb_transport::{ByteStream, HANDSHAKE, TlsGate, Wire};
+use xb_transport::{HANDSHAKE, NativeStream, TlsGate, Wire};
 
 #[derive(Args)]
 pub struct Options {
@@ -107,13 +107,16 @@ fn gate(args: &Options) -> Result<TlsGate<Backend>> {
     TlsGate::new(&args.ca, &args.cert, &args.key, routes)
 }
 
-async fn relay(stream: impl ByteStream + 'static, target: Backend) -> Result<()> {
+async fn relay(stream: NativeStream, target: Backend) -> Result<()> {
     let socket = timeout(HANDSHAKE, UnixStream::connect(&target.addr)).await??;
     ensure!(
         socket.peer_cred()?.uid() == target.uid,
         "unexpected backend UID"
     );
-    crate::proxy::splice_strip_admin(Wire::new(stream), Wire::new(socket)).await
+    let mut client = Wire::new(stream);
+    let mut backend = Wire::new(socket);
+    client.relay_hello(&mut backend).await?;
+    crate::proxy::splice_strip_admin(client, backend).await
 }
 
 pub async fn run(args: Options) -> Result<()> {

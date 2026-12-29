@@ -1,7 +1,8 @@
-//! Optional QUIC carrier for XBR2. One client-initiated bidirectional stream
-//! carries the existing ordered Wire, including its two priority lanes.
+//! Optional QUIC carrier for XBR2. The first client-initiated stream always
+//! starts with the ordinary XBR2 handshake. Both peers must opt into lanes.
 use super::{ByteStream, HANDSHAKE, WIRE_CHUNK_SIZE, endpoint::configure_tcp};
 use anyhow::{Context, Result, ensure};
+pub(super) use lanes::{MULTISTREAM, Rx, Tx};
 use quinn::{
     Connection, Endpoint, RecvStream, SendStream, TransportConfig,
     crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
@@ -23,6 +24,9 @@ use tokio_rustls::{
     rustls::{self, pki_types::CertificateDer},
 };
 
+mod lanes;
+mod preview;
+
 const ALPN: &[u8] = b"xbr2";
 
 #[cfg(any(windows, test))]
@@ -41,15 +45,20 @@ fn client_endpoint(bind: SocketAddr) -> io::Result<Endpoint> {
     }
 }
 
+// Keep flow-control credit for High even when Bulk and all previews stall.
+const PREVIEWS: u32 = 4;
+const STREAM_WINDOW: u32 = (WIRE_CHUNK_SIZE * 8) as u32;
+
 fn transport(server: bool) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
-        .max_concurrent_bidi_streams(u32::from(server).into())
-        .max_concurrent_uni_streams(0u32.into())
+        .max_concurrent_bidi_streams(if server { 2u32 } else { 0 }.into())
+        .max_concurrent_uni_streams(if server { 0 } else { PREVIEWS }.into())
+        .stream_receive_window(STREAM_WINDOW.into())
+        .receive_window((STREAM_WINDOW * (2 + PREVIEWS)).into())
         .datagram_receive_buffer_size(None)
         .keep_alive_interval(Some(Duration::from_secs(10)))
-        // Limit queued bulk data ahead of a newly ready High packet.
-        .send_window((WIRE_CHUNK_SIZE * 8) as u64);
+        .send_window(u64::from(STREAM_WINDOW * (2 + PREVIEWS)));
     Arc::new(config)
 }
 
@@ -111,6 +120,31 @@ enum Pending {
     Quic(Box<quinn::Incoming>, Arc<rustls::ServerConfig>),
 }
 
+/// Preserve the native connection through certificate checks and routing.
+/// Ordinary byte streams carry no QUIC state.
+pub struct NativeStream {
+    pub(super) io: Box<dyn ByteStream>,
+    pub(super) conn: Option<Connection>,
+}
+
+impl<T: ByteStream + 'static> From<T> for NativeStream {
+    fn from(io: T) -> Self {
+        Self {
+            io: Box::new(io),
+            conn: None,
+        }
+    }
+}
+
+fn primary(conn: Connection, send: SendStream, recv: RecvStream) -> Result<NativeStream> {
+    ensure!(send.id().index() == 0, "expected QUIC primary stream");
+    send.set_priority(1)?;
+    Ok(NativeStream {
+        io: Box::new(stream(conn.clone(), send, recv)),
+        conn: Some(conn),
+    })
+}
+
 pub struct NativeIncoming(Pending);
 
 impl From<TcpStream> for NativeIncoming {
@@ -123,7 +157,7 @@ impl NativeIncoming {
     pub(crate) async fn handshake(
         self,
         tls: &TlsAcceptor,
-    ) -> Result<(Box<dyn ByteStream>, Option<CertificateDer<'static>>)> {
+    ) -> Result<(NativeStream, Option<CertificateDer<'static>>)> {
         match self.0 {
             Pending::Tcp(stream) => {
                 configure_tcp(&stream)?;
@@ -134,7 +168,7 @@ impl NativeIncoming {
                     .peer_certificates()
                     .and_then(|chain| chain.first())
                     .cloned();
-                Ok((Box::new(stream), peer))
+                Ok((stream.into(), peer))
             }
             Pending::Quic(incoming, config) => {
                 // A listener must not authenticate against a different gate.
@@ -143,10 +177,7 @@ impl NativeIncoming {
                     let conn = (*incoming).await?;
                     let peer = peer_leaf(&conn)?;
                     let (send, recv) = conn.accept_bi().await?;
-                    Ok((
-                        Box::new(stream(conn, send, recv)) as Box<dyn ByteStream>,
-                        peer,
-                    ))
+                    Ok((primary(conn, send, recv)?, peer))
                 })
                 .await
                 .context("QUIC handshake timeout")?
@@ -180,7 +211,7 @@ pub(crate) async fn connect(
     host: &str,
     port: u16,
     mut tls: rustls::ClientConfig,
-) -> Result<(impl ByteStream + use<>, Vec<u8>)> {
+) -> Result<(NativeStream, Vec<u8>)> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.enable_early_data = false;
     let crypto = QuicClientConfig::try_from(tls)?;
@@ -218,7 +249,7 @@ pub(crate) async fn connect(
     };
     let leaf = peer_leaf(&conn)?.context("missing QUIC server certificate")?;
     let (send, recv) = conn.open_bi().await?;
-    Ok((stream(conn, send, recv), leaf.to_vec()))
+    Ok((primary(conn, send, recv)?, leaf.to_vec()))
 }
 
 // An explicit Wire::finish must outlive the final packet even if the client

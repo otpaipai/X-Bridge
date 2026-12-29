@@ -21,7 +21,7 @@ use xb_protocol::{
     live::{ASSIST, CURSOR, IDLE, INPUT, POLL},
     window::{OPEN, RECEIPT},
 };
-use xb_transport::{TRANSFER, Wire};
+use xb_transport::{PREVIEW_FRAME_TAG, TRANSFER, Wire};
 
 pub const ADMIN_BADGE: &str = "(管理员)";
 
@@ -123,6 +123,7 @@ fn is_shadow_downstream_allowed(tag: u16) -> bool {
     matches!(
         tag,
         TAG_FRAME
+            | PREVIEW_FRAME_TAG
             | IDLE
             | CURSOR
             | ASSIST
@@ -481,6 +482,14 @@ mod tests {
         let assist_pkt = AssistNotice::default().packet(s)?;
         backend.send(&assist_pkt).await?;
         assert_eq!(client.read(MAX_BODY).await?, assist_pkt);
+
+        let preview = Packet {
+            tag: PREVIEW_FRAME_TAG,
+            ..idle(s)
+        };
+        assert!(!is_shadow_upstream_allowed(preview.tag));
+        assert!(backend.writer().send_ephemeral_preview(&preview).await?);
+        assert_eq!(client.read(MAX_BODY).await?, preview);
 
         // Cleanly close on Detach + Detached; pipelined Create after Detach must NEVER reach backend.
         let detach = Control::Detach(s).encode()?;

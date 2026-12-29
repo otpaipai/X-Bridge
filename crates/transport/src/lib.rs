@@ -3,7 +3,7 @@
 pub mod cert;
 mod endpoint;
 mod quic;
-pub use quic::{NativeIncoming, NativeListener};
+pub use quic::{NativeIncoming, NativeListener, NativeStream};
 #[cfg(feature = "portable-ssh")]
 pub mod portable;
 pub mod transfer;
@@ -15,7 +15,7 @@ use anyhow::{Result, bail, ensure};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -37,10 +37,13 @@ pub const WIRE_CHUNK_MORE: u32 = 1 << 30;
 pub const WIRE_LANE_BULK: u32 = 1 << 31;
 const WIRE_LEN_MASK: u32 = !(WIRE_CHUNK_MORE | WIRE_LANE_BULK);
 
-/// Returns true for bulk-lane tags (`FRAME` and `FileMessage` channel tags).
+/// Unreliable overlay. Never advances the reliable frame base or earns credit.
+pub const PREVIEW_FRAME_TAG: u16 = 4;
+
+/// Bulk includes frames, file messages and single-stream preview overlays.
 /// Keeping all messages of a single channel on one lane preserves strict FIFO order.
 pub fn is_bulk_tag(tag: u16) -> bool {
-    tag == xb_protocol::FRAME || matches!(tag, 48..=63 | 66..=74)
+    matches!(tag, xb_protocol::FRAME | PREVIEW_FRAME_TAG | 48..=63 | 66..=74)
 }
 
 fn bad(e: Error) -> std::io::Error {
@@ -84,6 +87,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ByteStream for T {}
 
 pub struct Wire {
     reader: ReadHalf<Box<dyn ByteStream>>,
+    conn: Option<quinn::Connection>,
+    lanes: Option<Box<quic::Rx>>,
     incoming: Incoming,
     writer: Writer,
     child: Option<Child>,
@@ -130,6 +135,7 @@ struct Incoming {
     partial: Option<(Instant, usize)>,
     max_body: usize,
     failed: bool,
+    dedicated: Option<Lane>,
 }
 
 impl Default for Incoming {
@@ -143,11 +149,24 @@ impl Default for Incoming {
             partial: None,
             max_body: MAX_BODY,
             failed: false,
+            dedicated: None,
         }
     }
 }
 
 impl Incoming {
+    fn check_lane(&self, tag: u16, lane: Lane) -> Result<()> {
+        if let Some(expected) = self.dedicated {
+            ensure!(
+                lane == expected
+                    && is_bulk_tag(tag) == (lane == Lane::Bulk)
+                    && tag != PREVIEW_FRAME_TAG,
+                "invalid QUIC lane"
+            );
+        }
+        Ok(())
+    }
+
     fn slot(&self, lane: Lane) -> &Option<Assembly> {
         match lane {
             Lane::High => &self.high_assembly,
@@ -264,6 +283,7 @@ impl Incoming {
                         let micro: [u8; MICRO_HEADER] =
                             self.header[..MICRO_HEADER].try_into().unwrap();
                         let pkt = Packet::from_micro_header(&micro, max_allowed)?;
+                        self.check_lane(pkt.tag, Lane::High)?;
                         if self.high_assembly.is_some() {
                             return Err(bad(Error::Sequence).into());
                         }
@@ -294,6 +314,10 @@ impl Incoming {
                         let is_bulk = (raw_len & WIRE_LANE_BULK) != 0;
                         let chunk_len = (raw_len & WIRE_LEN_MASK) as usize;
                         let lane = if is_bulk { Lane::Bulk } else { Lane::High };
+                        self.check_lane(tag, lane)?;
+                        if self.dedicated.is_some() && chunk_len > WIRE_CHUNK_SIZE {
+                            return Err(bad(Error::Limit).into());
+                        }
                         if has_more && chunk_len == 0 {
                             return Err(bad(Error::Length).into());
                         }
@@ -417,6 +441,8 @@ struct WriterInner {
     poisoned: AtomicBool,
     max_body: AtomicUsize,
     gate: StdMutex<Gate>,
+    quic: bool,
+    lanes: OnceLock<quic::Tx>,
 }
 
 impl WriterInner {
@@ -576,11 +602,66 @@ impl Writer {
         !self.0.gate.lock().unwrap().high_waiters.is_empty()
     }
 
+    fn check_send(&self, p: &Packet) -> Result<()> {
+        ensure!(
+            p.body.len() <= self.0.max_body.load(Ordering::Acquire).min(MAX_BODY),
+            Error::Limit
+        );
+        ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
+        Ok(())
+    }
+
+    /// An overlay may be skipped, even on success. It must never participate
+    /// in the reliable frame, compression or acknowledgement history.
+    pub async fn send_ephemeral_preview(&self, p: &Packet) -> Result<bool> {
+        ensure!(p.tag == PREVIEW_FRAME_TAG, "expected a preview packet");
+        self.check_send(p)?;
+        if let Some(tx) = self.0.lanes.get() {
+            return tx.preview.send(p).await;
+        }
+        if self.0.quic {
+            // A single-stream QUIC peer predates ephemeral overlays.
+            return Ok(false);
+        }
+        // No bytes on the wire yet: never enqueue behind a file or a High
+        // write. Once started we have to finish, just like a normal packet.
+        let Ok(_lane) = self.0.bulk_lane.try_lock() else {
+            return Ok(false);
+        };
+        let guard = {
+            let mut gate = self.0.gate.lock().unwrap();
+            if gate.reserved_for.is_some() {
+                return Ok(false);
+            }
+            let Some(outbound) = gate.outbound.take() else {
+                return Ok(false);
+            };
+            ChunkGuard {
+                inner: self.0.clone(),
+                outbound: Some(outbound),
+                poison_on_drop: false,
+            }
+        };
+        timeout(TRANSFER, self.send_locked(p, Lane::Bulk, Some(guard), 0)).await??;
+        Ok(true)
+    }
+
     pub async fn send(&self, p: &Packet) -> Result<()> {
+        // Relays use the ordinary packet API. Do not turn an ephemeral
+        // downstream overlay into a reliable QUIC packet on the next hop.
+        if p.tag == PREVIEW_FRAME_TAG {
+            self.send_ephemeral_preview(p).await?;
+            return Ok(());
+        }
+        self.check_send(p)?;
+        // Capture the floor now. A preview issued while this frame waits
+        // for Bulk credit is newer and must not be reset by a second cancel.
+        let floor = if p.tag == xb_protocol::FRAME {
+            self.0.lanes.get().map_or(0, |tx| tx.preview.cancel())
+        } else {
+            0
+        };
         timeout(TRANSFER, async {
-            let max_body = self.0.max_body.load(Ordering::Acquire).min(MAX_BODY);
-            ensure!(p.body.len() <= max_body, Error::Limit);
-            ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
             let lane = if is_bulk_tag(p.tag) {
                 Lane::Bulk
             } else {
@@ -590,89 +671,101 @@ impl Writer {
                 Lane::High => self.0.high_lane.lock().await,
                 Lane::Bulk => self.0.bulk_lane.lock().await,
             };
-            if lane == Lane::High
-                && let Some(micro) = p.micro_header()
-            {
-                let mut guard = self.acquire_chunk(lane, false).await;
-                ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
-                guard.poison_on_drop = true;
-                let outbound = guard.outbound.as_mut().unwrap();
-                outbound.stream.write_all(&micro).await?;
-                outbound.stream.write_all(&p.body).await?;
-                outbound.stream.flush().await?;
-                guard.poison_on_drop = false;
-                return Ok(());
-            }
-            if p.body.is_empty() {
-                let len_field = if lane == Lane::Bulk {
-                    WIRE_LANE_BULK
-                } else {
-                    0
+            self.send_locked(p, lane, None, floor).await
+        })
+        .await?
+    }
+
+    async fn send_locked(
+        &self,
+        p: &Packet,
+        lane: Lane,
+        mut first: Option<ChunkGuard>,
+        floor: u64,
+    ) -> Result<()> {
+        self.check_send(p)?;
+        let tx = self.0.lanes.get();
+        let mut dedicated = match (tx, lane) {
+            (Some(tx), Lane::Bulk) => Some(tx.bulk.lock().await),
+            _ => None,
+        };
+        let mut packet_guard = None;
+        let mut offset = 0;
+        loop {
+            let end = (offset + WIRE_CHUNK_SIZE).min(p.body.len());
+            let chunk = &p.body[offset..end];
+            let has_more = end < p.body.len();
+            let mut guard = None;
+            let stream = if let Some(bulk) = &mut dedicated {
+                &mut **bulk
+            } else {
+                let mut g = match first.take() {
+                    Some(g) => g,
+                    None => self.acquire_chunk(lane, packet_guard.is_some()).await,
                 };
-                let header = Packet::encode_full_header(p.tag, len_field, p.flags, p.stamp);
-                let mut guard = self.acquire_chunk(lane, false).await;
-                ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
-                guard.poison_on_drop = true;
-                let outbound = guard.outbound.as_mut().unwrap();
-                outbound.stream.write_all(&header).await?;
-                outbound.stream.flush().await?;
-                guard.poison_on_drop = false;
-                return Ok(());
-            }
-            let mut packet_guard = None;
-            let mut offset = 0usize;
-            while offset < p.body.len() {
-                let end = (offset + WIRE_CHUNK_SIZE).min(p.body.len());
-                let chunk = &p.body[offset..end];
-                let has_more = end < p.body.len();
-                let mut len_field = chunk.len() as u32;
-                if has_more {
-                    len_field |= WIRE_CHUNK_MORE;
-                }
-                if lane == Lane::Bulk {
-                    len_field |= WIRE_LANE_BULK;
-                }
-                let header = Packet::encode_full_header(p.tag, len_field, p.flags, p.stamp);
-                let mut guard = self.acquire_chunk(lane, packet_guard.is_some()).await;
-                ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
-                // Cancellation releases the guard, but cannot roll back bytes
-                // already sent. Once chunk 0 starts, this whole-packet guard
-                // (plus the per-chunk/waiter drop flags) permanently poisons
-                // all writer clones until the final chunk flushes.
-                packet_guard.get_or_insert_with(|| PacketGuard {
+                g.poison_on_drop = true;
+                &mut guard.insert(g).outbound.as_mut().unwrap().stream
+            };
+            // Poison both reliable lanes if cancelled anywhere after the
+            // first byte, including between chunks or midway through a fence.
+            ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
+            if offset == 0 {
+                packet_guard = Some(PacketGuard {
                     inner: &self.0,
                     completed: false,
                 });
-                guard.poison_on_drop = true;
-                let outbound = guard.outbound.as_mut().unwrap();
-                outbound.stream.write_all(&header).await?;
-                outbound.stream.write_all(chunk).await?;
-                outbound.stream.flush().await?;
-                guard.poison_on_drop = false;
-                drop(guard);
-                offset = end;
+                if let Some(tx) = tx {
+                    tx.write_fence(stream, lane, p, floor).await?;
+                }
             }
-            if let Some(mut pg) = packet_guard {
-                pg.completed = true;
+            if lane == Lane::High
+                && let Some(micro) = p.micro_header()
+            {
+                stream.write_all(&micro).await?;
+            } else {
+                let mut len = chunk.len() as u32;
+                if has_more {
+                    len |= WIRE_CHUNK_MORE;
+                }
+                if lane == Lane::Bulk {
+                    len |= WIRE_LANE_BULK;
+                }
+                stream
+                    .write_all(&Packet::encode_full_header(p.tag, len, p.flags, p.stamp))
+                    .await?;
             }
-            Ok(())
-        })
-        .await?
+            stream.write_all(chunk).await?;
+            stream.flush().await?;
+            if let Some(g) = &mut guard {
+                g.poison_on_drop = false;
+            }
+            if !has_more {
+                if let Some(tx) = tx {
+                    tx.commit(lane, p)?;
+                }
+                packet_guard.as_mut().unwrap().completed = true;
+                return Ok(());
+            }
+            offset = end;
+        }
     }
 }
 
 impl Wire {
-    pub fn new(stream: impl ByteStream + 'static) -> Self {
-        let stream: Box<dyn ByteStream> = Box::new(stream);
-        let (reader, writer) = tokio::io::split(stream);
+    pub fn new(stream: impl Into<NativeStream>) -> Self {
+        let NativeStream { io, conn } = stream.into();
+        let (reader, writer) = tokio::io::split(io);
         Self {
             reader,
+            lanes: None,
             incoming: Incoming::default(),
             writer: Writer(Arc::new(WriterInner {
                 high_lane: Mutex::new(()),
                 bulk_lane: Mutex::new(()),
                 poisoned: AtomicBool::new(false),
                 max_body: AtomicUsize::new(MAX_BODY),
+                quic: conn.is_some(),
+                lanes: OnceLock::new(),
                 gate: StdMutex::new(Gate {
                     outbound: Some(Outbound { stream: writer }),
                     reserved_for: None,
@@ -681,13 +774,23 @@ impl Wire {
                     bulk_waiters: VecDeque::new(),
                 }),
             })),
+            conn,
             child: None,
             negotiated: None,
             #[cfg(feature = "portable-ssh")]
             hops: Vec::new(),
         }
     }
-    fn apply_negotiated(&mut self, neg: Negotiated) {
+    fn requirements(&self) -> Requirements {
+        let mut local = Requirements::local();
+        if self.conn.is_some() {
+            local.features |= quic::MULTISTREAM;
+        }
+        local
+    }
+
+    fn apply_negotiated(&mut self, mut neg: Negotiated) {
+        neg.features &= !quic::MULTISTREAM;
         let max_body = (neg.max_body as usize).min(MAX_BODY);
         self.negotiated = Some(neg);
         self.incoming.max_body = max_body;
@@ -716,10 +819,16 @@ impl Wire {
         self.read_packet(limit, true).await
     }
     async fn read_packet(&mut self, limit: usize, allow_idle: bool) -> Result<Packet> {
-        let result = self
-            .incoming
-            .read(&mut self.reader, limit, allow_idle)
-            .await;
+        ensure!(!self.incoming.failed, "packet reader already failed");
+        let result = if let Some(lanes) = &mut self.lanes {
+            lanes
+                .read(&mut self.reader, &mut self.incoming, limit, allow_idle)
+                .await
+        } else {
+            self.incoming
+                .read(&mut self.reader, limit, allow_idle)
+                .await
+        };
         self.incoming.failed = result.is_err();
         result
     }
@@ -737,8 +846,29 @@ impl Wire {
         self.control(m).await?;
         self.recv().await
     }
+    async fn start_lanes(&mut self, neg: Negotiated) -> Result<()> {
+        if neg.has(quic::MULTISTREAM) {
+            ensure!(
+                self.incoming.bulk_assembly.is_none() && self.incoming.high_assembly.is_none(),
+                "incomplete packet across QUIC negotiation"
+            );
+            let conn = self
+                .conn
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing QUIC connection"))?;
+            let (tx, rx) = timeout(HANDSHAKE, quic::Rx::open(conn)).await??;
+            ensure!(
+                self.writer.0.lanes.set(tx).is_ok(),
+                "duplicate QUIC negotiation"
+            );
+            self.incoming.dedicated = Some(Lane::High);
+            self.lanes = Some(Box::new(rx));
+        }
+        Ok(())
+    }
+
     pub async fn hello(&mut self) -> Result<()> {
-        let local = Requirements::local();
+        let local = self.requirements();
         let response = timeout(HANDSHAKE, self.request(Control::Hello(local.clone()))).await??;
         match response {
             Control::Welcome(peer) => {
@@ -749,7 +879,7 @@ impl Wire {
                     }));
                 };
                 self.apply_negotiated(neg);
-                Ok(())
+                self.start_lanes(neg).await
             }
             Control::Incompatible(peer) => Err(anyhow::Error::new(ProtocolFailure::Incompatible {
                 local,
@@ -762,7 +892,37 @@ impl Wire {
         let Control::Hello(peer) = timeout(HANDSHAKE, self.recv()).await?? else {
             bail!("expected X-Bridge hello")
         };
-        let local = Requirements::local();
+        self.welcome(self.requirements(), peer).await
+    }
+
+    /// Transparent ingress keeps the backend's version and body budget, but
+    /// negotiates the optional QUIC stream layout only on the external hop.
+    pub async fn relay_hello(&mut self, backend: &mut Wire) -> Result<()> {
+        if self.conn.is_none() {
+            return Ok(());
+        }
+        let Control::Hello(peer) = timeout(HANDSHAKE, self.recv()).await?? else {
+            bail!("expected X-Bridge hello")
+        };
+        let mut offer = peer.clone();
+        offer.features &= !quic::MULTISTREAM;
+        offer.max_body = offer.max_body.min(MAX_BODY as u32);
+        backend.control(Control::Hello(offer.clone())).await?;
+        let reply = timeout(HANDSHAKE, backend.read(MAX_CONTROL)).await??;
+        let Control::Welcome(mut local) = Control::decode(&reply)? else {
+            self.send(&reply).await?;
+            bail!("backend rejected X-Bridge hello")
+        };
+        let Some(neg) = offer.negotiate(&local) else {
+            bail!("invalid backend welcome")
+        };
+        backend.apply_negotiated(neg);
+        local.features |= quic::MULTISTREAM;
+        local.max_body = neg.max_body;
+        self.welcome(local, peer).await
+    }
+
+    async fn welcome(&mut self, local: Requirements, peer: Requirements) -> Result<()> {
         let Some(neg) = local.negotiate(&peer) else {
             self.control(Control::Incompatible(local.clone())).await?;
             return Err(anyhow::Error::new(ProtocolFailure::Incompatible {
@@ -776,7 +936,8 @@ impl Wire {
             max_body: neg.max_body,
             version: local.version,
         };
-        self.control(Control::Welcome(reply)).await
+        self.control(Control::Welcome(reply)).await?;
+        self.start_lanes(neg).await
     }
     pub async fn finish(mut self) -> Result<()> {
         timeout(HANDSHAKE, async {
@@ -787,7 +948,13 @@ impl Wire {
             );
             guard.poison_on_drop = true;
             let outbound = guard.outbound.as_mut().unwrap();
-            outbound.stream.shutdown().await?;
+            if let Some(tx) = self.writer.0.lanes.get() {
+                tx.preview.cancel();
+                let mut bulk = tx.bulk.lock().await;
+                tokio::try_join!(outbound.stream.shutdown(), bulk.shutdown())?;
+            } else {
+                outbound.stream.shutdown().await?;
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await??;
