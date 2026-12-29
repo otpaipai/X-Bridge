@@ -90,13 +90,202 @@ pub struct MirrorHub {
 }
 
 const MAX_DIRTY_LOG: usize = 64;
+const MIRROR_TILE_SIZE: u32 = 256;
+
+/// Immutable-tile Copy-on-Write mirror snapshot indexed on a `256x256` grid.
+/// Edge tiles are tightly packed to the exact remaining width/height.
+/// Cloning a `TileGrid` copies only the tile `Arc` table; wrapping it in
+/// `Arc<TileGrid>` makes viewer snapshot reads a single atomic refcount bump.
+#[derive(Clone)]
+pub(crate) struct TileGrid {
+    size: Size,
+    cols: usize,
+    rows: usize,
+    tiles: Vec<Arc<[u8]>>,
+}
+
+impl TileGrid {
+    pub(crate) fn from_full(size: Size, full_bgra: &[u8]) -> Self {
+        let expected = size.w as usize * size.h as usize * 4;
+        debug_assert_eq!(full_bgra.len(), expected);
+        if size.w == 0 || size.h == 0 {
+            return Self {
+                size,
+                cols: 0,
+                rows: 0,
+                tiles: Vec::new(),
+            };
+        }
+        let tile = MIRROR_TILE_SIZE as usize;
+        let cols = (size.w as usize).div_ceil(tile);
+        let rows = (size.h as usize).div_ceil(tile);
+        let mut tiles = Vec::with_capacity(cols * rows);
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let rect = tile_rect_for(size, tx, ty);
+                tiles.push(pack_tile(full_bgra, size, rect));
+            }
+        }
+        Self {
+            size,
+            cols,
+            rows,
+            tiles,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> Size {
+        self.size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grid_dims(&self) -> (usize, usize) {
+        (self.cols, self.rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tile_rect(&self, tx: usize, ty: usize) -> Option<Rect> {
+        (tx < self.cols && ty < self.rows).then(|| tile_rect_for(self.size, tx, ty))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tile(&self, tx: usize, ty: usize) -> Option<&Arc<[u8]>> {
+        (tx < self.cols && ty < self.rows).then(|| &self.tiles[ty * self.cols + tx])
+    }
+
+    fn tile_range_for(&self, rect: Rect) -> Option<(usize, usize, usize, usize)> {
+        if self.size.w == 0 || self.size.h == 0 {
+            return None;
+        }
+        let x0 = i64::from(rect.x).max(0);
+        let y0 = i64::from(rect.y).max(0);
+        let x1 = (i64::from(rect.x) + i64::from(rect.size.w)).min(i64::from(self.size.w));
+        let y1 = (i64::from(rect.y) + i64::from(rect.size.h)).min(i64::from(self.size.h));
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let tile = MIRROR_TILE_SIZE as usize;
+        let tx0 = x0 as usize / tile;
+        let ty0 = y0 as usize / tile;
+        let tx1 = (x1 as usize - 1) / tile;
+        let ty1 = (y1 as usize - 1) / tile;
+        Some((tx0, ty0, tx1, ty1))
+    }
+
+    pub(crate) fn update_dirty_rects(
+        &mut self,
+        full_size: Size,
+        full_bgra: &[u8],
+        dirty_rects: &[Rect],
+    ) {
+        if self.size != full_size {
+            *self = Self::from_full(full_size, full_bgra);
+            return;
+        }
+        let expected = full_size.w as usize * full_size.h as usize * 4;
+        debug_assert_eq!(full_bgra.len(), expected);
+        if self.cols == 0 || self.rows == 0 || dirty_rects.is_empty() {
+            return;
+        }
+        let mut touched = vec![false; self.tiles.len()];
+        for &dirty in dirty_rects {
+            let Some((tx0, ty0, tx1, ty1)) = self.tile_range_for(dirty) else {
+                continue;
+            };
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let idx = ty * self.cols + tx;
+                    if !touched[idx] {
+                        touched[idx] = true;
+                        let rect = tile_rect_for(self.size, tx, ty);
+                        self.tiles[idx] = pack_tile(full_bgra, full_size, rect);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn extract_subrect(&self, rect: Rect) -> Vec<u8> {
+        let w = rect.size.w as usize;
+        let h = rect.size.h as usize;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        debug_assert!(rect.x >= 0 && rect.y >= 0);
+        debug_assert!(
+            i64::from(rect.x) + i64::from(rect.size.w) <= i64::from(self.size.w)
+                && i64::from(rect.y) + i64::from(rect.size.h) <= i64::from(self.size.h)
+        );
+        let Some((tx0, ty0, tx1, ty1)) = self.tile_range_for(rect) else {
+            return Vec::new();
+        };
+        let rx0 = rect.x as usize;
+        let ry0 = rect.y as usize;
+        let rx1 = rx0 + w;
+        let ry1 = ry0 + h;
+        let dst_stride = w * 4;
+        let mut out = vec![0u8; dst_stride * h];
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let tr = tile_rect_for(self.size, tx, ty);
+                let tx_px0 = tr.x as usize;
+                let ty_px0 = tr.y as usize;
+                let tile_w = tr.size.w as usize;
+                let tile_stride = tile_w * 4;
+                let tile = &self.tiles[ty * self.cols + tx];
+
+                let ix0 = rx0.max(tx_px0);
+                let iy0 = ry0.max(ty_px0);
+                let ix1 = rx1.min(tx_px0 + tile_w);
+                let iy1 = ry1.min(ty_px0 + tr.size.h as usize);
+                let copy_bytes = (ix1 - ix0) * 4;
+                for y in iy0..iy1 {
+                    let src_off = (y - ty_px0) * tile_stride + (ix0 - tx_px0) * 4;
+                    let dst_off = (y - ry0) * dst_stride + (ix0 - rx0) * 4;
+                    out[dst_off..dst_off + copy_bytes]
+                        .copy_from_slice(&tile[src_off..src_off + copy_bytes]);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn tile_rect_for(size: Size, tx: usize, ty: usize) -> Rect {
+    let tile = MIRROR_TILE_SIZE as usize;
+    let x0 = tx * tile;
+    let y0 = ty * tile;
+    let tw = (size.w as usize - x0).min(tile);
+    let th = (size.h as usize - y0).min(tile);
+    Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        size: Size {
+            w: tw as u32,
+            h: th as u32,
+        },
+    }
+}
+
+fn pack_tile(full_bgra: &[u8], full_size: Size, rect: Rect) -> Arc<[u8]> {
+    let row_bytes = rect.size.w as usize * 4;
+    let stride = full_size.w as usize * 4;
+    let mut out = Vec::with_capacity(row_bytes * rect.size.h as usize);
+    let x_off = rect.x as usize * 4;
+    for row in 0..rect.size.h as usize {
+        let start = (rect.y as usize + row) * stride + x_off;
+        out.extend_from_slice(&full_bgra[start..start + row_bytes]);
+    }
+    Arc::from(out)
+}
 
 struct MirrorState {
     active: bool,
     force_single_reset: bool,
     desktop: Option<Desktop>,
     layer: Option<Underlay>,
-    snapshot: Option<Arc<[u8]>>,
+    snapshot: Option<Arc<TileGrid>>,
     dirty_log: VecDeque<(u64, Rect)>,
     sequence: u64,
     generation: u64,
@@ -138,17 +327,11 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
     }
 }
 
-fn dirty_bounds_for_frame(frame: &Frame) -> Rect {
+fn dirty_rects_for_frame(frame: &Frame) -> Vec<Rect> {
     if frame.base == 0 {
-        return frame.size.full();
+        return vec![frame.size.full()];
     }
-    let mut bounds: Option<Rect> = None;
-    let mut merge = |r: Rect| {
-        bounds = Some(match bounds {
-            Some(prev) => union_rect(prev, r),
-            None => r,
-        });
-    };
+    let mut rects = Vec::new();
     for op in &frame.ops {
         match op {
             Op::Patch { dst, rect, .. }
@@ -157,11 +340,11 @@ fn dirty_bounds_for_frame(frame: &Frame) -> Rect {
             | Op::Mask { dst, rect, .. }
                 if *dst == ROOT =>
             {
-                merge(*rect);
+                rects.push(*rect);
             }
-            Op::Copy { dst, rects, .. } if *dst == ROOT => {
-                for b in rects {
-                    merge(b.to);
+            Op::Copy { dst, rects: blits, .. } if *dst == ROOT => {
+                for b in blits {
+                    rects.push(b.to);
                 }
             }
             Op::Line { dst, segment, .. } if *dst == ROOT => {
@@ -177,7 +360,7 @@ fn dirty_bounds_for_frame(frame: &Frame) -> Rect {
                         max_y = max_y.max(y);
                     }
                     if min_x <= max_x && min_y <= max_y {
-                        merge(Rect {
+                        rects.push(Rect {
                             x: min_x,
                             y: min_y,
                             size: Size {
@@ -187,44 +370,51 @@ fn dirty_bounds_for_frame(frame: &Frame) -> Rect {
                         });
                     }
                 } else {
-                    return frame.size.full();
+                    return vec![frame.size.full()];
                 }
             }
-            Op::Scroll(_) => return frame.size.full(),
+            Op::Scroll(_) => return vec![frame.size.full()],
             _ => {}
         }
     }
-    bounds.unwrap_or_else(|| frame.size.full())
+    if rects.is_empty() {
+        rects.push(frame.size.full());
+    }
+    rects
 }
 
-fn extract_subrect(full_bgra: &[u8], full_size: Size, rect: Rect) -> Vec<u8> {
-    if rect == full_size.full() {
-        return full_bgra.to_vec();
-    }
-    let row_bytes = rect.size.w as usize * 4;
-    let stride = full_size.w as usize * 4;
-    let mut out = Vec::with_capacity(row_bytes * rect.size.h as usize);
-    let x_off = rect.x as usize * 4;
-    for row in 0..rect.size.h as usize {
-        let start = (rect.y as usize + row) * stride + x_off;
-        out.extend_from_slice(&full_bgra[start..start + row_bytes]);
-    }
-    out
+#[cfg(test)]
+fn dirty_bounds_for_frame(frame: &Frame) -> Rect {
+    dirty_rects_for_frame(frame)
+        .into_iter()
+        .reduce(union_rect)
+        .unwrap_or_else(|| frame.size.full())
 }
 
 impl MirrorState {
+    #[cfg(test)]
     fn record_snapshot(&mut self, dirty: Rect, full_reset: bool) {
+        self.record_snapshot_rects(&[dirty], dirty, full_reset);
+    }
+
+    fn record_snapshot_rects(&mut self, dirty_rects: &[Rect], dirty_bounds: Rect, full_reset: bool) {
         let Some((size, bgra)) = self.desktop.as_ref().and_then(Desktop::image) else {
             self.snapshot = None;
             return;
         };
+        let resized = self.size != size;
         self.size = size;
-        self.snapshot = Some(Arc::from(bgra));
+        if full_reset || resized || self.snapshot.is_none() {
+            self.snapshot = Some(Arc::new(TileGrid::from_full(size, bgra)));
+        } else if let Some(grid_arc) = self.snapshot.as_mut() {
+            let grid = Arc::make_mut(grid_arc);
+            grid.update_dirty_rects(size, bgra, dirty_rects);
+        }
         self.generation = self.generation.wrapping_add(1).max(1);
-        if full_reset {
+        if full_reset || resized {
             self.dirty_log.clear();
         }
-        self.dirty_log.push_back((self.generation, dirty));
+        self.dirty_log.push_back((self.generation, dirty_bounds));
         while self.dirty_log.len() > MAX_DIRTY_LOG {
             self.dirty_log.pop_front();
         }
@@ -357,7 +547,8 @@ impl MirrorHub {
             m.size = cap.frame.size;
             m.desktop = Some(desk);
             m.active = true;
-            m.record_snapshot(cap.frame.size.full(), true);
+            let full = cap.frame.size.full();
+            m.record_snapshot_rects(&[full], full, true);
             m.last_sample = Some(Instant::now());
         } else if !effective_events.is_empty()
             || m.last_sample
@@ -374,10 +565,17 @@ impl MirrorHub {
                 if let Some(u) = &mut m.layer {
                     u.plan(&mut cap.frame, cap.scene)?;
                 }
-                let dirty = if full_reset {
-                    cap.frame.size.full()
+                let (dirty_rects, dirty_bounds) = if full_reset {
+                    let full = cap.frame.size.full();
+                    (vec![full], full)
                 } else {
-                    dirty_bounds_for_frame(&cap.frame)
+                    let rects = dirty_rects_for_frame(&cap.frame);
+                    let bounds = rects
+                        .iter()
+                        .copied()
+                        .reduce(union_rect)
+                        .unwrap_or_else(|| cap.frame.size.full());
+                    (rects, bounds)
                 };
                 m.sequence = m.sequence.saturating_add(1);
                 cap.frame.stamp = Stamp {
@@ -385,7 +583,7 @@ impl MirrorHub {
                     frame: m.sequence,
                 };
                 m.desktop.as_mut().unwrap().apply(&cap.frame)?;
-                m.record_snapshot(dirty, full_reset);
+                m.record_snapshot_rects(&dirty_rects, dirty_bounds, full_reset);
             }
             if let Some(cur) = device.cursor(false)? {
                 m.cursor = Some(cur);
@@ -439,7 +637,7 @@ impl MirrorHub {
             m.dirty_rect_since(last_mirror_gen)
         };
         drop(m);
-        let patch_bytes = extract_subrect(&snapshot, size, patch_rect);
+        let patch_bytes = snapshot.extract_subrect(patch_rect);
         let flags = if reset_viewer { RESET } else { 0 };
         let base = if reset_viewer { 0 } else { previous.frame };
         let next_frame = previous.frame.saturating_add(1);
@@ -1378,12 +1576,14 @@ mod tests {
         };
         state.record_snapshot(size.full(), true);
         let snap1 = state.snapshot.clone().unwrap();
-        assert_eq!(snap1.len(), full_bytes);
-        // Second viewer reading the same generation gets the exact same Arc allocation.
+        assert_eq!(snap1.size(), size);
+        // Second viewer reading the same generation gets the exact same Arc<TileGrid>.
         let snap1_co = state.snapshot.clone().unwrap();
         assert!(Arc::ptr_eq(&snap1, &snap1_co));
+        let (cols, rows) = snap1.grid_dims();
+        assert_eq!((cols, rows), (8, 5));
 
-        // Apply a small 16x16 dirty patch.
+        // Apply a small 16x16 dirty patch strictly inside tile (0, 0).
         let small = Rect {
             x: 100,
             y: 200,
@@ -1405,13 +1605,201 @@ mod tests {
         state.sequence = 2;
         state.record_snapshot(dirty, false);
 
+        let snap2 = state.snapshot.clone().unwrap();
+        // Modified tile (0, 0) got a new Arc allocation; all other tiles share pointers!
+        assert!(!Arc::ptr_eq(
+            snap1.tile(0, 0).unwrap(),
+            snap2.tile(0, 0).unwrap()
+        ));
+        for ty in 0..rows {
+            for tx in 0..cols {
+                if (tx, ty) != (0, 0) {
+                    assert!(
+                        Arc::ptr_eq(snap1.tile(tx, ty).unwrap(), snap2.tile(tx, ty).unwrap()),
+                        "unchanged tile ({tx}, {ty}) should share Arc"
+                    );
+                }
+            }
+        }
+
         let viewer_dirty = state.dirty_rect_since(1);
         assert_eq!(viewer_dirty, small);
-        let sub = extract_subrect(state.snapshot.as_ref().unwrap(), size, viewer_dirty);
+        let sub = snap2.extract_subrect(viewer_dirty);
         // Must extract ONLY 16*16*4 = 1024 bytes, NOT the 8 MiB full-screen buffer!
         assert_eq!(sub.len(), 16 * 16 * 4);
         assert!(sub.len() < full_bytes / 1000);
         // Check pixel value matches 0xff_ff_00_aa (alpha forced to 0xff by Desktop::fill).
         assert_eq!(&sub[..4], &0xffff_00aa_u32.to_le_bytes());
+    }
+
+    fn make_pattern(size: Size, seed: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; size.w as usize * size.h as usize * 4];
+        for y in 0..size.h as usize {
+            for x in 0..size.w as usize {
+                let off = (y * size.w as usize + x) * 4;
+                buf[off] = seed.wrapping_add((x * 3) as u8);
+                buf[off + 1] = seed.wrapping_mul(5).wrapping_add((y * 7) as u8);
+                buf[off + 2] = (x ^ y) as u8;
+                buf[off + 3] = 0xff;
+            }
+        }
+        buf
+    }
+
+    fn reference_subrect(full_bgra: &[u8], full_size: Size, rect: Rect) -> Vec<u8> {
+        let row_bytes = rect.size.w as usize * 4;
+        let stride = full_size.w as usize * 4;
+        let mut out = Vec::with_capacity(row_bytes * rect.size.h as usize);
+        let x_off = rect.x as usize * 4;
+        for row in 0..rect.size.h as usize {
+            let start = (rect.y as usize + row) * stride + x_off;
+            out.extend_from_slice(&full_bgra[start..start + row_bytes]);
+        }
+        out
+    }
+
+    #[test]
+    fn tile_grid_cow_edge_tiles_resize_and_exact_subrect_reads() {
+        // Arbitrary non-multiple dimensions covering interior and partial edge tiles.
+        let size = Size { w: 515, h: 300 };
+        let mut full = make_pattern(size, 11);
+        let mut grid = Arc::new(TileGrid::from_full(size, &full));
+        assert_eq!(grid.grid_dims(), (3, 2));
+        assert_eq!(
+            grid.tile_rect(0, 0),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 256, h: 256 }
+            })
+        );
+        assert_eq!(
+            grid.tile_rect(2, 0),
+            Some(Rect {
+                x: 512,
+                y: 0,
+                size: Size { w: 3, h: 256 }
+            })
+        );
+        assert_eq!(
+            grid.tile_rect(0, 1),
+            Some(Rect {
+                x: 0,
+                y: 256,
+                size: Size { w: 256, h: 44 }
+            })
+        );
+        assert_eq!(
+            grid.tile_rect(2, 1),
+            Some(Rect {
+                x: 512,
+                y: 256,
+                size: Size { w: 3, h: 44 }
+            })
+        );
+        assert_eq!(grid.tile(2, 1).unwrap().len(), 3 * 44 * 4);
+        assert_eq!(grid.tile(3, 0), None);
+        assert_eq!(grid.extract_subrect(size.full()), full);
+
+        // Cross-boundary dirty update spanning (0, 0), (1, 0), (0, 1), (1, 1) while leaving col 2 untouched.
+        let snap1 = Arc::clone(&grid);
+        let dirty = Rect {
+            x: 250,
+            y: 250,
+            size: Size { w: 12, h: 12 },
+        };
+        for y in 250..262 {
+            for x in 250..262 {
+                let off = (y * size.w as usize + x) * 4;
+                full[off..off + 4].copy_from_slice(&0xffaa_bbcc_u32.to_le_bytes());
+            }
+        }
+        Arc::make_mut(&mut grid).update_dirty_rects(size, &full, &[dirty]);
+        for ty in 0..2 {
+            for tx in 0..2 {
+                assert!(
+                    !Arc::ptr_eq(snap1.tile(tx, ty).unwrap(), grid.tile(tx, ty).unwrap()),
+                    "touched tile ({tx}, {ty}) should get new Arc"
+                );
+            }
+            assert!(
+                Arc::ptr_eq(snap1.tile(2, ty).unwrap(), grid.tile(2, ty).unwrap()),
+                "untouched edge tile (2, {ty}) should share Arc"
+            );
+        }
+        // Snapshot 1 must remain completely unmodified by CoW update.
+        assert_ne!(snap1.extract_subrect(dirty), grid.extract_subrect(dirty));
+
+        // Verify byte-exact subrect reads across interior, boundary, and edge tiles.
+        for rect in [
+            dirty,
+            Rect {
+                x: 200,
+                y: 100,
+                size: Size { w: 315, h: 200 },
+            },
+            Rect {
+                x: 511,
+                y: 255,
+                size: Size { w: 4, h: 45 },
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 1, h: 1 },
+            },
+            size.full(),
+        ] {
+            assert_eq!(
+                grid.extract_subrect(rect),
+                reference_subrect(&full, size, rect)
+            );
+        }
+
+        // Disjoint multi-rect dirty update leaves middle tiles untouched.
+        let snap2 = Arc::clone(&grid);
+        let d_a = Rect {
+            x: 1,
+            y: 1,
+            size: Size { w: 2, h: 2 },
+        };
+        let d_b = Rect {
+            x: 513,
+            y: 298,
+            size: Size { w: 2, h: 2 },
+        };
+        for r in [d_a, d_b] {
+            for y in r.y as usize..(r.y as usize + r.size.h as usize) {
+                for x in r.x as usize..(r.x as usize + r.size.w as usize) {
+                    let off = (y * size.w as usize + x) * 4;
+                    full[off..off + 4].copy_from_slice(&0xff11_2233_u32.to_le_bytes());
+                }
+            }
+        }
+        Arc::make_mut(&mut grid).update_dirty_rects(size, &full, &[d_a, d_b]);
+        assert!(!Arc::ptr_eq(
+            snap2.tile(0, 0).unwrap(),
+            grid.tile(0, 0).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            snap2.tile(2, 1).unwrap(),
+            grid.tile(2, 1).unwrap()
+        ));
+        for &(tx, ty) in &[(1, 0), (2, 0), (0, 1), (1, 1)] {
+            assert!(Arc::ptr_eq(
+                snap2.tile(tx, ty).unwrap(),
+                grid.tile(tx, ty).unwrap()
+            ));
+        }
+        assert_eq!(grid.extract_subrect(size.full()), full);
+
+        // Resize replaces tile layout cleanly and keeps prior snapshot valid.
+        let resized = Size { w: 260, h: 520 };
+        let resized_full = make_pattern(resized, 99);
+        Arc::make_mut(&mut grid).update_dirty_rects(resized, &resized_full, &[d_a]);
+        assert_eq!(grid.size(), resized);
+        assert_eq!(grid.grid_dims(), (2, 3));
+        assert_eq!(grid.extract_subrect(resized.full()), resized_full);
+        assert_eq!(snap2.size(), size);
     }
 }
