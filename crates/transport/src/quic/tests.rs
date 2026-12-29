@@ -237,3 +237,38 @@ async fn explicit_finish_waits_for_the_last_quic_write() -> Result<()> {
     })?;
     Ok(())
 }
+
+#[tokio::test]
+async fn basic_udp_client_carries_authenticated_multichunk_quic() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(f.server.cert_der.clone()))?;
+    let mut tls = rustls::ClientConfig::builder_with_provider(crate::endpoint::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let crypto = QuicClientConfig::try_from(tls)?;
+    let config = quinn::ClientConfig::new(Arc::new(crypto));
+    let socket = basic_udp::client("127.0.0.1:0".parse()?)?;
+    let message = frame(11 * WIRE_CHUNK_SIZE);
+    let client = async {
+        let conn = socket
+            .connect_with(config, f.listener.local_addr()?, "127.0.0.1")?
+            .await?;
+        assert_eq!(peer_leaf(&conn)?.unwrap().as_ref(), f.server.cert_der);
+        let (tx, rx) = conn.open_bi().await?;
+        let mut wire = Wire::new(stream(conn, tx, rx));
+        wire.hello().await?;
+        wire.send(&message).await?;
+        assert_eq!(wire.read(MAX_BODY).await?, message);
+        wire.finish().await
+    };
+    let server = async {
+        let mut wire = f.accept(true, false).await?;
+        assert_eq!(wire.read(MAX_BODY).await?, message);
+        wire.send(&message).await
+    };
+    timeout(HANDSHAKE, async { tokio::try_join!(client, server) }).await??;
+    Ok(())
+}
