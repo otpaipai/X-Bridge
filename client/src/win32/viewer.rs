@@ -1132,6 +1132,14 @@ impl Window {
                             drop(guard);
                         }
                         if d3d_err.is_none() && have_frame {
+                            let paint_rect = (p.right > p.left && p.bottom > p.top).then_some(Rect {
+                                x: p.left,
+                                y: p.top,
+                                size: Size {
+                                    w: (p.right - p.left) as u32,
+                                    h: (p.bottom - p.top) as u32,
+                                },
+                            });
                             if let Err(err) = self.renderer.borrow_mut().present(
                                 hwnd,
                                 cr.right as u32,
@@ -1141,6 +1149,7 @@ impl Window {
                                 vp_y,
                                 vp_w,
                                 vp_h,
+                                paint_rect,
                             ) {
                                 d3d_err = Some(err);
                             } else {
