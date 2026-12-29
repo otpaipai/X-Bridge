@@ -256,7 +256,8 @@ impl Damage {
     /// Call only after the transactional rasterizer has accepted this frame.
     pub fn committed(&mut self, frame: &Frame) {
         let size = frame.size;
-        if frame.base == 0 || self.size.replace(size).is_some_and(|s| s != size) {
+        let size_changed = self.size.replace(size).is_some_and(|s| s != size);
+        if frame.base == 0 || size_changed {
             self.full = true;
             self.rects.clear();
             self.root_full = true;
@@ -265,9 +266,6 @@ impl Damage {
             self.surfaces.clear();
             self.layers.clear();
             self.scene.clear();
-            if frame.base == 0 {
-                return;
-            }
         }
         for op in &frame.ops {
             match op {
@@ -1078,6 +1076,108 @@ mod tests {
             data: vec![],
         }]));
         assert!(d.source_rects(SIZE).is_none());
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+    }
+
+    #[test]
+    fn phase2_reset_frame_populates_layers_and_scene_for_incremental_next_frame() {
+        let l1 = Handle {
+            id: 193,
+            generation: 2,
+        };
+        let mut d = Damage::default();
+        d.committed(&Frame {
+            size: SIZE,
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            ops: vec![
+                Op::Patch {
+                    dst: ROOT,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        size: SIZE,
+                    },
+                    bgra: vec![],
+                },
+                Op::CreateLayer {
+                    layer: l1,
+                    size: Size { w: 100, h: 80 },
+                    opaque: false,
+                },
+                Op::UpdateLayer {
+                    layer: l1,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        size: Size { w: 100, h: 80 },
+                    },
+                    data: vec![],
+                },
+                Op::SetScene(vec![LayerPlacement {
+                    layer: l1,
+                    x: 40,
+                    y: 50,
+                    clip: vec![],
+                    opacity: 255,
+                }]),
+            ],
+        });
+        assert!(d.source_rects(SIZE).is_none());
+        assert!(d.root_source_rects(SIZE).is_none());
+        let _ = d.take_pending();
+
+        // Frame 2 updates a subrect of l1: must emit tight damage, not full.
+        let sub = Rect {
+            x: 10,
+            y: 12,
+            size: Size { w: 20, h: 15 },
+        };
+        d.committed(&frame(vec![Op::UpdateLayer {
+            layer: l1,
+            rect: sub,
+            data: vec![],
+        }]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 50,
+                    y: 62,
+                    size: Size { w: 20, h: 15 },
+                }][..]
+            )
+        );
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        assert_eq!(
+            d.take_layer_dirty(),
+            vec![LayerDirty {
+                handle: l1,
+                rects: Some(vec![sub]),
+            }]
+        );
+        let _ = d.take_pending();
+
+        // Frame 3 moves l1 via SetScene: must emit old ∪ new bounds, not full.
+        d.committed(&frame(vec![Op::SetScene(vec![LayerPlacement {
+            layer: l1,
+            x: 240,
+            y: 150,
+            clip: vec![],
+            opacity: 255,
+        }])]));
+        let moved = d.source_rects(SIZE).expect("expected partial move damage");
+        assert_eq!(moved.len(), 2);
+        assert!(moved.contains(&Rect {
+            x: 40,
+            y: 50,
+            size: Size { w: 100, h: 80 },
+        }));
+        assert!(moved.contains(&Rect {
+            x: 240,
+            y: 150,
+            size: Size { w: 100, h: 80 },
+        }));
         assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
     }
 }
