@@ -253,6 +253,31 @@ impl Damage {
         self.scene.extend_from_slice(next);
     }
 
+    /// Mark dirty rectangles from an accepted ephemeral `PREVIEW_FRAME` without
+    /// altering surface/layer/scene tracking or forcing a full redraw.
+    pub fn preview(&mut self, frame: &Frame) {
+        let Some(size) = self.size else {
+            return;
+        };
+        if frame.size != size {
+            return;
+        }
+        for op in &frame.ops {
+            if let Op::PreviewPatch { dst, rect, .. } = op {
+                if *dst == ROOT {
+                    if rect.checked(size).is_ok() {
+                        self.mark_root(*rect, size);
+                    }
+                } else if let Some(&(generation, layer_size)) = self.layers.get(&dst.id)
+                    && generation == dst.generation
+                    && rect.checked(layer_size).is_ok()
+                {
+                    self.mark_layer_rect(*dst, *rect, layer_size, size);
+                }
+            }
+        }
+    }
+
     /// Call only after the transactional rasterizer has accepted this frame.
     pub fn committed(&mut self, frame: &Frame) {
         let size = frame.size;
@@ -846,6 +871,7 @@ mod tests {
                 index: 1,
                 width: 4,
                 height: 4,
+                subpixel: false,
                 alpha: vec![128; 16],
             }),
             Op::CreateLayer {

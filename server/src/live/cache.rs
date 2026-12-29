@@ -1279,6 +1279,7 @@ mod tests {
                     index: 0,
                     width: 2,
                     height: 2,
+                    subpixel: false,
                     alpha: vec![0, 128, 192, 255],
                 }),
                 Op::GlyphRun {

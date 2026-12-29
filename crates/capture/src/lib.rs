@@ -450,9 +450,6 @@ impl Capture {
         }
 
         // Dry-run creation interleaving order so `alpha_dict` stays unchanged on failure.
-        if alpha_glyphs.iter().any(|d| d.subpixel) {
-            return Err(Error::Unsupported);
-        }
         {
             let mut next_def = 0usize;
             let mut max_gen = ROOT.generation;
@@ -563,13 +560,11 @@ impl Capture {
             out.push(Op::DropLayer(d));
         }
         for def in new_defs {
-            if def.subpixel {
-                return Err(Error::Unsupported);
-            }
             out.push(Op::DefineAlphaGlyph(AlphaGlyph {
                 index: def.index,
                 width: def.width,
                 height: def.height,
+                subpixel: def.subpixel,
                 alpha: def.alpha,
             }));
         }

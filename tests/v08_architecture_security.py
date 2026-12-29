@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end v0.8.0 architecture, compatibility, and security verification suite:
 
-1. P0-1: Clean-slate XBR2 Hello/Welcome negotiation (requiring full 0x7FFFFF
+1. P0-1: Clean-slate XBR2 Hello/Welcome negotiation (requiring full 0xFFFFFF
    baseline) and Incompatible (tag 47) rejection for legacy partial feature
    masks (0.6-0.9), missing bits, or undersized max_body.
 2. P0-2 & P1-4: Non-admin "(管理员)" badge-spoof stripping across ingress &
@@ -54,6 +54,7 @@ FEATURES_V06 = 0x7FFF
 FEATURES_V07 = 0xFFFF
 FEATURES_V08 = 0x1FFFF
 FEATURES_V09 = 0x3FFFF
+FEATURES_V10 = 0x7FFFFF
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 
 TAG_FRAME = 1
@@ -236,7 +237,7 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
     with process([str(SERVER), 'serve', '--socket', str(sock), *source(profiles)], stdout=sp.PIPE, stderr=sp.PIPE, text=True) as srv:
         wait_socket(sock, proc=srv)
 
-        # Unified XBR2 baseline (0x7FFFFF) succeeds for any max_body >= 4 MiB.
+        # Unified XBR2 baseline (0xFFFFFF) succeeds for any max_body >= 4 MiB.
         for feat, mbody, ver in [
             (FEATURES, MAX_BODY, VERSION),
             (FEATURES, 4 * 1024 * 1024, VERSION),
@@ -258,6 +259,7 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
             (FEATURES_V07, MAX_BODY, '0.7.0'),
             (FEATURES_V08, MAX_BODY, '0.8.0'),
             (FEATURES_V09, MAX_BODY, '0.9.0'),
+            (FEATURES_V10, MAX_BODY, '1.0.0'),
             (0x1FFE, MAX_BODY, '0.4.0'),
             (FEATURES ^ (1 << 22), MAX_BODY, VERSION),
         ]:

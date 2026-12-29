@@ -53,6 +53,7 @@ def incompatible(path):
     other=(b'0.2.0',255)
     adjacent=struct.pack('<IIB',other[1],36*1024*1024,len(other[0]))+other[0]
     for request in (previous,adjacent,struct.pack('<I',0x3ffff)+HELLO[4:],
+                    struct.pack('<I',FEATURES^(1<<23))+HELLO[4:],
                     struct.pack('<I',FEATURES^(1<<22))+HELLO[4:],
                     struct.pack('<I',FEATURES^4096)+HELLO[4:],
                     struct.pack('<I',FEATURES^1024)+HELLO[4:],

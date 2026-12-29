@@ -71,7 +71,18 @@ def drag(work, endpoint, sid, home, app, depth):
         start = begin + i*HOLD*len(ROUTE)
         rows = captures[start:start+HOLD*len(ROUTE)]
         counts = capture_stats.totals(rows)
-        require(bool(counts['composite_auto']) == (depth == 32), 'wrong drawing path')
+        if depth == 32:
+            # With #1 auto-layers active, Composite-redirected windows move as
+            # zero-readback XBL1 SetScene layers (suppressing compWindowUpdateAutomatic);
+            # otherwise fall back to asserting the legacy root-copy path.
+            layer_move = (not counts['composite_auto'] and counts['read_bytes'] == 0
+                          and counts['dirty'] == 0 and counts['patched'] == 0)
+            if layer_move:
+                print(depth, name, 'xbl1-layer', {k:counts[k] for k in ('read_bytes','dirty','patched','wire_bytes')}, flush=True)
+                continue
+            require(bool(counts['composite_auto']), 'wrong drawing path')
+        else:
+            require(not counts['composite_auto'], 'wrong drawing path')
         print(depth, name, {k:counts[k] for k in ('copied','patched','wire_bytes')}, flush=True)
         # Coalescing several moves can count the same pixels more than once.
         # Exercise each direction separately and bound actual fallback too.

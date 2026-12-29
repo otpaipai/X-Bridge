@@ -19,7 +19,7 @@ use xb_protocol::{
     },
     live::{
         ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, LiveCodecScratch,
-        RateEstimator, decode_live_with_scratch, idle, poll,
+        RateEstimator, decode_live_with_scratch, decode_preview_live_with_scratch, idle, poll,
     },
     window::{Receipt, Window},
 };
@@ -79,6 +79,7 @@ pub struct View {
     pub zstd_frames: u64,
     pub delta_frames: u64,
     pub last_flags: u32,
+    last_preview_frame: u64,
     pub rate: RateEstimator,
     codec_scratch: LiveCodecScratch,
     pub cursor: Option<CursorShape>,
@@ -178,6 +179,7 @@ impl View {
             zstd_frames: 0,
             delta_frames: 0,
             last_flags: 0,
+            last_preview_frame: 0,
             rate: RateEstimator::default(),
             codec_scratch: LiveCodecScratch::new(),
             cursor: None,
@@ -233,7 +235,7 @@ impl View {
     /// compositor cache.
     pub fn composited_bgra(&self) -> Option<(Size, Vec<u8>)> {
         let guard = self.desktop.read().unwrap();
-        if guard.scene().is_empty() {
+        if guard.scene().is_empty() && !guard.has_preview_overlay() {
             return guard.image().map(|(s, p)| (s, p.to_vec()));
         }
         drop(guard);
@@ -367,6 +369,41 @@ impl View {
         Ok(())
     }
 
+    /// Decode and apply an ephemeral `PREVIEW_FRAME` strictly into the
+    /// compositor overlay without advancing reliable frame state or acking.
+    /// Returns `Ok(false)` when dropped due to an epoch mismatch.
+    fn apply_ephemeral_preview_packet(&mut self, p: &Packet) -> Result<bool> {
+        let active_epoch = self.session.epoch;
+        if active_epoch == 0
+            || p.stamp.epoch != active_epoch
+            || (p.stamp.frame != 0 && p.stamp.frame <= self.last_preview_frame)
+        {
+            return Ok(false);
+        }
+        let frame = decode_preview_live_with_scratch(p, &mut self.codec_scratch)?;
+        if frame.stamp.epoch != active_epoch
+            || (frame.stamp.frame != 0 && frame.stamp.frame <= self.last_preview_frame)
+        {
+            self.codec_scratch.recycle(frame);
+            return Ok(false);
+        }
+        let result = {
+            let mut desktop = self.desktop.write().unwrap();
+            let res = desktop.apply_ephemeral_preview(&frame);
+            if res.is_ok()
+                && let Some(damage) = &self.damage
+            {
+                damage.lock().unwrap().preview(&frame);
+            }
+            res
+        };
+        if result.is_ok() && frame.stamp.frame != 0 {
+            self.last_preview_frame = frame.stamp.frame;
+        }
+        self.codec_scratch.recycle(frame);
+        result.map(|()| true).map_err(Into::into)
+    }
+
     async fn receive(
         &mut self,
         wire: &mut Wire,
@@ -396,6 +433,12 @@ impl View {
                 ASSIST => {
                     self.assist = AssistNotice::parse(&p, previous)?;
                     self.bytes += packet_wire_bytes(&p);
+                }
+                xb_protocol::PREVIEW_FRAME => {
+                    self.bytes += packet_wire_bytes(&p);
+                    if !invalid && self.base.frame != 0 && self.session.epoch != 0 {
+                        self.apply_ephemeral_preview_packet(&p)?;
+                    }
                 }
                 _ => break p,
             }
@@ -647,7 +690,7 @@ fn marker_hit(view: &View, points: &[Marker]) -> usize {
             .map_or(0, |i| i + 1)
     };
     let guard = view.desktop.read().unwrap();
-    if guard.scene().is_empty() {
+    if guard.scene().is_empty() && !guard.has_preview_overlay() {
         return guard.image().map_or(0, |(size, bgra)| check(size, bgra));
     }
     drop(guard);
@@ -846,7 +889,7 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
             .write(true)
             .open(path)?;
         let guard = view.desktop.read().unwrap();
-        if guard.scene().is_empty() {
+        if guard.scene().is_empty() && !guard.has_preview_overlay() {
             let (_, image) = guard.image().context("missing visible image")?;
             file.write_all(image)?;
         } else {
@@ -1001,6 +1044,7 @@ mod tests {
             zstd_frames: 0,
             delta_frames: 0,
             last_flags: 0,
+            last_preview_frame: 0,
             rate: RateEstimator::default(),
             codec_scratch: LiveCodecScratch::new(),
             cursor: None,
@@ -1164,5 +1208,133 @@ mod tests {
             _ => panic!("expected PreviewPatch"),
         };
         assert_eq!(p1, p2, "expected PreviewPatch buffer recycling");
+    }
+
+    #[test]
+    fn ephemeral_preview_packet_checks_epoch_marks_damage_and_keeps_reliable_state() {
+        use xb_protocol::live::{Compression, encode_preview_live_with_scratch};
+
+        let size = Size { w: 200, h: 200 };
+        let rect = Rect {
+            x: 16,
+            y: 16,
+            size: Size { w: 128, h: 128 },
+        };
+        let sample_size = Size { w: 64, h: 64 };
+        let preview_data = [20, 40, 220, 255].repeat(sample_size.pixels().unwrap());
+
+        let mut desktop = Desktop::new(7).unwrap();
+        let reset = xb_protocol::Frame {
+            stamp: Stamp { epoch: 7, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: [0, 0, 0, 255].repeat(size.pixels().unwrap()),
+            }],
+        };
+        desktop.apply(&reset).unwrap();
+        let damage = Arc::new(std::sync::Mutex::new(crate::damage::Damage::default()));
+        damage.lock().unwrap().committed(&reset);
+        let _ = damage.lock().unwrap().take_pending();
+
+        let mut view = View {
+            damage: Some(Arc::clone(&damage)),
+            session: Info {
+                id: Id([0; 16]),
+                name: "preview".to_owned(),
+                epoch: 7,
+                busy: false,
+                live: true,
+                size,
+            },
+            desktop: Arc::new(RwLock::new(desktop)),
+            base: Stamp { epoch: 7, frame: 1 },
+            tail: Stamp { epoch: 7, frame: 1 },
+            pending: 0,
+            receipt_serial: 0,
+            draining: false,
+            frames: 1,
+            bytes: 0,
+            copies: 0,
+            copied_pixels: 0,
+            patched_pixels: 0,
+            restored_pixels: 0,
+            resets: 1,
+            compressed: 0,
+            lz4_frames: 0,
+            zstd_frames: 0,
+            delta_frames: 0,
+            last_flags: 0,
+            last_preview_frame: 0,
+            rate: RateEstimator::default(),
+            codec_scratch: LiveCodecScratch::new(),
+            cursor: None,
+            assist: AssistNotice::default(),
+            shadow_access: None,
+            dlp: DlpPolicy::default(),
+            cursor_changes: 0,
+            cursor_bytes: 0,
+            measure: false,
+            timing: None,
+            completed: false,
+        };
+
+        let mut enc_scratch = LiveCodecScratch::new();
+        let stale_pkt = encode_preview_live_with_scratch(
+            &xb_protocol::Frame {
+                stamp: Stamp { epoch: 6, frame: 9 },
+                base: 1,
+                size,
+                ops: vec![Op::PreviewPatch {
+                    dst: ROOT,
+                    rect,
+                    sample_size,
+                    data: preview_data.clone(),
+                }],
+            },
+            true,
+            Compression::Lz4,
+            &mut enc_scratch,
+        )
+        .unwrap();
+        assert!(!view.apply_ephemeral_preview_packet(&stale_pkt).unwrap());
+        assert_eq!(damage.lock().unwrap().source_rects(size), Some(&[][..]));
+
+        let ok_pkt = encode_preview_live_with_scratch(
+            &xb_protocol::Frame {
+                stamp: Stamp { epoch: 7, frame: 9 },
+                base: 1,
+                size,
+                ops: vec![Op::PreviewPatch {
+                    dst: ROOT,
+                    rect,
+                    sample_size,
+                    data: preview_data,
+                }],
+            },
+            true,
+            Compression::Lz4,
+            &mut enc_scratch,
+        )
+        .unwrap();
+        assert_eq!(ok_pkt.tag, xb_protocol::PREVIEW_FRAME);
+        assert!(view.apply_ephemeral_preview_packet(&ok_pkt).unwrap());
+        // Reliable stamp, frame counter, and canonical ROOT stay untouched.
+        assert_eq!(view.base, Stamp { epoch: 7, frame: 1 });
+        assert_eq!(view.tail, Stamp { epoch: 7, frame: 1 });
+        assert_eq!(view.frames, 1);
+        assert_eq!(damage.lock().unwrap().source_rects(size), Some(&[rect][..]));
+        {
+            let guard = view.desktop.read().unwrap();
+            let (_, raw) = guard.image().unwrap();
+            assert_eq!(&raw[..4], &[0, 0, 0, 255]);
+        }
+        let (_, comp) = view.composited_bgra().unwrap();
+        let off = (16 * 200 + 16) * 4;
+        assert_eq!(&comp[off..off + 4], &[20, 40, 220, 255]);
+        // Duplicate/stale preview_seq in the same epoch is ignored without error.
+        assert!(!view.apply_ephemeral_preview_packet(&ok_pkt).unwrap());
     }
 }

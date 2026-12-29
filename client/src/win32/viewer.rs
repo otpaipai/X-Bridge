@@ -1309,7 +1309,7 @@ impl Window {
                         let has_scene = active_desktop
                             .read()
                             .ok()
-                            .is_some_and(|g| !g.scene().is_empty());
+                            .is_some_and(|g| !g.scene().is_empty() || g.has_preview_overlay());
                         let mut handle_gdi_frame =
                             |size: Size, pixels: &[u8], stamp: xb_protocol::Stamp| {
                                 if size != v.source {

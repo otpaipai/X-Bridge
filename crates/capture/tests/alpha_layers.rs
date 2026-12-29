@@ -1323,11 +1323,14 @@ fn parse_xba1_subpixel_and_reject_invalid() {
     );
     assert!(cap.alpha_glyphs[0].check().is_ok());
 
-    // Bridging subpixel glyphs into xb_protocol::AlphaGlyph stays rejected for v11-int,
-    // without mutating the dictionary.
+    // Bridging subpixel glyphs into xb_protocol::AlphaGlyph succeeds and updates dict.
     let mut dict = AlphaGlyphDict::default();
-    assert!(cap.into_protocol_frame(&mut dict).is_err());
-    assert!(dict.is_empty());
+    let proto_frame = cap.into_protocol_frame(&mut dict).unwrap();
+    assert_eq!(dict.len(), 1);
+    assert!(matches!(
+        &proto_frame.ops[0],
+        Op::DefineAlphaGlyph(g) if g.subpixel && g.width == 2 && g.height == 2 && g.alpha == bgra
+    ));
 
     // raw_width = 0x80 (width 0 with subpixel flag) must fail with Bounds.
     let mut bad_w = data.clone();
@@ -1384,7 +1387,84 @@ fn alpha_glyph_dict_separates_a8_and_subpixel_same_dims() {
         Error::Length
     );
     assert_eq!(
-        dict.insert_subpixel(1, 1, false, &[1, 2, 3, 4]).unwrap_err(),
+        dict.insert_subpixel(1, 1, false, &[1, 2, 3, 4])
+            .unwrap_err(),
         Error::Length
     );
+}
+
+#[test]
+fn xba1_subpixel_end_to_end_codec_and_raster() {
+    let root = Size { w: 8, h: 8 };
+    let mut desktop = xb_raster::Desktop::new(9).unwrap();
+    let bg = [10u8, 20, 30, 255].repeat(root.pixels().unwrap());
+    let reset = Frame {
+        stamp: Stamp { epoch: 9, frame: 1 },
+        base: 0,
+        size: root,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: root.full(),
+            bgra: bg,
+        }],
+    };
+    desktop
+        .apply(&decode_frame(&encode_frame(&reset).unwrap()).unwrap())
+        .unwrap();
+
+    // 2x1 subpixel glyph with distinct per-channel coverage (cb, cg, cr, ca).
+    let lcd = vec![
+        64, 128, 255, 255, // pixel (0,0)
+        255, 0, 192, 192, // pixel (1,0)
+    ];
+    let fg = 0x80c0ffu32; // r=0x80, g=0xc0, b=0xff
+    let glyph_op = [11, 0, 1, 0, 1, 2, 3, 4, 2, 0, 0, fg];
+    let xba = encode_xba1(&[(0, 2 | 0x80, 1, &lcd)], &[&[(0, 2, 3)]]);
+    let mut data = make_slot(0, root, &[glyph_op], &[]);
+    word(&mut data, 0, 2);
+    word(&mut data, 24, XBA1);
+    word(&mut data, 25, xba.len() as u32);
+    word(&mut data, 26, 1);
+    data.extend_from_slice(&xba);
+
+    let cap = parse(&data, 9).unwrap();
+    let mut dict = AlphaGlyphDict::default();
+    let est = cap.estimate_protocol_body_bytes(&dict).unwrap();
+    let proto = cap.into_protocol_frame(&mut dict).unwrap();
+    assert_eq!(proto.ops.len(), 2);
+    let pkt = encode_frame(&proto).unwrap();
+    assert_eq!(pkt.body.len(), est);
+    let decoded = decode_frame(&pkt).unwrap();
+    assert_eq!(decoded, proto);
+    desktop.apply(&decoded).unwrap();
+
+    let (_, img) = desktop.image().unwrap();
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * root.w as usize + x) * 4;
+        [img[i], img[i + 1], img[i + 2], img[i + 3]]
+    };
+    let over = |d: u8, s: u8, c: u8| -> u8 {
+        xb_raster::mul_un8(s, c).saturating_add(xb_raster::mul_un8(d, 255 - c))
+    };
+    // fg is 0xRRGGBB = (r=0x80, g=0xc0, b=0xff); bg is (b=10, g=20, r=30, a=255).
+    assert_eq!(
+        px(2, 3),
+        [
+            over(10, 0xff, 64),
+            over(20, 0xc0, 128),
+            over(30, 0x80, 255),
+            255,
+        ]
+    );
+    assert_eq!(
+        px(3, 3),
+        [
+            over(10, 0xff, 255),
+            over(20, 0xc0, 0),
+            over(30, 0x80, 192),
+            255,
+        ]
+    );
+    // Neighbor outside glyph stays untouched.
+    assert_eq!(px(1, 3), [10, 20, 30, 255]);
 }

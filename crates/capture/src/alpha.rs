@@ -92,7 +92,13 @@ impl AlphaGlyphDict {
         self.lookup_subpixel(width, height, false, alpha)
     }
 
-    pub fn lookup_subpixel(&self, width: u8, height: u8, subpixel: bool, alpha: &[u8]) -> Option<u16> {
+    pub fn lookup_subpixel(
+        &self,
+        width: u8,
+        height: u8,
+        subpixel: bool,
+        alpha: &[u8],
+    ) -> Option<u16> {
         let key = GlyphKey {
             width,
             height,

@@ -31,7 +31,7 @@ use xb_protocol::{
     Packet, ROOT, Rect, Size, Stamp, check_frame_body_limit, estimate_op_body_bytes,
     live::{
         AssistNotice, Compression, CursorShape, Input, LiveCodecScratch, RateEstimator,
-        encode_live_with_scratch, idle,
+        encode_live_streaming_with_scratch, encode_preview_live_with_scratch, idle,
     },
 };
 use xb_raster::{DeltaStats, Desktop, downsample_2x2_box};
@@ -1194,6 +1194,7 @@ struct RenderCore {
     xeda: bool,
     compression: CompressionMode,
     codec_scratch: LiveCodecScratch,
+    stream_reset_pending: bool,
     rate: Option<Arc<Mutex<RateEstimator>>>,
     preview: progressive::PreviewState,
 }
@@ -1321,6 +1322,7 @@ impl RenderCore {
             xeda: options.xeda,
             compression: options.compression,
             codec_scratch: LiveCodecScratch::new(),
+            stream_reset_pending: true,
             rate,
             preview: progressive::PreviewState::default(),
         })
@@ -1337,6 +1339,29 @@ impl RenderCore {
                 .and_then(|t| t.lock().ok().map(|r| r.select()))
                 .unwrap_or(Compression::Lz4),
         }
+    }
+
+    fn encode_reliable_frame(&mut self, frame: &Frame) -> Result<Packet> {
+        let tier = self.active_compression();
+        let reset_stream = std::mem::take(&mut self.stream_reset_pending) || frame.base == 0;
+        let res = encode_live_streaming_with_scratch(
+            frame,
+            self.xeda,
+            tier,
+            reset_stream,
+            &mut self.codec_scratch,
+        );
+        if res.is_err() {
+            self.stream_reset_pending = true;
+        }
+        res.map_err(Into::into)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn encode_ephemeral_preview(&mut self, frame: &Frame) -> Result<Packet> {
+        let tier = self.active_compression();
+        encode_preview_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)
+            .map_err(Into::into)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1416,6 +1441,7 @@ impl RenderCore {
             self.last_emitted_scene.clear();
             self.preview.clear();
             self.force_next_capture_reset = false;
+            self.stream_reset_pending = true;
             if resized || previous.frame == 0 {
                 self.server_layer_fallback = false;
             }
@@ -1651,8 +1677,8 @@ impl RenderCore {
                 if let Sample::Poll(ack) = sample {
                     let _ = ack.send(());
                 }
-                let tier = self.active_compression();
-                encode_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)?
+                self.stream_reset_pending = true;
+                self.encode_reliable_frame(frame)?
             } else {
                 idle(previous)
             };
@@ -1715,8 +1741,7 @@ impl RenderCore {
             if let Sample::Poll(ack) = sample {
                 let _ = ack.send(());
             }
-            let tier = self.active_compression();
-            encode_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)?
+            self.encode_reliable_frame(frame)?
         } else {
             idle(previous)
         };
@@ -1805,6 +1830,7 @@ impl RenderCore {
             self.last_emitted_scene.clear();
             self.preview.clear();
             self.force_next_capture_reset = false;
+            self.stream_reset_pending = true;
             if resized || previous.frame == 0 {
                 self.server_layer_fallback = false;
             }
@@ -2581,6 +2607,7 @@ mod tests {
             index: 0,
             width: 2,
             height: 2,
+            subpixel: false,
             alpha: vec![0, 64, 192, 255],
         };
         let run = AlphaGlyphRun {
@@ -3026,6 +3053,7 @@ mod tests {
             index: 0,
             width: 2,
             height: 2,
+            subpixel: false,
             alpha: vec![10, 20, 30, 40],
         };
         let run = xb_capture::alpha::AlphaGlyphRun {
@@ -3467,7 +3495,12 @@ mod tests {
             ],
         };
         let mut scratch = LiveCodecScratch::new();
-        let pkt = encode_live_with_scratch(&frame, true, Compression::Lz4, &mut scratch)?;
+        let pkt = xb_protocol::live::encode_live_with_scratch(
+            &frame,
+            true,
+            Compression::Lz4,
+            &mut scratch,
+        )?;
         let decoded = decode_live(&pkt)?;
         let mut oracle = Desktop::new(14)?;
         let mut actual = Desktop::new(14)?;
@@ -5915,6 +5948,120 @@ mod tests {
             client.image().unwrap().1,
             server.shadow.as_ref().unwrap().image().unwrap().1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_zstd_tier_transitions_and_reset_round_trip_bit_exact() -> Result<()> {
+        use xb_protocol::live::{ZSTD_STREAM, ZSTD_STREAM_RESET, decode_live_with_scratch};
+        use xb_protocol::{Op, ROOT, Size};
+
+        let size = Size { w: 128, h: 96 };
+        let make_frame = |frame: u64, base: u64, seed: u8| -> Frame {
+            let mut bgra = Vec::with_capacity(size.pixels().unwrap() * 4);
+            for y in 0..size.h {
+                for x in 0..size.w {
+                    let stripe = ((x / 8 + y / 4) as u8).wrapping_mul(29);
+                    let val = stripe.wrapping_add(seed);
+                    bgra.extend([val, val.wrapping_add(17), val.wrapping_add(53), 255]);
+                }
+            }
+            Frame {
+                stamp: Stamp { epoch: 21, frame },
+                base,
+                size,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra,
+                }],
+            }
+        };
+
+        let mut core = RenderCore::new(
+            21,
+            &RenderOptions::new(
+                false,
+                false,
+                true,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut view_scratch = LiveCodecScratch::new();
+        let mut client = Desktop::new(21)?;
+
+        let sequence = [
+            (CompressionMode::Lz4, 1u64, 0u64, 1u8),
+            (CompressionMode::Zstd1, 2, 1, 2),
+            (CompressionMode::Zstd1, 3, 2, 3),
+            (CompressionMode::Zstd4, 4, 3, 4),
+            (CompressionMode::Zstd4, 5, 0, 5),
+        ];
+
+        let mut seen_flags = Vec::new();
+        for (mode, fnum, base, seed) in sequence {
+            core.compression = mode;
+            let frame = make_frame(fnum, base, seed);
+            let pkt = core.encode_reliable_frame(&frame)?;
+            seen_flags.push(pkt.flags);
+            let decoded = decode_live_with_scratch(&pkt, &mut view_scratch)?;
+            assert_eq!(decoded, frame);
+            client.apply(&decoded)?;
+            assert_eq!(
+                client.image().unwrap().1,
+                match &frame.ops[0] {
+                    Op::Patch { bgra, .. } => bgra.as_slice(),
+                    _ => unreachable!(),
+                }
+            );
+            view_scratch.recycle(decoded);
+        }
+
+        // Lz4: stateless (no stream flags).
+        assert_eq!(seen_flags[0] & ZSTD_STREAM, 0);
+        // Zstd1 first frame: stream + reset.
+        assert_ne!(seen_flags[1] & ZSTD_STREAM, 0);
+        assert_ne!(seen_flags[1] & ZSTD_STREAM_RESET, 0);
+        // Zstd1 second frame: stream continuation (no reset).
+        assert_ne!(seen_flags[2] & ZSTD_STREAM, 0);
+        assert_eq!(seen_flags[2] & ZSTD_STREAM_RESET, 0);
+        // Tier switch to Zstd4: stream + reset.
+        assert_ne!(seen_flags[3] & ZSTD_STREAM, 0);
+        assert_ne!(seen_flags[3] & ZSTD_STREAM_RESET, 0);
+        // base=0 reset in same tier: stream + reset.
+        assert_ne!(seen_flags[4] & ZSTD_STREAM, 0);
+        assert_ne!(seen_flags[4] & ZSTD_STREAM_RESET, 0);
+
+        // Ephemeral preview helper stays stateless and does not disturb the active stream.
+        let preview = Frame {
+            stamp: Stamp {
+                epoch: 21,
+                frame: 6,
+            },
+            base: 5,
+            size,
+            ops: vec![Op::PreviewPatch {
+                dst: ROOT,
+                rect: size.full(),
+                sample_size: Size { w: 64, h: 48 },
+                data: [12, 34, 56, 255].repeat(64 * 48),
+            }],
+        };
+        let preview_pkt = core.encode_ephemeral_preview(&preview)?;
+        assert_eq!(preview_pkt.tag, xb_protocol::PREVIEW_FRAME);
+        assert_eq!(preview_pkt.flags & (ZSTD_STREAM | ZSTD_STREAM_RESET), 0);
+
+        let cont = make_frame(6, 5, 6);
+        let cont_pkt = core.encode_reliable_frame(&cont)?;
+        assert_ne!(cont_pkt.flags & ZSTD_STREAM, 0);
+        assert_eq!(cont_pkt.flags & ZSTD_STREAM_RESET, 0);
+        let decoded_cont = decode_live_with_scratch(&cont_pkt, &mut view_scratch)?;
+        assert_eq!(decoded_cont, cont);
         Ok(())
     }
 }
