@@ -3,4 +3,7 @@
 # so users can choose it per session in the Launcher UI or via `--desktop-profile light-eda`.
 id=light-eda
 label=轻量 EDA 环境 (xfwm4 + 终端)
+# Optional OpenGL mode: auto (default; use VirtualGL when vglrun + /dev/dri/renderD* are usable),
+# vgl (require VirtualGL and fail if unavailable), or software (force LIBGL_ALWAYS_SOFTWARE=1).
+# opengl=auto
 exec=xfwm4 --compositor=off & if command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal; else exec xterm; fi

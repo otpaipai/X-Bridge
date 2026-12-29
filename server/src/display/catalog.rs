@@ -1,11 +1,15 @@
 //! `.desktop` and `/etc/xbridge/profiles.d/*.conf` parser and catalog resolution.
-use super::seed::write_executable_script;
+use super::seed::{sh_quote, write_executable_script};
 use anyhow::{Context, Result, ensure};
-use rustix::process::{getgid, getuid};
+use rustix::{
+    fs::{Access, access},
+    process::{getgid, getuid},
+};
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
 };
 use xb_protocol::{
@@ -58,6 +62,42 @@ impl std::str::FromStr for DesktopMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenGlMode {
+    #[default]
+    Auto,
+    Vgl,
+    Software,
+}
+
+impl std::str::FromStr for OpenGlMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "vgl" => Ok(Self::Vgl),
+            "software" => Ok(Self::Software),
+            other => Err(format!(
+                "expected 'auto', 'vgl', or 'software', got '{other}'"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OpenGlLaunch {
+    /// Leave default session environment intact (used for `auto` fallback).
+    Default,
+    /// Wrap session command with `vglrun -d <render_node>` and unset software GLX overrides.
+    VirtualGl {
+        vglrun: PathBuf,
+        render_node: PathBuf,
+    },
+    /// Force Mesa software rasterization (`LIBGL_ALWAYS_SOFTWARE=1`), never invoke `vglrun`.
+    Software,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XsessionSpec {
     pub name: String,
@@ -80,6 +120,11 @@ pub enum DesktopSession {
         label: String,
         desktop_session: String,
         shell_body: String,
+        opengl: OpenGlMode,
+    },
+    WithOpenGl {
+        session: Box<DesktopSession>,
+        opengl: OpenGlMode,
     },
 }
 
@@ -120,6 +165,187 @@ pub(super) fn find_in_std_path(prog: &str) -> Option<PathBuf> {
 
 pub(super) fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.mode() & 0o111 != 0))
+}
+
+fn find_vglrun_in_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let path_os = path_env?;
+    for dir in std::env::split_paths(path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join("vglrun");
+        if is_executable_file(&candidate) && access(&candidate, Access::EXEC_OK).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_render_node_index(file_name: &str) -> Option<u32> {
+    let digits = file_name.strip_prefix("renderD")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn find_accessible_render_node(
+    dri_dir: &Path,
+    access_check: &impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let entries = fs::read_dir(dri_dir).ok()?;
+    let mut candidates: Vec<(u32, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(index) = parse_render_node_index(name_str) {
+            candidates.push((index, name_str.to_owned(), entry.path()));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .find(|path| access_check(path))
+}
+
+pub(super) fn is_render_node_accessible(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() || m.file_type().is_char_device())
+        && access(path, Access::READ_OK | Access::WRITE_OK).is_ok()
+}
+
+pub(super) fn resolve_opengl_launch(
+    mode: OpenGlMode,
+    path_env: Option<&OsStr>,
+    dri_dir: &Path,
+    access_check: impl Fn(&Path) -> bool,
+) -> Result<OpenGlLaunch> {
+    match mode {
+        OpenGlMode::Software => Ok(OpenGlLaunch::Software),
+        OpenGlMode::Auto => {
+            let Some(vglrun) = find_vglrun_in_path(path_env) else {
+                return Ok(OpenGlLaunch::Default);
+            };
+            let Some(render_node) = find_accessible_render_node(dri_dir, &access_check) else {
+                return Ok(OpenGlLaunch::Default);
+            };
+            Ok(OpenGlLaunch::VirtualGl {
+                vglrun,
+                render_node,
+            })
+        }
+        OpenGlMode::Vgl => {
+            let vglrun = find_vglrun_in_path(path_env).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "opengl=vgl requested, but 'vglrun' was not found as an executable file in PATH"
+                )
+            })?;
+            let render_node = find_accessible_render_node(dri_dir, &access_check).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "opengl=vgl requested, but no readable/writable render node (renderD*) was found in {}",
+                    dri_dir.display()
+                )
+            })?;
+            Ok(OpenGlLaunch::VirtualGl {
+                vglrun,
+                render_node,
+            })
+        }
+    }
+}
+
+pub(super) fn resolve_opengl_launch_default(mode: OpenGlMode) -> Result<OpenGlLaunch> {
+    let path_env = std::env::var_os("PATH");
+    resolve_opengl_launch(
+        mode,
+        path_env.as_deref(),
+        Path::new("/dev/dri"),
+        is_render_node_accessible,
+    )
+}
+
+pub(super) fn wrap_exec_args_for_opengl(
+    launch: &OpenGlLaunch,
+    exec_args: &[String],
+) -> Vec<String> {
+    match launch {
+        OpenGlLaunch::VirtualGl {
+            vglrun,
+            render_node,
+        } => {
+            let mut out = Vec::with_capacity(exec_args.len() + 3);
+            out.push(vglrun.to_string_lossy().into_owned());
+            out.push("-d".to_owned());
+            out.push(render_node.to_string_lossy().into_owned());
+            out.extend(exec_args.iter().cloned());
+            out
+        }
+        OpenGlLaunch::Default | OpenGlLaunch::Software => exec_args.to_vec(),
+    }
+}
+
+pub(super) fn render_opengl_wrapper_script(
+    launch: &OpenGlLaunch,
+    exec_args: &[String],
+) -> Option<String> {
+    if exec_args.is_empty() {
+        return None;
+    }
+    let wrapped = wrap_exec_args_for_opengl(launch, exec_args);
+    let quoted = wrapped
+        .iter()
+        .map(|arg| sh_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match launch {
+        OpenGlLaunch::Default => None,
+        OpenGlLaunch::VirtualGl { .. } => Some(format!(
+            "#!/bin/sh\nunset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER\nexec {quoted}\n"
+        )),
+        OpenGlLaunch::Software => Some(format!(
+            "#!/bin/sh\nexport LIBGL_ALWAYS_SOFTWARE='1'\nexec {quoted}\n"
+        )),
+    }
+}
+
+pub(super) fn apply_opengl_to_target(
+    target: LaunchTarget,
+    opengl: &OpenGlLaunch,
+    run_dir: &Path,
+) -> Result<LaunchTarget> {
+    match opengl {
+        OpenGlLaunch::Default => Ok(target),
+        OpenGlLaunch::VirtualGl { .. } | OpenGlLaunch::Software => match target {
+            LaunchTarget::Script {
+                label,
+                desktop_session,
+                path,
+            } => {
+                let target_arg = vec![path.to_string_lossy().into_owned()];
+                let body = render_opengl_wrapper_script(opengl, &target_arg)
+                    .context("empty script target for OpenGL wrapper")?;
+                let wrapper = run_dir.join("xbridge-vgl.sh");
+                write_executable_script(&wrapper, &body)?;
+                Ok(LaunchTarget::Script {
+                    label,
+                    desktop_session,
+                    path: wrapper,
+                })
+            }
+            LaunchTarget::Xsession(mut spec) => {
+                let body = render_opengl_wrapper_script(opengl, &spec.exec_args)
+                    .context("empty desktop command for OpenGL wrapper")?;
+                let wrapper = run_dir.join("xbridge-vgl.sh");
+                write_executable_script(&wrapper, &body)?;
+                let wrapper_s = wrapper.to_string_lossy().into_owned();
+                spec.exec_cmd = wrapper_s.clone();
+                spec.exec_args = vec![wrapper_s];
+                Ok(LaunchTarget::Xsession(spec))
+            }
+        },
+    }
 }
 
 fn is_excluded_xsession_stem(stem: &str) -> bool {
@@ -732,6 +958,7 @@ struct AdminProfileConf {
     action: AdminProfileAction,
     dlp: DlpPolicy,
     composite: bool,
+    opengl: OpenGlMode,
 }
 
 fn strip_matching_quotes(val: &str) -> &str {
@@ -752,6 +979,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
     let mut desktop_ref: Option<String> = None;
     let mut dlp = DlpPolicy::default();
     let mut composite = true;
+    let mut opengl = OpenGlMode::default();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -767,7 +995,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
         };
         let key = k.trim();
         let val = strip_matching_quotes(v.trim()).trim();
-        if key != "composite" && (val.is_empty() || val.contains('\0')) {
+        if !matches!(key, "composite" | "opengl") && (val.is_empty() || val.contains('\0')) {
             continue;
         }
         match key {
@@ -783,6 +1011,9 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
                     "off" | "false" | "0" | "no" => false,
                     _ => return None,
                 };
+            }
+            "opengl" => {
+                opengl = val.parse::<OpenGlMode>().ok()?;
             }
             _ => {}
         }
@@ -812,6 +1043,7 @@ fn parse_admin_profile_conf_text(default_id: &str, text: &str) -> Option<AdminPr
         action,
         dlp,
         composite,
+        opengl,
     })
 }
 
@@ -986,6 +1218,7 @@ impl DesktopSession {
             Self::Script(path) => Ok(path.display().to_string()),
             Self::InlineScript { label, .. } => Ok(label.clone()),
             Self::Xsession(spec) => Ok(spec.name.clone()),
+            Self::WithOpenGl { session, .. } => session.description(),
         }
     }
 
@@ -994,38 +1227,62 @@ impl DesktopSession {
         run_dir: &Path,
         sandbox_only: bool,
     ) -> Result<LaunchTarget> {
+        let (target, opengl) = self.resolve_raw_target(run_dir, sandbox_only)?;
+        let gl_launch = resolve_opengl_launch_default(opengl)?;
+        apply_opengl_to_target(target, &gl_launch, run_dir)
+    }
+
+    fn resolve_raw_target(
+        &self,
+        run_dir: &Path,
+        sandbox_only: bool,
+    ) -> Result<(LaunchTarget, OpenGlMode)> {
         match self {
-            Self::Script(path) => Ok(LaunchTarget::Script {
-                label: "X-Bridge".to_owned(),
-                desktop_session: "xbridge".to_owned(),
-                path: validate_xstartup(path)?,
-            }),
+            Self::WithOpenGl { session, opengl } => {
+                let (target, _) = session.resolve_raw_target(run_dir, sandbox_only)?;
+                Ok((target, *opengl))
+            }
+            Self::Script(path) => Ok((
+                LaunchTarget::Script {
+                    label: "X-Bridge".to_owned(),
+                    desktop_session: "xbridge".to_owned(),
+                    path: validate_xstartup(path)?,
+                },
+                OpenGlMode::Auto,
+            )),
             Self::InlineScript {
                 label,
                 desktop_session,
                 shell_body,
+                opengl,
             } => {
                 let script_path = run_dir.join("xbridge-profile.sh");
                 write_executable_script(&script_path, &format!("#!/bin/sh\n{shell_body}\n"))?;
-                Ok(LaunchTarget::Script {
-                    label: label.clone(),
-                    desktop_session: desktop_session.clone(),
-                    path: script_path,
-                })
+                Ok((
+                    LaunchTarget::Script {
+                        label: label.clone(),
+                        desktop_session: desktop_session.clone(),
+                        path: script_path,
+                    },
+                    *opengl,
+                ))
             }
             Self::Xsession(spec) => {
                 if sandbox_only
                     && spec.desktop_session == "xfce"
                     && is_executable_file(Path::new("/usr/bin/xfce4-session"))
                 {
-                    return Ok(LaunchTarget::Xsession(make_builtin_spec(
-                        &spec.name,
-                        "xfce",
-                        "XFCE",
-                        "/usr/bin/xfce4-session",
-                    )));
+                    return Ok((
+                        LaunchTarget::Xsession(make_builtin_spec(
+                            &spec.name,
+                            "xfce",
+                            "XFCE",
+                            "/usr/bin/xfce4-session",
+                        )),
+                        OpenGlMode::Auto,
+                    ));
                 }
-                Ok(LaunchTarget::Xsession(spec.clone()))
+                Ok((LaunchTarget::Xsession(spec.clone()), OpenGlMode::Auto))
             }
             Self::Auto {
                 profiles,
@@ -1037,37 +1294,50 @@ impl DesktopSession {
                     user_home.as_deref()
                 };
                 if let Some(script) = find_auto_xstartup(profiles, home_opt, true) {
-                    return Ok(LaunchTarget::Script {
-                        label: "X-Bridge".to_owned(),
-                        desktop_session: "xbridge".to_owned(),
-                        path: script,
-                    });
+                    return Ok((
+                        LaunchTarget::Script {
+                            label: "X-Bridge".to_owned(),
+                            desktop_session: "xbridge".to_owned(),
+                            path: script,
+                        },
+                        OpenGlMode::Auto,
+                    ));
                 }
                 if sandbox_only && is_executable_file(Path::new("/usr/bin/xfce4-session")) {
-                    return Ok(LaunchTarget::Xsession(make_builtin_spec(
-                        "Xfce Session",
-                        "xfce",
-                        "XFCE",
-                        "/usr/bin/xfce4-session",
-                    )));
+                    return Ok((
+                        LaunchTarget::Xsession(make_builtin_spec(
+                            "Xfce Session",
+                            "xfce",
+                            "XFCE",
+                            "/usr/bin/xfce4-session",
+                        )),
+                        OpenGlMode::Auto,
+                    ));
                 }
-                Ok(LaunchTarget::Xsession(resolve_xsession_spec(
-                    DesktopMode::Auto,
-                )?))
+                Ok((
+                    LaunchTarget::Xsession(resolve_xsession_spec(DesktopMode::Auto)?),
+                    OpenGlMode::Auto,
+                ))
             }
             Self::Mode(DesktopMode::Xfce) if sandbox_only => {
                 ensure!(
                     is_executable_file(Path::new("/usr/bin/xfce4-session")),
                     "--desktop xfce requires /usr/bin/xfce4-session"
                 );
-                Ok(LaunchTarget::Xsession(make_builtin_spec(
-                    "Xfce Session",
-                    "xfce",
-                    "XFCE",
-                    "/usr/bin/xfce4-session",
-                )))
+                Ok((
+                    LaunchTarget::Xsession(make_builtin_spec(
+                        "Xfce Session",
+                        "xfce",
+                        "XFCE",
+                        "/usr/bin/xfce4-session",
+                    )),
+                    OpenGlMode::Auto,
+                ))
             }
-            Self::Mode(m) => Ok(LaunchTarget::Xsession(resolve_xsession_spec(*m)?)),
+            Self::Mode(m) => Ok((
+                LaunchTarget::Xsession(resolve_xsession_spec(*m)?),
+                OpenGlMode::Auto,
+            )),
         }
     }
 }
@@ -1215,6 +1485,7 @@ impl Launch {
 
         for conf in load_admin_profiles_from_dir(profiles_d, require_root_conf) {
             if conf.id == pid {
+                let _ = resolve_opengl_launch_default(conf.opengl)?;
                 cloned.dlp_policy = self.dlp_policy.stricter(conf.dlp);
                 cloned.composite = conf.composite;
                 cloned.desktop = match conf.action {
@@ -1222,9 +1493,18 @@ impl Launch {
                         label: "X-Bridge".to_owned(),
                         desktop_session: conf.id,
                         shell_body,
+                        opengl: conf.opengl,
                     },
                     AdminProfileAction::Desktop(desk) => {
-                        resolve_named_xsession_or_mode(xsessions_dir, &desk)?
+                        let inner = resolve_named_xsession_or_mode(xsessions_dir, &desk)?;
+                        if conf.opengl == OpenGlMode::Auto {
+                            inner
+                        } else {
+                            DesktopSession::WithOpenGl {
+                                session: Box::new(inner),
+                                opengl: conf.opengl,
+                            }
+                        }
                     }
                 };
                 return Ok(cloned);
@@ -1242,6 +1522,7 @@ impl Launch {
                     label: "X-Bridge".to_owned(),
                     desktop_session: "light-eda".to_owned(),
                     shell_body,
+                    opengl: OpenGlMode::Auto,
                 };
                 return Ok(cloned);
             }
@@ -1439,6 +1720,267 @@ Exec=FOO=1 /bin/sh -c true\n";
                 );
             }
         }
+    }
+
+    #[test]
+    fn opengl_defaults_to_auto_parses_modes_and_rejects_invalid_values() {
+        assert_eq!(OpenGlMode::default(), OpenGlMode::Auto);
+        assert_eq!("auto".parse::<OpenGlMode>(), Ok(OpenGlMode::Auto));
+        assert_eq!(" VGL ".parse::<OpenGlMode>(), Ok(OpenGlMode::Vgl));
+        assert_eq!("Software".parse::<OpenGlMode>(), Ok(OpenGlMode::Software));
+        let err = "bogus".parse::<OpenGlMode>().unwrap_err();
+        assert!(
+            err.contains("bogus") && err.contains("auto") && err.contains("vgl"),
+            "unexpected parse error: {err}"
+        );
+        assert!("".parse::<OpenGlMode>().is_err());
+
+        for action in ["desktop=xfce", "exec=/usr/bin/xterm"] {
+            for (setting, expected) in [
+                ("", Some(OpenGlMode::Auto)),
+                ("opengl=auto", Some(OpenGlMode::Auto)),
+                ("opengl=vgl", Some(OpenGlMode::Vgl)),
+                ("opengl=software", Some(OpenGlMode::Software)),
+                ("opengl=", None),
+                ("opengl=bogus", None),
+            ] {
+                let text = format!("{action}\n{setting}\n");
+                assert_eq!(
+                    parse_admin_profile_conf_text("cad", &text).map(|p| p.opengl),
+                    expected,
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_opengl_launch_covers_auto_vgl_software_and_shell_safety() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let root = temp_test_dir("opengl-probe");
+        let bin_exec = root.join("bin with 'quote' $X");
+        let bin_noexec = root.join("bin-noexec");
+        let bin_empty = root.join("bin-empty");
+        let dri_dir = root.join("dri with 'quote' $Y");
+        let dri_empty = root.join("dri-empty");
+        for d in [&bin_exec, &bin_noexec, &bin_empty, &dri_dir, &dri_empty] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let mock_vglrun = bin_exec.join("vglrun");
+        write_executable_script(
+            &mock_vglrun,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > \"${XB_TEST_ARGS:?}\"\n\
+             printf '%s|%s' \"${LIBGL_ALWAYS_SOFTWARE-UNSET}\" \"${GALLIUM_DRIVER-UNSET}\" > \"${XB_TEST_ENV:?}\"\n",
+        )
+        .unwrap();
+
+        let non_exec_vglrun = bin_noexec.join("vglrun");
+        fs::write(&non_exec_vglrun, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&non_exec_vglrun, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Populate render nodes out of lexical order to verify natural numeric sort + access filter
+        let r128 = dri_dir.join("renderD128");
+        let r129 = dri_dir.join("renderD129");
+        let r9 = dri_dir.join("renderD9");
+        let card0 = dri_dir.join("card0");
+        let bad_name = dri_dir.join("renderD.bak");
+        for p in [&r128, &r129, &r9, &card0, &bad_name] {
+            fs::write(p, b"").unwrap();
+        }
+
+        let exec_path = std::env::join_paths([&bin_exec]).unwrap();
+        let noexec_path = std::env::join_paths([&bin_noexec]).unwrap();
+        let empty_path = std::env::join_paths([&bin_empty]).unwrap();
+
+        // auto + vglrun + accessible renderD128 (with renderD9 inaccessible) -> VirtualGl on renderD128
+        let auto_ok = resolve_opengl_launch(OpenGlMode::Auto, Some(&exec_path), &dri_dir, |p| {
+            p == r128 || p == r129
+        })
+        .unwrap();
+        assert_eq!(
+            auto_ok,
+            OpenGlLaunch::VirtualGl {
+                vglrun: mock_vglrun.clone(),
+                render_node: r128.clone(),
+            }
+        );
+
+        // auto + missing vglrun -> Default (no error)
+        assert_eq!(
+            resolve_opengl_launch(OpenGlMode::Auto, Some(&empty_path), &dri_dir, |_| true).unwrap(),
+            OpenGlLaunch::Default
+        );
+        // auto + non-executable vglrun -> Default (no error)
+        assert_eq!(
+            resolve_opengl_launch(OpenGlMode::Auto, Some(&noexec_path), &dri_dir, |_| true)
+                .unwrap(),
+            OpenGlLaunch::Default
+        );
+        // auto + missing PATH -> Default (no error)
+        assert_eq!(
+            resolve_opengl_launch(OpenGlMode::Auto, None, &dri_dir, |_| true).unwrap(),
+            OpenGlLaunch::Default
+        );
+        // auto + empty dri dir -> Default (no error)
+        assert_eq!(
+            resolve_opengl_launch(OpenGlMode::Auto, Some(&exec_path), &dri_empty, |_| true)
+                .unwrap(),
+            OpenGlLaunch::Default
+        );
+        // auto + inaccessible render nodes -> Default (no error)
+        assert_eq!(
+            resolve_opengl_launch(OpenGlMode::Auto, Some(&exec_path), &dri_dir, |_| false).unwrap(),
+            OpenGlLaunch::Default
+        );
+
+        // vgl + vglrun + accessible renderD128 -> VirtualGl
+        let vgl_ok =
+            resolve_opengl_launch(OpenGlMode::Vgl, Some(&exec_path), &dri_dir, |p| p == r128)
+                .unwrap();
+        assert_eq!(vgl_ok, auto_ok);
+
+        // vgl + missing/non-exec vglrun -> clear error
+        let err_missing_vgl =
+            resolve_opengl_launch(OpenGlMode::Vgl, Some(&empty_path), &dri_dir, |_| true)
+                .unwrap_err()
+                .to_string();
+        assert!(err_missing_vgl.contains("vglrun"), "{err_missing_vgl}");
+
+        let err_noexec_vgl =
+            resolve_opengl_launch(OpenGlMode::Vgl, Some(&noexec_path), &dri_dir, |_| true)
+                .unwrap_err()
+                .to_string();
+        assert!(err_noexec_vgl.contains("vglrun"), "{err_noexec_vgl}");
+
+        // vgl + missing/inaccessible render nodes -> clear error
+        let err_no_dri =
+            resolve_opengl_launch(OpenGlMode::Vgl, Some(&exec_path), &dri_empty, |_| true)
+                .unwrap_err()
+                .to_string();
+        assert!(err_no_dri.contains("renderD"), "{err_no_dri}");
+
+        let err_denied_dri =
+            resolve_opengl_launch(OpenGlMode::Vgl, Some(&exec_path), &dri_dir, |_| false)
+                .unwrap_err()
+                .to_string();
+        assert!(err_denied_dri.contains("renderD"), "{err_denied_dri}");
+
+        // software even when vglrun + renderD128 exist -> Software (never invokes vglrun)
+        assert_eq!(
+            resolve_opengl_launch(OpenGlMode::Software, Some(&exec_path), &dri_dir, |_| true)
+                .unwrap(),
+            OpenGlLaunch::Software
+        );
+
+        // Execute generated VirtualGl wrapper script and verify argv/env + shell-quoting safety
+        let run_dir = root.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let args_out = root.join("args.txt");
+        let env_out = root.join("env.txt");
+        let target_spec = XsessionSpec {
+            name: "Test".into(),
+            desktop_session: "test".into(),
+            xdg_current_desktop: "TEST".into(),
+            exec_cmd: "/bin/true".into(),
+            exec_args: vec![
+                "/bin/app".into(),
+                "arg with 'quote' $X".into(),
+                "plain".into(),
+            ],
+        };
+        let wrapped =
+            apply_opengl_to_target(LaunchTarget::Xsession(target_spec), &vgl_ok, &run_dir).unwrap();
+        let LaunchTarget::Xsession(wrapped_spec) = wrapped else {
+            panic!("expected Xsession target");
+        };
+        assert_eq!(wrapped_spec.exec_args.len(), 1);
+        let wrapper_path = PathBuf::from(&wrapped_spec.exec_args[0]);
+        assert!(
+            Command::new(&wrapper_path)
+                .env("X", "POISONED")
+                .env("Y", "POISONED")
+                .env("LIBGL_ALWAYS_SOFTWARE", "1")
+                .env("GALLIUM_DRIVER", "llvmpipe")
+                .env("XB_TEST_ARGS", &args_out)
+                .env("XB_TEST_ENV", &env_out)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let recorded_args: Vec<String> = fs::read_to_string(&args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recorded_args,
+            vec![
+                "-d",
+                &r128.to_string_lossy(),
+                "/bin/app",
+                "arg with 'quote' $X",
+                "plain",
+            ]
+        );
+        assert_eq!(fs::read_to_string(&env_out).unwrap(), "UNSET|UNSET");
+
+        // Execute generated Software wrapper script and verify LIBGL_ALWAYS_SOFTWARE=1 and no vglrun
+        let probe_script = root.join("probe.sh");
+        let sw_env_out = root.join("sw-env.txt");
+        write_executable_script(
+            &probe_script,
+            "#!/bin/sh\nprintf '%s' \"${LIBGL_ALWAYS_SOFTWARE-UNSET}\" > \"${XB_SW_ENV:?}\"\n",
+        )
+        .unwrap();
+        let sw_wrapped = apply_opengl_to_target(
+            LaunchTarget::Script {
+                label: "X-Bridge".into(),
+                desktop_session: "xbridge".into(),
+                path: probe_script,
+            },
+            &OpenGlLaunch::Software,
+            &run_dir,
+        )
+        .unwrap();
+        let LaunchTarget::Script {
+            path: sw_wrapper, ..
+        } = sw_wrapped
+        else {
+            panic!("expected Script target");
+        };
+        let sw_text = fs::read_to_string(&sw_wrapper).unwrap();
+        assert!(!sw_text.contains("vglrun"), "unexpected vglrun: {sw_text}");
+        assert!(
+            Command::new(&sw_wrapper)
+                .env_remove("LIBGL_ALWAYS_SOFTWARE")
+                .env("XB_SW_ENV", &sw_env_out)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&sw_env_out).unwrap(), "1");
+
+        // Default leaves target untouched
+        let untouched = apply_opengl_to_target(
+            LaunchTarget::Script {
+                label: "X-Bridge".into(),
+                desktop_session: "xbridge".into(),
+                path: run_dir.join("orig.sh"),
+            },
+            &OpenGlLaunch::Default,
+            &run_dir,
+        )
+        .unwrap();
+        let LaunchTarget::Script { path, .. } = untouched else {
+            panic!("expected Script target");
+        };
+        assert_eq!(path, run_dir.join("orig.sh"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
