@@ -19,7 +19,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{DXGI_STATUS_OCCLUDED, HWND as WinHwnd, RECT as WinRect},
+        Foundation::{
+            CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND as WinHwnd, RECT as WinRect,
+            WAIT_OBJECT_0,
+        },
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -49,10 +52,11 @@ use windows::{
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
                 DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT,
                 DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
-                IDXGIDevice, IDXGIFactory2, IDXGISwapChain, IDXGISwapChain1,
+                IDXGIDevice, IDXGIFactory2, IDXGISwapChain, IDXGISwapChain1, IDXGISwapChain2,
             },
         },
     },
@@ -174,6 +178,119 @@ const LUT_SLICES: usize = 1 + LUT_WEIGHT_SLICES;
 const MAX_DIRTY_RECTS: usize = 32;
 const MAX_PENDING_SRC_DIRTY: usize = 64;
 const D3D10_REQ_TEXTURE1D_U_DIMENSION: u32 = 8192;
+/// Bounded wait (ms) on DXGI's frame-latency waitable object so a stalled DWM
+/// never deadlocks the UI thread.
+const FRAME_LATENCY_WAIT_MS: u32 = 16;
+
+const SWAPCHAIN_CANDIDATES: [(DXGI_SWAP_EFFECT, u32, DXGI_SWAP_CHAIN_FLAG); 4] = [
+    (
+        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        2,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    ),
+    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2, DXGI_SWAP_CHAIN_FLAG(0)),
+    (DXGI_SWAP_EFFECT_SEQUENTIAL, 1, DXGI_SWAP_CHAIN_FLAG(0)),
+    (DXGI_SWAP_EFFECT_DISCARD, 1, DXGI_SWAP_CHAIN_FLAG(0)),
+];
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn WaitForSingleObject(hhandle: *mut c_void, dwmilliseconds: u32) -> u32;
+}
+
+/// Preserves creation flags (notably `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`)
+/// across `IDXGISwapChain::ResizeBuffers` so DXGI does not fail with `INVALID_CALL`.
+fn resize_swapchain_flags(swap_flags: DXGI_SWAP_CHAIN_FLAG) -> DXGI_SWAP_CHAIN_FLAG {
+    swap_flags
+}
+
+fn try_setup_waitable<T>(
+    create_sc2: impl FnOnce() -> Result<T, String>,
+    set_max_latency: impl FnOnce(&T, u32) -> Result<(), String>,
+    get_waitable: impl FnOnce(&T) -> HANDLE,
+) -> Result<HANDLE, String> {
+    let sc2 = create_sc2()?;
+    set_max_latency(&sc2, 1)?;
+    let handle = get_waitable(&sc2);
+    if handle.is_invalid() {
+        return Err("GetFrameLatencyWaitableObject returned invalid handle".to_owned());
+    }
+    Ok(handle)
+}
+
+/// Waitable-object state machine keeping `WaitForSingleObject` balanced 1:1
+/// with actual `Present` / `Present1` calls.
+#[derive(Debug, Default)]
+struct WaitableState {
+    handle: Option<HANDLE>,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
+    pending: bool,
+}
+
+impl WaitableState {
+    fn active(handle: HANDLE, swap_flags: DXGI_SWAP_CHAIN_FLAG) -> Self {
+        Self {
+            handle: Some(handle),
+            swap_flags,
+            pending: false,
+        }
+    }
+
+    fn with_flags(swap_flags: DXGI_SWAP_CHAIN_FLAG) -> Self {
+        Self {
+            handle: None,
+            swap_flags,
+            pending: false,
+        }
+    }
+
+    /// Wait once (bounded) before an actual `Present` / `Present1` call.
+    /// No-op when no waitable handle is attached or when a wait token is
+    /// already held (e.g. after `DXGI_STATUS_OCCLUDED` or a `Present1` error
+    /// falling back to `Present(0, 0)`).
+    fn wait_before_present(&mut self, mut wait_fn: impl FnMut(HANDLE, u32) -> u32) {
+        let Some(handle) = self.handle else {
+            return;
+        };
+        if self.pending {
+            return;
+        }
+        if wait_fn(handle, FRAME_LATENCY_WAIT_MS) == WAIT_OBJECT_0.0 {
+            self.pending = true;
+        }
+    }
+
+    /// Record the result of `Present` / `Present1`. Only a queued frame
+    /// (`hr.is_ok() && hr != DXGI_STATUS_OCCLUDED`) returns the wait token to
+    /// DXGI.
+    fn finish_present(&mut self, hr: HRESULT) {
+        if hr.is_ok() && hr != DXGI_STATUS_OCCLUDED {
+            self.pending = false;
+        }
+    }
+
+    fn close_with(&mut self, close_fn: impl FnOnce(HANDLE)) {
+        if let Some(handle) = self.handle.take()
+            && !handle.is_invalid()
+        {
+            close_fn(handle);
+        }
+        self.swap_flags = DXGI_SWAP_CHAIN_FLAG(0);
+        self.pending = false;
+    }
+
+    fn close(&mut self) {
+        self.close_with(|handle| unsafe {
+            let _ = CloseHandle(handle);
+        });
+    }
+}
+
+impl Drop for WaitableState {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -856,6 +973,7 @@ struct DeviceState {
     swapchain: Option<IDXGISwapChain>,
     swapchain1: Option<IDXGISwapChain1>,
     swap_effect: DXGI_SWAP_EFFECT,
+    waitable: WaitableState,
     present1_supported: bool,
     swap_baseline_valid: bool,
     /// For `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` (`BufferCount = 2`), tracks the
@@ -1137,6 +1255,7 @@ fn create_device(pref: RenderPreference) -> Result<DeviceState, String> {
         swapchain: None,
         swapchain1: None,
         swap_effect: DXGI_SWAP_EFFECT_DISCARD,
+        waitable: WaitableState::default(),
         present1_supported: false,
         swap_baseline_valid: false,
         prev_dirty: None,
@@ -1202,6 +1321,7 @@ impl DeviceState {
         self.rtv = None;
         self.swapchain1 = None;
         self.swapchain = None;
+        self.waitable.close();
         self.swap_effect = DXGI_SWAP_EFFECT_DISCARD;
         self.present1_supported = false;
         self.invalidate_swap_baseline();
@@ -1239,51 +1359,67 @@ impl DeviceState {
             let factory: IDXGIFactory2 =
                 unsafe { adapter.GetParent() }.map_err(|e| format!("IDXGIFactory2: {e}"))?;
             let win_hwnd = WinHwnd(hwnd.cast());
-            let make_desc = |swap_effect, buffer_count| DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffer_count,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: swap_effect,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
-            };
-            let candidates = [
-                (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32),
-                (DXGI_SWAP_EFFECT_SEQUENTIAL, 1u32),
-                (DXGI_SWAP_EFFECT_DISCARD, 1u32),
-            ];
+            let make_desc =
+                |swap_effect, buffer_count, flags: DXGI_SWAP_CHAIN_FLAG| DXGI_SWAP_CHAIN_DESC1 {
+                    Width: width,
+                    Height: height,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: buffer_count,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: swap_effect,
+                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    Flags: flags.0 as u32,
+                };
             let mut created = None;
             let mut last_err = None;
-            for (effect, count) in candidates {
-                match unsafe {
-                    factory.CreateSwapChainForHwnd(
-                        &self.device,
-                        win_hwnd,
-                        &make_desc(effect, count),
-                        None,
-                        None,
-                    )
-                } {
-                    Ok(sc1) => {
-                        created = Some((sc1, effect));
+            for (effect, count, flags) in SWAPCHAIN_CANDIDATES {
+                let attempt = (|| -> Result<(IDXGISwapChain, WaitableState), String> {
+                    let sc1 = unsafe {
+                        factory.CreateSwapChainForHwnd(
+                            &self.device,
+                            win_hwnd,
+                            &make_desc(effect, count, flags),
+                            None,
+                            None,
+                        )
+                    }
+                    .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+                    let waitable = if flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT {
+                        let handle = try_setup_waitable(
+                            || {
+                                sc1.cast::<IDXGISwapChain2>()
+                                    .map_err(|e| format!("IDXGISwapChain2: {e}"))
+                            },
+                            |sc2, latency| {
+                                unsafe { sc2.SetMaximumFrameLatency(latency) }
+                                    .map_err(|e| format!("SetMaximumFrameLatency({latency}): {e}"))
+                            },
+                            |sc2| unsafe { sc2.GetFrameLatencyWaitableObject() },
+                        )?;
+                        WaitableState::active(handle, flags)
+                    } else {
+                        WaitableState::with_flags(flags)
+                    };
+                    let sc: IDXGISwapChain =
+                        sc1.cast().map_err(|e| format!("IDXGISwapChain: {e}"))?;
+                    Ok((sc, waitable))
+                })();
+                match attempt {
+                    Ok((sc, waitable)) => {
+                        created = Some((sc, effect, waitable));
                         break;
                     }
                     Err(e) => last_err = Some(e),
                 }
             }
-            let (sc_raw, swap_effect) = created.ok_or_else(|| {
-                format!(
-                    "CreateSwapChainForHwnd: {}",
-                    last_err.map_or_else(|| "unknown".to_owned(), |e| e.to_string())
-                )
+            let (sc, swap_effect, waitable) = created.ok_or_else(|| {
+                last_err.unwrap_or_else(|| "CreateSwapChainForHwnd: unknown".to_owned())
             })?;
             unsafe {
                 let _ = factory.MakeWindowAssociation(
@@ -1291,7 +1427,6 @@ impl DeviceState {
                     DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES,
                 );
             }
-            let sc: IDXGISwapChain = sc_raw.cast().map_err(|e| format!("IDXGISwapChain: {e}"))?;
             // Dynamically QI IDXGISwapChain1; only enable Present1 dirty rects on
             // swap effects that preserve backbuffer contents across presents.
             let sc1 = sc.cast::<IDXGISwapChain1>().ok();
@@ -1302,6 +1437,7 @@ impl DeviceState {
                 );
             self.swapchain = Some(sc);
             self.swapchain1 = sc1;
+            self.waitable = waitable;
             self.swap_effect = swap_effect;
             self.present1_supported = present1_supported;
             self.invalidate_swap_baseline();
@@ -1327,7 +1463,7 @@ impl DeviceState {
                     width,
                     height,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    resize_swapchain_flags(self.waitable.swap_flags),
                 )
             }
             .map_err(|e| format!("ResizeBuffers: {e}"))?;
@@ -2055,7 +2191,12 @@ impl DeviceState {
         full_vp: Option<PixelRect>,
         mode: u32,
         cur_src_bb_dirty: Option<Vec<PixelRect>>,
+        already_waited: bool,
     ) -> Result<(), String> {
+        if !already_waited {
+            self.waitable
+                .wait_before_present(|h, ms| unsafe { WaitForSingleObject(h.0, ms) });
+        }
         let rtv = self.rtv.as_ref().unwrap();
         let black = [0.0f32, 0.0, 0.0, 1.0];
         unsafe {
@@ -2066,6 +2207,7 @@ impl DeviceState {
         }
         let sc = self.swapchain.as_ref().unwrap();
         let hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+        self.waitable.finish_present(hr);
         if hr == DXGI_STATUS_OCCLUDED {
             self.invalidate_swap_baseline();
             return Ok(());
@@ -2233,6 +2375,7 @@ impl DeviceState {
             paint_rect.and_then(|r| rect_within(r, client_bounds.x1, client_bounds.y1));
         let expose_hits_margin = expose_rect.is_some_and(|r| !vp_bounds.contains(r));
 
+        let mut already_waited = false;
         if self.swapchain1.is_some()
             && self.swap_baseline_valid
             && has_vp
@@ -2252,6 +2395,11 @@ impl DeviceState {
                     dirty_rects,
                     next_prev_dirty,
                 } => {
+                    if self.waitable.handle.is_some() {
+                        self.waitable
+                            .wait_before_present(|h, ms| unsafe { WaitForSingleObject(h.0, ms) });
+                        already_waited = true;
+                    }
                     self.draw_backbuffer_rects(v, mode, &dirty_rects);
                     let mut dxgi_rects: Vec<WinRect> =
                         dirty_rects.iter().map(|r| r.to_win_rect()).collect();
@@ -2263,6 +2411,7 @@ impl DeviceState {
                     };
                     let sc1 = self.swapchain1.as_ref().unwrap();
                     let hr = unsafe { sc1.Present1(0, DXGI_PRESENT(0), &params) };
+                    self.waitable.finish_present(hr);
                     if hr == DXGI_STATUS_OCCLUDED {
                         self.invalidate_swap_baseline();
                         return Ok(());
@@ -2287,7 +2436,15 @@ impl DeviceState {
             x1: v.left + vp_x + vp_w,
             y1: v.top + vp_y + vp_h,
         });
-        self.present_full(v, full_vp, mode, cur_src_bb_dirty)
+        self.present_full(v, full_vp, mode, cur_src_bb_dirty, already_waited)
+    }
+}
+
+impl Drop for DeviceState {
+    fn drop(&mut self) {
+        if self.swapchain.is_some() || self.waitable.handle.is_some() {
+            self.detach_swapchain();
+        }
     }
 }
 
@@ -3163,6 +3320,9 @@ mod tests {
         state.detach_swapchain();
         assert!(state.swapchain.is_none());
         assert!(state.swapchain1.is_none());
+        assert!(state.waitable.handle.is_none());
+        assert_eq!(state.waitable.swap_flags, DXGI_SWAP_CHAIN_FLAG(0));
+        assert!(!state.waitable.pending);
         assert!(state.rtv.is_none());
         assert!(!state.swap_baseline_valid);
         assert!(state.prev_dirty.is_none());
@@ -3288,5 +3448,228 @@ mod tests {
 
         renderer.shutdown();
         assert!(!renderer.is_ready());
+    }
+
+    #[test]
+    fn swapchain_candidates_and_resize_flags_preserve_waitable_flag() {
+        assert_eq!(
+            SWAPCHAIN_CANDIDATES,
+            [
+                (
+                    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    2,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                ),
+                (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2, DXGI_SWAP_CHAIN_FLAG(0)),
+                (DXGI_SWAP_EFFECT_SEQUENTIAL, 1, DXGI_SWAP_CHAIN_FLAG(0)),
+                (DXGI_SWAP_EFFECT_DISCARD, 1, DXGI_SWAP_CHAIN_FLAG(0)),
+            ]
+        );
+        assert_eq!(
+            resize_swapchain_flags(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT),
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        );
+        assert_eq!(
+            resize_swapchain_flags(DXGI_SWAP_CHAIN_FLAG(0)),
+            DXGI_SWAP_CHAIN_FLAG(0)
+        );
+        assert_eq!(FRAME_LATENCY_WAIT_MS, 16);
+    }
+
+    #[test]
+    fn try_setup_waitable_validates_qi_latency_and_handle() {
+        let fake = HANDLE(0x1234usize as *mut c_void);
+        let mut got_latency = None;
+        let ok = try_setup_waitable(
+            || Ok(()),
+            |_, lat| {
+                got_latency = Some(lat);
+                Ok(())
+            },
+            |_| fake,
+        );
+        assert_eq!(ok.unwrap().0, fake.0);
+        assert_eq!(got_latency, Some(1));
+
+        // QI failure falls back without setting latency or fetching handle.
+        let mut latency_called = false;
+        let mut handle_called = false;
+        assert!(
+            try_setup_waitable::<()>(
+                || Err("no IDXGISwapChain2".to_owned()),
+                |_, _| {
+                    latency_called = true;
+                    Ok(())
+                },
+                |_| {
+                    handle_called = true;
+                    fake
+                },
+            )
+            .is_err()
+        );
+        assert!(!latency_called);
+        assert!(!handle_called);
+
+        // SetMaximumFrameLatency(1) failure falls back before fetching handle.
+        let mut handle_called = false;
+        assert!(
+            try_setup_waitable(
+                || Ok(()),
+                |_, _| Err("unsupported".to_owned()),
+                |_| {
+                    handle_called = true;
+                    fake
+                },
+            )
+            .is_err()
+        );
+        assert!(!handle_called);
+
+        // NULL and INVALID_HANDLE_VALUE are rejected.
+        for bad in [HANDLE(null_mut()), HANDLE(-1isize as *mut c_void)] {
+            assert!(try_setup_waitable(|| Ok(()), |_, _| Ok(()), |_| bad).is_err());
+        }
+    }
+
+    #[test]
+    fn waitable_state_waits_once_per_actual_present_and_closes_once() {
+        let fake = HANDLE(0x2000usize as *mut c_void);
+        let mut ws =
+            WaitableState::active(fake, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        let mut waits = Vec::new();
+        let mut closed = Vec::new();
+
+        // Simulate PresentPlan::Skip: caller never calls wait_before_present.
+        let client = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 100,
+            y1: 100,
+        };
+        let r = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 10,
+            y1: 10,
+        };
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                true,
+                client,
+                Some(&[r]),
+                &[],
+                None,
+            ),
+            PresentPlan::Skip
+        );
+        assert!(waits.is_empty());
+
+        // Dirty present: waits once with 16ms timeout, then clears pending on S_OK.
+        ws.wait_before_present(|h, ms| {
+            waits.push((h.0, ms));
+            WAIT_OBJECT_0.0
+        });
+        assert!(ws.pending);
+        assert_eq!(waits, vec![(fake.0, 16)]);
+        // Duplicate wait while pending is a no-op (e.g. Present1 error -> Present(0, 0) fallback).
+        ws.wait_before_present(|h, ms| {
+            waits.push((h.0, ms));
+            WAIT_OBJECT_0.0
+        });
+        assert_eq!(waits.len(), 1);
+        ws.finish_present(HRESULT(0));
+        assert!(!ws.pending);
+
+        // DXGI_STATUS_OCCLUDED keeps the held wait token so the next frame does not stall.
+        ws.wait_before_present(|h, ms| {
+            waits.push((h.0, ms));
+            WAIT_OBJECT_0.0
+        });
+        assert_eq!(waits.len(), 2);
+        ws.finish_present(DXGI_STATUS_OCCLUDED);
+        assert!(ws.pending);
+        ws.wait_before_present(|h, ms| {
+            waits.push((h.0, ms));
+            WAIT_OBJECT_0.0
+        });
+        assert_eq!(waits.len(), 2);
+        ws.finish_present(HRESULT(0));
+        assert!(!ws.pending);
+
+        // WAIT_TIMEOUT (258) leaves pending=false so the next present retries cleanly.
+        ws.wait_before_present(|h, ms| {
+            waits.push((h.0, ms));
+            258
+        });
+        assert!(!ws.pending);
+        assert_eq!(waits.len(), 3);
+
+        // Non-waitable state never waits.
+        let mut non_waitable = WaitableState::with_flags(DXGI_SWAP_CHAIN_FLAG(0));
+        non_waitable.wait_before_present(|_, _| panic!("must not wait without handle"));
+
+        // close_with closes the valid handle exactly once and resets all fields.
+        ws.pending = true;
+        ws.close_with(|h| closed.push(h.0));
+        assert_eq!(closed, vec![fake.0]);
+        assert!(ws.handle.is_none());
+        assert_eq!(ws.swap_flags, DXGI_SWAP_CHAIN_FLAG(0));
+        assert!(!ws.pending);
+        ws.close_with(|h| closed.push(h.0));
+        assert_eq!(closed.len(), 1);
+
+        // Invalid handles are dropped without calling CloseHandle.
+        let mut invalid = WaitableState::active(
+            HANDLE(-1isize as *mut c_void),
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+        );
+        invalid.close_with(|_| panic!("must not close invalid handle"));
+        assert!(invalid.handle.is_none());
+        assert_eq!(invalid.swap_flags, DXGI_SWAP_CHAIN_FLAG(0));
+    }
+
+    #[test]
+    fn waitable_swapchain_resize_and_detach_lifecycle_under_wine() {
+        let mut state = create_device(RenderPreference::D3d11Warp).expect("D3D11-WARP device");
+        let (desktop, _) = build_layered_desktop(1, [32, 64, 96, 255], [0, 255, 0, 255]);
+        let (size, root_pixels) = desktop.image().unwrap();
+        let hwnd = TestWindow::new(64, 64);
+
+        state
+            .upload_desktop(size, root_pixels, (1, 1), None, None)
+            .unwrap();
+        state.sync_layers(1, &desktop, None).unwrap();
+        let vp64 = viewport(size, 64, 64);
+        present_and_settle(&mut state, hwnd.0, 64, 64, vp64);
+
+        let initial_waitable = state.waitable.handle.is_some();
+        if initial_waitable {
+            assert_eq!(
+                state.waitable.swap_flags,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+            );
+            assert!(!state.waitable.handle.unwrap().is_invalid());
+        } else {
+            assert_eq!(state.waitable.swap_flags, DXGI_SWAP_CHAIN_FLAG(0));
+        }
+
+        // ResizeBuffers must preserve swap_flags without error.
+        let vp96 = viewport(size, 96, 96);
+        present_and_settle(&mut state, hwnd.0, 96, 96, vp96);
+        assert_eq!(state.waitable.handle.is_some(), initial_waitable);
+        assert_eq!(read_backbuffer_pixel(&state, 8, 8), [32, 64, 96, 255]);
+
+        // No-op present (PresentPlan::Skip path) must leave state clean.
+        state
+            .present(hwnd.0, 96, 96, vp96, 0, 0, 96, 96, None)
+            .unwrap();
+
+        // detach_swapchain closes waitable handle and resets flags/pending.
+        state.detach_swapchain();
+        assert!(state.waitable.handle.is_none());
+        assert_eq!(state.waitable.swap_flags, DXGI_SWAP_CHAIN_FLAG(0));
+        assert!(!state.waitable.pending);
     }
 }
