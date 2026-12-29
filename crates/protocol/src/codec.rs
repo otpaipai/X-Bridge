@@ -10,14 +10,14 @@ pub const FRAME: u16 = 1;
 pub const APPLIED: u16 = 2;
 pub const INVALIDATE: u16 = 3;
 
-/// Reserved XBR2 opcode IDs (12..=18) for future waves.
-/// Wave 1 decoders reject these IDs with `Error::Unsupported`.
+/// XBR2 Phase 2 opcode IDs (12..=17) and reserved Wave 3 opcode ID (18).
+/// Decoders reject `OP_PREVIEW_PATCH` with `Error::Unsupported`.
 pub const OP_ALPHA_GLYPH_DEF: u32 = 12;
-pub const OP_RESERVED_13: u32 = 13;
-pub const OP_RESERVED_14: u32 = 14;
-pub const OP_RESERVED_15: u32 = 15;
-pub const OP_RESERVED_16: u32 = 16;
-pub const OP_RESERVED_17: u32 = 17;
+pub const OP_GLYPH_RUN: u32 = 13;
+pub const OP_CREATE_LAYER: u32 = 14;
+pub const OP_UPDATE_LAYER: u32 = 15;
+pub const OP_DROP_LAYER: u32 = 16;
+pub const OP_SET_SCENE: u32 = 17;
 pub const OP_PREVIEW_PATCH: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +178,9 @@ impl<'a> Reader<'a> {
         } else {
             Err(Error::Length)
         }
+    }
+    pub fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
     }
     pub fn i16(&mut self) -> Result<i16> {
         Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
@@ -435,6 +438,139 @@ pub(crate) fn encode_frame_options_into(
                     v.extend(bgra);
                 }
             }
+            Op::DefineAlphaGlyph(glyph) => {
+                glyph.check()?;
+                expanded = expanded
+                    .checked_sub(glyph.alpha.len())
+                    .ok_or(Error::Limit)?;
+                op_header(v, OP_ALPHA_GLYPH_DEF, ROOT);
+                if 4 + glyph.alpha.len() > MAX_BODY.saturating_sub(v.len()) {
+                    return Err(Error::Limit);
+                }
+                v.extend(glyph.index.to_le_bytes());
+                v.push(glyph.width);
+                v.push(glyph.height);
+                v.extend_from_slice(&glyph.alpha);
+            }
+            Op::GlyphRun {
+                dst,
+                clip,
+                fg,
+                glyphs,
+            } => {
+                if *fg > 0xffffff {
+                    return Err(Error::Pixels);
+                }
+                if glyphs.is_empty() {
+                    return Err(Error::Length);
+                }
+                if glyphs.len() > MAX_GLYPH_RUN {
+                    return Err(Error::Limit);
+                }
+                let needed = 6 + glyphs.len() * 6;
+                if 20 + needed > MAX_BODY.saturating_sub(v.len()) {
+                    return Err(Error::Limit);
+                }
+                op_header(v, OP_GLYPH_RUN, *dst);
+                rect(v, *clip)?;
+                words(v, &[*fg]);
+                v.extend((glyphs.len() as u16).to_le_bytes());
+                for g in glyphs {
+                    if usize::from(g.index) >= MAX_ALPHA_GLYPHS {
+                        return Err(Error::Bounds);
+                    }
+                    v.extend(g.index.to_le_bytes());
+                    v.extend(g.x.to_le_bytes());
+                    v.extend(g.y.to_le_bytes());
+                }
+            }
+            Op::CreateLayer {
+                layer,
+                size,
+                opaque,
+            } => {
+                if layer.id == 0 || layer.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                if size.pixels()? > MAX_PIXELS {
+                    return Err(Error::Limit);
+                }
+                let w = u16::try_from(size.w).map_err(|_| Error::Bounds)?;
+                let h = u16::try_from(size.h).map_err(|_| Error::Bounds)?;
+                op_header(v, OP_CREATE_LAYER, *layer);
+                v.extend(w.to_le_bytes());
+                v.extend(h.to_le_bytes());
+                v.push(u8::from(*opaque));
+            }
+            Op::UpdateLayer {
+                layer,
+                rect: r,
+                data,
+            } => {
+                if layer.id == 0 || layer.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                if data.len() != r.size.pixels()? * 4 {
+                    return Err(Error::Length);
+                }
+                expanded = expanded.checked_sub(data.len()).ok_or(Error::Limit)?;
+                op_header(v, OP_UPDATE_LAYER, *layer);
+                rect(v, *r)?;
+                if xeda
+                    && match xb_image_codec::encode_into(
+                        r.size.w,
+                        r.size.h,
+                        data,
+                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
+                        tile_buf,
+                    ) {
+                        Ok(written) => written,
+                        Err(xb_image_codec::Error::Geometry) => false,
+                        Err(_) => return Err(Error::Pixels),
+                    }
+                {
+                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
+                        return Err(Error::Limit);
+                    }
+                    words(v, &[tile_buf.len() as u32]);
+                    v.extend_from_slice(tile_buf);
+                } else {
+                    words(v, &[0]);
+                    if data.len() > MAX_BODY.saturating_sub(v.len()) {
+                        return Err(Error::Limit);
+                    }
+                    v.extend_from_slice(data);
+                }
+            }
+            Op::DropLayer(layer) => {
+                if layer.id == 0 || layer.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                op_header(v, OP_DROP_LAYER, *layer);
+            }
+            Op::SetScene(placements) => {
+                if placements.len() > MAX_LAYERS {
+                    return Err(Error::Limit);
+                }
+                op_header(v, OP_SET_SCENE, ROOT);
+                v.extend((placements.len() as u16).to_le_bytes());
+                for p in placements {
+                    if p.layer.id == 0 || p.layer.generation == 0 {
+                        return Err(Error::Generation);
+                    }
+                    if p.clip.len() > MAX_SCENE_CLIPS {
+                        return Err(Error::Limit);
+                    }
+                    words(v, &[p.layer.id, p.layer.generation]);
+                    v.extend(p.x.to_le_bytes());
+                    v.extend(p.y.to_le_bytes());
+                    v.push(p.opacity);
+                    v.extend((p.clip.len() as u16).to_le_bytes());
+                    for c in &p.clip {
+                        rect(v, *c)?;
+                    }
+                }
+            }
         }
     }
     if v.len() > MAX_BODY {
@@ -664,6 +800,156 @@ pub(crate) fn decode_frame_body(
                     }
                     .checked()?,
                 }
+            }
+            OP_ALPHA_GLYPH_DEF if dst == ROOT => {
+                let index = r.u16()?;
+                let width = r.u8()?;
+                let height = r.u8()?;
+                if usize::from(index) >= MAX_ALPHA_GLYPHS
+                    || !(1..=MAX_ALPHA_GLYPH_SIDE).contains(&width)
+                    || !(1..=MAX_ALPHA_GLYPH_SIDE).contains(&height)
+                {
+                    return Err(Error::Bounds);
+                }
+                let len = usize::from(width) * usize::from(height);
+                expanded = expanded.checked_sub(len).ok_or(Error::Limit)?;
+                let alpha = r.take(len)?.to_vec();
+                Op::DefineAlphaGlyph(AlphaGlyph {
+                    index,
+                    width,
+                    height,
+                    alpha,
+                })
+            }
+            OP_GLYPH_RUN => {
+                let clip = r.rect()?;
+                let fg = r.u32()?;
+                if fg > 0xffffff {
+                    return Err(Error::Pixels);
+                }
+                let count = usize::from(r.u16()?);
+                if count == 0 {
+                    return Err(Error::Length);
+                }
+                if count > MAX_GLYPH_RUN {
+                    return Err(Error::Limit);
+                }
+                let mut glyphs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let index = r.u16()?;
+                    if usize::from(index) >= MAX_ALPHA_GLYPHS {
+                        return Err(Error::Bounds);
+                    }
+                    let x = r.i16()?;
+                    let y = r.i16()?;
+                    glyphs.push(GlyphPlacement { index, x, y });
+                }
+                Op::GlyphRun {
+                    dst,
+                    clip,
+                    fg,
+                    glyphs,
+                }
+            }
+            OP_CREATE_LAYER => {
+                if dst.id == 0 || dst.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                let size = Size {
+                    w: u32::from(r.u16()?),
+                    h: u32::from(r.u16()?),
+                };
+                if size.pixels()? > MAX_PIXELS {
+                    return Err(Error::Limit);
+                }
+                let opaque = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::Unsupported),
+                };
+                Op::CreateLayer {
+                    layer: dst,
+                    size,
+                    opaque,
+                }
+            }
+            OP_UPDATE_LAYER => {
+                if dst.id == 0 || dst.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                let rect = r.rect()?;
+                let bytes = rect.size.pixels()? * 4;
+                expanded = expanded.checked_sub(bytes).ok_or(Error::Limit)?;
+                let len = r.u32()? as usize;
+                let data = if len == 0 {
+                    let raw = r.take(bytes)?;
+                    let mut out = take_reusable_buf(image_pool, bytes);
+                    out.copy_from_slice(raw);
+                    out
+                } else {
+                    if len >= bytes {
+                        return Err(Error::Length);
+                    }
+                    let payload = r.take(len)?;
+                    let dec = image_dec.get_or_insert_with(xb_image_codec::DecoderScratch::new);
+                    let mut out = take_reusable_buf(image_pool, bytes);
+                    if xb_image_codec::decode_into_with_scratch(
+                        rect.size.w,
+                        rect.size.h,
+                        payload,
+                        &mut out,
+                        dec,
+                    )
+                    .is_err()
+                    {
+                        return_reusable_buf(image_pool, out);
+                        return Err(Error::Pixels);
+                    }
+                    out
+                };
+                Op::UpdateLayer {
+                    layer: dst,
+                    rect,
+                    data,
+                }
+            }
+            OP_DROP_LAYER => {
+                if dst.id == 0 || dst.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                Op::DropLayer(dst)
+            }
+            OP_SET_SCENE if dst == ROOT => {
+                let count = usize::from(r.u16()?);
+                if count > MAX_LAYERS {
+                    return Err(Error::Limit);
+                }
+                let mut placements = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let layer = r.handle()?;
+                    if layer.id == 0 || layer.generation == 0 {
+                        return Err(Error::Generation);
+                    }
+                    let x = r.i16()?;
+                    let y = r.i16()?;
+                    let opacity = r.u8()?;
+                    let clip_count = usize::from(r.u16()?);
+                    if clip_count > MAX_SCENE_CLIPS {
+                        return Err(Error::Limit);
+                    }
+                    let mut clip = Vec::with_capacity(clip_count);
+                    for _ in 0..clip_count {
+                        clip.push(r.rect()?);
+                    }
+                    placements.push(LayerPlacement {
+                        layer,
+                        x,
+                        y,
+                        clip,
+                        opacity,
+                    });
+                }
+                Op::SetScene(placements)
             }
             _ => return Err(Error::Unsupported),
         });

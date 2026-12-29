@@ -33,6 +33,8 @@ pub enum Compression {
 pub struct RateEstimator {
     min_rtt_us: u64,
     min_owd_us: Option<i64>,
+    forward_jump_streak: u8,
+    forward_jump_min_owd: i64,
     ring: [u64; 16],
     count: usize,
     cursor: usize,
@@ -43,6 +45,8 @@ impl Default for RateEstimator {
         Self {
             min_rtt_us: u64::MAX,
             min_owd_us: None,
+            forward_jump_streak: 0,
+            forward_jump_min_owd: 0,
             ring: [0; 16],
             count: 0,
             cursor: 0,
@@ -106,9 +110,28 @@ impl RateEstimator {
         if delta < 0 {
             // Lower delay or backward clock jump: refresh floor without emitting a bogus sample.
             self.min_owd_us = Some(owd_us);
+            self.forward_jump_streak = 0;
             return;
         }
-        if delta >= 5_000_000 || write_bytes <= 1024 {
+        if delta >= 5_000_000 {
+            // Ignore isolated outliers, but recalibrate if a forward wall-clock
+            // step persists across consecutive observations so rate recovery
+            // never gets permanently wedged.
+            if self.forward_jump_streak == 0 {
+                self.forward_jump_min_owd = owd_us;
+                self.forward_jump_streak = 1;
+            } else {
+                self.forward_jump_min_owd = self.forward_jump_min_owd.min(owd_us);
+                self.forward_jump_streak = self.forward_jump_streak.saturating_add(1);
+            }
+            if self.forward_jump_streak >= 4 {
+                self.min_owd_us = Some(self.forward_jump_min_owd);
+                self.forward_jump_streak = 0;
+            }
+            return;
+        }
+        self.forward_jump_streak = 0;
+        if write_bytes <= 1024 {
             return;
         }
         if write_bytes >= 32 * 1024 {
@@ -392,6 +415,7 @@ impl LiveCodecScratch {
             let buf = match op {
                 Op::Patch { bgra, .. } => bgra,
                 Op::Scroll(scroll) => scroll.into_data(),
+                Op::UpdateLayer { data, .. } => data,
                 _ => continue,
             };
             if buf.len() >= 4096 {
