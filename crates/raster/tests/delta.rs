@@ -192,3 +192,67 @@ fn cropped_nonzero_origins_and_irregular_edges_are_exact() {
         assert_eq!(receiver, shadow);
     }
 }
+
+#[test]
+fn simd_row_equality_edge_widths_and_tail_bytes_are_exact() {
+    for w in [1u32, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65] {
+        let size = Size { w, h: 16 };
+        let base_img: Vec<u8> = (0..size.pixels().unwrap())
+            .flat_map(|i| [(i & 0xff) as u8, 17, ((i * 3) & 0xff) as u8, 255])
+            .collect();
+        let mut sender = Desktop::new(1).unwrap();
+        let mut receiver = Desktop::new(1).unwrap();
+        let mut f1 = Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: base_img.clone(),
+            }],
+        };
+        sender.compact(&mut f1).unwrap();
+        receiver.apply(&f1).unwrap();
+
+        // Test single-byte mutation at start, middle (32-byte boundary), and last pixel.
+        for pos in [0usize, (w as usize / 2) * 4, (w as usize - 1) * 4] {
+            let mut next = base_img.clone();
+            next[8 * w as usize * 4 + pos] ^= 0x5a;
+            let mut f2 = Frame {
+                stamp: Stamp {
+                    epoch: 1,
+                    frame: receiver.stamp().frame + 1,
+                },
+                base: receiver.stamp().frame,
+                size,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: next.clone(),
+                }],
+            };
+            let mut truth = receiver.clone();
+            truth.apply(&f2).unwrap();
+            sender.compact(&mut f2).unwrap();
+            receiver.apply(&f2).unwrap();
+            assert_eq!(receiver.image(), truth.image(), "w={w} pos={pos}");
+            // Reset back to base_img for next probe.
+            let mut f3 = Frame {
+                stamp: Stamp {
+                    epoch: 1,
+                    frame: receiver.stamp().frame + 1,
+                },
+                base: receiver.stamp().frame,
+                size,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: base_img.clone(),
+                }],
+            };
+            sender.compact(&mut f3).unwrap();
+            receiver.apply(&f3).unwrap();
+        }
+    }
+}

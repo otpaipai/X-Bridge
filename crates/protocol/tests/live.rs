@@ -599,3 +599,368 @@ fn preview_patch_uses_xeda_v3_and_recycles_buffer() {
     bad.body[44..48].copy_from_slice(&(raw_bytes as u32).to_le_bytes());
     assert_eq!(decode_live(&bad), Err(Error::Length));
 }
+
+#[test]
+fn streaming_zstd_roundtrips_resets_switches_tiers_and_beats_stateless() {
+    let size = Size { w: 256, h: 128 };
+    let make_scrolled_ui = |scroll: usize| {
+        let mut buf = Vec::with_capacity(size.pixels().unwrap() * 4);
+        for y in 0..size.h as usize {
+            let sy = y + scroll;
+            for x in 0..size.w as usize {
+                // Rich repeating UI + waveform texture (> 4 KiB raw per frame).
+                let wave = ((x * 5 + sy * 3) ^ (x.wrapping_mul(11))) & 0x3f;
+                let bar: usize = if sy % 16 < 3 { 200 } else { 40 };
+                let tick: usize = if x % 24 == 0 { 180 } else { 0 };
+                buf.extend_from_slice(&[
+                    (bar.wrapping_add(wave)) as u8,
+                    (tick.wrapping_add((sy * 7) & 0x7f)) as u8,
+                    ((x * 3 + sy) & 0xff) as u8,
+                    255,
+                ]);
+            }
+        }
+        buf
+    };
+
+    let mut tx = LiveCodecScratch::new();
+    let mut rx = LiveCodecScratch::new();
+    let mut stateless_tx = LiveCodecScratch::new();
+
+    let mut stream_bytes = 0usize;
+    let mut stateless_bytes = 0usize;
+    for i in 0..10u64 {
+        let f = Frame {
+            stamp: Stamp {
+                epoch: 3,
+                frame: i + 1,
+            },
+            base: i,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: make_scrolled_ui(i as usize * 3),
+            }],
+        };
+        let sp = encode_live_streaming_with_scratch(&f, false, Compression::Zstd1, false, &mut tx)
+            .unwrap();
+        let lp =
+            encode_live_with_scratch(&f, false, Compression::Zstd1, &mut stateless_tx).unwrap();
+        if i == 0 {
+            assert_ne!(sp.flags & ZSTD_STREAM, 0);
+            assert_ne!(sp.flags & ZSTD_STREAM_RESET, 0);
+        } else {
+            assert_ne!(sp.flags & ZSTD_STREAM, 0);
+            assert_eq!(sp.flags & ZSTD_STREAM_RESET, 0);
+        }
+        stream_bytes += sp.body.len();
+        stateless_bytes += lp.body.len();
+        assert_eq!(decode_live_with_scratch(&sp, &mut rx).unwrap(), f);
+    }
+    assert!(
+        stream_bytes < stateless_bytes,
+        "expected streaming Zstd1 ({stream_bytes}) < stateless Zstd1 ({stateless_bytes})"
+    );
+
+    // Explicit reset_stream forces ZSTD_STREAM_RESET.
+    let f_reset = Frame {
+        stamp: Stamp {
+            epoch: 3,
+            frame: 11,
+        },
+        base: 10,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: make_scrolled_ui(33),
+        }],
+    };
+    let p_reset =
+        encode_live_streaming_with_scratch(&f_reset, false, Compression::Zstd1, true, &mut tx)
+            .unwrap();
+    assert_ne!(p_reset.flags & ZSTD_STREAM_RESET, 0);
+    assert_eq!(
+        decode_live_with_scratch(&p_reset, &mut rx).unwrap(),
+        f_reset
+    );
+
+    // Tier switching: Zstd1 -> Zstd4 -> Lz4 -> Zstd1 -> Zstd4.
+    let tiers = [
+        (Compression::Zstd4, true),
+        (Compression::Zstd4, false),
+        (Compression::Lz4, false),
+        (Compression::Zstd1, true),
+        (Compression::Zstd1, false),
+        (Compression::Zstd4, true),
+    ];
+    for (idx, (tier, expect_reset)) in tiers.into_iter().enumerate() {
+        let n = 12 + idx as u64;
+        let f = Frame {
+            stamp: Stamp { epoch: 3, frame: n },
+            base: n - 1,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: make_scrolled_ui(40 + idx * 2),
+            }],
+        };
+        let p = encode_live_streaming_with_scratch(&f, false, tier, false, &mut tx).unwrap();
+        if tier == Compression::Lz4 {
+            assert_eq!(p.flags & ZSTD_STREAM, 0);
+        } else {
+            assert_ne!(p.flags & ZSTD_STREAM, 0);
+            assert_eq!(
+                p.flags & ZSTD_STREAM_RESET != 0,
+                expect_reset,
+                "tier={tier:?} idx={idx}"
+            );
+        }
+        assert_eq!(decode_live_with_scratch(&p, &mut rx).unwrap(), f);
+    }
+
+    // base == 0 forces ZSTD_STREAM_RESET even on same tier.
+    let f_base0 = Frame {
+        stamp: Stamp {
+            epoch: 3,
+            frame: 20,
+        },
+        base: 0,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: make_scrolled_ui(99),
+        }],
+    };
+    let p_base0 =
+        encode_live_streaming_with_scratch(&f_base0, false, Compression::Zstd4, false, &mut tx)
+            .unwrap();
+    assert_ne!(p_base0.flags & ZSTD_STREAM_RESET, 0);
+    assert_eq!(
+        decode_live_with_scratch(&p_base0, &mut rx).unwrap(),
+        f_base0
+    );
+
+    // Interleaved stateless ZSTD frame must NOT disturb streaming context.
+    let stateless_mid =
+        encode_live_with_scratch(&f_reset, false, Compression::Zstd1, &mut stateless_tx).unwrap();
+    assert_eq!(stateless_mid.flags & ZSTD_STREAM, 0);
+    assert_eq!(
+        decode_live_with_scratch(&stateless_mid, &mut rx).unwrap(),
+        f_reset
+    );
+    let f_cont = Frame {
+        stamp: Stamp {
+            epoch: 3,
+            frame: 21,
+        },
+        base: 20,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: make_scrolled_ui(102),
+        }],
+    };
+    let p_cont =
+        encode_live_streaming_with_scratch(&f_cont, false, Compression::Zstd4, false, &mut tx)
+            .unwrap();
+    assert_eq!(p_cont.flags & ZSTD_STREAM_RESET, 0);
+    assert_eq!(decode_live_with_scratch(&p_cont, &mut rx).unwrap(), f_cont);
+
+    // Reject ZSTD_STREAM without prior reset.
+    let mut fresh_rx = LiveCodecScratch::new();
+    assert_eq!(
+        decode_live_with_scratch(&p_cont, &mut fresh_rx),
+        Err(Error::Reset)
+    );
+    // Reject ZSTD_STREAM_RESET without ZSTD_STREAM.
+    let mut bad_reset = p_base0.clone();
+    bad_reset.flags = 2 | ZSTD_STREAM_RESET;
+    assert_eq!(
+        decode_live_with_scratch(&bad_reset, &mut fresh_rx),
+        Err(Error::Unsupported)
+    );
+    // Reject LZ4 | ZSTD_STREAM.
+    let mut bad_lz4 = p_base0.clone();
+    bad_lz4.flags = 1 | ZSTD_STREAM;
+    assert_eq!(
+        decode_live_with_scratch(&bad_lz4, &mut fresh_rx),
+        Err(Error::Unsupported)
+    );
+    // Small frame (< 1024 bytes) bypasses stream and triggers reset on next Zstd frame.
+    let small = Frame {
+        stamp: Stamp {
+            epoch: 3,
+            frame: 22,
+        },
+        base: 21,
+        size,
+        ops: vec![Op::Fill {
+            dst: ROOT,
+            rect: Size { w: 4, h: 4 }.full(),
+            rgb: 0x112233,
+        }],
+    };
+    let p_small =
+        encode_live_streaming_with_scratch(&small, false, Compression::Zstd4, false, &mut tx)
+            .unwrap();
+    assert_eq!(p_small.flags, 0);
+    assert_eq!(decode_live_with_scratch(&p_small, &mut rx).unwrap(), small);
+    let f_after_small = Frame {
+        stamp: Stamp {
+            epoch: 3,
+            frame: 23,
+        },
+        base: 22,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: make_scrolled_ui(105),
+        }],
+    };
+    let p_after_small = encode_live_streaming_with_scratch(
+        &f_after_small,
+        false,
+        Compression::Zstd4,
+        false,
+        &mut tx,
+    )
+    .unwrap();
+    assert_ne!(p_after_small.flags & ZSTD_STREAM_RESET, 0);
+    assert_eq!(
+        decode_live_with_scratch(&p_after_small, &mut rx).unwrap(),
+        f_after_small
+    );
+
+    // Corrupt streaming packet invalidates decoder, then reset recovers.
+    let mut corrupt = p_cont.clone();
+    let last = corrupt.body.len() - 1;
+    corrupt.body[last] ^= 0xff;
+    assert!(decode_live_with_scratch(&corrupt, &mut rx).is_err());
+    assert_eq!(
+        decode_live_with_scratch(&p_cont, &mut rx),
+        Err(Error::Reset)
+    );
+    assert_eq!(
+        decode_live_with_scratch(&p_base0, &mut rx).unwrap(),
+        f_base0
+    );
+}
+
+#[test]
+fn preview_frame_is_stateless_isolated_and_rejects_non_preview_ops() {
+    let size = Size { w: 128, h: 64 };
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        size: Size { w: 128, h: 64 },
+    };
+    let sample_size = Size { w: 64, h: 32 };
+    let sample_data: Vec<u8> = (0..sample_size.pixels().unwrap())
+        .flat_map(|i| [(i & 0xff) as u8, ((i / 4) & 0xff) as u8, 90, 255])
+        .collect();
+    let preview = Frame {
+        stamp: Stamp { epoch: 5, frame: 1 },
+        base: 0,
+        size,
+        ops: vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect,
+            sample_size,
+            data: sample_data,
+        }],
+    };
+    let reliable = Frame {
+        stamp: Stamp { epoch: 5, frame: 1 },
+        base: 0,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: vec![42; size.pixels().unwrap() * 4],
+        }],
+    };
+    let reliable2 = Frame {
+        stamp: Stamp { epoch: 5, frame: 2 },
+        base: 1,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: vec![43; size.pixels().unwrap() * 4],
+        }],
+    };
+
+    let mut tx = LiveCodecScratch::new();
+    let mut rx = LiveCodecScratch::new();
+
+    let r1 =
+        encode_live_streaming_with_scratch(&reliable, false, Compression::Zstd1, false, &mut tx)
+            .unwrap();
+    assert_eq!(decode_live_with_scratch(&r1, &mut rx).unwrap(), reliable);
+
+    // Encode/decode PREVIEW_FRAME in both Lz4 and Zstd1 without touching stream state.
+    for tier in [Compression::Lz4, Compression::Zstd1] {
+        let p = encode_preview_live_with_scratch(&preview, false, tier, &mut tx).unwrap();
+        assert_eq!(p.tag, PREVIEW_FRAME);
+        assert_eq!(p.flags & (ZSTD_STREAM | ZSTD_STREAM_RESET), 0);
+        assert_eq!(
+            decode_preview_live_with_scratch(&p, &mut rx).unwrap(),
+            preview
+        );
+
+        // Wrong tag rejected.
+        assert_eq!(
+            decode_preview_live_with_scratch(
+                &Packet {
+                    tag: FRAME,
+                    ..p.clone()
+                },
+                &mut rx
+            ),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            decode_live_with_scratch(&p, &mut rx),
+            Err(Error::Unsupported)
+        );
+
+        // Streaming flags rejected on PREVIEW_FRAME.
+        if p.flags != 0 {
+            assert_eq!(
+                decode_preview_live_with_scratch(
+                    &Packet {
+                        flags: 2 | ZSTD_STREAM,
+                        ..p.clone()
+                    },
+                    &mut rx
+                ),
+                Err(Error::Unsupported)
+            );
+        }
+    }
+
+    // Stream continuation after interleaved PREVIEW_FRAMEs still works with no reset.
+    let r2 =
+        encode_live_streaming_with_scratch(&reliable2, false, Compression::Zstd1, false, &mut tx)
+            .unwrap();
+    assert_eq!(r2.flags & ZSTD_STREAM_RESET, 0);
+    assert_eq!(decode_live_with_scratch(&r2, &mut rx).unwrap(), reliable2);
+
+    // Non-PreviewPatch ops rejected on both encode and decode.
+    assert_eq!(
+        encode_preview_live_with_scratch(&reliable, false, Compression::Lz4, &mut tx),
+        Err(Error::Unsupported)
+    );
+    let mut disguised = encode_frame(&reliable).unwrap();
+    disguised.tag = PREVIEW_FRAME;
+    assert_eq!(
+        decode_preview_live_with_scratch(&disguised, &mut rx),
+        Err(Error::Unsupported)
+    );
+}

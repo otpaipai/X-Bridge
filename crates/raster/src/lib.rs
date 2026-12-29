@@ -251,6 +251,7 @@ fn apply_glyph_run<'a>(
     stride: usize,
     clip: Rect,
     fg: u32,
+    dst_opaque: bool,
     placements: &[GlyphPlacement],
     resolve: impl Fn(u16) -> &'a AlphaGlyph,
 ) {
@@ -274,26 +275,141 @@ fn apply_glyph_run<'a>(
         let gw = usize::from(glyph.width);
         let src_x0 = (x0 - gx) as usize;
         let span = (x1 - x0) as usize;
-        for y in y0..y1 {
-            let src_row = (y - gy) as usize * gw + src_x0;
-            let dst_row = y as usize * stride + x0 as usize * 4;
-            let dst_px = data[dst_row..dst_row + span * 4].as_chunks_mut::<4>().0;
-            for (p, &cov) in dst_px.iter_mut().zip(&glyph.alpha[src_row..src_row + span]) {
-                if cov == 0 {
-                    continue;
+        if glyph.subpixel {
+            for y in y0..y1 {
+                let src_row = ((y - gy) as usize * gw + src_x0) * 4;
+                let dst_row = y as usize * stride + x0 as usize * 4;
+                let dst_px = data[dst_row..dst_row + span * 4].as_chunks_mut::<4>().0;
+                let src_px = glyph.alpha[src_row..src_row + span * 4].as_chunks::<4>().0;
+                for (p, &[cb, cg, cr, ca]) in dst_px.iter_mut().zip(src_px) {
+                    if cb == 0 && cg == 0 && cr == 0 && ca == 0 {
+                        continue;
+                    }
+                    p[0] = mul_un8(fg_b, cb).saturating_add(mul_un8(p[0], 255 - cb));
+                    p[1] = mul_un8(fg_g, cg).saturating_add(mul_un8(p[1], 255 - cg));
+                    p[2] = mul_un8(fg_r, cr).saturating_add(mul_un8(p[2], 255 - cr));
+                    p[3] = if dst_opaque {
+                        255
+                    } else {
+                        ca.saturating_add(mul_un8(p[3], 255 - ca))
+                    };
                 }
-                if cov == 255 {
-                    *p = [fg_b, fg_g, fg_r, 255];
-                } else {
-                    let inv = 255 - cov;
-                    p[0] = over_channel(mul_un8(fg_b, cov), p[0], inv);
-                    p[1] = over_channel(mul_un8(fg_g, cov), p[1], inv);
-                    p[2] = over_channel(mul_un8(fg_r, cov), p[2], inv);
-                    p[3] = over_channel(cov, p[3], inv);
+            }
+        } else {
+            for y in y0..y1 {
+                let src_row = (y - gy) as usize * gw + src_x0;
+                let dst_row = y as usize * stride + x0 as usize * 4;
+                let dst_px = data[dst_row..dst_row + span * 4].as_chunks_mut::<4>().0;
+                for (p, &cov) in dst_px.iter_mut().zip(&glyph.alpha[src_row..src_row + span]) {
+                    if cov == 0 {
+                        continue;
+                    }
+                    if cov == 255 {
+                        *p = [fg_b, fg_g, fg_r, 255];
+                    } else {
+                        let inv = 255 - cov;
+                        p[0] = over_channel(mul_un8(fg_b, cov), p[0], inv);
+                        p[1] = over_channel(mul_un8(fg_g, cov), p[1], inv);
+                        p[2] = over_channel(mul_un8(fg_r, cov), p[2], inv);
+                        p[3] = if dst_opaque {
+                            255
+                        } else {
+                            over_channel(cov, p[3], inv)
+                        };
+                    }
                 }
             }
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct PreviewRegion {
+    rect: Rect,
+    bgra: Vec<u8>,
+}
+
+impl PreviewRegion {
+    fn crop(&self, sub: (i64, i64, i64, i64)) -> Self {
+        let rx0 = i64::from(self.rect.x);
+        let ry0 = i64::from(self.rect.y);
+        let src_stride = self.rect.size.w as usize * 4;
+        let x0 = (sub.0 - rx0) as usize * 4;
+        let w_bytes = (sub.2 - sub.0) as usize * 4;
+        let h = (sub.3 - sub.1) as usize;
+        let mut bgra = Vec::with_capacity(w_bytes * h);
+        for y in sub.1..sub.3 {
+            let off = (y - ry0) as usize * src_stride + x0;
+            bgra.extend_from_slice(&self.bgra[off..off + w_bytes]);
+        }
+        Self {
+            rect: bounds_to_rect(sub).expect("non-empty remainder"),
+            bgra,
+        }
+    }
+}
+
+/// Remove every pixel inside `cut` from `regions`, splitting any partially
+/// overlapped region into up to 4 disjoint remainder strips.
+fn subtract_preview_rect(regions: &mut Vec<PreviewRegion>, cut: Rect) {
+    let cb = rect_to_bounds(cut);
+    let mut i = 0;
+    while i < regions.len() {
+        let rb = rect_to_bounds(regions[i].rect);
+        let Some(hit) = intersect_bounds(rb, cb) else {
+            i += 1;
+            continue;
+        };
+        let removed = regions.swap_remove(i);
+        // Top strip
+        if rb.1 < hit.1 {
+            regions.push(removed.crop((rb.0, rb.1, rb.2, hit.1)));
+        }
+        // Bottom strip
+        if hit.3 < rb.3 {
+            regions.push(removed.crop((rb.0, hit.3, rb.2, rb.3)));
+        }
+        // Left strip
+        if rb.0 < hit.0 {
+            regions.push(removed.crop((rb.0, hit.1, hit.0, hit.3)));
+        }
+        // Right strip
+        if hit.2 < rb.2 {
+            regions.push(removed.crop((hit.2, hit.1, rb.2, hit.3)));
+        }
+    }
+}
+
+fn blit_preview_regions(dst: &mut [u8], canvas: Size, regions: &[PreviewRegion], dirty: Rect) {
+    let dst_stride = canvas.w as usize * 4;
+    let db = rect_to_bounds(dirty);
+    for region in regions {
+        let rb = rect_to_bounds(region.rect);
+        let Some((x0, y0, x1, y1)) = intersect_bounds(rb, db) else {
+            continue;
+        };
+        let src_stride = region.rect.size.w as usize * 4;
+        let sx0 = (x0 - rb.0) as usize * 4;
+        let w_bytes = (x1 - x0) as usize * 4;
+        for y in y0..y1 {
+            let s_off = (y - rb.1) as usize * src_stride + sx0;
+            let d_off = y as usize * dst_stride + x0 as usize * 4;
+            dst[d_off..d_off + w_bytes].copy_from_slice(&region.bgra[s_off..s_off + w_bytes]);
+        }
+    }
+}
+
+fn upsample_to_region(rect: Rect, sample_size: Size, data: &[u8]) -> PreviewRegion {
+    let local = Rect {
+        x: 0,
+        y: 0,
+        size: rect.size,
+    };
+    let rw = rect.size.w as usize;
+    let rh = rect.size.h as usize;
+    let mut bgra = vec![0u8; rw * rh * 4];
+    upsample_2x2_nearest(&mut bgra, rw * 4, local, sample_size, data);
+    PreviewRegion { rect, bgra }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,7 +470,15 @@ impl Layer {
         resolve: impl Fn(u16) -> &'a AlphaGlyph,
     ) {
         let stride = self.stride();
-        apply_glyph_run(&mut self.data, stride, clip, fg, placements, resolve);
+        apply_glyph_run(
+            &mut self.data,
+            stride,
+            clip,
+            fg,
+            self.info.opaque,
+            placements,
+            resolve,
+        );
     }
 }
 
@@ -412,12 +536,101 @@ fn composite_span(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn composite_span_with_previews(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    lx0: i64,
+    ly0: i64,
+    y: i64,
+    x0: i64,
+    x1: i64,
+    opacity: u8,
+    opaque_layer: bool,
+    previews: &[PreviewRegion],
+    row_buf: &mut Vec<u8>,
+) {
+    if previews.is_empty() {
+        composite_span(
+            dst,
+            dst_stride,
+            src,
+            src_stride,
+            lx0,
+            ly0,
+            y,
+            x0,
+            x1,
+            opacity,
+            opaque_layer,
+        );
+        return;
+    }
+    let local_y = y - ly0;
+    let local_x0 = x0 - lx0;
+    let local_x1 = x1 - lx0;
+    let span_box = (local_x0, local_y, local_x1, local_y + 1);
+    let mut hit_any = false;
+    for pr in previews {
+        if intersect_bounds(rect_to_bounds(pr.rect), span_box).is_some() {
+            hit_any = true;
+            break;
+        }
+    }
+    if !hit_any {
+        composite_span(
+            dst,
+            dst_stride,
+            src,
+            src_stride,
+            lx0,
+            ly0,
+            y,
+            x0,
+            x1,
+            opacity,
+            opaque_layer,
+        );
+        return;
+    }
+    let bytes = (x1 - x0) as usize * 4;
+    let src_off = local_y as usize * src_stride + local_x0 as usize * 4;
+    row_buf.clear();
+    row_buf.extend_from_slice(&src[src_off..src_off + bytes]);
+    for pr in previews {
+        let rb = rect_to_bounds(pr.rect);
+        if let Some((ix0, _, ix1, _)) = intersect_bounds(rb, span_box) {
+            let p_stride = pr.rect.size.w as usize * 4;
+            let ps_off = (local_y - rb.1) as usize * p_stride + (ix0 - rb.0) as usize * 4;
+            let d_off = (ix0 - local_x0) as usize * 4;
+            let w_bytes = (ix1 - ix0) as usize * 4;
+            row_buf[d_off..d_off + w_bytes].copy_from_slice(&pr.bgra[ps_off..ps_off + w_bytes]);
+        }
+    }
+    composite_span(
+        dst,
+        dst_stride,
+        row_buf,
+        bytes,
+        x0,
+        y,
+        y,
+        x0,
+        x1,
+        opacity,
+        opaque_layer,
+    );
+}
+
 fn composite_placement(
     dst: &mut [u8],
     canvas: Size,
     layer: &Layer,
     placement: &LayerPlacement,
     dirty: Rect,
+    previews: &[PreviewRegion],
 ) {
     if placement.opacity == 0 {
         return;
@@ -440,10 +653,11 @@ fn composite_placement(
     let src_stride = layer.info.size.w as usize * 4;
     let opacity = placement.opacity;
     let opaque_layer = layer.info.opaque;
+    let mut row_buf = Vec::new();
 
     if placement.clip.is_empty() {
         for y in base.1..base.3 {
-            composite_span(
+            composite_span_with_previews(
                 dst,
                 dst_stride,
                 &layer.data,
@@ -455,6 +669,8 @@ fn composite_placement(
                 base.2,
                 opacity,
                 opaque_layer,
+                previews,
+                &mut row_buf,
             );
         }
         return;
@@ -496,7 +712,7 @@ fn composite_placement(
             if x0 <= cur.1 {
                 cur.1 = cur.1.max(x1);
             } else {
-                composite_span(
+                composite_span_with_previews(
                     dst,
                     dst_stride,
                     &layer.data,
@@ -508,11 +724,13 @@ fn composite_placement(
                     cur.1,
                     opacity,
                     opaque_layer,
+                    previews,
+                    &mut row_buf,
                 );
                 cur = (x0, x1);
             }
         }
-        composite_span(
+        composite_span_with_previews(
             dst,
             dst_stride,
             &layer.data,
@@ -524,6 +742,8 @@ fn composite_placement(
             cur.1,
             opacity,
             opaque_layer,
+            previews,
+            &mut row_buf,
         );
     }
 }
@@ -667,7 +887,7 @@ impl Surface {
         resolve: impl Fn(u16) -> &'a AlphaGlyph,
     ) {
         let stride = self.stride();
-        apply_glyph_run(&mut self.data, stride, clip, fg, placements, resolve);
+        apply_glyph_run(&mut self.data, stride, clip, fg, true, placements, resolve);
     }
 
     // Horizontal overlap is handled by memmove. Vertical overlap determines
@@ -752,6 +972,10 @@ pub struct Desktop {
     composited_valid: bool,
     cache_dirty: Vec<Rect>,
     pending_dirty: Vec<Rect>,
+    /// Ephemeral preview overlay (never mutates canonical surfaces, layers, or stamp);
+    /// excluded from state equality so dropped `PREVIEW_FRAME`s produce 0% divergence.
+    preview_overlay: Vec<PreviewRegion>,
+    layer_previews: BTreeMap<u32, (Handle, Vec<PreviewRegion>)>,
 }
 
 impl PartialEq for Desktop {
@@ -893,6 +1117,8 @@ impl Desktop {
             composited_valid: false,
             cache_dirty: Vec::new(),
             pending_dirty: Vec::new(),
+            preview_overlay: Vec::new(),
+            layer_previews: BTreeMap::new(),
         })
     }
     pub fn stamp(&self) -> Stamp {
@@ -930,19 +1156,184 @@ impl Desktop {
     pub fn take_dirty_rects(&mut self) -> Vec<Rect> {
         std::mem::take(&mut self.pending_dirty)
     }
-    /// Returns the raw `ROOT` surface pixels (never mutated by `SetScene`).
+    pub fn has_preview_overlay(&self) -> bool {
+        !self.preview_overlay.is_empty() || !self.layer_previews.is_empty()
+    }
+
+    /// Clear all ephemeral preview regions and mark their screen rects dirty so
+    /// the next repaint restores exact canonical pixels.
+    pub fn clear_preview_overlay(&mut self) {
+        if !self.has_preview_overlay() {
+            return;
+        }
+        if let Some(root) = self.surfaces.get(&0) {
+            let canvas = root.info.size;
+            let root_previews = std::mem::take(&mut self.preview_overlay);
+            for r in root_previews {
+                if self.composited_valid {
+                    push_dirty(&mut self.cache_dirty, canvas, r.rect);
+                }
+                push_dirty(&mut self.pending_dirty, canvas, r.rect);
+            }
+            let layer_previews = std::mem::take(&mut self.layer_previews);
+            for (_id, (handle, regions)) in layer_previews {
+                if let Some(layer) = self.layers.get(&handle.id)
+                    && layer.info.handle == handle
+                {
+                    for r in regions {
+                        if self.composited_valid {
+                            push_layer_dirty(
+                                &mut self.cache_dirty,
+                                canvas,
+                                &self.scene,
+                                handle,
+                                layer.info.size,
+                                r.rect,
+                            );
+                        }
+                        push_layer_dirty(
+                            &mut self.pending_dirty,
+                            canvas,
+                            &self.scene,
+                            handle,
+                            layer.info.size,
+                            r.rect,
+                        );
+                    }
+                }
+            }
+        } else {
+            self.preview_overlay.clear();
+            self.layer_previews.clear();
+        }
+        if self.scene.is_empty() {
+            self.composited.clear();
+            self.composited_valid = false;
+            self.cache_dirty.clear();
+        }
+    }
+
+    /// Apply a droppable ephemeral `PREVIEW_FRAME` strictly into the
+    /// compositor's `preview_overlay`.
+    ///
+    /// Never advances `self.stamp`, never mutates canonical `surfaces[ROOT]` or
+    /// `layers` pixel buffers, and silently skips stale layer handles or
+    /// out-of-bounds rects from before a resize so dropped/reordered streams
+    /// cannot break the session or cause state divergence.
+    pub fn apply_ephemeral_preview(&mut self, frame: &Frame) -> Result<()> {
+        if !frame
+            .ops
+            .iter()
+            .all(|op| matches!(op, Op::PreviewPatch { .. }))
+        {
+            return Err(Error::Unsupported);
+        }
+        let Some(root) = self.surfaces.get(&0) else {
+            return Ok(());
+        };
+        let canvas = root.info.size;
+        for op in &frame.ops {
+            let Op::PreviewPatch {
+                dst,
+                rect,
+                sample_size,
+                data,
+            } = op
+            else {
+                unreachable!();
+            };
+            if *dst != ROOT && (dst.id == 0 || dst.generation == 0) {
+                return Err(Error::Generation);
+            }
+            rect.size.pixels()?;
+            let expected = Size {
+                w: rect.size.w.div_ceil(2),
+                h: rect.size.h.div_ceil(2),
+            };
+            if *sample_size != expected {
+                return Err(Error::Bounds);
+            }
+            let sample_px = sample_size.pixels()?;
+            if data.len() != sample_px * 4 {
+                return Err(Error::Length);
+            }
+            if *dst == ROOT {
+                if rect.checked(canvas).is_err() {
+                    continue;
+                }
+                if !is_opaque(data.as_chunks::<4>().0) {
+                    return Err(Error::Pixels);
+                }
+                let region = upsample_to_region(*rect, *sample_size, data);
+                subtract_preview_rect(&mut self.preview_overlay, *rect);
+                self.preview_overlay.push(region);
+                if self.composited_valid {
+                    push_dirty(&mut self.cache_dirty, canvas, *rect);
+                }
+                push_dirty(&mut self.pending_dirty, canvas, *rect);
+            } else {
+                let Some(layer) = self.layers.get(&dst.id) else {
+                    continue;
+                };
+                if layer.info.handle != *dst {
+                    continue;
+                }
+                if rect.checked(layer.info.size).is_err() {
+                    continue;
+                }
+                if layer.info.opaque && !is_opaque(data.as_chunks::<4>().0) {
+                    return Err(Error::Pixels);
+                }
+                let layer_size = layer.info.size;
+                let region = upsample_to_region(*rect, *sample_size, data);
+                let entry = self
+                    .layer_previews
+                    .entry(dst.id)
+                    .or_insert_with(|| (*dst, Vec::new()));
+                if entry.0 != *dst {
+                    entry.0 = *dst;
+                    entry.1.clear();
+                }
+                subtract_preview_rect(&mut entry.1, *rect);
+                entry.1.push(region);
+                if self.composited_valid {
+                    push_layer_dirty(
+                        &mut self.cache_dirty,
+                        canvas,
+                        &self.scene,
+                        *dst,
+                        layer_size,
+                        *rect,
+                    );
+                }
+                push_layer_dirty(
+                    &mut self.pending_dirty,
+                    canvas,
+                    &self.scene,
+                    *dst,
+                    layer_size,
+                    *rect,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the raw `ROOT` surface pixels (never mutated by `SetScene` or
+    /// ephemeral previews).
     pub fn image(&self) -> Option<(Size, &[u8])> {
         self.surfaces
             .get(&0)
             .map(|s| (s.info.size, s.data.as_slice()))
     }
-    /// Returns the composited desktop pixels (bottom-to-top `scene` over `ROOT`).
-    /// Zero-copy direct borrow of `&root.data` when `scene` is empty; cached and
-    /// dirty-rect updated when layers are active.
+    /// Returns the composited desktop pixels (bottom-to-top `scene` over `ROOT`,
+    /// with any active ephemeral `preview_overlay` blended on top).
+    /// Zero-copy direct borrow of `&root.data` when `scene` and `preview_overlay`
+    /// are empty; cached and dirty-rect updated otherwise.
     pub fn composited_bgra(&mut self) -> Option<(Size, &[u8])> {
         let root = self.surfaces.get(&0)?;
         let canvas = root.info.size;
-        if self.scene.is_empty() {
+        if self.scene.is_empty() && !self.has_preview_overlay() {
             return Some((canvas, root.data.as_slice()));
         }
         if !self.composited_valid || self.composited.len() != root.data.len() {
@@ -950,11 +1341,17 @@ impl Desktop {
             self.composited.resize(root.data.len(), 0);
             self.composited.copy_from_slice(&root.data);
             let full = canvas.full();
+            blit_preview_regions(&mut self.composited, canvas, &self.preview_overlay, full);
             for p in &self.scene {
                 if let Some(layer) = self.layers.get(&p.layer.id)
                     && layer.info.handle == p.layer
                 {
-                    composite_placement(&mut self.composited, canvas, layer, p, full);
+                    let previews = self
+                        .layer_previews
+                        .get(&p.layer.id)
+                        .filter(|(h, _)| *h == p.layer)
+                        .map_or(&[][..], |(_, v)| v.as_slice());
+                    composite_placement(&mut self.composited, canvas, layer, p, full, previews);
                 }
             }
             self.composited_valid = true;
@@ -963,11 +1360,17 @@ impl Desktop {
             let dirty = std::mem::take(&mut self.cache_dirty);
             for rect in dirty {
                 copy_rect_bytes(&mut self.composited, &root.data, canvas, rect);
+                blit_preview_regions(&mut self.composited, canvas, &self.preview_overlay, rect);
                 for p in &self.scene {
                     if let Some(layer) = self.layers.get(&p.layer.id)
                         && layer.info.handle == p.layer
                     {
-                        composite_placement(&mut self.composited, canvas, layer, p, rect);
+                        let previews = self
+                            .layer_previews
+                            .get(&p.layer.id)
+                            .filter(|(h, _)| *h == p.layer)
+                            .map_or(&[][..], |(_, v)| v.as_slice());
+                        composite_placement(&mut self.composited, canvas, layer, p, rect, previews);
                     }
                 }
             }
@@ -975,11 +1378,12 @@ impl Desktop {
         Some((canvas, self.composited.as_slice()))
     }
     /// Read-only view of composited pixels: zero-copy `Cow::Borrowed` when
-    /// `scene` is empty or the composited cache is already up to date.
+    /// `scene` and `preview_overlay` are empty or the composited cache is
+    /// already up to date.
     pub fn composited_pixels(&self) -> Option<(Size, Cow<'_, [u8]>)> {
         let root = self.surfaces.get(&0)?;
         let canvas = root.info.size;
-        if self.scene.is_empty() {
+        if self.scene.is_empty() && !self.has_preview_overlay() {
             return Some((canvas, Cow::Borrowed(root.data.as_slice())));
         }
         if self.composited_valid
@@ -990,11 +1394,17 @@ impl Desktop {
         }
         let mut out = root.data.clone();
         let full = canvas.full();
+        blit_preview_regions(&mut out, canvas, &self.preview_overlay, full);
         for p in &self.scene {
             if let Some(layer) = self.layers.get(&p.layer.id)
                 && layer.info.handle == p.layer
             {
-                composite_placement(&mut out, canvas, layer, p, full);
+                let previews = self
+                    .layer_previews
+                    .get(&p.layer.id)
+                    .filter(|(h, _)| *h == p.layer)
+                    .map_or(&[][..], |(_, v)| v.as_slice());
+                composite_placement(&mut out, canvas, layer, p, full, previews);
             }
         }
         Some((canvas, Cow::Owned(out)))
@@ -1451,6 +1861,8 @@ impl Desktop {
             self.cache_dirty.clear();
             self.pending_dirty.clear();
             self.pending_dirty.push(f.size.full());
+            self.preview_overlay.clear();
+            self.layer_previews.clear();
             self.last_shift = None;
             let mut created_layers = tx.new_layers.into_iter();
             for op in &f.ops[1..] {
@@ -1623,6 +2035,14 @@ impl Desktop {
                         } else {
                             let target = self.layers.get_mut(&dst.id).unwrap();
                             target.glyph_run(*clip, *fg, glyphs, resolve);
+                            if let Some((h, regions)) = self.layer_previews.get_mut(&dst.id)
+                                && *h == *dst
+                            {
+                                subtract_preview_rect(regions, *clip);
+                                if regions.is_empty() {
+                                    self.layer_previews.remove(&dst.id);
+                                }
+                            }
                             let layer_size = target.info.size;
                             push_layer_dirty(
                                 &mut frame_dirty,
@@ -1640,6 +2060,14 @@ impl Desktop {
                     Op::UpdateLayer { layer, rect, data } => {
                         let target = self.layers.get_mut(&layer.id).unwrap();
                         target.put(*rect, data);
+                        if let Some((h, regions)) = self.layer_previews.get_mut(&layer.id)
+                            && *h == *layer
+                        {
+                            subtract_preview_rect(regions, *rect);
+                            if regions.is_empty() {
+                                self.layer_previews.remove(&layer.id);
+                            }
+                        }
                         let layer_size = target.info.size;
                         push_layer_dirty(
                             &mut frame_dirty,
@@ -1651,6 +2079,7 @@ impl Desktop {
                         );
                     }
                     Op::DropLayer(layer) => {
+                        self.layer_previews.remove(&layer.id);
                         if let Some(removed) = self.layers.remove(&layer.id) {
                             let sz = removed.info.size;
                             for p in &self.scene {
@@ -1682,6 +2111,14 @@ impl Desktop {
                         } else {
                             let target = self.layers.get_mut(&dst.id).unwrap();
                             target.put_preview(*rect, *sample_size, data);
+                            if let Some((h, regions)) = self.layer_previews.get_mut(&dst.id)
+                                && *h == *dst
+                            {
+                                subtract_preview_rect(regions, *rect);
+                                if regions.is_empty() {
+                                    self.layer_previews.remove(&dst.id);
+                                }
+                            }
                             let layer_size = target.info.size;
                             push_layer_dirty(
                                 &mut frame_dirty,
@@ -1695,6 +2132,11 @@ impl Desktop {
                     }
                 }
             }
+            if !self.preview_overlay.is_empty() {
+                for &r in &frame_dirty {
+                    subtract_preview_rect(&mut self.preview_overlay, r);
+                }
+            }
             if let Some(old_scene) = old_scene_snapshot {
                 record_scene_diff(
                     canvas,
@@ -1705,7 +2147,7 @@ impl Desktop {
                     &mut frame_dirty,
                 );
             }
-            if self.scene.is_empty() {
+            if self.scene.is_empty() && !self.has_preview_overlay() {
                 self.composited.clear();
                 self.composited_valid = false;
                 self.cache_dirty.clear();

@@ -52,6 +52,7 @@ fn alpha_glyph_run_uses_exact_pixman_over_and_clipping() {
         index: 42,
         width: 3,
         height: 2,
+        subpixel: false,
         alpha: vec![0, 1, 127, 128, 254, 255],
     };
     let fg = 0x00_cc_66_33u32; // R=0xcc, G=0x66, B=0x33
@@ -862,5 +863,276 @@ fn preview_patch_downsample_and_upsample_match_dims_alpha_and_reject_bad_ops() {
             }],
         )),
         Err(Error::Missing)
+    );
+}
+
+#[test]
+fn subpixel_lcd_glyph_uses_exact_pixman_component_alpha_over() {
+    let (mut d, _) = baseline([100, 150, 200, 255]);
+    let layer = Handle {
+        id: LAYER_ID_BASE,
+        generation: 2,
+    };
+    let lsize = Size { w: 4, h: 4 };
+    let dst_l = [50u8, 80, 120, 180];
+    let lcd = AlphaGlyph {
+        index: 7,
+        width: 2,
+        height: 1,
+        subpixel: true,
+        // Pixel 0: transparent skip; Pixel 1: distinct per-channel coverage.
+        alpha: vec![0, 0, 0, 0, 32, 127, 220, 160],
+    };
+    let fg = 0x00_ee_77_22u32; // R=0xee, G=0x77, B=0x22
+    d.apply(&frame(
+        2,
+        vec![
+            Op::DefineAlphaGlyph(lcd.clone()),
+            Op::GlyphRun {
+                dst: ROOT,
+                clip: SIZE.full(),
+                fg,
+                glyphs: vec![GlyphPlacement {
+                    index: 7,
+                    x: 1,
+                    y: 2,
+                }],
+            },
+            Op::CreateLayer {
+                layer,
+                size: lsize,
+                opaque: false,
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: lsize.full(),
+                data: dst_l.repeat(lsize.pixels().unwrap()),
+            },
+            Op::GlyphRun {
+                dst: layer,
+                clip: lsize.full(),
+                fg,
+                glyphs: vec![GlyphPlacement {
+                    index: 7,
+                    x: 1,
+                    y: 1,
+                }],
+            },
+        ],
+    ))
+    .unwrap();
+
+    // Opaque ROOT: out_a stays 255, each color channel uses its own coverage.
+    let (_, img) = d.image().unwrap();
+    assert_eq!(px(img, 1, 2), [100, 150, 200, 255]);
+    let expected_root = [
+        mul_un8(0x22, 32).saturating_add(mul_un8(100, 255 - 32)),
+        mul_un8(0x77, 127).saturating_add(mul_un8(150, 255 - 127)),
+        mul_un8(0xee, 220).saturating_add(mul_un8(200, 255 - 220)),
+        255,
+    ];
+    assert_eq!(px(img, 2, 2), expected_root);
+
+    // Translucent Layer: out_a uses ca over dst_a.
+    let ldata = d.layer_data(layer).unwrap();
+    let lpx = |x: usize, y: usize| -> [u8; 4] {
+        let o = (y * 4 + x) * 4;
+        ldata[o..o + 4].try_into().unwrap()
+    };
+    assert_eq!(lpx(1, 1), dst_l);
+    let expected_layer = [
+        mul_un8(0x22, 32).saturating_add(mul_un8(dst_l[0], 255 - 32)),
+        mul_un8(0x77, 127).saturating_add(mul_un8(dst_l[1], 255 - 127)),
+        mul_un8(0xee, 220).saturating_add(mul_un8(dst_l[2], 255 - 220)),
+        160u8.saturating_add(mul_un8(dst_l[3], 255 - 160)),
+    ];
+    assert_eq!(lpx(2, 1), expected_layer);
+}
+
+#[test]
+fn ephemeral_preview_overlay_causes_zero_divergence_when_dropped_or_overwritten() {
+    let bg = [10, 20, 30, 255];
+    let (mut with_preview, reset) = baseline(bg);
+    let mut dropped = with_preview.clone();
+    let before_stamp = with_preview.stamp();
+    let layer = Handle {
+        id: LAYER_ID_BASE,
+        generation: 2,
+    };
+    let lsize = Size { w: 4, h: 4 };
+    let lbase = [40, 80, 120, 255];
+    let setup = frame(
+        2,
+        vec![
+            Op::CreateLayer {
+                layer,
+                size: lsize,
+                opaque: true,
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: lsize.full(),
+                data: lbase.repeat(lsize.pixels().unwrap()),
+            },
+            Op::SetScene(vec![LayerPlacement {
+                layer,
+                x: 6,
+                y: 4,
+                clip: vec![],
+                opacity: 255,
+            }]),
+        ],
+    );
+    with_preview.apply(&setup).unwrap();
+    dropped.apply(&setup).unwrap();
+    let _ = with_preview.take_dirty_rects();
+    let root_snapshot = with_preview.image().unwrap().1.to_vec();
+    let layer_snapshot = with_preview.layer_data(layer).unwrap().to_vec();
+    let stamp_before = with_preview.stamp();
+
+    // Ephemeral preview targeting ROOT, live layer, stale layer handle, and OOB rect.
+    let preview_frame = Frame {
+        stamp: Stamp {
+            epoch: 9,
+            frame: 99,
+        },
+        base: 2,
+        size: SIZE,
+        ops: vec![
+            Op::PreviewPatch {
+                dst: ROOT,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 4, h: 4 },
+                },
+                sample_size: Size { w: 2, h: 2 },
+                data: [200, 100, 50, 255].repeat(4),
+            },
+            Op::PreviewPatch {
+                dst: layer,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 2, h: 2 },
+                },
+                sample_size: Size { w: 1, h: 1 },
+                data: vec![11, 22, 33, 255],
+            },
+            // Missing/stale layer handle: must be silently skipped.
+            Op::PreviewPatch {
+                dst: Handle {
+                    id: LAYER_ID_BASE + 5,
+                    generation: 99,
+                },
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 2, h: 2 },
+                },
+                sample_size: Size { w: 1, h: 1 },
+                data: vec![9, 9, 9, 255],
+            },
+            // Out-of-bounds ROOT preview (stale from pre-resize): silently skipped.
+            Op::PreviewPatch {
+                dst: ROOT,
+                rect: Rect {
+                    x: 20,
+                    y: 0,
+                    size: Size { w: 2, h: 2 },
+                },
+                sample_size: Size { w: 1, h: 1 },
+                data: vec![7, 7, 7, 255],
+            },
+        ],
+    };
+    with_preview
+        .apply_ephemeral_preview(&preview_frame)
+        .unwrap();
+    assert!(with_preview.has_preview_overlay());
+    // Must NOT advance stamp or mutate canonical ROOT/layer buffers.
+    assert_eq!(with_preview.stamp(), stamp_before);
+    assert_ne!(before_stamp, stamp_before);
+    assert_eq!(with_preview.image().unwrap().1, root_snapshot.as_slice());
+    assert_eq!(
+        with_preview.layer_data(layer).unwrap(),
+        layer_snapshot.as_slice()
+    );
+    assert!(!with_preview.dirty_rects().is_empty());
+    // Equality ignores ephemeral overlay!
+    assert_eq!(with_preview, dropped);
+
+    // Composited output DOES show both ROOT and layer preview pixels.
+    let (_, comp) = with_preview.composited_bgra().unwrap();
+    assert_eq!(px(comp, 0, 0), [200, 100, 50, 255]);
+    assert_eq!(px(comp, 6, 4), [11, 22, 33, 255]);
+    assert_eq!(px(comp, 8, 6), lbase);
+
+    // Non-PreviewPatch op rejected.
+    assert_eq!(
+        with_preview.apply_ephemeral_preview(&frame(
+            3,
+            vec![Op::Fill {
+                dst: ROOT,
+                rect: Size { w: 2, h: 2 }.full(),
+                rgb: 0,
+            }],
+        )),
+        Err(Error::Unsupported)
+    );
+
+    // Reliable update partially overwriting ROOT preview clears overlapped area
+    // while leaving untouched strip visible.
+    let reliable = frame(
+        3,
+        vec![
+            Op::Fill {
+                dst: ROOT,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 2, h: 4 },
+                },
+                rgb: 0x00_44_55_66,
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 2, h: 2 },
+                },
+                data: [99, 88, 77, 255].repeat(4),
+            },
+        ],
+    );
+    with_preview.apply(&reliable).unwrap();
+    dropped.apply(&reliable).unwrap();
+    let (_, comp_after) = with_preview.composited_bgra().unwrap();
+    assert_eq!(px(comp_after, 0, 0), [0x66, 0x55, 0x44, 255]);
+    assert_eq!(px(comp_after, 2, 0), [200, 100, 50, 255]);
+    assert_eq!(px(comp_after, 6, 4), [99, 88, 77, 255]);
+
+    // Clearing preview overlay restores exact 0%-divergence match with dropped.
+    with_preview.clear_preview_overlay();
+    assert!(!with_preview.has_preview_overlay());
+    assert_eq!(
+        with_preview.composited_bgra().unwrap().1,
+        dropped.composited_bgra().unwrap().1
+    );
+
+    // base == 0 reset clears ALL preview overlays.
+    with_preview
+        .apply_ephemeral_preview(&preview_frame)
+        .unwrap();
+    assert!(with_preview.has_preview_overlay());
+    let mut r4 = reset;
+    r4.stamp.frame = 4;
+    with_preview.apply(&r4).unwrap();
+    dropped.apply(&r4).unwrap();
+    assert!(!with_preview.has_preview_overlay());
+    assert_eq!(
+        with_preview.composited_bgra().unwrap().1,
+        dropped.composited_bgra().unwrap().1
     );
 }

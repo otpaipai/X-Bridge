@@ -395,6 +395,34 @@ fn scratch_apis_parallel_super_tiles_and_determinism() {
     assert!(!encode_into(512, 512, &inc, &mut enc_scratch, &mut buf).unwrap());
     assert!(buf.is_empty());
 
+    // Edge widths around 32-byte (8-pixel) micro-kernel chunks for solid prefix,
+    // mixed alpha, and opaque RAW BGR packing.
+    for w in [1u32, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+        let h = 32u32;
+        let mut solid_prefix = vec![0u8; (w * h * 4) as usize];
+        for px in solid_prefix.as_chunks_mut::<4>().0 {
+            *px = [10, 20, 30, 255];
+        }
+        // Flip the final pixel so the solid-prefix scanner hits the exact tail.
+        let last = solid_prefix.len() - 4;
+        solid_prefix[last..].copy_from_slice(&[200, 100, 50, 255]);
+        if let Some(enc) = encode(w, h, &solid_prefix).unwrap() {
+            assert_eq!(decode(w, h, &enc).unwrap(), solid_prefix, "solid w={w}");
+        }
+
+        let opaque_noise = noisy(w, h, 0xabcd_0000 + u64::from(w), |_, _, _| 255);
+        if let Some(enc) = encode(w, h, &opaque_noise).unwrap() {
+            assert_eq!(decode(w, h, &enc).unwrap(), opaque_noise, "noise w={w}");
+        }
+
+        let mut alpha_tail = noisy(w, h, 0x5555_0000 + u64::from(w), |_, _, _| 255);
+        let alpha_last = alpha_tail.len() - 1;
+        alpha_tail[alpha_last] = 128;
+        if let Some(enc) = encode(w, h, &alpha_tail).unwrap() {
+            assert_eq!(decode(w, h, &enc).unwrap(), alpha_tail, "alpha w={w}");
+        }
+    }
+
     // Wrong dst buffer length returns Error::Length.
     let small = pixels(64, 64, 4);
     let enc_small = encode(64, 64, &small).unwrap().unwrap();

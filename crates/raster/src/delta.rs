@@ -30,6 +30,46 @@ enum Plan {
     Trimmed(Rect, Vec<Blit>, Vec<u8>, Vec<Band>),
 }
 
+#[inline]
+fn eq_u8_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+#[inline]
+fn eq_u8_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+#[inline]
+fn blocks_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (ac32, ar32) = a.as_chunks::<32>();
+    let (bc32, br32) = b.as_chunks::<32>();
+    for (x, y) in ac32.iter().zip(bc32) {
+        if !eq_u8_32(x, y) {
+            return false;
+        }
+    }
+    let (ac16, ar16) = ar32.as_chunks::<16>();
+    let (bc16, br16) = br32.as_chunks::<16>();
+    for (x, y) in ac16.iter().zip(bc16) {
+        if !eq_u8_16(x, y) {
+            return false;
+        }
+    }
+    ar16 == br16
+}
+
 fn plan(surface: &Surface, rect: Rect, pixels: &[u8], budget: usize) -> Option<Vec<Band>> {
     let stride = rect.size.w as usize * 4;
     let start = surface.at(rect.x, rect.y);
@@ -38,21 +78,35 @@ fn plan(surface: &Surface, rect: Rect, pixels: &[u8], budget: usize) -> Option<V
     for (y, row) in pixels.chunks_exact(stride).enumerate() {
         let first = start + surface.stride() * y;
         let old = &surface.data[first..first + stride];
-        // Single-pass 16-pixel (64-byte) block scan avoids reading changed
-        // rows twice (`old == row` followed by `blocks.position`).
-        let old_blocks = old.chunks(64);
-        let new_blocks = row.chunks(64);
-        let total_blocks = old_blocks.len();
-        let Some(first_idx) = old_blocks.zip(new_blocks).position(|(a, b)| a != b) else {
+        // Single-pass 16-pixel (64-byte) block scan using branchless [u8; 32]
+        // comparisons avoids reading changed rows twice and auto-vectorizes cleanly.
+        let (old64, old_rem) = old.as_chunks::<64>();
+        let (row64, row_rem) = row.as_chunks::<64>();
+        let total_blocks = old64.len() + usize::from(!old_rem.is_empty());
+        let first_idx = if let Some(i) = old64.iter().zip(row64).position(|(a, b)| {
+            let (a0, a1) = a.split_at(32);
+            let (b0, b1) = b.split_at(32);
+            !eq_u8_32(a0.try_into().unwrap(), b0.try_into().unwrap())
+                || !eq_u8_32(a1.try_into().unwrap(), b1.try_into().unwrap())
+        }) {
+            i
+        } else if !old_rem.is_empty() && !blocks_equal(old_rem, row_rem) {
+            old64.len()
+        } else {
             continue;
         };
         let left = 64 * first_idx;
         let last_idx = ((first_idx + 1)..total_blocks)
             .rev()
             .find(|&i| {
-                let s = i * 64;
-                let e = (s + 64).min(stride);
-                old[s..e] != row[s..e]
+                if i < old64.len() {
+                    let (a0, a1) = old64[i].split_at(32);
+                    let (b0, b1) = row64[i].split_at(32);
+                    !eq_u8_32(a0.try_into().unwrap(), b0.try_into().unwrap())
+                        || !eq_u8_32(a1.try_into().unwrap(), b1.try_into().unwrap())
+                } else {
+                    !blocks_equal(old_rem, row_rem)
+                }
             })
             .unwrap_or(first_idx);
         let right = ((last_idx + 1) * 64).min(stride);

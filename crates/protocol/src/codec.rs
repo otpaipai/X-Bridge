@@ -9,6 +9,7 @@ pub const MICRO_MAGIC: &[u8; 2] = b"XM";
 pub const FRAME: u16 = 1;
 pub const APPLIED: u16 = 2;
 pub const INVALIDATE: u16 = 3;
+pub const PREVIEW_FRAME: u16 = 4;
 
 /// XBR2 Phase 2 opcode IDs (12..=17) and Phase 3 progressive preview opcode (18).
 pub const OP_ALPHA_GLYPH_DEF: u32 = 12;
@@ -578,7 +579,7 @@ pub(crate) fn encode_frame_options_into(
                     return Err(Error::Limit);
                 }
                 v.extend(glyph.index.to_le_bytes());
-                v.push(glyph.width);
+                v.push(glyph.width | if glyph.subpixel { 0x80 } else { 0 });
                 v.push(glyph.height);
                 v.extend_from_slice(&glyph.alpha);
             }
@@ -983,7 +984,9 @@ pub(crate) fn decode_frame_body(
             }
             OP_ALPHA_GLYPH_DEF if dst == ROOT => {
                 let index = r.u16()?;
-                let width = r.u8()?;
+                let raw_width = r.u8()?;
+                let subpixel = raw_width & 0x80 != 0;
+                let width = raw_width & 0x7f;
                 let height = r.u8()?;
                 if usize::from(index) >= MAX_ALPHA_GLYPHS
                     || !(1..=MAX_ALPHA_GLYPH_SIDE).contains(&width)
@@ -991,13 +994,15 @@ pub(crate) fn decode_frame_body(
                 {
                     return Err(Error::Bounds);
                 }
-                let len = usize::from(width) * usize::from(height);
+                let pixels = usize::from(width) * usize::from(height);
+                let len = if subpixel { pixels * 4 } else { pixels };
                 expanded = expanded.checked_sub(len).ok_or(Error::Limit)?;
                 let alpha = r.take(len)?.to_vec();
                 Op::DefineAlphaGlyph(AlphaGlyph {
                     index,
                     width,
                     height,
+                    subpixel,
                     alpha,
                 })
             }

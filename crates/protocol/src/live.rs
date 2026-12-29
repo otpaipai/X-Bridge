@@ -12,6 +12,9 @@ const LZ4: u32 = 1;
 const ZSTD: u32 = 2;
 const CODEC_MASK: u32 = 0b11;
 const ROW_DELTA: u32 = 4;
+pub const ZSTD_STREAM: u32 = 8;
+pub const ZSTD_STREAM_RESET: u32 = 16;
+const ZSTD_STREAM_WINDOW_LOG: u32 = 19; // 512 KiB bounded sliding window
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// Frame-level lossless compression tier. `Zstd1` and `Zstd4` also enable
@@ -389,6 +392,11 @@ pub struct LiveCodecScratch {
     zstd_enc_l1: Option<zstd_native::Compressor>,
     zstd_enc_l4: Option<zstd_native::Compressor>,
     zstd_dec: Option<zstd_native::Decompressor>,
+    zstd_stream_enc_l1: Option<zstd_native::StreamEncoder>,
+    zstd_stream_enc_l4: Option<zstd_native::StreamEncoder>,
+    zstd_stream_dec: Option<zstd_native::StreamDecoder>,
+    stream_tier: Option<Compression>,
+    dec_stream_ready: bool,
 }
 
 impl LiveCodecScratch {
@@ -402,6 +410,17 @@ impl LiveCodecScratch {
         self.decode_buf.clear();
         self.tile_buf.clear();
         self.image_pool.clear();
+        if let Some(enc) = self.zstd_stream_enc_l1.as_mut() {
+            enc.reset();
+        }
+        if let Some(enc) = self.zstd_stream_enc_l4.as_mut() {
+            enc.reset();
+        }
+        if let Some(dec) = self.zstd_stream_dec.as_mut() {
+            dec.reset();
+        }
+        self.stream_tier = None;
+        self.dec_stream_ready = false;
     }
 
     /// Return decoded patch/scroll pixel buffers from a consumed `Frame` back
@@ -442,7 +461,20 @@ pub fn encode_live_with_compression(
     encode_live_with_scratch(frame, xeda, compression, &mut scratch)
 }
 
-pub fn encode_live_with_scratch(
+fn make_stream_encoder(level: i32) -> zstd_native::StreamEncoder {
+    let mut enc = zstd_native::StreamEncoder::new(level);
+    let _ = enc.set_window_log(ZSTD_STREAM_WINDOW_LOG);
+    enc
+}
+
+fn make_stream_decoder() -> zstd_native::StreamDecoder {
+    let mut dec = zstd_native::StreamDecoder::new();
+    dec.set_window_log_max(ZSTD_STREAM_WINDOW_LOG);
+    dec
+}
+
+fn encode_stateless_with_tag(
+    tag: u16,
     frame: &Frame,
     xeda: bool,
     compression: Compression,
@@ -470,7 +502,7 @@ pub fn encode_live_with_scratch(
             )?;
         }
         return Ok(Packet {
-            tag: super::codec::FRAME,
+            tag,
             flags: 0,
             stamp: frame.stamp,
             body: scratch.frame_buf.clone(),
@@ -486,7 +518,7 @@ pub fn encode_live_with_scratch(
                 && 4 + written < raw_len
             {
                 return Ok(Packet {
-                    tag: super::codec::FRAME,
+                    tag,
                     flags: LZ4,
                     stamp: frame.stamp,
                     body: scratch.compress_buf[..4 + written].to_vec(),
@@ -511,7 +543,7 @@ pub fn encode_live_with_scratch(
                 && 4 + written < raw_len
             {
                 return Ok(Packet {
-                    tag: super::codec::FRAME,
+                    tag,
                     flags: ZSTD | if used_delta { ROW_DELTA } else { 0 },
                     stamp: frame.stamp,
                     body: scratch.compress_buf[..4 + written].to_vec(),
@@ -530,6 +562,146 @@ pub fn encode_live_with_scratch(
         }
     }
     Ok(Packet {
+        tag,
+        flags: 0,
+        stamp: frame.stamp,
+        body: scratch.frame_buf.clone(),
+    })
+}
+
+pub fn encode_live_with_scratch(
+    frame: &Frame,
+    xeda: bool,
+    compression: Compression,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Packet> {
+    encode_stateless_with_tag(super::codec::FRAME, frame, xeda, compression, scratch)
+}
+
+/// Encode a reliable live frame using a bounded 512 KiB (`window_log = 19`)
+/// sliding-window Zstd stream when `compression` is `Zstd1` or `Zstd4`.
+///
+/// The stream resets automatically on `reset_stream`, `frame.base == 0`, or
+/// tier changes, emitting `ZSTD | ZSTD_STREAM | ZSTD_STREAM_RESET`. Subsequent
+/// frames flush-continue (`EndOp::Flush`) with `ZSTD | ZSTD_STREAM`. If a
+/// frame is too small (`< 1024` bytes) or incompressible (`>= raw_len`), it is
+/// emitted uncompressed (`flags = 0`) and `stream_tier` is cleared so the next
+/// Zstd-compressed frame cleanly resets both encoder and decoder.
+pub fn encode_live_streaming_with_scratch(
+    frame: &Frame,
+    xeda: bool,
+    compression: Compression,
+    reset_stream: bool,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Packet> {
+    if compression == Compression::Lz4 {
+        scratch.stream_tier = None;
+        return encode_stateless_with_tag(super::codec::FRAME, frame, xeda, compression, scratch);
+    }
+    let want_delta = should_row_delta(frame);
+    let used_delta = super::codec::encode_frame_options_into(
+        frame,
+        xeda,
+        want_delta,
+        &mut scratch.frame_buf,
+        &mut scratch.image_enc,
+        &mut scratch.tile_buf,
+    )?;
+    let raw_len = scratch.frame_buf.len();
+    if raw_len < 1024 {
+        scratch.stream_tier = None;
+        if used_delta {
+            super::codec::encode_frame_options_into(
+                frame,
+                xeda,
+                false,
+                &mut scratch.frame_buf,
+                &mut scratch.image_enc,
+                &mut scratch.tile_buf,
+            )?;
+        }
+        return Ok(Packet {
+            tag: super::codec::FRAME,
+            flags: 0,
+            stamp: frame.stamp,
+            body: scratch.frame_buf.clone(),
+        });
+    }
+
+    let need_reset = reset_stream || frame.base == 0 || scratch.stream_tier != Some(compression);
+    let enc = if compression == Compression::Zstd4 {
+        scratch
+            .zstd_stream_enc_l4
+            .get_or_insert_with(|| make_stream_encoder(4))
+    } else {
+        scratch
+            .zstd_stream_enc_l1
+            .get_or_insert_with(|| make_stream_encoder(1))
+    };
+    if need_reset {
+        enc.reset();
+        let _ = enc.set_window_log(ZSTD_STREAM_WINDOW_LOG);
+    }
+
+    // Only keep compressed output when strictly smaller than raw_len.
+    let limit = raw_len - 1;
+    scratch.compress_buf.resize(limit, 0);
+    scratch.compress_buf[..4].copy_from_slice(&(raw_len as u32).to_le_bytes());
+    let mut in_off = 0usize;
+    let mut out_off = 4usize;
+    let mut fit = true;
+    loop {
+        let Ok(p) = enc.compress(
+            &scratch.frame_buf[in_off..],
+            &mut scratch.compress_buf[out_off..],
+            zstd_native::EndOp::Flush,
+        ) else {
+            fit = false;
+            break;
+        };
+        in_off += p.read;
+        out_off += p.written;
+        if in_off == raw_len && p.remaining == 0 {
+            break;
+        }
+        if out_off >= limit || (p.read == 0 && p.written == 0) {
+            fit = false;
+            break;
+        }
+    }
+
+    if fit && out_off < raw_len {
+        scratch.stream_tier = Some(compression);
+        let mut flags = ZSTD | ZSTD_STREAM;
+        if need_reset {
+            flags |= ZSTD_STREAM_RESET;
+        }
+        if used_delta {
+            flags |= ROW_DELTA;
+        }
+        return Ok(Packet {
+            tag: super::codec::FRAME,
+            flags,
+            stamp: frame.stamp,
+            body: scratch.compress_buf[..out_off].to_vec(),
+        });
+    }
+
+    // Incompressible or exceeded raw_len: reset stream state so the next
+    // Zstd frame emits ZSTD_STREAM_RESET and stays synchronized with the decoder.
+    enc.reset();
+    scratch.stream_tier = None;
+    if used_delta {
+        super::codec::encode_frame_options_into(
+            frame,
+            xeda,
+            false,
+            &mut scratch.frame_buf,
+            &mut scratch.image_enc,
+            &mut scratch.tile_buf,
+        )?;
+    }
+    Ok(Packet {
         tag: super::codec::FRAME,
         flags: 0,
         stamp: frame.stamp,
@@ -537,16 +709,46 @@ pub fn encode_live_with_scratch(
     })
 }
 
+/// Encode a droppable ephemeral `PREVIEW_FRAME` (`tag = 4`). Every op must be
+/// `Op::PreviewPatch`; always uses stateless LZ4/Zstd and never touches the
+/// streaming Zstd encoder context.
+pub fn encode_preview_live_with_scratch(
+    frame: &Frame,
+    xeda: bool,
+    compression: Compression,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Packet> {
+    if !frame
+        .ops
+        .iter()
+        .all(|op| matches!(op, Op::PreviewPatch { .. }))
+    {
+        return Err(Error::Unsupported);
+    }
+    encode_stateless_with_tag(
+        super::codec::PREVIEW_FRAME,
+        frame,
+        xeda,
+        compression,
+        scratch,
+    )
+}
+
 pub fn decode_live(p: &Packet) -> Result<Frame> {
     let mut scratch = LiveCodecScratch::default();
     decode_live_with_scratch(p, &mut scratch)
 }
 
-pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> Result<Frame> {
+fn decode_with_tag(
+    p: &Packet,
+    expected_tag: u16,
+    allow_stream: bool,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Frame> {
+    if p.tag != expected_tag {
+        return Err(Error::Unsupported);
+    }
     if p.flags == 0 {
-        if p.tag != super::codec::FRAME {
-            return Err(Error::Unsupported);
-        }
         return super::codec::decode_frame_body(
             p.stamp,
             &p.body,
@@ -555,20 +757,43 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
             &mut scratch.image_pool,
         );
     }
-    if p.tag != super::codec::FRAME || p.flags & !(CODEC_MASK | ROW_DELTA) != 0 {
+    let allowed = if allow_stream {
+        CODEC_MASK | ROW_DELTA | ZSTD_STREAM | ZSTD_STREAM_RESET
+    } else {
+        CODEC_MASK | ROW_DELTA
+    };
+    if p.flags & !allowed != 0 {
         return Err(Error::Unsupported);
     }
     let codec = p.flags & CODEC_MASK;
     let row_delta = p.flags & ROW_DELTA != 0;
-    if !matches!(codec, LZ4 | ZSTD) || (row_delta && codec != ZSTD) {
+    let stream = p.flags & ZSTD_STREAM != 0;
+    let stream_reset = p.flags & ZSTD_STREAM_RESET != 0;
+    if !matches!(codec, LZ4 | ZSTD)
+        || (row_delta && codec != ZSTD)
+        || (stream && codec != ZSTD)
+        || (stream_reset && !stream)
+    {
         return Err(Error::Unsupported);
+    }
+    if stream && !stream_reset && !scratch.dec_stream_ready {
+        return Err(Error::Reset);
     }
     let mut r = Reader::new(&p.body);
     let len = r.u32()? as usize;
     if !(20..=MAX_BODY).contains(&len) || p.body.len() >= len {
+        if stream {
+            scratch.dec_stream_ready = false;
+        }
         return Err(Error::Limit);
     }
     let payload = &p.body[4..];
+    if payload.is_empty() {
+        if stream {
+            scratch.dec_stream_ready = false;
+        }
+        return Err(Error::Length);
+    }
     // Preserve high-water initialized length so repeated frames skip memset(0)
     // before the decompressor overwrites `&mut decode_buf[..len]`.
     if scratch.decode_buf.len() < len {
@@ -580,6 +805,46 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
             let expanded =
                 lz4_flex::block::decompress_into(payload, out).map_err(|_| Error::Length)?;
             if expanded != len {
+                return Err(Error::Length);
+            }
+        }
+        ZSTD if stream => {
+            let dec = scratch
+                .zstd_stream_dec
+                .get_or_insert_with(make_stream_decoder);
+            if stream_reset {
+                if !payload.starts_with(&ZSTD_MAGIC) {
+                    scratch.dec_stream_ready = false;
+                    dec.reset();
+                    return Err(Error::Unsupported);
+                }
+                dec.reset();
+                scratch.dec_stream_ready = true;
+            }
+            let mut in_off = 0usize;
+            let mut out_off = 0usize;
+            while in_off < payload.len() || out_off < len {
+                let Ok(progress) = dec.decode(&payload[in_off..], &mut out[out_off..]) else {
+                    scratch.dec_stream_ready = false;
+                    dec.reset();
+                    return Err(Error::Length);
+                };
+                in_off += progress.read;
+                out_off += progress.written;
+                if progress.read == 0 && progress.written == 0 {
+                    scratch.dec_stream_ready = false;
+                    dec.reset();
+                    return Err(Error::Length);
+                }
+                if out_off == len && in_off < payload.len() {
+                    scratch.dec_stream_ready = false;
+                    dec.reset();
+                    return Err(Error::Limit);
+                }
+            }
+            if out_off != len || in_off != payload.len() {
+                scratch.dec_stream_ready = false;
+                dec.reset();
                 return Err(Error::Length);
             }
         }
@@ -611,6 +876,27 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
         &mut scratch.image_dec,
         &mut scratch.image_pool,
     )
+}
+
+pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> Result<Frame> {
+    decode_with_tag(p, super::codec::FRAME, true, scratch)
+}
+
+/// Decode a droppable ephemeral `PREVIEW_FRAME` (`tag = 4`). Rejects streaming
+/// flags and any non-`Op::PreviewPatch` op; never touches streaming Zstd state.
+pub fn decode_preview_live_with_scratch(
+    p: &Packet,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Frame> {
+    let frame = decode_with_tag(p, super::codec::PREVIEW_FRAME, false, scratch)?;
+    if !frame
+        .ops
+        .iter()
+        .all(|op| matches!(op, Op::PreviewPatch { .. }))
+    {
+        return Err(Error::Unsupported);
+    }
+    Ok(frame)
 }
 
 /// At most one cursor update may precede the response to a Poll. The frame
