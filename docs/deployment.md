@@ -397,7 +397,7 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 **复现构建**　0.9.2 起，构建脚本在编译前固定一次 `SOURCE_DATE_EPOCH` 并写入四个包各自的 `BUILD.txt`。Windows 程序的 PE 文件头时间戳固定为 0，避免复用编译缓存时混入前次构建时间。优先使用显式设置的 Unix 秒数，默认取当前 Git 提交时间，解压的无 Git 源码树默认取 0。复现时使用同一提交、相同工具链和打包依赖，将记录的值作为环境变量传给 `make release-packages`。0.9.1 沿用了最后一次代码提交的时间，之后还有一次文档提交。复现该版时，在 `v0.9.1-preview` 源码树运行 `SOURCE_DATE_EPOCH=1798367252 make release-packages`。单独从新版 Linux 便携包重打 DEB 或 RPM 时，未显式指定时间则沿用包内记录。
 
-**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。RPM 版 PAM 栈包含 `system-auth`（而非 Debian 的 `common-auth`）。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`（启用 `--quic` 时另放行 `14500/udp`）。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
+**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm`（SLES：`sudo zypper install ./xbridge-*.rpm`；发布文件名使用 `.preview` 与 GitHub 下载名一致，RPM 头部 `VERSION` 仍保留 `~preview` 以保证正确排序）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。EL 的 RPM 版用 `password-auth` 完成口令认证和账号授权，启动桌面的 `session` 阶段保留 `system-auth`。其他发行版安装前应确认本机有对应的 PAM 栈。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，监听端口需自行放行：`sudo firewall-cmd --permanent --add-port=14500/tcp && sudo firewall-cmd --reload`（启用 `--quic` 时另放行 `14500/udp`）。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
 
 **`v1.0.0-preview`（`XBR2`）发布说明与升级提示**　**破坏性协议变更**：`v1.0.0-preview` 升级至 **`XBR2`（`VERSION = 2`）** 字节流并移除历史 `XBR1`（`0.6.x–0.9.x`）兼容层（`LegacyInput`、`connect_compatible` 与旧版回显垫片），统一 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x7fffff`。**升级时请同步更新全部转发网关、桌面服务与查看器**（混用 `XBR1` 与 `XBR2` 将被拒绝）。本版主要变化：
 - **`XBR2` 传输与编解码**：`12 B` `b"XM"` 微首部 + `32 B` `b"XBR2"` 完整首部、`48 KiB` High/Bulk 优先级分片多路复用与 `PacketGuard` 取消毒化、紧凑 `i16`/`u16` `Rect`/`Blit`、`34 B` 微秒 `Receipt`（含时钟跳变恢复）、`LiveCodecScratch` + `image_pool`；升级至 **`XEDA v3`（`b"XEDA\x03\x00"`）**（单遍融合 `64×64` 扫描、带戳 256 色哈希表、平滑度门控 `PLANAR_RCT`、Alpha 平面、`u64` 位打包与并行超瓦片）。
@@ -426,6 +426,29 @@ XBRIDGE_SESSION_EXTRA_ARGS='--clipboard-policy c2s-only --file-policy upload-onl
 ~~~
 
 从 0.9.1 起，查看器在首连和重连时均先用 `Get` 选定目标桌面，再通过同一连接的 `QueryPolicy` 获取该桌面的生效策略，将被禁止的复制/发送/上传/下载菜单置灰并在“连接状态…”中显示；0.6–0.8 查看器不感知策略，但服务端照常拒绝。
+
+### 原生直连的域账号登录
+
+系统包将口令登录交给 PAM 服务 `xbridge`，按需启动用户桌面时 systemd 还会通过 `xbridge-session` 检查账号。两者保留独立的服务名和 `pam_nologin` 检查。EL 环境升级前应核对站点在 `system-auth` 和 `password-auth` 中配置的访问限制和多因素规则。若 RPM 保留了本地修改，请比较 `/etc/pam.d/xbridge*.rpmnew`，合并时保留站点规则。DEB 继续使用 `common-auth`、`common-account` 和 `common-session`。
+
+用实际的短用户名或域用户名替换 `alice`，用网关日志中的客户端 IP 替换示例地址。以下检查不会提交密码、配对设备或启动桌面。
+
+~~~bash
+sudo /opt/xbridge/check-runtime.sh --auth alice 192.0.2.1
+sudo journalctl -u xbridge-node -u xbridge-pam --since "10 minutes ago" --no-pager
+~~~
+
+预检以网关账号查询 NSS，比较已配置的 files、SSSD 和 NIS 来源的 UID/GID，随后分别运行两个服务的 `pam_acct_mgmt`。可选地址只用于网关的 `PAM_RHOST`。预检成功仍需实际登录验证，部分模块会依据前面的密码认证结果作出决定。多来源同名账号应核对站点的 NSS 顺序、域名和用户映射。停止 SSSD 不会自动切换到 NIS。
+
+| 网关 `auth_login` 审计的 `details.reason` | 检查方向 |
+|---|---|
+| `unknown_user` | 网关查不到系统账号或收到不支持的用户名格式 |
+| `pam_auth_denied` | PAM 认证未通过，包括验证码失败。旧版代理的通用拒绝也会归在这里 |
+| `pam_account_denied` | PAM 认证已通过，账号授权阶段被拒绝。核对账号有效期、远程登录限制及域日志 |
+| `auth_backend_error` | 检查 `xbridge-pam.service`、代理套接字、认证模块及目录服务可用性 |
+| `invalid_credentials` | 检查 X-Bridge 独立口令文件。`auto` 会优先匹配已有记录 |
+
+使用 AD GPO 的站点应先结合同时段的 `/var/log/sssd/sssd_*.log` 确认拒绝原因。仅当确认缺少服务映射且站点批准按远程交互式登录授权时，将 `+xbridge, +xbridge-session` 合并到对应域的 `ad_gpo_map_remote_interactive` 列表，保留已有映射。先检查服务名在其他映射中的归属，再运行 `sssctl config-check` 并按站点流程应用。参见 [SSSD AD 服务映射](https://manpages.debian.org/trixie/sssd-ad/sssd-ad.5.en.html)。安装包不会更改域策略或 NSS 配置。
 
 **PAM 双因素（2FA）**　网关口令登录经 `xbridge-pam.service` 使用 `/etc/pam.d/xbridge`。安装一次性口令模块后（Debian/Ubuntu 为 `libpam-google-authenticator`，RHEL 系为 EPEL 的 `google-authenticator`），在 `auth` 行之后增加：
 

@@ -53,9 +53,14 @@ pub fn show_error(s: &str) {
             "",
             "客户端与服务端版本或协议能力不匹配，请使用同一批配套安装包。\n\n",
         )
-    } else if s.contains("authentication required or invalid credentials")
-        || s.contains("authentication rejected")
+    } else if s.contains("authentication required or login denied")
+        || s.contains("authentication required or invalid credentials")
     {
+        launcher::tr(
+            "Check your sign-in details and remote login permissions. If they look correct, ask your administrator to check the X-Bridge authentication logs.\n\n",
+            "登录未通过。请核对账号和登录方式。若信息无误，请管理员按登录时间检查网关认证日志和远程登录权限。\n\n",
+        )
+    } else if s.contains("authentication rejected") {
         launcher::tr(
             "",
             "登录失败。请核对账号和密码，或切换到临时登录后重试。\n\n",

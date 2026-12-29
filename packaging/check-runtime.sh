@@ -1,6 +1,64 @@
 #!/usr/bin/env bash
 # Read-only check for the extracted Linux bundle. Do not open a display.
 set -eu
+if [[ "${1:-}" == --auth ]]; then
+    set -o pipefail
+    if (( $# < 2 || $# > 3 )) || [[ -z $2 || $2 == -* || $2 =~ [[:space:][:cntrl:]:/\\] ]]; then
+        echo "Usage: sudo ./check-runtime.sh --auth USER [CLIENT_IP]" >&2
+        exit 2
+    fi
+    cd "$(dirname "$0")"
+    user=$2
+    # Match the gateway's unprivileged NSS lookup. Never print password fields,
+    # including on systems where a legacy passwd map still contains hashes.
+    lookup=()
+    if (( EUID == 0 )); then
+        lookup=(runuser -u xbridge-node --)
+    elif [[ $(id -un) != xbridge-node ]]; then
+        echo "Run as root to check the gateway's NSS view and PAM account policies." >&2
+        exit 2
+    fi
+    nss_ids() {
+        "${lookup[@]}" /usr/bin/env -i /usr/bin/getent "$@" passwd -- "$user" | cut -s -d: -f3,4
+    }
+    if ! ids=$(nss_ids) || [[ ! $ids =~ ^[0-9]+:[0-9]+$ ]]; then
+        echo "Gateway NSS lookup failed. Check the configured identity providers." >&2
+        exit 1
+    fi
+    echo "Gateway NSS uid:gid=$ids"
+    sources=$(awk '$1 == "passwd:" {sub(/#.*/, ""); print; exit}' /etc/nsswitch.conf)
+    failed=0
+    for src in files sss nis; do
+        [[ $sources =~ [[:space:]]$src([[:space:]]|$) ]] || continue
+        if found=$(nss_ids -s "$src") && [[ $found =~ ^[0-9]+:[0-9]+$ ]]; then
+            echo "$src uid:gid=$found"
+            if [[ $found != "$ids" ]]; then
+                echo "Conflicting account identities. Verify NSS order and domain names." >&2
+                failed=1
+            fi
+        else
+            echo "$src returned no account or is unavailable"
+        fi
+    done
+    for stack in xbridge xbridge-session; do
+        file=/etc/pam.d/$stack
+        [[ -r $file ]] || { echo "Missing $file. Check the system package." >&2; exit 1; }
+        if [[ -e $file.rpmnew ]]; then
+            echo "Review $file.rpmnew and retain site-specific PAM rules."
+        fi
+        if grep -Eq '^[[:space:]]*(auth|account)[[:space:]]+(substack|include)[[:space:]]+password-auth([[:space:]]|$)' "$file" &&
+           [[ ! -r /etc/pam.d/password-auth ]]; then
+            echo "$file requires the EL password-auth stack. Check your distribution's PAM configuration." >&2
+            exit 1
+        fi
+    done
+    echo "Checking PAM account policy only. No password, MFA, or desktop session is tested."
+    if ! ./xb-pam-auth --check-account "${@:2}"; then
+        echo "Check the PAM service rules and identity provider logs. For AD, verify remote interactive policy for both services." >&2
+        exit 1
+    fi
+    exit "$failed"
+fi
 if [[ "${1:-}" == --ssh ]]; then
     if [[ ! -x /usr/sbin/sshd ]]; then
         echo "SSH transport unavailable. Install openssh-server if SSH access is needed." >&2
@@ -23,7 +81,7 @@ EOF
     exit 0
 fi
 if [[ "${1:-}" == --help ]]; then
-    echo "Usage: ./check-runtime.sh [--basic | --ssh | --personal | [--desktop auto|xfce|mate|gnome|openbox|xterm|xstartup] [--profiles DIR] [--xstartup FILE] [--real-home]]"
+    echo "Usage: ./check-runtime.sh [--basic | --ssh | --auth USER [CLIENT_IP] | --personal | [--desktop auto|xfce|mate|gnome|openbox|xterm|xstartup] [--profiles DIR] [--xstartup FILE] [--real-home]]"
     exit 0
 fi
 original=$PWD

@@ -179,6 +179,57 @@ def test_runtime_on_minimal_desktops() -> None:
         assert 'Xvfb' in check(1)
 
 
+def test_auth_preflight() -> None:
+    """Exercise mixed NSS, remote account checks and rpmnew without system PAM."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        runtime = root / 'check-runtime.sh'
+        src = (ROOT / 'packaging/check-runtime.sh').read_text()
+        runtime.write_text(src.replace('/etc/pam.d/', tmp + '/')
+                           .replace('/etc/nsswitch.conf', tmp + '/nsswitch.conf')
+                           .replace('/usr/bin/getent', tmp + '/getent')
+                           .replace('(( EUID == 0 ))', 'true'))
+        runtime.chmod(0o755)
+        (root / 'nsswitch.conf').write_text('passwd: files sss nis\n')
+        for service in ('xbridge', 'xbridge-session'):
+            stack = (ROOT / 'packaging/assets/config/pam.d' / (service + '.rpm')).read_text()
+            (root / service).write_text(stack)
+        (root / 'xbridge.rpmnew').touch()
+        for name, script in {
+            'runuser': 'test "$1 $2 $3" = "-u xbridge-node --" || exit 1\nshift 3\nexec "$@"',
+            'getent': '''case "$*" in
+                "-s files "*) exit 2 ;;
+                "-s nis "*) uid=1002 ;;
+                *"passwd -- alice") uid=1001 ;;
+                *) exit 2 ;;
+            esac
+            echo "alice:MASKED-FIELD:$uid:10:Alice:/home/alice:/bin/csh"''',
+            'xb-pam-auth': 'echo "$@"\nexit "${PROBE_STATUS:-0}"',
+        }.items():
+            (root / name).write_text('#!/bin/sh\n' + script + '\n')
+            (root / name).chmod(0o755)
+
+        def probe(*args, status=0):
+            env = {'PATH': f'{tmp}:/usr/bin:/bin', 'PROBE_STATUS': str(status)}
+            r = sp.run([runtime, '--auth', *args], text=True, env=env,
+                       capture_output=True, timeout=5)
+            assert 'MASKED-FIELD' not in r.stdout + r.stderr
+            return r
+
+        assert probe().returncode == 2
+        assert probe('-bad').returncode == 2
+        assert probe('unknown').returncode == 1
+        assert 'requires' in probe('alice').stderr
+        (root / 'password-auth').touch()
+        mixed = probe('alice', '192.0.2.1')
+        assert mixed.returncode == 1 and 'Conflicting' in mixed.stderr, mixed
+        assert '--check-account alice 192.0.2.1' in mixed.stdout and '.rpmnew' in mixed.stdout
+        (root / 'nsswitch.conf').write_text('passwd: files sss # nis\n')
+        assert probe('alice', status=1).returncode == 1
+        ok = probe('alice')
+        assert ok.returncode == 0 and 'sss uid:gid=1001:10' in ok.stdout, ok
+
+
 def test_service_preflight() -> None:
     """Use the effective subsystem list, including on hosts ignoring sshd_config.d."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -573,6 +624,7 @@ def main() -> int:
     test_node_env_examples_parse_safely()
     test_github_safe_preview_filenames_and_defaults()
     test_runtime_on_minimal_desktops()
+    test_auth_preflight()
     test_service_preflight()
     test_personal_port_conflict_and_own_service()
     test_deb_sshd_dropin_and_install_hints()

@@ -262,6 +262,13 @@ def verify_rpm_package(dist,work,linux_archive,extracted_linux):
     root=work/'rpm-root'
     epoch=rpm_mod.verify_rpm(candidate,extract_to=root)
     require(verify_installation(root,extracted_linux)==epoch,'RPM build time differs from BUILD.txt')
+    for name in ('xbridge','xbridge-session'):
+        text=(root/'etc/pam.d'/name).read_text()
+        rules=[' '.join(line.split()) for line in text.splitlines() if line and not line.startswith('#')]
+        expected=['account required pam_nologin.so', 'account include password-auth']
+        expected=(['auth substack password-auth'] + expected if name=='xbridge'
+                  else expected + ['session include system-auth'])
+        require(rules==expected, f'unexpected remote PAM rules in {name}: {rules}')
     rebuilt=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm',epoch=epoch)
     require(candidate.read_bytes()==rebuilt.read_bytes(),'.rpm differs from its deterministic rebuild')
     require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el8.x86_64.rpm','unexpected .rpm name')

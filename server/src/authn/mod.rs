@@ -130,11 +130,33 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Local audit categories. All of these still map to Unauthorized on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailure {
+    Disabled,
+    InvalidCredentials,
+    PamAuth,
+    PamAccount,
+    Backend,
+}
+
+impl AuthFailure {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Disabled => "password_auth_disabled",
+            Self::InvalidCredentials => "invalid_credentials",
+            Self::PamAuth => "pam_auth_denied",
+            Self::PamAccount => "pam_account_denied",
+            Self::Backend => "auth_backend_error",
+        }
+    }
+}
+
 pub enum SecretAuthStart {
     Approved {
         method: &'static str,
     },
-    Denied,
+    Denied(AuthFailure),
     Challenge {
         prompt: String,
         echo: bool,
@@ -181,92 +203,59 @@ pub async fn start_secret_auth(
     pam_socket_override: Option<&Path>,
 ) -> Result<SecretAuthStart> {
     let peer_str = peer_ip.map(|ip| ip.to_string());
-    let run_pam = || async {
-        match pam_socket_override {
-            Some(sock) => {
-                PamConversationSession::start_socket(
-                    sock,
-                    pam_service,
-                    user,
-                    password,
-                    peer_str.as_deref(),
-                )
-                .await
-            }
-            None => {
-                PamConversationSession::start(pam_service, user, password, peer_str.as_deref())
-                    .await
+    if mode == PasswordAuthMode::Off {
+        return Ok(SecretAuthStart::Denied(AuthFailure::Disabled));
+    }
+    if matches!(mode, PasswordAuthMode::Passwd | PasswordAuthMode::Auto) {
+        for candidate in [passwd_file, user_home_passwd].into_iter().flatten() {
+            if let Some(matched) = verify_passwd_entry_async(
+                candidate.to_path_buf(),
+                user.to_owned(),
+                password.to_owned(),
+            )
+            .await?
+            {
+                return Ok(if matched {
+                    SecretAuthStart::Approved { method: "passwd" }
+                } else {
+                    SecretAuthStart::Denied(AuthFailure::InvalidCredentials)
+                });
             }
         }
-    };
-    match mode {
-        PasswordAuthMode::Off => Ok(SecretAuthStart::Denied),
-        PasswordAuthMode::Passwd => {
-            for candidate in [passwd_file, user_home_passwd].into_iter().flatten() {
-                if let Some(matched) = verify_passwd_entry_async(
-                    candidate.to_path_buf(),
-                    user.to_owned(),
-                    password.to_owned(),
-                )
-                .await?
-                {
-                    return Ok(if matched {
-                        SecretAuthStart::Approved { method: "passwd" }
-                    } else {
-                        SecretAuthStart::Denied
-                    });
-                }
-            }
-            Ok(SecretAuthStart::Denied)
-        }
-        PasswordAuthMode::Pam => match run_pam().await? {
-            PamStartOutcome::Approved => Ok(SecretAuthStart::Approved { method: "pam" }),
-            PamStartOutcome::Denied => Ok(SecretAuthStart::Denied),
-            PamStartOutcome::Challenge {
-                prompt,
-                echo,
-                info,
-                session,
-            } => Ok(SecretAuthStart::Challenge {
-                prompt,
-                echo,
-                info,
-                session,
-            }),
-        },
-        PasswordAuthMode::Auto => {
-            for candidate in [passwd_file, user_home_passwd].into_iter().flatten() {
-                if let Some(matched) = verify_passwd_entry_async(
-                    candidate.to_path_buf(),
-                    user.to_owned(),
-                    password.to_owned(),
-                )
-                .await?
-                {
-                    return Ok(if matched {
-                        SecretAuthStart::Approved { method: "passwd" }
-                    } else {
-                        SecretAuthStart::Denied
-                    });
-                }
-            }
-            match run_pam().await {
-                Ok(PamStartOutcome::Approved) => Ok(SecretAuthStart::Approved { method: "pam" }),
-                Ok(PamStartOutcome::Challenge {
-                    prompt,
-                    echo,
-                    info,
-                    session,
-                }) => Ok(SecretAuthStart::Challenge {
-                    prompt,
-                    echo,
-                    info,
-                    session,
-                }),
-                Ok(PamStartOutcome::Denied) | Err(_) => Ok(SecretAuthStart::Denied),
-            }
+        if mode == PasswordAuthMode::Passwd {
+            return Ok(SecretAuthStart::Denied(AuthFailure::InvalidCredentials));
         }
     }
+    let outcome = match pam_socket_override {
+        Some(sock) => {
+            PamConversationSession::start_socket(
+                sock,
+                pam_service,
+                user,
+                password,
+                peer_str.as_deref(),
+            )
+            .await?
+        }
+        None => {
+            PamConversationSession::start(pam_service, user, password, peer_str.as_deref()).await?
+        }
+    };
+    Ok(match outcome {
+        PamStartOutcome::Approved => SecretAuthStart::Approved { method: "pam" },
+        PamStartOutcome::Denied(reason) => SecretAuthStart::Denied(reason),
+        PamStartOutcome::Challenge {
+            prompt,
+            echo,
+            info,
+            session,
+        } => SecretAuthStart::Challenge {
+            prompt,
+            echo,
+            info,
+            session,
+        },
+    })
 }
 
 #[allow(dead_code)]

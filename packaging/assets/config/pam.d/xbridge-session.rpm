@@ -1,5 +1,5 @@
 #%PAM-1.0
 # PAM session stack for X-Bridge per-user desktop services (limits, umask, systemd-logind)
 account    required     pam_nologin.so
-account    include      system-auth
+account    include      password-auth
 session    include      system-auth

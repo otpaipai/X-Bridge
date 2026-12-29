@@ -1,7 +1,7 @@
 #%PAM-1.0
-# X-Bridge native TLS password authentication (local files, NIS, LDAP, SSSD) on RHEL/Rocky/Alma/SLES.
+# Use the EL remote login stack. Keep PAM_SERVICE=xbridge for site policy.
 # For two-factor login add, below the substack line:
 #   auth       required     pam_google_authenticator.so
-auth       substack     system-auth
+auth       substack     password-auth
 account    required     pam_nologin.so
-account    include      system-auth
+account    include      password-auth

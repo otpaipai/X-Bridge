@@ -62,6 +62,8 @@ Install footprints (on headless nodes):
 
   System gateway (recommended for remote / multi-user connections):
     sudo systemctl enable --now xbridge-node
+    Check account policy without a password using
+    sudo /opt/xbridge/check-runtime.sh --auth USER [CLIENT_IP]
     Connect to HOST:14500. SSH uses HOST when the subsystem is configured.
 
   Personal service (local TLS 127.0.0.1:14501, SSH or a tunnel for remote use):

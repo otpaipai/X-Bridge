@@ -192,7 +192,7 @@ impl fmt::Display for Denial {
             Self::Capacity => "session limit reached",
             Self::Protocol => "incompatible X-Bridge protocol",
             Self::Geometry => "desktop size unavailable",
-            Self::Unauthorized => "authentication required or invalid credentials",
+            Self::Unauthorized => "authentication required or login denied",
             Self::Forbidden => "access denied by role policy",
             Self::RateLimited => "too many authentication attempts",
         })

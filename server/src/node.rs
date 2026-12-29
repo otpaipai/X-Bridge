@@ -11,8 +11,8 @@ use crate::{
     activator::send_activate_request,
     audit::{AuditLogTarget, AuditLogger},
     authn::{
-        AccountDirectory, AuthLimiter, AuthorizedCertCache, CertIndex, NssAccount, PamStep,
-        PasswordAuthMode, PendingMfa, SecretAuthStart, check_admin_shadow_policy,
+        AccountDirectory, AuthFailure, AuthLimiter, AuthorizedCertCache, CertIndex, NssAccount,
+        PamStep, PasswordAuthMode, PendingMfa, SecretAuthStart, check_admin_shadow_policy,
         default_user_config_dir, ensure_auto_tls, fingerprint_matches, generate_challenge_token,
         list_paired_device_entries, log_auth_attempt, revoke_paired_device, save_device,
         start_secret_auth,
@@ -977,8 +977,8 @@ impl NodeGateway {
                                 self.pam_socket.as_deref(),
                             )
                             .await;
-                            match start {
-                                Ok(SecretAuthStart::Approved { method }) => {
+                            match start.unwrap_or(SecretAuthStart::Denied(AuthFailure::Backend)) {
+                                SecretAuthStart::Approved { method } => {
                                     self.limiter.record(Some(peer_ip), &req.user, true);
                                     log_auth_attempt(&acct.user, Some(peer_ip), "ok");
                                     let fp = match &req.pair {
@@ -1039,12 +1039,12 @@ impl NodeGateway {
                                     authed = Some((acct, fp));
                                     break;
                                 }
-                                Ok(SecretAuthStart::Challenge {
+                                SecretAuthStart::Challenge {
                                     prompt,
                                     echo,
                                     info,
                                     mut session,
-                                }) => {
+                                } => {
                                     if !wire.negotiated().has(FEAT_MFA_DLP) {
                                         session.cancel().await;
                                         self.limiter.record(Some(peer_ip), &req.user, false);
@@ -1091,7 +1091,7 @@ impl NodeGateway {
                                     })
                                     .await?;
                                 }
-                                Ok(SecretAuthStart::Denied) | Err(_) => {
+                                SecretAuthStart::Denied(failure) => {
                                     self.limiter.record(Some(peer_ip), &req.user, false);
                                     log_auth_attempt(&req.user, Some(peer_ip), "fail");
                                     eprintln!("AUDIT AUTH_FAIL user={} peer={peer_ip}", req.user);
@@ -1101,7 +1101,7 @@ impl NodeGateway {
                                         Some(&peer_str),
                                         None,
                                         "denied",
-                                        json!({"reason": "invalid_credentials"}),
+                                        json!({"reason": failure.reason()}),
                                     );
                                     wire.control(Control::Denied(Denial::Unauthorized)).await?;
                                 }
@@ -1173,10 +1173,13 @@ impl NodeGateway {
                                 wire.control(Control::Denied(denied)).await?;
                                 continue;
                             }
-                            match mfa.session.respond(&response).await {
-                                Ok(PamStep::Challenge { prompt, echo, info })
-                                    if !mfa.is_expired() =>
-                                {
+                            match mfa
+                                .session
+                                .respond(&response)
+                                .await
+                                .unwrap_or(PamStep::Denied(AuthFailure::Backend))
+                            {
+                                PamStep::Challenge { prompt, echo, info } if !mfa.is_expired() => {
                                     let next_token = generate_challenge_token()?;
                                     let (prompt, info) = sanitize_challenge_text(&prompt, &info);
                                     mfa.round += 1;
@@ -1198,7 +1201,7 @@ impl NodeGateway {
                                     })
                                     .await?;
                                 }
-                                Ok(PamStep::Challenge { .. }) => {
+                                PamStep::Challenge { .. } => {
                                     preauth_reqs += 1;
                                     mfa.session.cancel().await;
                                     self.limiter.record(Some(peer_ip), &mfa.user, false);
@@ -1214,7 +1217,7 @@ impl NodeGateway {
                                     );
                                     wire.control(Control::Denied(Denial::Unauthorized)).await?;
                                 }
-                                Ok(PamStep::Approved) => {
+                                PamStep::Approved => {
                                     let acct = mfa.account;
                                     self.limiter.record(Some(peer_ip), &mfa.user, true);
                                     log_auth_attempt(&acct.user, Some(peer_ip), "ok");
@@ -1277,7 +1280,7 @@ impl NodeGateway {
                                     authed = Some((acct, fp));
                                     break;
                                 }
-                                Ok(PamStep::Denied) | Err(_) => {
+                                PamStep::Denied(failure) => {
                                     preauth_reqs += 1;
                                     self.limiter.record(Some(peer_ip), &mfa.user, false);
                                     log_auth_attempt(&mfa.user, Some(peer_ip), "fail");
@@ -1288,7 +1291,7 @@ impl NodeGateway {
                                         Some(&peer_str),
                                         None,
                                         "denied",
-                                        json!({"method": "pam_mfa", "rounds": mfa.round}),
+                                        json!({"method": "pam_mfa", "rounds": mfa.round, "reason": failure.reason()}),
                                     );
                                     wire.control(Control::Denied(Denial::Unauthorized)).await?;
                                 }
@@ -2470,6 +2473,15 @@ mod tests {
                     let _ = tx.send(line);
                 }
             }
+            // Account policy denial, provider outage and incomplete broker reply.
+            for reply in ["DENY\tACCOUNT\n", "DENY\tSERVICE\n", "OK"] {
+                let (s, _) = pam_listener.accept().await?;
+                let mut r = BufReader::new(s);
+                for _ in 0..5 {
+                    r.read_line(&mut String::new()).await?;
+                }
+                r.get_mut().write_all(reply.as_bytes()).await?;
+            }
             // Connection 1: wrong OTP -> DENY, then 3-round Duo + 1-click pairing -> OK
             for attempt in 0..2 {
                 let (s, _) = pam_listener.accept().await?;
@@ -2568,6 +2580,38 @@ mod tests {
         let mut client = Wire::new(c_s);
         client.hello().await?;
 
+        // Same public result for all failure stages. A failed pairing must
+        // never persist a device or leave this connection authenticated.
+        let denied_device = generate_client_identity("denied", 30)?;
+        for _ in 0..3 {
+            let denied = client
+                .request(Control::Authenticate(LoginRequest {
+                    user: "alice".into(),
+                    password: "test-password".into(),
+                    pair: Some(DevicePair {
+                        label: "denied".into(),
+                        cert_der: denied_device.cert_der.clone(),
+                    }),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(as_denial(&denied), Some(Denial::Unauthorized));
+            assert!(
+                cert_index
+                    .read()
+                    .unwrap()
+                    .lookup(&denied_device.cert_der)
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            client.request(Control::WhoAmI).await?,
+            Control::Identity(AuthState {
+                authenticated: false,
+                ..
+            })
+        ));
+
         let Control::AuthChallenge { token: bad_tok, .. } = client
             .request(Control::Authenticate(LoginRequest {
                 user: "alice".into(),
@@ -2655,6 +2699,22 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert!(records.iter().any(|r| r["event"] == "device_pair"));
+        for (reason, count) in [
+            ("pam_account_denied", 1),
+            ("auth_backend_error", 2),
+            ("pam_auth_denied", 1),
+        ] {
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r["event"] == "auth_login"
+                        && r["outcome"] == "denied"
+                        && r["details"]["reason"] == reason)
+                    .count(),
+                count
+            );
+        }
+        assert!(!raw.contains("test-password"));
         assert!(records.iter().any(|r| r["event"] == "auth_login"
             && r["outcome"] == "ok"
             && r["details"]["rounds"] == 2));

@@ -4,7 +4,7 @@
 //! connects asynchronously over Unix domain socket sending:
 //! `<service>\n<user>\n<rhost>\n<password>\n` and reads `"OK\n"` / `"DENY\n"`.
 //! Otherwise it falls back to spawning the one-shot `xb-pam-auth` subprocess.
-use super::{nss::validate_username, write_atomic_0600};
+use super::{AuthFailure, nss::validate_username, write_atomic_0600};
 use anyhow::{Context, Result, ensure};
 use ring::pbkdf2::{self, PBKDF2_HMAC_SHA256};
 use serde::{Deserialize, Serialize};
@@ -337,12 +337,12 @@ pub enum PamStep {
         info: String,
     },
     Approved,
-    Denied,
+    Denied(AuthFailure),
 }
 
 pub enum PamStartOutcome {
     Approved,
-    Denied,
+    Denied(AuthFailure),
     Challenge {
         prompt: String,
         echo: bool,
@@ -513,7 +513,7 @@ impl PamConversationSession {
     async fn into_start_outcome(mut self) -> Result<PamStartOutcome> {
         match self.read_next_step().await? {
             PamStep::Approved => Ok(PamStartOutcome::Approved),
-            PamStep::Denied => Ok(PamStartOutcome::Denied),
+            PamStep::Denied(reason) => Ok(PamStartOutcome::Denied(reason)),
             PamStep::Challenge { prompt, echo, info } => Ok(PamStartOutcome::Challenge {
                 prompt,
                 echo,
@@ -568,24 +568,23 @@ impl PamConversationSession {
             .await
             .context("PAM conversation round timed out")??,
         };
-        if raw_line.is_empty() {
+        let Some(line) = raw_line.strip_suffix('\n') else {
             self.finish_clean().await;
-            return Ok(PamStep::Denied);
-        }
-        let trimmed = raw_line
-            .strip_suffix('\n')
-            .unwrap_or(&raw_line)
-            .strip_suffix('\r')
-            .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(&raw_line));
-
+            anyhow::bail!("incomplete PAM verdict");
+        };
+        let trimmed = line.strip_suffix('\r').unwrap_or(line);
         match trimmed {
             "OK" => {
                 self.finish_clean().await;
                 Ok(PamStep::Approved)
             }
-            "DENY" => {
+            "DENY" | "DENY\tACCOUNT" | "DENY\tSERVICE" => {
                 self.finish_clean().await;
-                Ok(PamStep::Denied)
+                Ok(PamStep::Denied(match trimmed {
+                    "DENY\tACCOUNT" => AuthFailure::PamAccount,
+                    "DENY\tSERVICE" => AuthFailure::Backend,
+                    _ => AuthFailure::PamAuth,
+                }))
             }
             _ => {
                 let Some(rest) = trimmed.strip_prefix("CHALLENGE\t") else {
@@ -624,7 +623,7 @@ impl PamConversationSession {
                 self.rounds += 1;
                 if self.rounds > MAX_PAM_ROUNDS {
                     self.cancel().await;
-                    return Ok(PamStep::Denied);
+                    return Ok(PamStep::Denied(AuthFailure::PamAuth));
                 }
                 Ok(PamStep::Challenge {
                     prompt: String::from_utf8_lossy(&prompt_bytes).into_owned(),
@@ -976,7 +975,10 @@ mod tests {
         else {
             panic!("expected challenge");
         };
-        assert_eq!(session.respond("000000").await?, PamStep::Denied);
+        assert_eq!(
+            session.respond("000000").await?,
+            PamStep::Denied(AuthFailure::PamAuth)
+        );
 
         // Case 3: Abrupt Drop -> broker observes CANCEL\n
         {
@@ -1014,7 +1016,10 @@ mod tests {
                 matches!(step, PamStep::Challenge { ref prompt, .. } if prompt.contains(&expected_round.to_string()))
             );
         }
-        assert_eq!(session.respond("next").await?, PamStep::Denied);
+        assert_eq!(
+            session.respond("next").await?,
+            PamStep::Denied(AuthFailure::PamAuth)
+        );
 
         // Constant-time token checks
         let tok = generate_challenge_token()?;

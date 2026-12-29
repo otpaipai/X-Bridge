@@ -1,5 +1,9 @@
 //! Isolated out-of-process Linux PAM authentication helper (`xb-pam-auth`).
 //!
+//! Local diagnostic mode (`--check-account <user> [client-ip]`):
+//!   Test the packaged gateway and desktop PAM account stacks without credentials.
+//!   This mode cannot be requested over the broker socket or create a session.
+//!
 //! One-shot mode (no arguments):
 //!   Reads `<service>\n<username>\n<password>` from stdin (with no command-line secrets),
 //!   runs `pam_start` -> `pam_authenticate` -> `pam_acct_mgmt` -> `pam_end` via `libpam.so.0`,
@@ -17,7 +21,9 @@
 //!   request:   `INTERACTIVE\n<service>\n<user>\n<rhost>\n<hex(initial_password)>\n`
 //!   helper:    `CHALLENGE\t<0|1 echo>\t<hex(prompt)>\t<hex(info)>\n`   (at most 6 rounds)
 //!   client:    `RESPOND\t<hex(answer)>\n` or `CANCEL\n`                (60 s per round)
-//!   helper:    `OK\n` or `DENY\n`
+//!   helper:    `OK\n`, `DENY\n`, `DENY\tACCOUNT\n` or `DENY\tSERVICE\n`
+//! The two extra denials are local audit information only. Legacy callers
+//! reject unknown replies. Never include PAM text or credentials in a verdict.
 //! The initial password (may be empty) answers only the first `PAM_PROMPT_ECHO_OFF`;
 //! every later prompt (and any `PAM_PROMPT_ECHO_ON`) becomes a `CHALLENGE`, carrying
 //! the `PAM_TEXT_INFO` / `PAM_ERROR_MSG` text accumulated since the previous round.
@@ -52,6 +58,12 @@ mod linux {
     };
 
     const PAM_SUCCESS: c_int = 0;
+    const PAM_OPEN_ERR: c_int = 1;
+    const PAM_BUF_ERR: c_int = 5;
+    const PAM_CRED_INSUFFICIENT: c_int = 8;
+    const PAM_AUTHINFO_UNAVAIL: c_int = 9;
+    const PAM_ABORT: c_int = 26;
+    const PAM_MODULE_UNKNOWN: c_int = 28;
     const PAM_RHOST: c_int = 4;
     const PAM_PROMPT_ECHO_OFF: c_int = 1;
     const PAM_PROMPT_ECHO_ON: c_int = 2;
@@ -72,6 +84,39 @@ mod linux {
     const INTERACTIVE_DEADLINE: Duration =
         Duration::from_secs(60 * (MAX_PROMPT_ROUNDS as u64) + 60);
     const INTERACTIVE_MAGIC: &[u8] = b"INTERACTIVE\n";
+
+    // Only the isolated child's exit status crosses back to the broker.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[repr(i32)]
+    enum Verdict {
+        Approved = 0,
+        Denied = 1,
+        AccountDenied = 2,
+        ServiceError = 3,
+    }
+
+    impl Verdict {
+        fn reply(self) -> &'static [u8] {
+            match self {
+                Self::Approved => b"OK\n",
+                Self::Denied => b"DENY\n",
+                Self::AccountDenied => b"DENY\tACCOUNT\n",
+                Self::ServiceError => b"DENY\tSERVICE\n",
+            }
+        }
+
+        fn from_status(status: c_int) -> Self {
+            if !libc::WIFEXITED(status) {
+                return Self::ServiceError;
+            }
+            match libc::WEXITSTATUS(status) {
+                0 => Self::Approved,
+                1 => Self::Denied,
+                2 => Self::AccountDenied,
+                _ => Self::ServiceError,
+            }
+        }
+    }
 
     #[repr(C)]
     struct PamMessage {
@@ -163,38 +208,88 @@ mod linux {
                 conv: conversation,
                 appdata_ptr: password.as_ptr() as *mut c_void,
             };
-            self.run(service, user, rhost, &conv)
+            i32::from(self.run(service, user, rhost, &conv) != Verdict::Approved)
         }
 
-        /// `pam_start` -> [`PAM_RHOST`] -> `pam_authenticate` -> `pam_acct_mgmt` -> `pam_end`.
-        /// Returns 0 iff both authentication and account checks succeed.
+        /// Each caller owns exactly one PAM transaction, including error paths.
+        fn with_handle<T>(
+            self,
+            service: &CStr,
+            user: &CStr,
+            rhost: Option<&CString>,
+            conv: &PamConv,
+            action: impl FnOnce(*mut PamHandle) -> (c_int, T),
+        ) -> Result<T, c_int> {
+            unsafe {
+                let mut pamh: *mut PamHandle = ptr::null_mut();
+                let rc = (self.pam_start)(service.as_ptr(), user.as_ptr(), conv, &mut pamh);
+                if rc != PAM_SUCCESS || pamh.is_null() {
+                    return Err(rc);
+                }
+                if let Some(r) = rhost {
+                    let rc = (self.pam_set_item)(pamh, PAM_RHOST, r.as_ptr().cast());
+                    if rc != PAM_SUCCESS {
+                        let _ = (self.pam_end)(pamh, rc);
+                        return Err(rc);
+                    }
+                }
+                let (rc, result) = action(pamh);
+                let _ = (self.pam_end)(pamh, rc);
+                Ok(result)
+            }
+        }
+
         fn run(
             self,
             service: &CString,
             user: &CString,
             rhost: Option<&CString>,
             conv: &PamConv,
-        ) -> i32 {
-            unsafe {
-                let mut pamh: *mut PamHandle = ptr::null_mut();
-                let mut rc = (self.pam_start)(service.as_ptr(), user.as_ptr(), conv, &mut pamh);
-                if rc != PAM_SUCCESS || pamh.is_null() {
-                    return 1;
-                }
-                if let Some(r) = rhost {
-                    rc = (self.pam_set_item)(pamh, PAM_RHOST, r.as_ptr().cast());
-                    if rc != PAM_SUCCESS {
-                        let _ = (self.pam_end)(pamh, rc);
-                        return 1;
-                    }
-                }
-                rc = (self.pam_authenticate)(pamh, PAM_DISALLOW_NULL_AUTHTOK);
-                if rc == PAM_SUCCESS {
+        ) -> Verdict {
+            self.with_handle(service, user, rhost, conv, |pamh| unsafe {
+                let mut rc = (self.pam_authenticate)(pamh, PAM_DISALLOW_NULL_AUTHTOK);
+                let authenticated = rc == PAM_SUCCESS;
+                if authenticated {
                     rc = (self.pam_acct_mgmt)(pamh, 0);
                 }
-                let _ = (self.pam_end)(pamh, rc);
-                if rc == PAM_SUCCESS { 0 } else { 1 }
+                let result = match rc {
+                    PAM_SUCCESS => Verdict::Approved,
+                    PAM_OPEN_ERR..=PAM_BUF_ERR
+                    | PAM_CRED_INSUFFICIENT
+                    | PAM_AUTHINFO_UNAVAIL
+                    | PAM_ABORT
+                    | PAM_MODULE_UNKNOWN => Verdict::ServiceError,
+                    _ if authenticated => Verdict::AccountDenied,
+                    _ => Verdict::Denied,
+                };
+                (rc, result)
+            })
+            .unwrap_or(Verdict::ServiceError)
+        }
+
+        /// Diagnostic only. The gateway always runs both checks in run().
+        fn check_accounts(self, user: &CStr, rhost: Option<&CString>) -> bool {
+            // Accept PAM informational messages, refuse any password or OTP prompt.
+            let conv = PamConv {
+                conv: conversation,
+                appdata_ptr: ptr::null_mut(),
+            };
+            let mut ok = true;
+            for (service, peer) in [(c"xbridge", rhost), (c"xbridge-session", None)] {
+                let result = self.with_handle(service, user, peer, &conv, |pamh| {
+                    // SAFETY: with_handle owns the live handle until the callback returns.
+                    let rc = unsafe { (self.pam_acct_mgmt)(pamh, 0) };
+                    (rc, rc)
+                });
+                let name = service.to_string_lossy();
+                match result {
+                    Ok(PAM_SUCCESS) => println!("{name} account OK"),
+                    Ok(rc) => println!("{name} account denied (PAM {rc})"),
+                    Err(rc) => println!("{name} PAM initialization failed ({rc})"),
+                }
+                ok &= result == Ok(PAM_SUCCESS);
             }
+            ok
         }
     }
 
@@ -204,8 +299,7 @@ mod linux {
         resp: *mut *mut PamResponse,
         appdata_ptr: *mut c_void,
     ) -> c_int {
-        if num_msg <= 0 || num_msg > 32 || msg.is_null() || resp.is_null() || appdata_ptr.is_null()
-        {
+        if num_msg <= 0 || num_msg > 32 || msg.is_null() || resp.is_null() {
             return 19; // PAM_CONV_ERR
         }
         unsafe {
@@ -225,7 +319,7 @@ mod linux {
                 let slot = replies.add(i);
                 (*slot).resp_retcode = 0;
                 (*slot).resp = match style {
-                    PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
+                    PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON if !secret.is_null() => {
                         let copy = strdup(secret);
                         if copy.is_null() {
                             free_replies(replies, num_msg as usize);
@@ -650,12 +744,12 @@ mod linux {
         write_fd: c_int,
         pending: Vec<u8>,
         timeout: Duration,
-    ) -> bool {
+    ) -> Verdict {
         let (Ok(c_service), Ok(c_user)) = (
             CString::new(req.service.as_str()),
             CString::new(req.user.as_str()),
         ) else {
-            return false;
+            return Verdict::Denied;
         };
         let c_rhost = req.rhost.as_deref().and_then(sanitize_rhost);
         let initial_password = if req.initial_password.is_empty() {
@@ -665,7 +759,7 @@ mod linux {
                 Ok(c) => Some(c),
                 Err(e) => {
                     zeroize_bytes(&mut e.into_vec());
-                    return false;
+                    return Verdict::Denied;
                 }
             }
         };
@@ -682,11 +776,11 @@ mod linux {
             conv: interactive_conversation,
             appdata_ptr: (&mut state as *mut ConvState).cast(),
         };
-        api.run(&c_service, &c_user, c_rhost.as_ref(), &conv) == 0
+        api.run(&c_service, &c_user, c_rhost.as_ref(), &conv)
     }
 
     /// Runs the interactive transaction (in a forked child when `isolate`),
-    /// then writes the final `OK\n` / `DENY\n` verdict to `write_fd`.
+    /// then writes the final verdict to `write_fd`.
     fn serve_interactive(
         api: PamApi,
         req: &InteractiveRequest,
@@ -696,13 +790,13 @@ mod linux {
         timeout: Duration,
         isolate: bool,
     ) -> bool {
-        let ok = if isolate {
+        let verdict = if isolate {
             let pid = unsafe { libc::fork() };
             if pid < 0 {
-                false
+                Verdict::ServiceError
             } else if pid == 0 {
-                let ok = run_interactive(api, req, read_fd, write_fd, pending, timeout);
-                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+                let result = run_interactive(api, req, read_fd, write_fd, pending, timeout);
+                unsafe { libc::_exit(result as c_int) };
             } else {
                 let mut pending = pending;
                 zeroize_bytes(&mut pending);
@@ -711,8 +805,8 @@ mod linux {
         } else {
             run_interactive(api, req, read_fd, write_fd, pending, timeout)
         };
-        let _ = write_all_fd(write_fd, if ok { b"OK\n" } else { b"DENY\n" });
-        ok
+        let _ = write_all_fd(write_fd, verdict.reply());
+        verdict == Verdict::Approved
     }
 
     pub(crate) fn parse_oneshot_request(buf: &[u8]) -> Option<PamRequest> {
@@ -761,6 +855,10 @@ mod linux {
     enum Mode {
         OneShot,
         InteractiveStdio,
+        CheckAccount {
+            user: CString,
+            peer: Option<CString>,
+        },
         Daemon {
             socket: PathBuf,
             allowed_uids: Vec<String>,
@@ -770,6 +868,28 @@ mod linux {
     fn parse_cli(args: &[String]) -> Result<Mode, String> {
         if args.is_empty() {
             return Ok(Mode::OneShot);
+        }
+        if args[0] == "--check-account" {
+            if !(2..=3).contains(&args.len()) {
+                return Err("expected --check-account USER [CLIENT_IP]".into());
+            }
+            let user = &args[1];
+            if user.starts_with('-')
+                || user.contains([':', '/', '\\'])
+                || validate_identity("xbridge", user, None).is_none()
+            {
+                return Err("invalid account name".into());
+            }
+            let peer = args
+                .get(2)
+                .map(|s| s.parse::<std::net::IpAddr>())
+                .transpose()
+                .map_err(|_| "invalid client IP address")?
+                .map(|ip| CString::new(ip.to_string()).expect("numeric IP address"));
+            return Ok(Mode::CheckAccount {
+                user: CString::new(user.as_str()).map_err(|_| "invalid account name")?,
+                peer,
+            });
         }
         let mut socket: Option<PathBuf> = None;
         let mut allowed_uids = Vec::new();
@@ -904,7 +1024,7 @@ mod linux {
         (!buf.is_empty()).then(|| (buf, Vec::new()))
     }
 
-    fn wait_child(pid: libc::pid_t, deadline: Option<Duration>) -> bool {
+    fn wait_child(pid: libc::pid_t, deadline: Option<Duration>) -> Verdict {
         let start = Instant::now();
         let mut status: c_int = 0;
         loop {
@@ -914,7 +1034,7 @@ mod linux {
                 if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return false;
+                return Verdict::ServiceError;
             }
             if waited == 0 {
                 if deadline.is_some_and(|d| start.elapsed() >= d) {
@@ -922,14 +1042,14 @@ mod linux {
                         libc::kill(pid, libc::SIGKILL);
                         libc::waitpid(pid, &mut status, 0);
                     }
-                    return false;
+                    return Verdict::ServiceError;
                 }
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
             break;
         }
-        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+        Verdict::from_status(status)
     }
 
     fn authenticate_forked(
@@ -947,7 +1067,7 @@ mod linux {
             let rc = api.authenticate(service, user, rhost, password);
             unsafe { libc::_exit(rc) };
         }
-        wait_child(pid, None)
+        wait_child(pid, None) == Verdict::Approved
     }
 
     struct WorkerSlot(Arc<AtomicUsize>);
@@ -1184,7 +1304,7 @@ mod linux {
         let Some(api) = PamApi::load() else {
             eprintln!("libpam.so.0 unavailable");
             zeroize_bytes(&mut leftover);
-            let _ = write_all_fd(STDOUT, b"DENY\n");
+            let _ = write_all_fd(STDOUT, Verdict::ServiceError.reply());
             return 4;
         };
         if serve_interactive(api, &req, STDIN, STDOUT, leftover, CHALLENGE_TIMEOUT, true) {
@@ -1198,6 +1318,13 @@ mod linux {
         let args: Vec<String> = std::env::args().skip(1).collect();
         match parse_cli(&args) {
             Ok(Mode::OneShot) => run_oneshot(),
+            Ok(Mode::CheckAccount { user, peer }) => {
+                let Some(api) = PamApi::load() else {
+                    eprintln!("libpam.so.0 unavailable");
+                    return 4;
+                };
+                i32::from(!api.check_accounts(&user, peer.as_ref()))
+            }
             Ok(Mode::InteractiveStdio) => run_interactive_stdio(),
             Ok(Mode::Daemon {
                 socket,
@@ -1297,6 +1424,8 @@ mod linux {
             static MOCK_SCENARIO: std::cell::RefCell<Option<Scenario>> =
                 const { std::cell::RefCell::new(None) };
             static MOCK_ENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static MOCK_ACCOUNT: std::cell::Cell<c_int> = const { std::cell::Cell::new(PAM_SUCCESS) };
+            static ACCOUNT_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
             static MOCK_RHOST: std::cell::RefCell<Option<String>> =
                 const { std::cell::RefCell::new(None) };
         }
@@ -1377,7 +1506,8 @@ mod linux {
         }
 
         unsafe extern "C" fn mock_acct(_pamh: *mut PamHandle, _flags: c_int) -> c_int {
-            PAM_SUCCESS
+            ACCOUNT_CALLS.set(ACCOUNT_CALLS.get() + 1);
+            MOCK_ACCOUNT.get()
         }
 
         unsafe extern "C" fn mock_end(_pamh: *mut PamHandle, _status: c_int) -> c_int {
@@ -1481,6 +1611,52 @@ mod linux {
             assert!(MOCK_ENDED.get(), "pam_end must always be called");
             assert_eq!(MOCK_RHOST.take().as_deref(), Some("10.0.0.9"));
             (ok, verdict)
+        }
+
+        #[test]
+        fn successful_authentication_does_not_override_account_denial() {
+            MOCK_ACCOUNT.set(6); // PAM_PERM_DENIED
+            let (ok, verdict) = run_case(
+                "pw",
+                Box::new(|conv| {
+                    assert_eq!(
+                        ask(conv, PAM_PROMPT_ECHO_OFF, "Password: ")?.as_deref(),
+                        Some("pw")
+                    );
+                    Ok(())
+                }),
+                vec![],
+            );
+            assert!(!ok);
+            assert_eq!(verdict, "DENY\tACCOUNT\n");
+            assert_eq!(ACCOUNT_CALLS.get(), 1);
+            let result = run_case("pw", Box::new(|_| Err(PAM_AUTHINFO_UNAVAIL)), vec![]);
+            assert_eq!(result, (false, "DENY\tSERVICE\n".into()));
+            assert_eq!(ACCOUNT_CALLS.get(), 1);
+            assert_eq!(Verdict::from_status(2 << 8), Verdict::AccountDenied);
+            assert_eq!(Verdict::from_status(127 << 8), Verdict::ServiceError);
+            assert_eq!(Verdict::from_status(libc::SIGKILL), Verdict::ServiceError);
+        }
+
+        #[test]
+        fn account_probe_is_local_and_never_authenticates() {
+            let parse =
+                |args: &[&str]| parse_cli(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            assert!(parse(&["--check-account", "alice", "not-an-ip"]).is_err());
+            assert!(parse(&["--check-account", "alice", "--interactive-stdio"]).is_err());
+            assert!(parse(&["--check-account", "alice", "--daemon-socket", "/run/test"]).is_err());
+            let Mode::CheckAccount { user, peer } =
+                parse(&["--check-account", "alice", "192.0.2.1"]).unwrap()
+            else {
+                panic!("expected account check");
+            };
+            MOCK_ACCOUNT.set(6);
+            assert!(!mock_api().check_accounts(&user, peer.as_ref()));
+            assert_eq!(MOCK_RHOST.take().as_deref(), Some("192.0.2.1"));
+            assert_eq!(ACCOUNT_CALLS.get(), 2);
+            MOCK_ACCOUNT.set(PAM_SUCCESS);
+            assert!(mock_api().check_accounts(&user, None));
+            assert_eq!(ACCOUNT_CALLS.get(), 4);
         }
 
         #[test]

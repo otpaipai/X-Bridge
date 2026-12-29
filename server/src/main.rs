@@ -21,8 +21,8 @@ use activator::{local_wire, private_dir, resolve_local_socket, uid};
 use anyhow::{Context, Result, bail, ensure};
 use audit::AuditLogger;
 use authn::{
-    AuthLimiter, AuthorizedCertCache, CertIndex, MFA_CONVERSATION_TTL, PamStep, PasswordAuthMode,
-    PendingMfa, SecretAuthStart, authorized_dir_for_home, current_os_account,
+    AuthFailure, AuthLimiter, AuthorizedCertCache, CertIndex, MFA_CONVERSATION_TTL, PamStep,
+    PasswordAuthMode, PendingMfa, SecretAuthStart, authorized_dir_for_home, current_os_account,
     default_user_config_dir, ensure_auto_tls, generate_challenge_token, list_paired_device_entries,
     list_paired_devices, log_auth_attempt, revoke_paired_device, save_device, set_passwd_entry,
     start_secret_auth,
@@ -348,8 +348,8 @@ impl Service {
                             self.pam_socket.as_deref(),
                         )
                         .await;
-                        match start {
-                            Ok(SecretAuthStart::Approved { method }) => {
+                        match start.unwrap_or(SecretAuthStart::Denied(AuthFailure::Backend)) {
+                            SecretAuthStart::Approved { method } => {
                                 self.limiter.record(ctx.peer_ip, &req.user, true);
                                 log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
                                 let fp = match &req.pair {
@@ -392,12 +392,12 @@ impl Service {
                                 }))
                                 .await?;
                             }
-                            Ok(SecretAuthStart::Challenge {
+                            SecretAuthStart::Challenge {
                                 prompt,
                                 echo,
                                 info,
                                 mut session,
-                            }) => {
+                            } => {
                                 if !wire.negotiated().has(FEAT_MFA_DLP) {
                                     session.cancel().await;
                                     self.limiter.record(ctx.peer_ip, &req.user, false);
@@ -440,7 +440,7 @@ impl Service {
                                 })
                                 .await?;
                             }
-                            Ok(SecretAuthStart::Denied) | Err(_) => {
+                            SecretAuthStart::Denied(failure) => {
                                 self.limiter.record(ctx.peer_ip, &req.user, false);
                                 log_auth_attempt(&req.user, ctx.peer_ip, "fail");
                                 self.audit.emit(
@@ -449,7 +449,7 @@ impl Service {
                                     Some(&peer_label),
                                     None,
                                     "denied",
-                                    json!({"reason": "invalid_credentials"}),
+                                    json!({"reason": failure.reason()}),
                                 );
                                 wire.control(Denied(Denial::Unauthorized)).await?;
                             }
@@ -512,8 +512,13 @@ impl Service {
                             wire.control(Denied(denied)).await?;
                             continue;
                         }
-                        match mfa.session.respond(&response).await {
-                            Ok(PamStep::Challenge { prompt, echo, info })
+                        match mfa
+                            .session
+                            .respond(&response)
+                            .await
+                            .unwrap_or(PamStep::Denied(AuthFailure::Backend))
+                        {
+                            PamStep::Challenge { prompt, echo, info }
                                 if !mfa.is_expired_after(self.mfa_ttl) =>
                             {
                                 let next_token = generate_challenge_token()?;
@@ -537,7 +542,7 @@ impl Service {
                                 })
                                 .await?;
                             }
-                            Ok(PamStep::Challenge { .. }) => {
+                            PamStep::Challenge { .. } => {
                                 mfa.session.cancel().await;
                                 self.limiter.record(ctx.peer_ip, &mfa.user, false);
                                 log_auth_attempt(&mfa.user, ctx.peer_ip, "fail");
@@ -551,7 +556,7 @@ impl Service {
                                 );
                                 wire.control(Denied(Denial::Unauthorized)).await?;
                             }
-                            Ok(PamStep::Approved) => {
+                            PamStep::Approved => {
                                 self.limiter.record(ctx.peer_ip, &mfa.user, true);
                                 log_auth_attempt(&self.owner_user, ctx.peer_ip, "ok");
                                 let fp = match &mfa.pair {
@@ -598,7 +603,7 @@ impl Service {
                                 }))
                                 .await?;
                             }
-                            Ok(PamStep::Denied) | Err(_) => {
+                            PamStep::Denied(failure) => {
                                 self.limiter.record(ctx.peer_ip, &mfa.user, false);
                                 log_auth_attempt(&mfa.user, ctx.peer_ip, "fail");
                                 self.audit.emit(
@@ -607,7 +612,7 @@ impl Service {
                                     Some(&peer_label),
                                     None,
                                     "denied",
-                                    json!({"method": "pam_mfa", "rounds": mfa.round}),
+                                    json!({"method": "pam_mfa", "rounds": mfa.round, "reason": failure.reason()}),
                                 );
                                 wire.control(Denied(Denial::Unauthorized)).await?;
                             }
@@ -2363,7 +2368,7 @@ mod tests {
         let listener = UnixListener::bind(&pam_sock)?;
 
         let broker = tokio::spawn(async move {
-            for attempt in 0..3 {
+            for attempt in 0..4 {
                 let (stream, _) = listener.accept().await?;
                 let mut reader = BufReader::new(stream);
                 for _ in 0..5 {
@@ -2380,7 +2385,12 @@ mod tests {
                     assert_eq!(resp, "CANCEL\n");
                 } else {
                     assert_eq!(resp, "RESPOND\t363534333231\n");
-                    reader.get_mut().write_all(b"OK\n").await?;
+                    let reply = if attempt == 2 {
+                        "DENY\tACCOUNT\n"
+                    } else {
+                        "OK\n"
+                    };
+                    reader.get_mut().write_all(reply.as_bytes()).await?;
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -2522,7 +2532,27 @@ mod tests {
             exp_task.await??;
         }
 
-        // Attempt 2: Valid OTP -> Identity, then QueryPolicy -> (ClientToServerOnly, UploadOnly)
+        // Even a correct OTP cannot authorize an account rejected by PAM.
+        let Control::AuthChallenge { token, .. } = client
+            .request(Control::Authenticate(LoginRequest {
+                user: "alice".into(),
+                password: "pw1".into(),
+                pair: None,
+            }))
+            .await?
+        else {
+            bail!("expected challenge");
+        };
+        let denial = client
+            .request(Control::AuthRespond {
+                token,
+                response: "654321".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(xb_transport::as_denial(&denial), Some(Denial::Unauthorized));
+
+        // Valid OTP and account -> Identity, then QueryPolicy -> (ClientToServerOnly, UploadOnly)
         let Control::AuthChallenge { token: tok2, .. } = client
             .request(Control::Authenticate(LoginRequest {
                 user: "alice".into(),
@@ -2561,6 +2591,9 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert!(events.iter().any(|e| e["event"] == "auth_mfa_challenge"));
+        assert!(events.iter().any(|e| e["event"] == "auth_login"
+            && e["details"]["method"] == "pam_mfa"
+            && e["details"]["reason"] == "pam_account_denied"));
         assert!(
             events
                 .iter()
