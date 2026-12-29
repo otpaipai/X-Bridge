@@ -956,9 +956,28 @@ impl Desktop {
             alpha_glyphs: BTreeMap::new(),
             touches_scene: false,
         };
+        let mut ops_start = 0usize;
         if f.base == 0 {
-            if !matches!(f.ops.as_slice(), [Op::Patch {dst: ROOT, rect, ..}] if *rect == f.size.full())
-            {
+            let Some(Op::Patch {
+                dst: ROOT,
+                rect,
+                bgra,
+            }) = f.ops.first()
+            else {
+                return Err(Error::Reset);
+            };
+            if *rect != f.size.full() || bgra.len() != f.size.pixels()? * 4 {
+                return Err(Error::Reset);
+            }
+            if !is_opaque(bgra.as_chunks::<4>().0) {
+                return Err(Error::Pixels);
+            }
+            if !f.ops[1..].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::CreateLayer { .. } | Op::UpdateLayer { .. } | Op::SetScene(_)
+                )
+            }) {
                 return Err(Error::Reset);
             }
             tx.catalog.insert(
@@ -968,6 +987,7 @@ impl Desktop {
                     size: f.size,
                 },
             );
+            ops_start = 1;
         } else {
             if self.needs_reset {
                 return Err(Error::Reset);
@@ -998,7 +1018,7 @@ impl Desktop {
         let mut scratch = 0;
         let mut ops = f.ops.len();
         let mut rows = 0;
-        for op in &f.ops {
+        for op in &f.ops[ops_start..] {
             match op {
                 Op::DefineMask(bitmap) => {
                     bitmap.check()?;
@@ -1305,6 +1325,21 @@ impl Desktop {
             self.pending_dirty.clear();
             self.pending_dirty.push(f.size.full());
             self.last_shift = None;
+            let mut created_layers = tx.new_layers.into_iter();
+            for op in &f.ops[1..] {
+                match op {
+                    Op::CreateLayer { layer, .. } => {
+                        self.layers.insert(layer.id, created_layers.next().unwrap());
+                    }
+                    Op::UpdateLayer { layer, rect, data } => {
+                        self.layers.get_mut(&layer.id).unwrap().put(*rect, data);
+                    }
+                    Op::SetScene(placements) => {
+                        self.scene.clone_from(placements);
+                    }
+                    _ => unreachable!("validated RESET trailing layer ops"),
+                }
+            }
         } else {
             let canvas = f.size;
             let mut frame_dirty = Vec::new();

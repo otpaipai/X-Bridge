@@ -369,7 +369,10 @@ mod tests {
         for v in [1u32, 2, 16, 16, 0] {
             xbl1.extend(v.to_le_bytes());
         }
-        for v in [1u32, 2, 4u32, 5u32, 16, 16, 255, 0, 0] {
+        for v in [1u32, 2, 4u32, 5u32, 16, 16, 255, 0, 1] {
+            xbl1.extend(v.to_le_bytes());
+        }
+        for v in [4u32, 5u32, 16, 16] {
             xbl1.extend(v.to_le_bytes());
         }
 

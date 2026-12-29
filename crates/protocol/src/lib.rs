@@ -14,8 +14,8 @@ pub mod window;
 pub use codec::{
     APPLIED, FRAME, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
     OP_ALPHA_GLYPH_DEF, OP_CREATE_LAYER, OP_DROP_LAYER, OP_GLYPH_RUN, OP_PREVIEW_PATCH,
-    OP_SET_SCENE, OP_UPDATE_LAYER, Packet, Reader, applied, decode_frame, encode_frame,
-    parse_applied,
+    OP_SET_SCENE, OP_UPDATE_LAYER, Packet, Reader, applied, check_frame_body_limit, decode_frame,
+    encode_frame, estimate_frame_body_bytes, estimate_op_body_bytes, parse_applied,
 };
 
 pub const MAX_SIDE: u32 = 8192;
@@ -34,6 +34,9 @@ pub const MAX_ALPHA_GLYPH_SIDE: u8 = 64;
 pub const MAX_GLYPH_RUN: usize = 4096;
 pub const MAX_LAYERS: usize = 16;
 pub const MAX_SCENE_CLIPS: usize = 64;
+/// Wire handle ID base keeping Composite layers strictly disjoint from
+/// `ROOT` (0), capture surfaces (`1..129`), and cache slots (`129..193`).
+pub const LAYER_ID_BASE: u32 = MAX_SURFACES as u32;
 pub const TRANSPARENT: u32 = u32::MAX;
 pub const ROOT: Handle = Handle {
     id: 0,

@@ -29,6 +29,7 @@ void xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap);
 void xb_layer_drop(WindowPtr win);
 RegionPtr xb_comp_redirect_clip(WindowPtr win);
 Bool xb_comp_overlay_mapped(ScreenPtr screen);
+Bool xb_external_compositor_active(WindowPtr root);
 void xb_alpha_glyphs_begin(void);
 void xb_alpha_glyphs(CARD8 op, struct _Picture *src, struct _Picture *dst,
                      struct _PictFormat *mask_format, INT16 x_src, INT16 y_src,

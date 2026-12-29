@@ -243,6 +243,116 @@ fn rect(v: &mut Vec<u8>, r: Rect) -> Result<()> {
     Ok(())
 }
 
+/// Conservative exact upper bound on the uncompressed wire body bytes of a
+/// single [`Op`], matching [`encode_frame_options_into`] (including op header,
+/// metadata, and XEDA length-prefix margin on `Op::Patch`).
+pub fn estimate_op_body_bytes(op: &Op) -> Result<usize> {
+    let body = match op {
+        Op::Create { .. } => 20usize,
+        Op::Drop(_) | Op::DropLayer(_) => 12,
+        Op::DefineMask(bitmap) => {
+            bitmap.check()?;
+            20usize
+                .checked_add(bitmap.rows.len().checked_mul(4).ok_or(Error::Limit)?)
+                .ok_or(Error::Limit)?
+        }
+        Op::Mask { .. } => 32,
+        Op::Fill { .. } => 24,
+        Op::Logic { .. } => 28,
+        Op::Line { .. } => 44,
+        Op::Copy { rects, .. } => 24usize
+            .checked_add(rects.len().checked_mul(12).ok_or(Error::Limit)?)
+            .ok_or(Error::Limit)?,
+        Op::Scroll(patch) => {
+            let bytes = patch
+                .rect()
+                .size
+                .pixels()?
+                .checked_mul(4)
+                .ok_or(Error::Limit)?;
+            36usize.checked_add(bytes).ok_or(Error::Limit)?
+        }
+        Op::Patch { rect, bgra, .. } => {
+            let bytes = rect.size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+            if bgra.len() != bytes {
+                return Err(Error::Length);
+            }
+            // Account for XEDA length word margin (`tag=10` adds 4 bytes over raw `tag=5`).
+            24usize.checked_add(bytes).ok_or(Error::Limit)?
+        }
+        Op::DefineAlphaGlyph(glyph) => {
+            glyph.check()?;
+            16usize.checked_add(glyph.alpha.len()).ok_or(Error::Limit)?
+        }
+        Op::GlyphRun { glyphs, .. } => {
+            if glyphs.is_empty() {
+                return Err(Error::Length);
+            }
+            if glyphs.len() > MAX_GLYPH_RUN {
+                return Err(Error::Limit);
+            }
+            26usize
+                .checked_add(glyphs.len().checked_mul(6).ok_or(Error::Limit)?)
+                .ok_or(Error::Limit)?
+        }
+        Op::CreateLayer { .. } => 17,
+        Op::UpdateLayer { rect, data, .. } => {
+            let bytes = rect.size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+            if data.len() != bytes {
+                return Err(Error::Length);
+            }
+            24usize.checked_add(bytes).ok_or(Error::Limit)?
+        }
+        Op::SetScene(placements) => {
+            if placements.len() > MAX_LAYERS {
+                return Err(Error::Limit);
+            }
+            let mut total = 14usize;
+            for p in placements {
+                if p.clip.len() > MAX_SCENE_CLIPS {
+                    return Err(Error::Limit);
+                }
+                let entry = 15usize
+                    .checked_add(p.clip.len().checked_mul(8).ok_or(Error::Limit)?)
+                    .ok_or(Error::Limit)?;
+                total = total.checked_add(entry).ok_or(Error::Limit)?;
+            }
+            total
+        }
+    };
+    Ok(body)
+}
+
+/// Conservative exact upper bound on the expanded uncompressed wire body size
+/// of `f`, including the 20-byte frame header and every op header/payload.
+pub fn estimate_frame_body_bytes(f: &Frame) -> Result<usize> {
+    if f.ops.len() > MAX_OPS {
+        return Err(Error::Limit);
+    }
+    let mut total = 20usize;
+    let mut budget = MAX_OPS;
+    for op in &f.ops {
+        let op_cost = match op {
+            Op::Copy { rects, .. } => rects.len().max(1),
+            _ => 1,
+        };
+        budget = budget.checked_sub(op_cost).ok_or(Error::Limit)?;
+        total = total
+            .checked_add(estimate_op_body_bytes(op)?)
+            .ok_or(Error::Limit)?;
+    }
+    Ok(total)
+}
+
+/// Verify that `f`'s expanded body estimate fits within `max_body.min(MAX_BODY)`.
+pub fn check_frame_body_limit(f: &Frame, max_body: usize) -> Result<()> {
+    let limit = max_body.min(MAX_BODY);
+    if estimate_frame_body_bytes(f)? > limit {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
 pub fn encode_frame(f: &Frame) -> Result<Packet> {
     let mut body = Vec::new();
     let mut image_enc = None;

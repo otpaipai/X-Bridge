@@ -86,7 +86,10 @@ impl Capture {
         {
             return Err(Error::Unsupported);
         }
-        if self.flags & (RESET | PIXELS) != 0 && (has_alpha || has_layers) {
+        if self.flags & PIXELS != 0 && (has_alpha || has_layers) {
+            return Err(Error::Unsupported);
+        }
+        if self.flags & RESET != 0 && has_alpha {
             return Err(Error::Unsupported);
         }
         if (self.layer_flags == composite::LAYER_FLAG_ACTIVE) != has_layers {
@@ -151,6 +154,9 @@ impl Capture {
                 scene_bytes = scene_bytes.checked_add(alloc).ok_or(Error::Limit)?;
                 if scene_bytes > MAX_CAPTURE_RESOURCES {
                     return Err(Error::Limit);
+                }
+                if p.clip.is_empty() {
+                    return Err(Error::Bounds);
                 }
                 if p.clip.len() > MAX_SCENE_CLIPS {
                     return Err(Error::Limit);
@@ -242,15 +248,109 @@ impl Capture {
         Ok(())
     }
 
+    /// Map an `XBL1` slot layer handle (`id` in `1..=16`) onto the disjoint
+    /// wire layer ID namespace (`LAYER_ID_BASE..`).
+    pub fn map_layer_handle(layer: Handle) -> Result<Handle> {
+        composite::check_layer_handle(layer)?;
+        let id = LAYER_ID_BASE
+            .checked_add(layer.id - 1)
+            .ok_or(Error::Bounds)?;
+        Ok(Handle {
+            id,
+            generation: layer.generation,
+        })
+    }
+
+    /// Conservative exact upper bound on the expanded uncompressed protocol
+    /// body bytes this capture will produce against `alpha_dict`, without
+    /// mutating `alpha_dict`.
+    pub fn estimate_protocol_body_bytes(
+        &self,
+        alpha_dict: &alpha::AlphaGlyphDict,
+    ) -> Result<usize> {
+        use std::collections::BTreeSet;
+
+        let mut total = estimate_frame_body_bytes(&self.frame)?;
+        if !self.alpha_glyphs.is_empty() {
+            let mut seen_new: BTreeSet<(u8, u8, &[u8])> = BTreeSet::new();
+            for def in &self.alpha_glyphs {
+                def.check()?;
+                if alpha_dict
+                    .lookup(def.width, def.height, &def.alpha)
+                    .is_some()
+                {
+                    continue;
+                }
+                if seen_new.insert((def.width, def.height, def.alpha.as_slice())) {
+                    let entry = 16usize.checked_add(def.alpha.len()).ok_or(Error::Limit)?;
+                    total = total.checked_add(entry).ok_or(Error::Limit)?;
+                }
+            }
+        }
+        for run in &self.alpha_runs {
+            if run.glyphs.is_empty() {
+                return Err(Error::Length);
+            }
+            if run.glyphs.len() > MAX_GLYPH_RUN {
+                return Err(Error::Limit);
+            }
+            let entry = 26usize
+                .checked_add(run.glyphs.len().checked_mul(6).ok_or(Error::Limit)?)
+                .ok_or(Error::Limit)?;
+            total = total.checked_add(entry).ok_or(Error::Limit)?;
+        }
+        if let Some(lf) = &self.layers {
+            let drop_bytes = lf.drops.len().checked_mul(12).ok_or(Error::Limit)?;
+            let def_bytes = lf.defs.len().checked_mul(17).ok_or(Error::Limit)?;
+            total = total
+                .checked_add(drop_bytes)
+                .and_then(|n| n.checked_add(def_bytes))
+                .ok_or(Error::Limit)?;
+            for patch in &lf.patches {
+                let bytes = patch
+                    .rect
+                    .size
+                    .pixels()?
+                    .checked_mul(4)
+                    .ok_or(Error::Limit)?;
+                if patch.bgra.len() != bytes {
+                    return Err(Error::Length);
+                }
+                let entry = 24usize.checked_add(bytes).ok_or(Error::Limit)?;
+                total = total.checked_add(entry).ok_or(Error::Limit)?;
+            }
+            if lf.scene.len() > MAX_LAYERS {
+                return Err(Error::Limit);
+            }
+            let mut scene_bytes = 14usize;
+            for p in &lf.scene {
+                if p.clip.is_empty() {
+                    return Err(Error::Bounds);
+                }
+                if p.clip.len() > MAX_SCENE_CLIPS {
+                    return Err(Error::Limit);
+                }
+                let entry = 15usize
+                    .checked_add(p.clip.len().checked_mul(8).ok_or(Error::Limit)?)
+                    .ok_or(Error::Limit)?;
+                scene_bytes = scene_bytes.checked_add(entry).ok_or(Error::Limit)?;
+            }
+            total = total.checked_add(scene_bytes).ok_or(Error::Limit)?;
+        }
+        Ok(total)
+    }
+
     /// Translate captured `frame.ops`, `XBA1` alpha glyphs/runs, and `XBL1`
     /// Composite layers into validated `xb_protocol::Op` (`12..=17`).
     ///
     /// Ordering:
-    /// 1. `DropLayer` and `CreateLayer` (ensures layer-targeted `GlyphRun`s see live layers).
+    /// 1. `DropLayer` (frees reused `XBL1` slots before creates).
     /// 2. Newly inserted `DefineAlphaGlyph` entries mapped into `alpha_dict`.
-    /// 3. `frame.ops` interleaved with `GlyphRun` at each run's non-decreasing `after_op`.
+    /// 3. `CreateLayer` (sorted by generation, mapped onto `LAYER_ID_BASE..`)
+    ///    interleaved with `frame.ops` and `GlyphRun` so every `Create` and
+    ///    `CreateLayer` executes in strictly ascending global `generation` order.
     /// 4. `UpdateLayer` patches (post-glyph `GetImage` truth if a rect overlapped).
-    /// 5. `SetScene` with validated `MAX_SCENE_CLIPS` clip bounds and `i16` coordinates.
+    /// 5. `SetScene` preserving original bottom-to-top Z-order.
     pub fn into_protocol_ops(self, alpha_dict: &mut alpha::AlphaGlyphDict) -> Result<Vec<Op>> {
         self.into_protocol_frame(alpha_dict).map(|f| f.ops)
     }
@@ -292,6 +392,133 @@ impl Capture {
             .and_then(|n| n.checked_add(layer_fixed))
             .ok_or(Error::Limit)?;
         let max_new_defs = MAX_OPS.checked_sub(fixed_ops).ok_or(Error::Limit)?;
+
+        // Prepare and verify strictly monotonic Create/CreateLayer generation order
+        // BEFORE mutating `alpha_dict` so any Error::Generation leaves it untouched.
+        let mut drops = Vec::new();
+        let mut pending_defs = Vec::new();
+        let mut layer_tail = None;
+        if let Some(lf) = layers {
+            drops = lf
+                .drops
+                .into_iter()
+                .map(|d| Self::map_layer_handle(d.layer))
+                .collect::<Result<Vec<_>>>()?;
+            pending_defs = lf
+                .defs
+                .into_iter()
+                .map(|def| {
+                    Ok(composite::LayerDef {
+                        layer: Self::map_layer_handle(def.layer)?,
+                        size: def.size,
+                        opaque: def.opaque,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            pending_defs.sort_unstable_by_key(|def| def.layer.generation);
+            for pair in pending_defs.windows(2) {
+                if pair[0].layer.generation == pair[1].layer.generation {
+                    return Err(Error::Generation);
+                }
+            }
+            let patches = lf
+                .patches
+                .into_iter()
+                .map(|p| {
+                    Ok(composite::LayerPatch {
+                        layer: Self::map_layer_handle(p.layer)?,
+                        rect: p.rect,
+                        bgra: p.bgra,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let scene = lf
+                .scene
+                .into_iter()
+                .map(|p| {
+                    Ok(LayerPlacement {
+                        layer: Self::map_layer_handle(p.layer)?,
+                        x: p.x,
+                        y: p.y,
+                        clip: p.clip,
+                        opacity: p.opacity,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            layer_tail = Some((patches, scene));
+        }
+
+        // Dry-run creation interleaving order so `alpha_dict` stays unchanged on failure.
+        {
+            let mut next_def = 0usize;
+            let mut max_gen = ROOT.generation;
+            let mut run_idx = 0usize;
+            for (idx, op) in base_ops.iter().enumerate() {
+                while let Some(run) = alpha_runs.get(run_idx).filter(|r| r.after_op == idx) {
+                    if run.dst != ROOT {
+                        let mapped = Self::map_layer_handle(run.dst)?;
+                        if let Some(pos) = pending_defs[next_def..]
+                            .iter()
+                            .position(|d| d.layer == mapped)
+                        {
+                            let end = next_def + pos + 1;
+                            for def in &pending_defs[next_def..end] {
+                                if def.layer.generation <= max_gen {
+                                    return Err(Error::Generation);
+                                }
+                                max_gen = def.layer.generation;
+                            }
+                            next_def = end;
+                        }
+                    }
+                    run_idx += 1;
+                }
+                if let Op::Create { dst, .. } = op {
+                    while let Some(def) = pending_defs.get(next_def) {
+                        if def.layer.generation == dst.generation {
+                            return Err(Error::Generation);
+                        }
+                        if def.layer.generation > dst.generation {
+                            break;
+                        }
+                        if def.layer.generation <= max_gen {
+                            return Err(Error::Generation);
+                        }
+                        max_gen = def.layer.generation;
+                        next_def += 1;
+                    }
+                    if dst.generation <= max_gen {
+                        return Err(Error::Generation);
+                    }
+                    max_gen = dst.generation;
+                }
+            }
+            for run in &alpha_runs[run_idx..] {
+                if run.dst != ROOT {
+                    let mapped = Self::map_layer_handle(run.dst)?;
+                    if let Some(pos) = pending_defs[next_def..]
+                        .iter()
+                        .position(|d| d.layer == mapped)
+                    {
+                        let end = next_def + pos + 1;
+                        for def in &pending_defs[next_def..end] {
+                            if def.layer.generation <= max_gen {
+                                return Err(Error::Generation);
+                            }
+                            max_gen = def.layer.generation;
+                        }
+                        next_def = end;
+                    }
+                }
+            }
+            for def in &pending_defs[next_def..] {
+                if def.layer.generation <= max_gen {
+                    return Err(Error::Generation);
+                }
+                max_gen = def.layer.generation;
+            }
+        }
+
         let (remap, new_defs) = if alpha_glyphs.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -300,19 +527,36 @@ impl Capture {
 
         let mut out =
             Vec::with_capacity(base_ops.len() + alpha_runs.len() + new_defs.len() + layer_fixed);
-        let mut layer_tail = None;
-        if let Some(lf) = layers {
-            for d in lf.drops {
-                out.push(Op::DropLayer(d.layer));
-            }
-            for def in lf.defs {
+        // On a RESET frame (`base == 0`), keep the full-screen `ROOT` Patch at index 0
+        // and append `CreateLayer` / `UpdateLayer` / `SetScene` immediately after it.
+        if base == 0 {
+            out.extend(base_ops);
+            for def in pending_defs {
                 out.push(Op::CreateLayer {
                     layer: def.layer,
                     size: def.size,
                     opaque: def.opaque,
                 });
             }
-            layer_tail = Some((lf.patches, lf.scene));
+            if let Some((patches, placements)) = layer_tail {
+                for patch in patches {
+                    out.push(Op::UpdateLayer {
+                        layer: patch.layer,
+                        rect: patch.rect,
+                        data: patch.bgra,
+                    });
+                }
+                out.push(Op::SetScene(placements));
+            }
+            return Ok(Frame {
+                stamp,
+                base,
+                size,
+                ops: out,
+            });
+        }
+        for d in drops {
+            out.push(Op::DropLayer(d));
         }
         for def in new_defs {
             out.push(Op::DefineAlphaGlyph(AlphaGlyph {
@@ -322,9 +566,33 @@ impl Capture {
                 alpha: def.alpha,
             }));
         }
+        let mut next_def = 0usize;
+        let emit_defs_for_run = |dst: Handle, next_def: &mut usize, out: &mut Vec<Op>| {
+            if dst != ROOT
+                && let Some(pos) = pending_defs[*next_def..]
+                    .iter()
+                    .position(|d| d.layer == dst)
+            {
+                let end = *next_def + pos + 1;
+                for def in &pending_defs[*next_def..end] {
+                    out.push(Op::CreateLayer {
+                        layer: def.layer,
+                        size: def.size,
+                        opaque: def.opaque,
+                    });
+                }
+                *next_def = end;
+            }
+        };
         let mut runs = alpha_runs.into_iter().peekable();
         for (idx, op) in base_ops.into_iter().enumerate() {
             while let Some(run) = runs.next_if(|r| r.after_op == idx) {
+                let dst = if run.dst == ROOT {
+                    ROOT
+                } else {
+                    Self::map_layer_handle(run.dst)?
+                };
+                emit_defs_for_run(dst, &mut next_def, &mut out);
                 let glyphs = run
                     .glyphs
                     .into_iter()
@@ -335,15 +603,34 @@ impl Capture {
                     })
                     .collect();
                 out.push(Op::GlyphRun {
-                    dst: run.dst,
+                    dst,
                     clip: run.clip,
                     fg: run.fg,
                     glyphs,
                 });
             }
+            if let Op::Create { dst, .. } = &op {
+                while let Some(def) = pending_defs.get(next_def) {
+                    if def.layer.generation > dst.generation {
+                        break;
+                    }
+                    out.push(Op::CreateLayer {
+                        layer: def.layer,
+                        size: def.size,
+                        opaque: def.opaque,
+                    });
+                    next_def += 1;
+                }
+            }
             out.push(op);
         }
         for run in runs {
+            let dst = if run.dst == ROOT {
+                ROOT
+            } else {
+                Self::map_layer_handle(run.dst)?
+            };
+            emit_defs_for_run(dst, &mut next_def, &mut out);
             let glyphs = run
                 .glyphs
                 .into_iter()
@@ -354,13 +641,20 @@ impl Capture {
                 })
                 .collect();
             out.push(Op::GlyphRun {
-                dst: run.dst,
+                dst,
                 clip: run.clip,
                 fg: run.fg,
                 glyphs,
             });
         }
-        if let Some((patches, scene)) = layer_tail {
+        for def in &pending_defs[next_def..] {
+            out.push(Op::CreateLayer {
+                layer: def.layer,
+                size: def.size,
+                opaque: def.opaque,
+            });
+        }
+        if let Some((patches, placements)) = layer_tail {
             for patch in patches {
                 out.push(Op::UpdateLayer {
                     layer: patch.layer,
@@ -368,16 +662,6 @@ impl Capture {
                     data: patch.bgra,
                 });
             }
-            let placements = scene
-                .into_iter()
-                .map(|p| LayerPlacement {
-                    layer: p.layer,
-                    x: p.x,
-                    y: p.y,
-                    clip: p.clip,
-                    opacity: p.opacity,
-                })
-                .collect();
             out.push(Op::SetScene(placements));
         }
         Ok(Frame {
@@ -483,7 +767,7 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
             0..=composite::MAX_COMPOSITE_LAYERS,
             composite::LAYER_FLAG_ACTIVE,
         ) => {
-            if flags & (RESET | PIXELS) != 0 {
+            if flags & PIXELS != 0 {
                 return Err(Error::Unsupported);
             }
             Some(composite::parse_section(

@@ -168,6 +168,9 @@ pub(crate) fn parse_section(
             return Err(Error::Limit);
         }
         let clip_count = r.u32()? as usize;
+        if clip_count == 0 {
+            return Err(Error::Bounds);
+        }
         if clip_count > MAX_LAYER_CLIPS {
             return Err(Error::Limit);
         }

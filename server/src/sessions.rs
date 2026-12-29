@@ -11,9 +11,12 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use xb_capture::{Capture, RESET, alpha::AlphaGlyphDict, layers::Underlay, metrics::Coverage};
+use xb_capture::{
+    Capture, RESET, alpha::AlphaGlyphDict, composite::LAYER_FLAG_FALLBACK, layers::Underlay,
+    metrics::Coverage,
+};
 use xb_protocol::{
-    Frame, Op, ROOT, Rect, Size, Stamp,
+    Frame, MAX_BODY, Op, ROOT, Rect, Size, Stamp,
     control::{Channel, Denial, DlpPolicy, Id, Info, MAX_SESSIONS, ShadowAccess, Ticket},
     live::{AssistEntry, AssistNotice, CursorShape, Input, MAX_ASSISTANTS},
 };
@@ -286,6 +289,8 @@ struct MirrorState {
     desktop: Option<Desktop>,
     layer: Option<Underlay>,
     alpha_dict: AlphaGlyphDict,
+    in_layer_fallback: bool,
+    server_layer_fallback: bool,
     snapshot: Option<Arc<TileGrid>>,
     dirty_log: VecDeque<(u64, Rect)>,
     sequence: u64,
@@ -303,6 +308,8 @@ impl Default for MirrorState {
             desktop: None,
             layer: None,
             alpha_dict: AlphaGlyphDict::default(),
+            in_layer_fallback: false,
+            server_layer_fallback: false,
             snapshot: None,
             dirty_log: VecDeque::new(),
             sequence: 0,
@@ -517,6 +524,8 @@ impl MirrorHub {
                     m.desktop = None;
                     m.layer = None;
                     m.alpha_dict.clear();
+                    m.in_layer_fallback = false;
+                    m.server_layer_fallback = false;
                     m.snapshot = None;
                     m.dirty_log.clear();
                     m.force_single_reset = true;
@@ -544,8 +553,11 @@ impl MirrorHub {
         let need_full =
             !m.active || m.desktop.is_none() || resized || m.size != device.current_size();
         if need_full {
-            let (mut cap, _) = device.update(1, true, &[], arm)?;
+            let (cap, _) = device.update(1, true, &[], arm)?;
+            let mut cap = cap;
             m.alpha_dict.clear();
+            m.in_layer_fallback = cap.layer_flags == LAYER_FLAG_FALLBACK;
+            m.server_layer_fallback = false;
             m.layer = cap.scene.is_some().then(Underlay::default);
             if let Some(u) = &mut m.layer {
                 u.plan(&mut cap.frame, cap.scene)?;
@@ -575,25 +587,58 @@ impl MirrorHub {
             if cap.frame.base == 0 {
                 m.alpha_dict.clear();
             }
-            let (mut frame, has_phase2, scene_meta) =
+            let in_layer_fallback = m.in_layer_fallback;
+            let (mut frame, has_phase2, scene_meta) = if m.server_layer_fallback
+                && cap.frame.base != 0
+                && cap.frame.ops.is_empty()
+                && cap.layers.is_none()
+                && cap.alpha_runs.is_empty()
+            {
+                (cap.frame, false, cap.scene)
+            } else {
                 match crate::live::render::convert_phase2_capture(
                     cap,
                     &mut m.alpha_dict,
                     alpha_on,
                     layers_on,
+                    in_layer_fallback,
+                    MAX_BODY,
                 )? {
                     crate::live::render::Phase2Convert::Ready {
                         frame,
                         has_phase2,
                         scene_meta,
-                    } => (frame, has_phase2, scene_meta),
+                        layer_fallback,
+                    } => {
+                        m.in_layer_fallback = layer_fallback;
+                        if frame.base == 0 || !has_phase2 {
+                            m.server_layer_fallback = false;
+                        }
+                        (frame, has_phase2, scene_meta)
+                    }
+                    crate::live::render::Phase2Convert::Overflow(ov_cap) => {
+                        let mat = crate::live::render::materialize_composited_reset(
+                            *ov_cap,
+                            m.desktop.as_ref(),
+                            1,
+                            m.sequence,
+                            MAX_BODY,
+                        )?;
+                        m.alpha_dict.clear();
+                        m.layer = None;
+                        m.server_layer_fallback = true;
+                        (mat, false, None)
+                    }
                     crate::live::render::Phase2Convert::Fallback => {
                         let (fb, _) = device.update(1, true, &[], arm)?;
                         m.alpha_dict.clear();
                         m.layer = None;
+                        m.in_layer_fallback = fb.layer_flags == LAYER_FLAG_FALLBACK;
+                        m.server_layer_fallback = false;
                         (fb.frame, false, fb.scene)
                     }
-                };
+                }
+            };
             if !frame.ops.is_empty() {
                 let full_reset = frame.base == 0;
                 if full_reset {

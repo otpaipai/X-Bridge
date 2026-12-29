@@ -413,12 +413,21 @@ fn adversarial_xbl1_limits_and_bounds_rejected() {
         data.extend_from_slice(payload);
         assert!(parse(&data, 1).is_err());
     };
-    // id == 0 / id == 17 / gen == 1
+    // id == 0 / id == 17 / gen == 1 / empty clip
     check_bad(
         &encode_xbl1(
             &[],
             &[(0, 2, 1, 1, 1)],
-            &[(0, 2, 0, 0, 1, 1, 255, 1, &[])],
+            &[(0, 2, 0, 0, 1, 1, 255, 1, &[[0, 0, 1, 1]])],
+            &[],
+        ),
+        1,
+    );
+    check_bad(
+        &encode_xbl1(
+            &[],
+            &[(1, 2, 1, 1, 1)],
+            &[(1, 2, 0, 0, 1, 1, 255, 1, &[])],
             &[],
         ),
         1,
@@ -616,11 +625,11 @@ fn xba1_and_xbl1_bridge_roundtrips_codec_and_executes_on_desktop() {
     assert_eq!(cap2.validate_phase2(true, false), Err(Error::Unsupported));
 
     let f2 = cap2.into_protocol_frame(&mut dict).unwrap();
-    assert!(matches!(f2.ops[0], Op::CreateLayer { .. }));
-    assert!(matches!(f2.ops[1], Op::DefineAlphaGlyph(_)));
-    assert!(matches!(f2.ops[2], Op::Fill { .. }));
-    assert!(matches!(f2.ops[3], Op::GlyphRun { dst: ROOT, .. }));
-    assert!(matches!(f2.ops[4], Op::Patch { .. }));
+    assert!(matches!(f2.ops[0], Op::DefineAlphaGlyph(_)));
+    assert!(matches!(f2.ops[1], Op::Fill { .. }));
+    assert!(matches!(f2.ops[2], Op::GlyphRun { dst: ROOT, .. }));
+    assert!(matches!(f2.ops[3], Op::Patch { .. }));
+    assert!(matches!(f2.ops[4], Op::CreateLayer { .. }));
     assert!(matches!(f2.ops[5], Op::UpdateLayer { .. }));
     assert!(matches!(f2.ops[6], Op::SetScene(_)));
 
@@ -689,7 +698,7 @@ fn xba1_and_xbl1_bridge_roundtrips_codec_and_executes_on_desktop() {
     let expected_bgra = [expected_b, 0, 0, 255u8];
     let layer_px = desktop
         .layer_data(Handle {
-            id: 1,
+            id: LAYER_ID_BASE,
             generation: 2,
         })
         .unwrap();
@@ -918,4 +927,366 @@ fn bridge_pins_hits_when_dict_is_full_and_rejects_bad_phase2_captures() {
         raw_op_cap.validate_live(true, true, true),
         Err(Error::Unsupported)
     );
+}
+
+#[test]
+fn interleaved_create_and_layers_sort_by_gen_use_disjoint_ids_and_preserve_z_order() {
+    let root = Size { w: 64, h: 64 };
+    let mut dict = AlphaGlyphDict::default();
+    let mut desktop = xb_raster::Desktop::new(1).unwrap();
+    let base_bgra = [0u8, 0, 0, 255].repeat(root.pixels().unwrap());
+    desktop
+        .apply(&Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size: root,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: root.full(),
+                bgra: base_bgra,
+            }],
+        })
+        .unwrap();
+
+    // Pixmap 1 (gen=2) and Pixmap 2 (gen=5) coexist with Layer 1 (gen=3) and Layer 2 (gen=4).
+    // XBL1 defs arrive out of generation order (Z-order: Layer 2 below Layer 1).
+    let p1 = Handle {
+        id: 1,
+        generation: 2,
+    };
+    let p2 = Handle {
+        id: 2,
+        generation: 5,
+    };
+    let l1 = Handle {
+        id: 1,
+        generation: 3,
+    };
+    let l2 = Handle {
+        id: 2,
+        generation: 4,
+    };
+    let cap = Capture {
+        coverage: metrics::Coverage::default(),
+        metrics: None,
+        flags: 0,
+        dirty: 0,
+        read: 0,
+        moved: 0,
+        move_groups: 0,
+        frame: Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size: root,
+            ops: vec![
+                Op::Create {
+                    dst: p1,
+                    size: Size { w: 4, h: 4 },
+                },
+                Op::Create {
+                    dst: p2,
+                    size: Size { w: 4, h: 4 },
+                },
+            ],
+        },
+        scene: None,
+        redirected_subtrees: 0,
+        stopped_after: 0,
+        alpha_glyphs: Vec::new(),
+        alpha_runs: Vec::new(),
+        layers: Some(composite::LayerFrame {
+            drops: Vec::new(),
+            defs: vec![
+                composite::LayerDef {
+                    layer: l2,
+                    size: Size { w: 8, h: 8 },
+                    opaque: true,
+                },
+                composite::LayerDef {
+                    layer: l1,
+                    size: Size { w: 8, h: 8 },
+                    opaque: true,
+                },
+            ],
+            patches: vec![
+                composite::LayerPatch {
+                    layer: l2,
+                    rect: Size { w: 8, h: 8 }.full(),
+                    bgra: [0, 0, 200, 255].repeat(64),
+                },
+                composite::LayerPatch {
+                    layer: l1,
+                    rect: Size { w: 8, h: 8 }.full(),
+                    bgra: [0, 200, 0, 255].repeat(64),
+                },
+            ],
+            // Bottom-to-top Z-order: l2 under l1 must remain preserved.
+            scene: vec![
+                composite::LayerPlacement {
+                    layer: l2,
+                    x: 4,
+                    y: 4,
+                    size: Size { w: 8, h: 8 },
+                    opacity: 255,
+                    opaque: true,
+                    clip: vec![Rect {
+                        x: 4,
+                        y: 4,
+                        size: Size { w: 8, h: 8 },
+                    }],
+                },
+                composite::LayerPlacement {
+                    layer: l1,
+                    x: 4,
+                    y: 4,
+                    size: Size { w: 8, h: 8 },
+                    opacity: 255,
+                    opaque: true,
+                    clip: vec![Rect {
+                        x: 4,
+                        y: 4,
+                        size: Size { w: 8, h: 8 },
+                    }],
+                },
+            ],
+        }),
+        layer_flags: LAYER_FLAG_ACTIVE,
+    };
+
+    let estimated = cap.estimate_protocol_body_bytes(&dict).unwrap();
+    let f2 = cap.into_protocol_frame(&mut dict).unwrap();
+    let wire2 = encode_frame(&f2).unwrap();
+    assert!(wire2.body.len() <= estimated);
+
+    let l1_wire = Handle {
+        id: LAYER_ID_BASE,
+        generation: 3,
+    };
+    let l2_wire = Handle {
+        id: LAYER_ID_BASE + 1,
+        generation: 4,
+    };
+    assert_eq!(
+        f2.ops[0],
+        Op::Create {
+            dst: p1,
+            size: Size { w: 4, h: 4 }
+        }
+    );
+    assert_eq!(
+        f2.ops[1],
+        Op::CreateLayer {
+            layer: l1_wire,
+            size: Size { w: 8, h: 8 },
+            opaque: true,
+        }
+    );
+    assert_eq!(
+        f2.ops[2],
+        Op::CreateLayer {
+            layer: l2_wire,
+            size: Size { w: 8, h: 8 },
+            opaque: true,
+        }
+    );
+    assert_eq!(
+        f2.ops[3],
+        Op::Create {
+            dst: p2,
+            size: Size { w: 4, h: 4 }
+        }
+    );
+    let decoded2 = decode_frame(&wire2).unwrap();
+    desktop.apply(&decoded2).unwrap();
+    assert_eq!(desktop.scene()[0].layer, l2_wire);
+    assert_eq!(desktop.scene()[1].layer, l1_wire);
+    // l1 (green) sits on top of l2 (red) at (4,4).
+    let (_, comp) = desktop.composited_bgra().unwrap();
+    let off = (4 * 64 + 4) * 4;
+    assert_eq!(&comp[off..off + 4], &[0, 200, 0, 255]);
+
+    // Same-frame DropLayer + reuse of XBL1 slot 1 (gen=6) alongside Pixmap 1 still live.
+    let l1_new = Handle {
+        id: 1,
+        generation: 6,
+    };
+    let cap3 = Capture {
+        coverage: metrics::Coverage::default(),
+        metrics: None,
+        flags: 0,
+        dirty: 0,
+        read: 0,
+        moved: 0,
+        move_groups: 0,
+        frame: Frame {
+            stamp: Stamp { epoch: 1, frame: 3 },
+            base: 2,
+            size: root,
+            ops: Vec::new(),
+        },
+        scene: None,
+        redirected_subtrees: 0,
+        stopped_after: 0,
+        alpha_glyphs: Vec::new(),
+        alpha_runs: Vec::new(),
+        layers: Some(composite::LayerFrame {
+            drops: vec![composite::LayerDrop { layer: l1 }],
+            defs: vec![composite::LayerDef {
+                layer: l1_new,
+                size: Size { w: 4, h: 4 },
+                opaque: true,
+            }],
+            patches: vec![composite::LayerPatch {
+                layer: l1_new,
+                rect: Size { w: 4, h: 4 }.full(),
+                bgra: [220, 0, 0, 255].repeat(16),
+            }],
+            scene: vec![composite::LayerPlacement {
+                layer: l1_new,
+                x: 4,
+                y: 4,
+                size: Size { w: 4, h: 4 },
+                opacity: 255,
+                opaque: true,
+                clip: vec![Rect {
+                    x: 4,
+                    y: 4,
+                    size: Size { w: 4, h: 4 },
+                }],
+            }],
+        }),
+        layer_flags: LAYER_FLAG_ACTIVE,
+    };
+    let f3 = cap3.into_protocol_frame(&mut dict).unwrap();
+    desktop
+        .apply(&decode_frame(&encode_frame(&f3).unwrap()).unwrap())
+        .unwrap();
+    let (_, comp3) = desktop.composited_bgra().unwrap();
+    assert_eq!(&comp3[off..off + 4], &[220, 0, 0, 255]);
+
+    // Inverted GlyphRun(layer gen=4) before Create(surface gen=3) rejects cleanly without mutating alpha_dict.
+    let bad_cap = Capture {
+        coverage: metrics::Coverage::default(),
+        metrics: None,
+        flags: 0,
+        dirty: 0,
+        read: 0,
+        moved: 0,
+        move_groups: 0,
+        frame: Frame {
+            stamp: Stamp { epoch: 1, frame: 4 },
+            base: 3,
+            size: root,
+            ops: vec![Op::Create {
+                dst: Handle {
+                    id: 3,
+                    generation: 7,
+                },
+                size: Size { w: 2, h: 2 },
+            }],
+        },
+        scene: None,
+        redirected_subtrees: 0,
+        stopped_after: 0,
+        alpha_glyphs: vec![AlphaGlyphDef {
+            index: 0,
+            width: 1,
+            height: 1,
+            alpha: vec![200],
+        }],
+        alpha_runs: vec![alpha::AlphaGlyphRun {
+            after_op: 0,
+            dst: Handle {
+                id: 3,
+                generation: 8,
+            },
+            clip: Size { w: 2, h: 2 }.full(),
+            fg: 0xffffff,
+            glyphs: vec![alpha::AlphaGlyphPlacement {
+                index: 0,
+                x: 0,
+                y: 0,
+            }],
+        }],
+        layers: Some(composite::LayerFrame {
+            drops: Vec::new(),
+            defs: vec![composite::LayerDef {
+                layer: Handle {
+                    id: 3,
+                    generation: 8,
+                },
+                size: Size { w: 2, h: 2 },
+                opaque: true,
+            }],
+            patches: Vec::new(),
+            scene: vec![composite::LayerPlacement {
+                layer: Handle {
+                    id: 3,
+                    generation: 8,
+                },
+                x: 0,
+                y: 0,
+                size: Size { w: 2, h: 2 },
+                opacity: 255,
+                opaque: true,
+                clip: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 2, h: 2 },
+                }],
+            }],
+        }),
+        layer_flags: LAYER_FLAG_ACTIVE,
+    };
+    assert_eq!(
+        bad_cap.into_protocol_frame(&mut dict),
+        Err(Error::Generation)
+    );
+    assert!(dict.is_empty());
+
+    // estimate_protocol_body_bytes deduplicates glyphs already in alpha_dict.
+    let (idx, inserted) = dict.insert(2, 2, &[1, 2, 3, 4]).unwrap();
+    assert!(inserted && idx == 0);
+    let hit_cap = Capture {
+        coverage: metrics::Coverage::default(),
+        metrics: None,
+        flags: 0,
+        dirty: 0,
+        read: 0,
+        moved: 0,
+        move_groups: 0,
+        frame: Frame {
+            stamp: Stamp { epoch: 1, frame: 4 },
+            base: 3,
+            size: root,
+            ops: Vec::new(),
+        },
+        scene: None,
+        redirected_subtrees: 0,
+        stopped_after: 0,
+        alpha_glyphs: vec![AlphaGlyphDef {
+            index: 0,
+            width: 2,
+            height: 2,
+            alpha: vec![1, 2, 3, 4],
+        }],
+        alpha_runs: vec![alpha::AlphaGlyphRun {
+            after_op: 0,
+            dst: ROOT,
+            clip: root.full(),
+            fg: 0x112233,
+            glyphs: vec![alpha::AlphaGlyphPlacement {
+                index: 0,
+                x: 0,
+                y: 0,
+            }],
+        }],
+        layers: None,
+        layer_flags: 0,
+    };
+    let est_hit = hit_cap.estimate_protocol_body_bytes(&dict).unwrap();
+    // 20 (frame header) + 26 + 6 (single GlyphRun entry), 0 for cached DefineAlphaGlyph.
+    assert_eq!(est_hit, 52);
+    let f_hit = hit_cap.into_protocol_frame(&mut dict).unwrap();
+    assert_eq!(encode_frame(&f_hit).unwrap().body.len(), est_hit);
 }

@@ -333,7 +333,7 @@
      RegionUninit(&damage);
      /*
       * Save the new border clip region
-@@ -667,6 +674,22 @@
+@@ -667,6 +674,39 @@
      return &cw->borderClip;
  }
  
@@ -353,10 +353,27 @@
 +    return cs && cs->pOverlayWin && cs->pOverlayWin->viewable;
 +}
 +
++Bool
++xb_external_compositor_active(WindowPtr root)
++{
++    ScreenPtr pScreen;
++    CompScreenPtr cs;
++    CompSubwindowsPtr csw;
++
++    if (!root)
++        return FALSE;
++    pScreen = root->drawable.pScreen;
++    cs = pScreen ? GetCompScreen(pScreen) : NULL;
++    if (cs && cs->pOverlayWin && cs->pOverlayWin->viewable)
++        return TRUE;
++    csw = GetCompSubwindows(root);
++    return csw && csw->update == CompositeRedirectManual;
++}
++
  static void
  compWindowUpdateAutomatic(WindowPtr pWin)
  {
-@@ -714,12 +737,14 @@
+@@ -714,12 +754,14 @@
      /*
       * And paint
       */

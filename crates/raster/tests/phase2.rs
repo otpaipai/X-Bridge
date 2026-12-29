@@ -559,3 +559,138 @@ fn layer_limits_budget_generation_opaque_and_dangling_scene_reject_atomically() 
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn pixmap_one_and_layer_one_coexist_reorder_and_reuse_slot_same_frame() {
+    let (mut d, _) = baseline([10, 20, 30, 255]);
+    let p1 = Handle {
+        id: 1,
+        generation: 2,
+    };
+    let l1 = Handle {
+        id: LAYER_ID_BASE,
+        generation: 3,
+    };
+    let l2 = Handle {
+        id: LAYER_ID_BASE + 1,
+        generation: 4,
+    };
+    d.apply(&frame(
+        2,
+        vec![
+            Op::Create {
+                dst: p1,
+                size: Size { w: 4, h: 4 },
+            },
+            Op::CreateLayer {
+                layer: l1,
+                size: Size { w: 4, h: 4 },
+                opaque: true,
+            },
+            Op::UpdateLayer {
+                layer: l1,
+                rect: Size { w: 4, h: 4 }.full(),
+                data: [0, 200, 0, 255].repeat(16),
+            },
+            Op::CreateLayer {
+                layer: l2,
+                size: Size { w: 4, h: 4 },
+                opaque: true,
+            },
+            Op::UpdateLayer {
+                layer: l2,
+                rect: Size { w: 4, h: 4 }.full(),
+                data: [0, 0, 220, 255].repeat(16),
+            },
+            Op::SetScene(vec![
+                LayerPlacement {
+                    layer: l1,
+                    x: 2,
+                    y: 2,
+                    clip: Vec::new(),
+                    opacity: 255,
+                },
+                LayerPlacement {
+                    layer: l2,
+                    x: 2,
+                    y: 2,
+                    clip: Vec::new(),
+                    opacity: 255,
+                },
+            ]),
+        ],
+    ))
+    .unwrap();
+    let (_, comp) = d.composited_bgra().unwrap();
+    assert_eq!(px(comp, 2, 2), [0, 0, 220, 255]);
+
+    // Reorder layers after creation: l1 raised above l2 without recreating either.
+    d.apply(&frame(
+        3,
+        vec![Op::SetScene(vec![
+            LayerPlacement {
+                layer: l2,
+                x: 2,
+                y: 2,
+                clip: Vec::new(),
+                opacity: 255,
+            },
+            LayerPlacement {
+                layer: l1,
+                x: 2,
+                y: 2,
+                clip: Vec::new(),
+                opacity: 255,
+            },
+        ])],
+    ))
+    .unwrap();
+    let (_, comp) = d.composited_bgra().unwrap();
+    assert_eq!(px(comp, 2, 2), [0, 200, 0, 255]);
+
+    // Same-frame DropLayer + CreateLayer reusing LAYER_ID_BASE with gen=5 while p1 stays live.
+    let l1_reused = Handle {
+        id: LAYER_ID_BASE,
+        generation: 5,
+    };
+    d.apply(&frame(
+        4,
+        vec![
+            Op::DropLayer(l1),
+            Op::CreateLayer {
+                layer: l1_reused,
+                size: Size { w: 4, h: 4 },
+                opaque: true,
+            },
+            Op::UpdateLayer {
+                layer: l1_reused,
+                rect: Size { w: 4, h: 4 }.full(),
+                data: [240, 0, 0, 255].repeat(16),
+            },
+            Op::SetScene(vec![
+                LayerPlacement {
+                    layer: l2,
+                    x: 2,
+                    y: 2,
+                    clip: Vec::new(),
+                    opacity: 255,
+                },
+                LayerPlacement {
+                    layer: l1_reused,
+                    x: 2,
+                    y: 2,
+                    clip: Vec::new(),
+                    opacity: 255,
+                },
+            ]),
+            Op::Fill {
+                dst: p1,
+                rect: Size { w: 4, h: 4 }.full(),
+                rgb: 0x112233,
+            },
+        ],
+    ))
+    .unwrap();
+    let (_, comp) = d.composited_bgra().unwrap();
+    assert_eq!(px(comp, 2, 2), [240, 0, 0, 255]);
+}

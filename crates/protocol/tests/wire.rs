@@ -574,6 +574,102 @@ fn phase2_ops_12_to_17_roundtrip_and_reject_bad_bounds() {
 }
 
 #[test]
+fn estimate_frame_body_bytes_bounds_encoded_size_and_enforces_limit() {
+    let f = sample();
+    let est = estimate_frame_body_bytes(&f).unwrap();
+    let enc = encode_frame(&f).unwrap();
+    assert!(enc.body.len() <= est);
+    check_frame_body_limit(&f, est).unwrap();
+    assert_eq!(check_frame_body_limit(&f, est - 1), Err(Error::Limit));
+
+    let layer = Handle {
+        id: LAYER_ID_BASE,
+        generation: 2,
+    };
+    let phase2 = Frame {
+        stamp: Stamp { epoch: 2, frame: 2 },
+        base: 1,
+        size: Size { w: 64, h: 64 },
+        ops: vec![
+            Op::DefineAlphaGlyph(AlphaGlyph {
+                index: 0,
+                width: 2,
+                height: 2,
+                alpha: vec![1, 2, 3, 4],
+            }),
+            Op::CreateLayer {
+                layer,
+                size: Size { w: 8, h: 8 },
+                opaque: false,
+            },
+            Op::GlyphRun {
+                dst: layer,
+                clip: Size { w: 8, h: 8 }.full(),
+                fg: 0x336699,
+                glyphs: vec![GlyphPlacement {
+                    index: 0,
+                    x: 1,
+                    y: 1,
+                }],
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: Size { w: 4, h: 4 }.full(),
+                data: vec![128; 64],
+            },
+            Op::SetScene(vec![LayerPlacement {
+                layer,
+                x: 2,
+                y: 3,
+                clip: vec![Rect {
+                    x: 2,
+                    y: 3,
+                    size: Size { w: 4, h: 4 },
+                }],
+                opacity: 200,
+            }]),
+            Op::DropLayer(layer),
+        ],
+    };
+    let est2 = estimate_frame_body_bytes(&phase2).unwrap();
+    let enc2 = encode_frame(&phase2).unwrap();
+    assert_eq!(enc2.body.len(), est2);
+    assert_eq!(check_frame_body_limit(&phase2, est2 - 1), Err(Error::Limit));
+    assert!(MAX_BODY >= est2);
+
+    // Three 3840x2160 UpdateLayer ops exceed MAX_BODY (72 MiB) cleanly without overflow.
+    let big_rect = Size { w: 3840, h: 2160 }.full();
+    let big_data = vec![0u8; 3840 * 2160 * 4];
+    let oversized = Frame {
+        stamp: Stamp { epoch: 2, frame: 3 },
+        base: 2,
+        size: Size { w: 3840, h: 2160 },
+        ops: vec![
+            Op::UpdateLayer {
+                layer,
+                rect: big_rect,
+                data: big_data.clone(),
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: big_rect,
+                data: big_data.clone(),
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: big_rect,
+                data: big_data,
+            },
+        ],
+    };
+    assert!(estimate_frame_body_bytes(&oversized).unwrap() > MAX_BODY);
+    assert_eq!(
+        check_frame_body_limit(&oversized, MAX_BODY),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
 fn bad_lengths_tags_counts_and_flags() {
     let frame = sample();
     let p = encode_frame(&frame).unwrap();

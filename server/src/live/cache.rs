@@ -4,6 +4,7 @@
 //! (`MAX_CAPTURE_SURFACES..MAX_SURFACES`) and exact bytewise verification on
 //! hash matches, requiring zero new wire opcodes and inheriting full frame
 //! transaction / baseline reset recovery.
+use std::collections::BTreeMap;
 use xb_protocol::{
     Blit, Error, Frame, Handle, MAX_CACHE_RESOURCES, MAX_CAPTURE_SURFACES, MAX_GLYPH_RUN,
     MAX_LAYERS, MAX_OPS, MAX_PIXELS, MAX_RESOURCES, MAX_SCENE_CLIPS, MAX_SURFACES, MAX_WORK, Op,
@@ -33,16 +34,20 @@ struct SlotEntry {
     bgra: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct LayerTrack {
+    source_gen: u32,
+    external_gen: u32,
+    bytes: usize,
+}
+
 pub struct ResidualCache {
     wire_gen: u32,
     source_max_gen: u32,
     source_gen: [u32; MAX_CAPTURE_SURFACES],
     external_gen: [u32; MAX_CAPTURE_SURFACES],
     external_bytes: [usize; MAX_CAPTURE_SURFACES],
-    source_layer_gen: [u32; MAX_CAPTURE_SURFACES],
-    external_layer_gen: [u32; MAX_CAPTURE_SURFACES],
-    external_layer_bytes: [usize; MAX_CAPTURE_SURFACES],
-    layer_count: usize,
+    layers: BTreeMap<u32, LayerTrack>,
     external_total: usize,
     slots: Vec<Option<SlotEntry>>,
     cache_total: usize,
@@ -77,19 +82,21 @@ fn check_existing(h: Handle, source_gen: &[u32; MAX_CAPTURE_SURFACES]) -> Result
     Ok(())
 }
 
-fn check_existing_layer(h: Handle, source_layer_gen: &[u32; MAX_CAPTURE_SURFACES]) -> Result<()> {
+fn check_existing_layer(h: Handle, layers: &BTreeMap<u32, LayerTrack>) -> Result<()> {
     if h.id == ROOT.id || h.generation == 0 {
         return Err(Error::Generation);
     }
     let idx = h.id as usize;
-    if idx >= MAX_CAPTURE_SURFACES {
+    if (MAX_CAPTURE_SURFACES..MAX_SURFACES).contains(&idx) {
         return Err(Error::Bounds);
     }
-    let expected = source_layer_gen[idx];
-    if expected <= ROOT.generation {
+    let Some(entry) = layers.get(&h.id) else {
+        return Err(Error::Missing);
+    };
+    if entry.source_gen <= ROOT.generation {
         return Err(Error::Missing);
     }
-    if h.generation != expected {
+    if h.generation != entry.source_gen {
         return Err(Error::Generation);
     }
     Ok(())
@@ -103,10 +110,7 @@ impl ResidualCache {
             source_gen: [0; MAX_CAPTURE_SURFACES],
             external_gen: [0; MAX_CAPTURE_SURFACES],
             external_bytes: [0; MAX_CAPTURE_SURFACES],
-            source_layer_gen: [0; MAX_CAPTURE_SURFACES],
-            external_layer_gen: [0; MAX_CAPTURE_SURFACES],
-            external_layer_bytes: [0; MAX_CAPTURE_SURFACES],
-            layer_count: 0,
+            layers: BTreeMap::new(),
             external_total: 0,
             slots: vec![None; CACHE_SLOTS],
             cache_total: 0,
@@ -120,10 +124,7 @@ impl ResidualCache {
         self.source_gen = [0; MAX_CAPTURE_SURFACES];
         self.external_gen = [0; MAX_CAPTURE_SURFACES];
         self.external_bytes = [0; MAX_CAPTURE_SURFACES];
-        self.source_layer_gen = [0; MAX_CAPTURE_SURFACES];
-        self.external_layer_gen = [0; MAX_CAPTURE_SURFACES];
-        self.external_layer_bytes = [0; MAX_CAPTURE_SURFACES];
-        self.layer_count = 0;
+        self.layers.clear();
         self.external_total = 0;
         self.slots.fill(None);
         self.cache_total = 0;
@@ -146,8 +147,8 @@ impl ResidualCache {
     }
 
     fn remap_existing_layer(&self, h: Handle) -> Result<Handle> {
-        check_existing_layer(h, &self.source_layer_gen)?;
-        let g = self.external_layer_gen[h.id as usize];
+        check_existing_layer(h, &self.layers)?;
+        let g = self.layers.get(&h.id).ok_or(Error::Missing)?.external_gen;
         if g <= ROOT.generation {
             return Err(Error::Missing);
         }
@@ -177,16 +178,31 @@ impl ResidualCache {
         let mut stats = CacheStats::default();
         if frame.base == 0 {
             let pixels = frame.size.pixels()?;
-            if !matches!(
-                frame.ops.as_slice(),
-                [Op::Patch { dst: ROOT, rect, bgra }]
-                    if *rect == frame.size.full() && bgra.len() == pixels * 4
-            ) {
+            let Some(Op::Patch {
+                dst: ROOT,
+                rect,
+                bgra,
+            }) = frame.ops.first()
+            else {
+                return Err(Error::Reset);
+            };
+            if *rect != frame.size.full() || bgra.len() != pixels * 4 {
+                return Err(Error::Reset);
+            }
+            if !frame.ops[1..].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::CreateLayer { .. } | Op::UpdateLayer { .. } | Op::SetScene(_)
+                )
+            }) {
                 return Err(Error::Reset);
             }
             self.reset();
-            return Ok(stats);
+            if frame.ops.len() == 1 {
+                return Ok(stats);
+            }
         }
+        let ops_start = usize::from(frame.base == 0);
 
         // Pre-scan inbound handle/generation invariants, frame budgets, and peak
         // external offscreen memory before mutating `self`, guaranteeing atomic
@@ -197,13 +213,11 @@ impl ResidualCache {
         let mut sim_external = self.external_total;
         let mut peak_external = sim_external;
         let mut sim_sizes = self.external_bytes;
-        let mut sim_layer_sizes = self.external_layer_bytes;
-        let mut sim_layer_count = self.layer_count;
         let mut sim_max_gen = self.source_max_gen;
         let mut sim_source_gen = self.source_gen;
-        let mut sim_source_layer_gen = self.source_layer_gen;
+        let mut sim_layers = self.layers.clone();
         let mut remaining_creates = 0u32;
-        for op in &frame.ops {
+        for op in &frame.ops[ops_start..] {
             total_ops += match op {
                 Op::Copy { rects, .. } => rects.len(),
                 _ => 1,
@@ -218,7 +232,7 @@ impl ResidualCache {
                         return Err(Error::Bounds);
                     }
                     if sim_source_gen[idx] != 0
-                        || sim_source_layer_gen[idx] != 0
+                        || sim_layers.contains_key(&dst.id)
                         || dst.generation <= sim_max_gen
                     {
                         return Err(Error::Generation);
@@ -226,10 +240,10 @@ impl ResidualCache {
                     sim_max_gen = dst.generation;
                     sim_source_gen[idx] = dst.generation;
                     remaining_creates = remaining_creates.checked_add(1).ok_or(Error::Limit)?;
-                    let b = size.pixels()? * 4;
-                    total_allocated += b;
+                    let b = size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+                    total_allocated = total_allocated.checked_add(b).ok_or(Error::Limit)?;
                     sim_sizes[idx] = b;
-                    sim_external += b;
+                    sim_external = sim_external.checked_add(b).ok_or(Error::Limit)?;
                     peak_external = peak_external.max(sim_external);
                 }
                 Op::Drop(h) => {
@@ -297,7 +311,7 @@ impl ResidualCache {
                     {
                         check_existing(*dst, &sim_source_gen)?;
                     } else {
-                        check_existing_layer(*dst, &sim_source_layer_gen)?;
+                        check_existing_layer(*dst, &sim_layers)?;
                     }
                     // Conservative upper bound (64x64 per glyph) avoids tracking a shadow glyph
                     // table while guaranteeing optional cache stores never exceed MAX_WORK.
@@ -308,34 +322,39 @@ impl ResidualCache {
                         return Err(Error::Generation);
                     }
                     let idx = layer.id as usize;
-                    if idx >= MAX_CAPTURE_SURFACES {
+                    if (MAX_CAPTURE_SURFACES..MAX_SURFACES).contains(&idx) {
                         return Err(Error::Bounds);
                     }
-                    if sim_source_gen[idx] != 0
-                        || sim_source_layer_gen[idx] != 0
+                    if (idx < MAX_CAPTURE_SURFACES && sim_source_gen[idx] != 0)
+                        || sim_layers.contains_key(&layer.id)
                         || layer.generation <= sim_max_gen
                     {
                         return Err(Error::Generation);
                     }
                     let pixels = size.pixels()?;
-                    if pixels > MAX_PIXELS || sim_layer_count >= MAX_LAYERS {
+                    if pixels > MAX_PIXELS || sim_layers.len() >= MAX_LAYERS {
                         return Err(Error::Limit);
                     }
                     sim_max_gen = layer.generation;
-                    sim_source_layer_gen[idx] = layer.generation;
-                    sim_layer_count += 1;
                     remaining_creates = remaining_creates.checked_add(1).ok_or(Error::Limit)?;
-                    let b = pixels * 4;
-                    total_allocated += b;
-                    sim_layer_sizes[idx] = b;
-                    sim_external += b;
+                    let b = pixels.checked_mul(4).ok_or(Error::Limit)?;
+                    total_allocated = total_allocated.checked_add(b).ok_or(Error::Limit)?;
+                    sim_layers.insert(
+                        layer.id,
+                        LayerTrack {
+                            source_gen: layer.generation,
+                            external_gen: 0,
+                            bytes: b,
+                        },
+                    );
+                    sim_external = sim_external.checked_add(b).ok_or(Error::Limit)?;
                     if sim_external > MAX_RESOURCES {
                         return Err(Error::Limit);
                     }
                     peak_external = peak_external.max(sim_external);
                 }
                 Op::UpdateLayer { layer, rect, data } => {
-                    check_existing_layer(*layer, &sim_source_layer_gen)?;
+                    check_existing_layer(*layer, &sim_layers)?;
                     let pixels = rect.size.pixels()?;
                     if data.len() != pixels * 4 {
                         return Err(Error::Length);
@@ -343,12 +362,9 @@ impl ResidualCache {
                     total_work = total_work.saturating_add(pixels);
                 }
                 Op::DropLayer(layer) => {
-                    check_existing_layer(*layer, &sim_source_layer_gen)?;
-                    let idx = layer.id as usize;
-                    sim_source_layer_gen[idx] = 0;
-                    sim_layer_count = sim_layer_count.saturating_sub(1);
-                    sim_external = sim_external.saturating_sub(sim_layer_sizes[idx]);
-                    sim_layer_sizes[idx] = 0;
+                    check_existing_layer(*layer, &sim_layers)?;
+                    let removed = sim_layers.remove(&layer.id).expect("checked layer");
+                    sim_external = sim_external.saturating_sub(removed.bytes);
                 }
                 Op::SetScene(placements) => {
                     if placements.len() > MAX_LAYERS {
@@ -356,7 +372,7 @@ impl ResidualCache {
                     }
                     let root_pixels = frame.size.pixels()?;
                     for p in placements {
-                        check_existing_layer(p.layer, &sim_source_layer_gen)?;
+                        check_existing_layer(p.layer, &sim_layers)?;
                         if p.clip.len() > MAX_SCENE_CLIPS {
                             return Err(Error::Limit);
                         }
@@ -371,7 +387,13 @@ impl ResidualCache {
 
         let old_ops = std::mem::take(&mut frame.ops);
         let mut out = Vec::with_capacity(old_ops.len() + 8);
-        for op in old_ops {
+        let mut old_iter = old_ops.into_iter();
+        if ops_start == 1
+            && let Some(first) = old_iter.next()
+        {
+            out.push(first);
+        }
+        for op in old_iter {
             match op {
                 Op::Create { dst, size } => {
                     let idx = dst.id as usize;
@@ -473,10 +495,12 @@ impl ResidualCache {
                     opaque,
                 } => {
                     let idx = layer.id as usize;
-                    if self.external_gen[idx] != 0
-                        || self.source_gen[idx] != 0
-                        || self.external_layer_gen[idx] != 0
-                        || self.source_layer_gen[idx] != 0
+                    if (MAX_CAPTURE_SURFACES..MAX_SURFACES).contains(&idx) {
+                        return Err(Error::Bounds);
+                    }
+                    if (idx < MAX_CAPTURE_SURFACES
+                        && (self.external_gen[idx] != 0 || self.source_gen[idx] != 0))
+                        || self.layers.contains_key(&layer.id)
                         || layer.generation <= self.source_max_gen
                     {
                         return Err(Error::Generation);
@@ -484,13 +508,17 @@ impl ResidualCache {
                     remaining_creates -= 1;
                     self.wire_gen = self.wire_gen.checked_add(1).ok_or(Error::Limit)?;
                     let g = self.wire_gen;
-                    let b = size.pixels()? * 4;
+                    let b = size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
                     self.source_max_gen = layer.generation;
-                    self.source_layer_gen[idx] = layer.generation;
-                    self.external_layer_gen[idx] = g;
-                    self.external_layer_bytes[idx] = b;
-                    self.external_total += b;
-                    self.layer_count += 1;
+                    self.layers.insert(
+                        layer.id,
+                        LayerTrack {
+                            source_gen: layer.generation,
+                            external_gen: g,
+                            bytes: b,
+                        },
+                    );
+                    self.external_total = self.external_total.checked_add(b).ok_or(Error::Limit)?;
                     out.push(Op::CreateLayer {
                         layer: Handle {
                             id: layer.id,
@@ -509,14 +537,8 @@ impl ResidualCache {
                 }
                 Op::DropLayer(layer) => {
                     let mapped = self.remap_existing_layer(layer)?;
-                    let idx = layer.id as usize;
-                    self.source_layer_gen[idx] = 0;
-                    self.external_layer_gen[idx] = 0;
-                    self.external_total = self
-                        .external_total
-                        .saturating_sub(self.external_layer_bytes[idx]);
-                    self.external_layer_bytes[idx] = 0;
-                    self.layer_count = self.layer_count.saturating_sub(1);
+                    let removed = self.layers.remove(&layer.id).expect("checked layer");
+                    self.external_total = self.external_total.saturating_sub(removed.bytes);
                     out.push(Op::DropLayer(mapped));
                 }
                 Op::SetScene(mut placements) => {
@@ -1315,6 +1337,175 @@ mod tests {
         cache.plan(&mut drop_l)?;
         client.apply(&drop_l)?;
         assert!(client.scene().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_layer_id_base_coexists_with_pixmap_one_reorders_and_reuses_same_frame() -> Result<()>
+    {
+        use xb_protocol::{LAYER_ID_BASE, LayerPlacement};
+
+        let canvas = Size { w: 128, h: 128 };
+        let mut cache = ResidualCache::new();
+        let mut client = Desktop::new(15)?;
+        let mut oracle = Desktop::new(15)?;
+
+        let mut f1 = Frame {
+            stamp: Stamp {
+                epoch: 15,
+                frame: 1,
+            },
+            base: 0,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 128, 128, 5)],
+        };
+        oracle.apply(&f1)?;
+        cache.plan(&mut f1)?;
+        client.apply(&f1)?;
+
+        // Reject layer IDs colliding with ResidualCache offscreen slots (129..193).
+        let mut bad_slot = Frame {
+            stamp: Stamp {
+                epoch: 15,
+                frame: 2,
+            },
+            base: 1,
+            size: canvas,
+            ops: vec![Op::CreateLayer {
+                layer: Handle {
+                    id: MAX_CAPTURE_SURFACES as u32,
+                    generation: 2,
+                },
+                size: Size { w: 8, h: 8 },
+                opaque: true,
+            }],
+        };
+        assert_eq!(cache.plan(&mut bad_slot), Err(Error::Bounds));
+
+        let p1 = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let l1 = Handle {
+            id: LAYER_ID_BASE,
+            generation: 3,
+        };
+        let l2 = Handle {
+            id: LAYER_ID_BASE + 1,
+            generation: 4,
+        };
+        let mut f2 = Frame {
+            stamp: Stamp {
+                epoch: 15,
+                frame: 2,
+            },
+            base: 1,
+            size: canvas,
+            ops: vec![
+                Op::Create {
+                    dst: p1,
+                    size: Size { w: 16, h: 16 },
+                },
+                Op::CreateLayer {
+                    layer: l1,
+                    size: Size { w: 16, h: 16 },
+                    opaque: true,
+                },
+                Op::UpdateLayer {
+                    layer: l1,
+                    rect: Size { w: 16, h: 16 }.full(),
+                    data: [0, 200, 0, 255].repeat(256),
+                },
+                Op::CreateLayer {
+                    layer: l2,
+                    size: Size { w: 16, h: 16 },
+                    opaque: true,
+                },
+                Op::UpdateLayer {
+                    layer: l2,
+                    rect: Size { w: 16, h: 16 }.full(),
+                    data: [0, 0, 200, 255].repeat(256),
+                },
+                Op::SetScene(vec![
+                    LayerPlacement {
+                        layer: l2,
+                        x: 8,
+                        y: 8,
+                        clip: Vec::new(),
+                        opacity: 255,
+                    },
+                    LayerPlacement {
+                        layer: l1,
+                        x: 8,
+                        y: 8,
+                        clip: Vec::new(),
+                        opacity: 255,
+                    },
+                ]),
+            ],
+        };
+        oracle.apply(&f2)?;
+        cache.plan(&mut f2)?;
+        client.apply(&f2)?;
+        assert_eq!(
+            oracle.composited_bgra().unwrap().1,
+            client.composited_bgra().unwrap().1
+        );
+
+        // Same-frame DropLayer + CreateLayer reuse of LAYER_ID_BASE while Pixmap 1 remains live.
+        let l1_new = Handle {
+            id: LAYER_ID_BASE,
+            generation: 5,
+        };
+        let mut f3 = Frame {
+            stamp: Stamp {
+                epoch: 15,
+                frame: 3,
+            },
+            base: 2,
+            size: canvas,
+            ops: vec![
+                Op::DropLayer(l1),
+                Op::CreateLayer {
+                    layer: l1_new,
+                    size: Size { w: 16, h: 16 },
+                    opaque: true,
+                },
+                Op::UpdateLayer {
+                    layer: l1_new,
+                    rect: Size { w: 16, h: 16 }.full(),
+                    data: [220, 0, 0, 255].repeat(256),
+                },
+                Op::SetScene(vec![
+                    LayerPlacement {
+                        layer: l2,
+                        x: 8,
+                        y: 8,
+                        clip: Vec::new(),
+                        opacity: 255,
+                    },
+                    LayerPlacement {
+                        layer: l1_new,
+                        x: 8,
+                        y: 8,
+                        clip: Vec::new(),
+                        opacity: 255,
+                    },
+                ]),
+                Op::Fill {
+                    dst: p1,
+                    rect: Size { w: 16, h: 16 }.full(),
+                    rgb: 0x334455,
+                },
+            ],
+        };
+        oracle.apply(&f3)?;
+        cache.plan(&mut f3)?;
+        client.apply(&f3)?;
+        assert_eq!(
+            oracle.composited_bgra().unwrap().1,
+            client.composited_bgra().unwrap().1
+        );
         Ok(())
     }
 }
