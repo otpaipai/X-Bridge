@@ -6,6 +6,7 @@ mod d3d11;
 mod dialog;
 mod exchange;
 mod ffi;
+mod gdi;
 mod launcher;
 mod layout;
 mod menu;
@@ -33,7 +34,7 @@ struct Direct {
     /// Join an active desktop without taking over its controller lease.
     #[arg(long, value_parser=xb_client::live::parse_shadow, value_name="view|input")]
     shadow: Option<xb_protocol::control::ShadowAccess>,
-    /// Write a new bounded CSV of receive, replay, ACK and GDI durations.
+    /// Write a new bounded CSV of receive, replay, ACK and presentation timings.
     #[arg(long)]
     presentation_log: Option<std::path::PathBuf>,
     /// Limit outstanding replies. 1 uses individual polling.

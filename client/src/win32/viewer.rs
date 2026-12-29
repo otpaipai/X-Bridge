@@ -48,6 +48,9 @@ enum PaintState {
     First,
     Confirm,
     Occluded,
+    Retry(u8),
+    Repainting(u8),
+    Exhausted,
     Visible,
 }
 
@@ -55,10 +58,29 @@ impl PaintState {
     fn after_present(self, visible: bool) -> Self {
         if !visible {
             Self::Occluded
-        } else if self == Self::First {
+        } else if matches!(self, Self::First | Self::Confirm) {
             Self::Confirm
+        } else if matches!(self, Self::Retry(_)) {
+            self
         } else {
             Self::Visible
+        }
+    }
+
+    fn after_gdi_failure(self) -> Self {
+        match self {
+            Self::Repainting(3..) | Self::Exhausted => Self::Exhausted,
+            Self::Repainting(n) => Self::Retry(n + 1),
+            Self::Retry(_) => self,
+            _ => Self::Retry(1),
+        }
+    }
+
+    fn timer_fired(self) -> Option<Self> {
+        match self {
+            Self::Retry(n) => Some(Self::Repainting(n)),
+            Self::Occluded | Self::Confirm => Some(Self::Visible),
+            _ => None,
         }
     }
 }
@@ -233,6 +255,7 @@ struct Window {
     d3d_layer_dirty: RefCell<Option<LayerDirtyMap>>,
     renderer: RefCell<d3d11::Renderer>,
     paint_state: Cell<PaintState>,
+    gdi_status: Cell<gdi::Status>,
     paint_buf: RefCell<Vec<u8>>,
     key_hook: RefCell<Option<ffi::KeyboardHookGuard>>,
     access: Cell<Option<ShadowAccess>>,
@@ -539,7 +562,12 @@ impl Window {
         let renderer_desc = {
             let mut r = self.renderer.borrow_mut();
             let _ = r.ensure_ready();
-            r.summary()
+            let mut desc = r.summary();
+            if !r.is_ready() {
+                desc.push('\n');
+                desc.push_str(&self.gdi_status.get().summary(launcher::zh()));
+            }
+            desc
         };
         let body = if launcher::zh() {
             format!(
@@ -964,6 +992,8 @@ impl Window {
                     r.set_preference(pref);
                     r.summary()
                 };
+                self.gdi_status.set(gdi::Status::default());
+                self.paint_state.set(PaintState::First);
                 *self.scaled_dirty.borrow_mut() = None;
                 self.reset_d3d_dirty();
                 unsafe {
@@ -1121,10 +1151,11 @@ impl Window {
         let begin = self.shared.log.as_ref().map(|_| Instant::now());
         let mut drawn = None;
         let mut presented = None;
+        let mut paint_failed = false;
         let active_desktop = ffi::lock_unpoison(&self.shared.active_desktop).clone();
         // SAFETY: BeginPaint and EndPaint are paired on WM_PAINT. We hold the
         // Desktop RwLock read guard only long enough to copy/resample the visible
-        // viewport rectangle and drop it before invoking GDI StretchDIBits.
+        // viewport rectangle and drop it before invoking GDI.
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
@@ -1137,13 +1168,6 @@ impl Window {
                     // Clear the exposed part of each margin independently.
                     let p = ps.rcPaint;
                     let banner_active = !self.actions.reconnect_banner().is_empty();
-                    let mut info: BITMAPINFO = std::mem::zeroed();
-                    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                    info.bmiHeader.biPlanes = 1;
-                    info.bmiHeader.biBitCount = 32;
-                    info.bmiHeader.biCompression = BI_RGB;
-                    SetStretchBltMode(dc, COLORONCOLOR);
-
                     let (vp_x, vp_y, vp_w, vp_h) = if has_cr {
                         let vx0 = (-v.left).clamp(0, v.width);
                         let vy0 = (-v.top).clamp(0, v.height);
@@ -1262,7 +1286,12 @@ impl Window {
                                         source_clip(v, p.left, p.top, p.right, p.bottom)
                                             .map_or(1, |r| r.size.w.saturating_mul(r.size.h))
                                     };
-                                    d3d_drawn = Some((frame_no, visible, sampled));
+                                    d3d_drawn = Some((
+                                        frame_no,
+                                        visible,
+                                        sampled,
+                                        timing::Presenter::D3d11,
+                                    ));
                                 }
                             }
                         }
@@ -1397,94 +1426,65 @@ impl Window {
                                 FillRect(dc, &band, bg);
                             }
                         }
-                        let mut sampled = 0u32;
-                        let mut lines = 0;
+                        let mut status = self.gdi_status.get();
+                        let mut draw = |dib: gdi::Dib<'_>| {
+                            let ok = dib.draw(dc, &mut status);
+                            drawn = Some((
+                                frame_no,
+                                ok,
+                                dib.dst.size.w * dib.dst.size.h,
+                                timing::Presenter::Gdi,
+                            ));
+                            if ok {
+                                presented = Some(true);
+                            } else {
+                                paint_failed = true;
+                            }
+                        };
                         if let Some(rect) = unscaled_rect {
-                            let buf = self.paint_buf.borrow();
-                            let width = rect.size.w as i32;
-                            let height = rect.size.h as i32;
-                            info.bmiHeader.biWidth = width;
-                            info.bmiHeader.biHeight = -height;
-                            lines = StretchDIBits(
-                                dc,
-                                v.left + rect.x,
-                                v.top + rect.y,
-                                width,
-                                height,
-                                0,
-                                0,
-                                width,
-                                height,
-                                buf.as_ptr().cast(),
-                                &info,
-                                DIB_RGB_COLORS,
-                                SRCCOPY,
-                            );
-                            sampled = rect.size.w * rect.size.h;
+                            draw(gdi::Dib {
+                                pixels: &self.paint_buf.borrow(),
+                                stride_px: rect.size.w as i32,
+                                src_x: 0,
+                                dst: Rect {
+                                    x: v.left + rect.x,
+                                    y: v.top + rect.y,
+                                    size: rect.size,
+                                },
+                            });
                         } else if scaled_ready && vp_w > 0 && vp_h > 0 {
                             let scaler = self.scaled.borrow();
-                            let scaled_buf = scaler.output();
-                            if !scaled_buf.is_empty() {
-                                let dst_x = v.left + vp_x;
-                                let dst_y = v.top + vp_y;
-                                info.bmiHeader.biWidth = vp_w;
-                                let cx0 = p.left.saturating_sub(dst_x).clamp(0, vp_w);
-                                let cy0 = p.top.saturating_sub(dst_y).clamp(0, vp_h);
-                                let cx1 = p.right.saturating_sub(dst_x).clamp(cx0, vp_w);
-                                let cy1 = p.bottom.saturating_sub(dst_y).clamp(cy0, vp_h);
-                                if self.dirty.get() && !banner_active && cx1 > cx0 && cy1 > cy0 {
-                                    let sub_w = cx1 - cx0;
-                                    let sub_h = cy1 - cy0;
-                                    let stride = vp_w as usize * 4;
-                                    let start = cy0 as usize * stride;
-                                    let end = cy1 as usize * stride;
-                                    info.bmiHeader.biHeight = -sub_h;
-                                    lines = StretchDIBits(
-                                        dc,
-                                        dst_x + cx0,
-                                        dst_y + cy0,
-                                        sub_w,
-                                        sub_h,
-                                        cx0,
-                                        0,
-                                        sub_w,
-                                        sub_h,
-                                        scaled_buf[start..end].as_ptr().cast(),
-                                        &info,
-                                        DIB_RGB_COLORS,
-                                        SRCCOPY,
-                                    );
-                                    sampled = (sub_w * sub_h) as u32;
-                                }
-                                if lines <= 0
-                                    && (cx1 > cx0 && cy1 > cy0
-                                        || !self.dirty.get()
-                                        || banner_active)
-                                {
-                                    info.bmiHeader.biHeight = -vp_h;
-                                    lines = StretchDIBits(
-                                        dc,
-                                        dst_x,
-                                        dst_y,
-                                        vp_w,
-                                        vp_h,
-                                        0,
-                                        0,
-                                        vp_w,
-                                        vp_h,
-                                        scaled_buf.as_ptr().cast(),
-                                        &info,
-                                        DIB_RGB_COLORS,
-                                        SRCCOPY,
-                                    );
-                                    sampled = (vp_w * vp_h) as u32;
-                                }
+                            let dst_x = v.left + vp_x;
+                            let dst_y = v.top + vp_y;
+                            let (x0, y0, x1, y1) = if self.dirty.get() && !banner_active {
+                                (
+                                    (p.left - dst_x).clamp(0, vp_w),
+                                    (p.top - dst_y).clamp(0, vp_h),
+                                    (p.right - dst_x).clamp(0, vp_w),
+                                    (p.bottom - dst_y).clamp(0, vp_h),
+                                )
+                            } else {
+                                (0, 0, vp_w, vp_h)
+                            };
+                            if x1 > x0 && y1 > y0 {
+                                let stride = vp_w as usize * 4;
+                                draw(gdi::Dib {
+                                    pixels: &scaler.output()
+                                        [y0 as usize * stride..y1 as usize * stride],
+                                    stride_px: vp_w,
+                                    src_x: x0,
+                                    dst: Rect {
+                                        x: dst_x + x0,
+                                        y: dst_y + y0,
+                                        size: Size {
+                                            w: (x1 - x0) as u32,
+                                            h: (y1 - y0) as u32,
+                                        },
+                                    },
+                                });
                             }
                         }
-                        drawn = Some((frame_no, lines > 0, sampled));
-                        if lines > 0 {
-                            presented = Some(true);
-                        }
+                        self.gdi_status.set(status);
                     } else {
                         FillRect(dc, &ps.rcPaint, bg);
                     }
@@ -1560,30 +1560,39 @@ impl Window {
                         }
                     }
                 }
+            } else {
+                paint_failed = true;
             }
             EndPaint(hwnd, &ps);
         }
-        if let Some(visible) = presented {
-            let before = self.paint_state.get();
-            let after = before.after_present(visible);
+        // A partial update cannot confirm (or repair) a whole desktop. Keep
+        // the confirmation timer armed even if other dirty rectangles arrive.
+        let before = self.paint_state.get();
+        let after = if paint_failed {
+            before.after_gdi_failure()
+        } else if let Some(visible) = presented {
+            before.after_present(visible)
+        } else {
+            before
+        };
+        if after != before {
             self.paint_state.set(after);
-            // Even a static first frame must survive a window that is still
-            // being mapped by the guest compositor. No permanent idle poll.
-            if after != before {
-                // SAFETY: timer owned and dispatched by this HWND's UI thread.
-                unsafe {
-                    if after == PaintState::Visible {
+            // SAFETY: timer owned and dispatched by this HWND's UI thread.
+            unsafe {
+                match after {
+                    PaintState::Visible | PaintState::Exhausted => {
                         KillTimer(hwnd, RETRY_PAINT);
-                    } else {
+                    }
+                    _ => {
                         SetTimer(hwnd, RETRY_PAINT, 200, None);
                     }
                 }
             }
         }
-        if let (Some(log), Some(begin), Some((frame, success, sampled))) =
+        if let (Some(log), Some(begin), Some((frame, success, sampled, presenter))) =
             (&self.shared.log, begin, drawn)
         {
-            log.draw(frame, begin, success, sampled);
+            log.draw(frame, begin, success, sampled, presenter);
         }
     }
 }
@@ -1626,6 +1635,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 BASELINE_READY => {
                     KillTimer(hwnd, RETRY_PAINT);
                     w.paint_state.set(PaintState::First);
+                    w.gdi_status.set(gdi::Status::default());
                     if let Some(dlp) = ffi::lock_unpoison(&w.shared.reconnected_dlp).take() {
                         w.dlp.set(dlp);
                         w.actions.set_dlp(hwnd, dlp);
@@ -1695,8 +1705,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         return 0;
                     }
                     KillTimer(hwnd, RETRY_PAINT);
-                    if matches!(state, PaintState::Occluded | PaintState::Confirm) {
-                        w.paint_state.set(PaintState::Visible);
+                    if let Some(next) = state.timer_fired() {
+                        w.paint_state.set(next);
+                        *w.scaled_dirty.borrow_mut() = None;
+                        w.reset_d3d_dirty();
                         InvalidateRect(hwnd, null(), 0);
                     }
                     0
@@ -2647,6 +2659,7 @@ pub fn open(
         d3d_layer_dirty: RefCell::new(None),
         renderer: RefCell::new(d3d11::Renderer::default()),
         paint_state: Cell::new(PaintState::First),
+        gdi_status: Cell::default(),
         paint_buf: RefCell::new(Vec::new()),
         key_hook: RefCell::new(None),
         access: Cell::new(access),
@@ -2742,13 +2755,34 @@ mod tests {
 
     #[test]
     fn first_paint_recovers_without_another_network_frame() {
-        // A quiet first paint gets one confirmation. Regular traffic cancels it.
+        // Other dirty frames cannot cancel a full confirmation.
         assert_eq!(First.after_present(true), Confirm);
-        assert_eq!(Confirm.after_present(true), Visible);
+        assert_eq!(Confirm.after_present(true), Confirm);
         assert_eq!(Visible.after_present(true), Visible);
         for before in [First, Confirm, Visible, Occluded] {
             assert_eq!(before.after_present(false), Occluded);
         }
         assert_eq!(Occluded.after_present(true), Visible);
+        assert_eq!(First.after_gdi_failure(), Retry(1));
+        assert_eq!(Visible.after_gdi_failure(), Retry(1));
+        assert_eq!(Retry(1).after_present(true), Retry(1));
+        assert_eq!(Retry(1).after_gdi_failure(), Retry(1));
+        assert_eq!(
+            Retry(1).timer_fired().unwrap().after_gdi_failure(),
+            Retry(2)
+        );
+        assert_eq!(
+            Retry(2).timer_fired().unwrap().after_gdi_failure(),
+            Retry(3)
+        );
+        assert_eq!(
+            Retry(3).timer_fired().unwrap().after_gdi_failure(),
+            Exhausted
+        );
+        assert_eq!(Retry(3).timer_fired().unwrap().after_present(true), Visible);
+        assert_eq!(Confirm.timer_fired(), Some(Visible));
+        assert_eq!(Exhausted.timer_fired(), None);
+        assert_eq!(Exhausted.after_gdi_failure(), Exhausted);
+        assert_eq!(Exhausted.after_present(true), Visible);
     }
 }

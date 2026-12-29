@@ -32,6 +32,17 @@ def command(p,c):
     return line(p)
 
 
+def paint_samples(log, env):
+    """Verify the renderer used, including after device and resize transitions."""
+    with log.open() as f:
+        draws = [r for r in csv.DictReader(f) if r['event'] == 'paint']
+    backends = {r['presenter'] for r in draws}
+    expected = 'd3d11' if env.get('XBRIDGE_RENDER') in ('d3d11-warp', 'warp', 'd3d11', 'gpu') else 'gdi'
+    require(backends == {expected}, ('unexpected presenter', backends, expected))
+    print('Verified presenter', expected, flush=True)
+    return [int(r['source_pixels']) for r in draws]
+
+
 def region(image,stride,x,y,w,h):
     require(x>=0 and y>=0 and x+w<=stride and (y+h)*stride*4<=len(image),'probe outside image')
     return b''.join(image[(j*stride+x)*4:(j*stride+x+w)*4] for j in range(y,y+h))
@@ -64,7 +75,7 @@ def exercise(home,env,tool,app):
             time.sleep(.08)
         else:
             offset=next(k for k,(a,b) in enumerate(zip(target,observed)) if a!=b)//4
-            raise RuntimeError(('GDI mismatch',name,x,y,w,h,sx,sy,offset%width,offset//width))
+            raise RuntimeError(('paint mismatch',name,x,y,w,h,sx,sy,offset%width,offset//width))
         # Verify the unused margins, including an odd pixel on the far side.
         margins=[(x,y,w,top-y),(x,top+height,w,y+h-top-height),
                  (x,top,left-x,height),(left+width,top,x+w-left-width,height)]
@@ -177,8 +188,7 @@ def main():
                 require(viewer.wait(timeout=10)==0,'viewer exit')
             require(state(home)[2:]==(0,0),'input state')
             cli(ep,'terminate',sid,'--epoch','1')
-            with log.open() as f:
-                samples=[int(r['source_pixels']) for r in csv.DictReader(f) if r['event']=='paint']
+            samples=paint_samples(log,env)
             require(samples and (min(samples)<5000 if args.paint=='dirty' else min(samples)==WIDTH*HEIGHT),
                     ('no partial updates',samples))
             programs=[CLIENT,SERVER,BIN/'xb-viewer.exe',BUILD/'view_control.exe',BUILD/'paint_cases']

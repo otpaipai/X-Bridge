@@ -64,7 +64,9 @@ Windows 的[最近连接](../client/src/profiles.rs)只用于填写连接选择�
 
 Win32 的输入与图形走同一条双向主连接。发送端只在写一条完整消息期间占用写锁。默认一帧在途，可启用按数量和字节限额的[有界流水发送](protocol.md#有界流水发送)。服务端在等待确认或下行写阻塞时仍读取键鼠消息，X11 操作按控制权和尺寸代次串行执行。输入队列最多 512 个事件，过载后先回到全部释放状态。尺寸切换从释放按键开始，直至整屏确认才恢复输入。[下行阻塞实验](benchmarks/p8-input.md) 包含本地写满缓冲区、三种加密连接和实际 Wine 窗口。
 
-查看器支持自适应 **Direct3D 11 / DXGI GPU 呈现器**（[client/src/win32/d3d11.rs](../client/src/win32/d3d11.rs)）与 GDI 后备缓冲区平滑回退。D3D11 路径在运行时从 `System32` 动态加载 `d3d11.dll` 与 `d3dcompiler_47.dll`，使 `xb-viewer.exe` 对 `d3d11` / `dxgi` / `d3dcompiler_47` 保持**零静态 PE 导入**；`Auto` 模式仅在非 RDP 的真实硬件适配器上启用 D3D11，遇软件光栅化器（WARP / Microsoft Basic Render Driver / Wine `llvmpipe`）或设备丢失时通过解耦的 `detach_swapchain` 无缝回退至 GDI。默认等比例缩放，可选 1∶1 滚动、单屏全屏和虚拟桌面跨屏。
+查看器支持自适应 **Direct3D 11 / DXGI GPU 呈现器**（[client/src/win32/d3d11.rs](../client/src/win32/d3d11.rs)）与 GDI 后备缓冲区平滑回退。D3D11 路径在运行时从 `System32` 动态加载 `d3d11.dll` 与 `d3dcompiler_47.dll`，使 `xb-viewer.exe` 对 `d3d11` / `dxgi` / `d3dcompiler_47` 保持**零静态 PE 导入**；`Auto` 模式也在虚拟机和 RDP 会话中尝试创建硬件 D3D11 设备。Wine 环境、仅有软件光栅化器（WARP / Microsoft Basic Render Driver / `llvmpipe`）、设备创建失败或设备丢失时使用 GDI。默认等比例缩放，可选 1∶1 滚动、单屏全屏和虚拟桌面跨屏。
+
+[GDI 呈现器](../client/src/win32/gdi.rs) 将本地已经按客户区尺寸生成的像素按不超过 1 MiB 的条带传给 `SetDIBitsToDevice`。扫描行不足或启动阶段检测到有内容的条带在窗口 DC 中回读为黑时，改用兼容位图和 `BitBlt`。窗口首帧会在 200 ms 后完整重绘一次，普通局部更新不会取消这次重绘。写入失败时最多再定时重绘三次。检查只在查看器自身的绘制区域内进行，不保存采样像素，无法观测外层 RDP 客户端的最终画面。
 
 - **GPU 两趟可分离缩放**：预计算 1D 滤波权重 LUT 纹理（`FilterLut`，Lanczos-2 缩小 / Catmull-Rom 放大，HLSL 着色器中零 `sin()` 调用），经中间纹理 `mid`（`MidTarget`）完成两趟可分离缩放。
 - **局部脏区呈现**：支持 `IDXGISwapChain1::Present1` 脏矩形呈现，并严格维护 `draw_rects` 契约——与重绘矩形保持完全一致。

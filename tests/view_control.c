@@ -84,6 +84,8 @@ int main(void)
             break;
         case 'p':
             break;
+        case 'x':
+            return PostMessageW(target,WM_CLOSE,0,0) ? 0 : 17;
         case 'q':
             return 0;
         default:

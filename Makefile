@@ -66,6 +66,7 @@ visible: all windows build/ticker build/marker_probe build/wine_input build/insp
 
 paint-cases: all windows build/paint_cases build/view_control.exe build/wine_input build/inspect_x11
 	$(PYTHON) tests/paint_viewer.py
+	$(PYTHON) -B tests/initial_paint.py
 
 rust:
 	$(CARGO) build --locked --release --workspace

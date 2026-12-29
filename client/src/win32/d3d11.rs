@@ -1,8 +1,8 @@
 //! Adaptive Windows Direct3D 11 / DXGI desktop presenter.
 //! - Loads `d3d11.dll` and `d3dcompiler_47.dll` dynamically from `System32` so
 //!   `xb-viewer.exe` carries zero static DLL imports to D3D11/DXGI/FXC.
-//! - In `Auto` mode, enables D3D11 only on real hardware adapters outside RDP
-//!   remote sessions, avoiding software rasterizers (WARP / Microsoft Basic Render
+//! - Auto probes the actual hardware device, including on RDP. It rejects
+//!   software rasterizers (WARP / Microsoft Basic Render
 //!   Driver / llvmpipe).
 //! - Uses a 2-pass separable GPU filter pipeline backed by precomputed 1D filter
 //!   weight LUT textures (Lanczos-2 downscale, Catmull-Rom upscale; zero `sin()`
@@ -63,7 +63,6 @@ use windows_sys::Win32::{
     System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     },
-    UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION},
 };
 use xb_client::{damage::LayerDirty, interaction::Viewport};
 use xb_protocol::{Handle, LayerPlacement, MAX_LAYERS, Rect, Size};
@@ -979,27 +978,6 @@ fn create_pixel_shader(
     ps.ok_or_else(|| format!("missing pixel shader ({label})"))
 }
 
-// Guest display drivers can expose a hardware D3D device even when the
-// host doesn't reliably display its windowed swap chain. Match the adapter,
-// not the VM, so a passed-through GPU still gets accelerated rendering.
-fn guest_display(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        "vmware svga",
-        "virtualbox graphics",
-        "virtualbox wddm",
-        "parallels display",
-        "virtio gpu",
-        "virtio-gpu",
-        "red hat qxl",
-        "hyper-v video",
-        "hyper-v display",
-        "microsoft remote display adapter",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
-}
-
 fn create_device(pref: RenderPreference) -> Result<DeviceState, String> {
     let allow_software = pref == RenderPreference::D3d11Warp;
     let libs = load_libs()?;
@@ -1064,9 +1042,6 @@ fn create_device(pref: RenderPreference) -> Result<DeviceState, String> {
     let adapter1: IDXGIAdapter1 = adapter.cast().map_err(|e| format!("IDXGIAdapter1: {e}"))?;
     let desc = unsafe { adapter1.GetDesc1() }.map_err(|e| format!("GetDesc1: {e}"))?;
     let adapter_name = decode_utf16z(&desc.Description);
-    if pref == RenderPreference::Auto && guest_display(&adapter_name) {
-        return Err(format!("virtual display ({adapter_name})"));
-    }
     if !allow_software
         && is_software_adapter(desc.VendorId, desc.DeviceId, desc.Flags, &adapter_name)
     {
@@ -1911,10 +1886,11 @@ impl DeviceState {
             x1: self.src_size.w as i32,
             y1: self.src_size.h as i32,
         };
-        let scene_rects = if self.scene_valid {
-            let Some(src_rects) = pending_scene else {
-                return Ok(());
-            };
+        // None means all pixels changed, including when damage overflowed.
+        // Only Some([]) permits reuse of a cached intermediate texture.
+        let scene_rects = if self.scene_valid
+            && let Some(src_rects) = pending_scene
+        {
             if src_rects.is_empty() {
                 return Ok(());
             }
@@ -1963,10 +1939,10 @@ impl DeviceState {
         use_scene_target: bool,
     ) {
         let req_mid_vp = (vp_x, my_vp0, vp_w, my_vp1);
-        let rects = if self.mid_valid && self.mid_valid_vp == Some(req_mid_vp) {
-            let Some(src_rects) = pending_src else {
-                return;
-            };
+        let rects = if self.mid_valid
+            && self.mid_valid_vp == Some(req_mid_vp)
+            && let Some(src_rects) = pending_src
+        {
             if src_rects.is_empty() {
                 return;
             }
@@ -2365,11 +2341,6 @@ impl Renderer {
             return false;
         }
         self.probed = true;
-        if self.pref == RenderPreference::Auto && unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0
-        {
-            self.fallback_reason = Some("RDP remote session".to_owned());
-            return false;
-        }
         if self.pref == RenderPreference::Auto && is_running_under_wine() {
             self.fallback_reason = Some("Wine environment".to_owned());
             return false;
@@ -2496,22 +2467,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_distinguishes_emulated_displays_from_passthrough_gpus() {
+    fn accelerated_adapters_are_eligible_regardless_of_platform() {
         for name in [
             "VMware SVGA 3D",
             "VirtualBox Graphics Adapter (WDDM)",
-            "Red Hat VirtIO GPU DOD controller",
-            "Microsoft Hyper-V Video",
-        ] {
-            assert!(guest_display(name));
-        }
-        for name in [
-            "NVIDIA RTX A5000",
             "Intel(R) UHD Graphics 770",
-            "AMD Radeon Pro W6600",
         ] {
-            assert!(!guest_display(name));
+            assert!(!is_software_adapter(0, 0, 0, name));
+            assert!(is_software_adapter(
+                0,
+                0,
+                DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+                name
+            ));
         }
+        assert!(is_software_adapter(
+            0x1414,
+            0x008c,
+            0,
+            "Microsoft Basic Render Driver"
+        ));
     }
 
     #[test]
@@ -3109,6 +3084,40 @@ mod tests {
                 .present(hwnd, w, h, vp, 0, 0, w as i32, h as i32, None)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn black_to_desktop_after_damage_overflow_rebuilds_scaled_frame() {
+        let mut state = create_device(RenderPreference::D3d11Warp).unwrap();
+        let (desktop, _) = build_layered_desktop(1, [0, 0, 0, 255], [0, 0, 255, 255]);
+        let (size, root) = desktop.image().unwrap();
+        let vp = viewport(size, 49, 49);
+        let hwnd = TestWindow::new(vp.width, vp.height);
+        let mut pixels = root.to_vec();
+        state
+            .upload_desktop(size, &pixels, (1, 1), None, None)
+            .unwrap();
+        state.sync_layers(1, &desktop, None).unwrap();
+        present_and_settle(&mut state, hwnd.0, 49, 49, vp);
+        assert_eq!(read_backbuffer_pixel(&state, 6, 6), [0, 0, 0, 255]);
+
+        // Once the queue overflows, pending_scene_dirty is None (all, not empty).
+        let all = Rect { x: 0, y: 0, size };
+        let batch = [all; 16];
+        for n in 0..=MAX_PENDING_SRC_DIRTY / batch.len() {
+            pixels
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .for_each(|p| p[0] = 100 + n as u8);
+            state
+                .upload_desktop(size, &pixels, (1, 2 + n as u64), Some(&[all]), Some(&batch))
+                .unwrap();
+        }
+        assert!(state.pending_scene_dirty.is_none());
+        present_and_settle(&mut state, hwnd.0, 49, 49, vp);
+        assert_eq!(read_backbuffer_pixel(&state, 6, 6), pixels[..4]);
+        assert_eq!(read_backbuffer_pixel(&state, 24, 24), [0, 0, 255, 255]);
     }
 
     #[test]

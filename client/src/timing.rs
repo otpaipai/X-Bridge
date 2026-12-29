@@ -12,6 +12,12 @@ use std::{
 
 const MAX_RECORDS: usize = 65536;
 
+#[derive(Clone, Copy)]
+pub enum Presenter {
+    Gdi,
+    D3d11,
+}
+
 enum Event {
     Frame(FrameTiming),
     Draw {
@@ -20,6 +26,7 @@ enum Event {
         end: Instant,
         drawn: bool,
         source_pixels: u32,
+        presenter: Presenter,
     },
 }
 
@@ -67,13 +74,21 @@ impl Log {
         }
     }
 
-    pub fn draw(&self, frame: u64, begin: Instant, drawn: bool, source_pixels: u32) {
+    pub fn draw(
+        &self,
+        frame: u64,
+        begin: Instant,
+        drawn: bool,
+        source_pixels: u32,
+        presenter: Presenter,
+    ) {
         self.record(Event::Draw {
             frame,
             begin,
             end: Instant::now(),
             drawn,
             source_pixels,
+            presenter,
         });
     }
 
@@ -83,13 +98,13 @@ impl Log {
         let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         writeln!(
             out,
-            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels"
+            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels,presenter"
         )?;
         for event in &s.events {
             match event {
                 Event::Frame(t) => writeln!(
                     out,
-                    "frame,{},{},{},{},{},{},{},0",
+                    "frame,{},{},{},{},{},{},{},0,",
                     t.frame,
                     t.bytes,
                     at(t.start),
@@ -104,17 +119,22 @@ impl Log {
                     end,
                     drawn,
                     source_pixels,
+                    presenter,
                 } => writeln!(
                     out,
-                    "{},{frame},0,{},0,0,0,{},{source_pixels}",
+                    "{},{frame},0,{},0,0,0,{},{source_pixels},{}",
                     if drawn { "paint" } else { "clipped" },
                     at(begin),
-                    at(end)
+                    at(end),
+                    match presenter {
+                        Presenter::Gdi => "gdi",
+                        Presenter::D3d11 => "d3d11",
+                    }
                 )?,
             }
         }
         if s.skipped != 0 {
-            writeln!(out, "overflow,0,{},0,0,0,0,0,0", s.skipped)?;
+            writeln!(out, "overflow,0,{},0,0,0,0,0,0,", s.skipped)?;
         }
         out.flush()?;
         Ok(())
@@ -151,8 +171,20 @@ mod tests {
             applied: t0 + Duration::from_micros(40),
             acknowledged: t0 + Duration::from_micros(50),
         }));
-        log.draw(7, t0 + Duration::from_micros(60), true, 2073600);
-        log.draw(8, t0 + Duration::from_micros(70), false, 100);
+        log.draw(
+            7,
+            t0 + Duration::from_micros(60),
+            true,
+            2073600,
+            Presenter::D3d11,
+        );
+        log.draw(
+            8,
+            t0 + Duration::from_micros(70),
+            false,
+            100,
+            Presenter::Gdi,
+        );
         log.finish().unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -160,11 +192,13 @@ mod tests {
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels"
+            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels,presenter"
         );
-        assert_eq!(lines[1], "frame,7,1234,10,20,30,40,50,0");
-        assert!(lines[2].starts_with("paint,7,0,60,0,0,0,") && lines[2].ends_with(",2073600"));
-        assert_eq!(lines[3], "overflow,0,1,0,0,0,0,0,0");
+        assert_eq!(lines[1], "frame,7,1234,10,20,30,40,50,0,");
+        assert!(
+            lines[2].starts_with("paint,7,0,60,0,0,0,") && lines[2].ends_with(",2073600,d3d11")
+        );
+        assert_eq!(lines[3], "overflow,0,1,0,0,0,0,0,0,");
         assert_eq!(lines.len(), 4);
     }
 
