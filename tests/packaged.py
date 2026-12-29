@@ -79,15 +79,18 @@ def verify_installation(root,linux):
     copyright_file=(root/'usr/share/doc/xbridge/copyright').read_bytes()
     for name in ('LICENSE','COMMERCIAL.md','notices/cargo.txt'):
         require((opt/name).read_bytes() in copyright_file,('missing installed notice',root,name))
-    helpers={'xb-gateway','xb-user-serve','xb-session-serve','xb-node-serve','xb-activate-daemon'}
+    python_helpers={'xb-activate-daemon','xb-sssd-ad'}
+    helpers={'xb-gateway','xb-user-serve','xb-session-serve','xb-node-serve'}|python_helpers
     portable={p.relative_to(linux).as_posix() for p in linux.rglob('*') if p.is_file()}-{'SHA256SUMS'}
     require(installed==portable|helpers,('installed files',root,installed^(portable|helpers)))
     for name in portable:
         require((opt/name).read_bytes()==(linux/name).read_bytes(),('differs from Linux archive',root,name))
     for name in helpers:
-        source=ROOT/'packaging/assets/bin'/(name+'.py' if name=='xb-activate-daemon' else name)
+        source=ROOT/'packaging/assets/bin'/(name+'.py' if name in python_helpers else name)
         require((opt/name).read_bytes()==source.read_bytes() and os.access(opt/name,os.X_OK),
                 ('installed helper',root,name))
+    sp.run([opt/'xb-sssd-ad','--help'],check=True,stdout=sp.DEVNULL,timeout=5)
+    require(not (root/'etc/sssd').exists(), 'SSSD policy must not be installed by default')
     for name in ('xb-server','xb-client','xb-replay'):
         require(os.readlink(root/'usr/bin'/name)==f'/opt/xbridge/{name}',('command symlink',root,name))
     units=root/'usr/lib/systemd/system'

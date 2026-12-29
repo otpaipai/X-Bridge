@@ -57,8 +57,8 @@ pub fn show_error(s: &str) {
         || s.contains("authentication required or invalid credentials")
     {
         launcher::tr(
-            "Check your sign-in details and remote login permissions. If they look correct, ask your administrator to check the X-Bridge authentication logs.\n\n",
-            "登录未通过。请核对账号和登录方式。若信息无误，请管理员按登录时间检查网关认证日志和远程登录权限。\n\n",
+            "Check your account and sign-in method. Your administrator can review the gateway logs and run /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP on the server.\n\n",
+            "登录未通过。请核对账号和登录方式。若信息无误，请管理员按登录时间查看网关日志，并在服务器上运行 /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP 检查权限。\n\n",
         )
     } else if s.contains("authentication rejected") {
         launcher::tr(

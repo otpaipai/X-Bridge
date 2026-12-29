@@ -64,6 +64,8 @@ Install footprints (on headless nodes):
     sudo systemctl enable --now xbridge-node
     Check account policy without a password using
     sudo /opt/xbridge/check-runtime.sh --auth USER [CLIENT_IP]
+    AD with SSSD: review both PAM service mappings with sudo /opt/xbridge/xb-sssd-ad
+    No AD or SSSD configuration is changed by the installer.
     Connect to HOST:14500. SSH uses HOST when the subsystem is configured.
 
   Personal service (local TLS 127.0.0.1:14501, SSH or a tunnel for remote use):

@@ -30,6 +30,8 @@ SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.pr
 
 安装后用目标账号执行 `/opt/xbridge/check-runtime.sh --desktop auto --real-home`。远程直连推荐系统网关，管理员执行 `sudo systemctl enable --now xbridge-node` 后连接 `HOST:14500`。个人服务需要 Linger，默认只监听服务器回环地址 `127.0.0.1:14501`。同一账号请选择[一种服务](docs/deployment.md#安装-deb-或-rpm-后先选一个入口)。按 F8 查看连接状态、桌面尺寸上限和文件路径。
 
+AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装包保留独立 PAM。若 SSSD 缺少服务映射，请按[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)检查并配置。
+
 ## `v1.0.0-preview` 亮点
 
 - **`XBR2` 协议与 `XEDA v3`**：12 B `XM` 微首部与 32 B `XBR2` 首部混用、48 KiB High/Bulk 优先级分片多路复用与 `PacketGuard` 取消毒化、紧凑 `i16`/`u16` `Rect`/`Blit`、34 B 微秒 `Receipt`（含时钟跳变恢复）；`XEDA v3` 单遍融合 `64×64` 扫描、带戳哈希调色板、Alpha 平面、`PLANAR_RCT` 与并行超瓦片。**破坏性变更：不再兼容旧版 `XBR1`（`0.9.x` 及更早版本）。**

@@ -581,7 +581,13 @@ impl PamConversationSession {
             "DENY" | "DENY\tACCOUNT" | "DENY\tSERVICE" => {
                 self.finish_clean().await;
                 Ok(PamStep::Denied(match trimmed {
-                    "DENY\tACCOUNT" => AuthFailure::PamAccount,
+                    "DENY\tACCOUNT" => {
+                        eprintln!(
+                            "PAM authentication succeeded but account policy denied login. \
+                             For packaged services run sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP"
+                        );
+                        AuthFailure::PamAccount
+                    }
                     "DENY\tSERVICE" => AuthFailure::Backend,
                     _ => AuthFailure::PamAuth,
                 }))

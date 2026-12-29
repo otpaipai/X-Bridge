@@ -4,6 +4,7 @@
 Runs quickly with zero network, root, systemd, or pre-existing dist/ inputs.
 """
 import ast
+from contextlib import redirect_stdout
 import importlib.machinery
 import importlib.util
 import io
@@ -16,6 +17,7 @@ import subprocess as sp
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -187,6 +189,7 @@ def test_auth_preflight() -> None:
         src = (ROOT / 'packaging/check-runtime.sh').read_text()
         runtime.write_text(src.replace('/etc/pam.d/', tmp + '/')
                            .replace('/etc/nsswitch.conf', tmp + '/nsswitch.conf')
+                           .replace('/run/systemd/system', tmp + '/system')
                            .replace('/usr/bin/getent', tmp + '/getent')
                            .replace('(( EUID == 0 ))', 'true'))
         runtime.chmod(0o755)
@@ -205,6 +208,8 @@ def test_auth_preflight() -> None:
             esac
             echo "alice:MASKED-FIELD:$uid:10:Alice:/home/alice:/bin/csh"''',
             'xb-pam-auth': 'echo "$@"\nexit "${PROBE_STATUS:-0}"',
+            'xb-sssd-ad': 'test "$#" -eq 0 || exit 2\necho inspect-sssd\nexit 1',
+            'systemctl': 'test "$*" = "is-active --quiet sssd.service" || exit 2\nexit 3',
         }.items():
             (root / name).write_text('#!/bin/sh\n' + script + '\n')
             (root / name).chmod(0o755)
@@ -224,10 +229,115 @@ def test_auth_preflight() -> None:
         mixed = probe('alice', '192.0.2.1')
         assert mixed.returncode == 1 and 'Conflicting' in mixed.stderr, mixed
         assert '--check-account alice 192.0.2.1' in mixed.stdout and '.rpmnew' in mixed.stdout
+        assert 'inspect-sssd' not in mixed.stdout
         (root / 'nsswitch.conf').write_text('passwd: files sss # nis\n')
-        assert probe('alice', status=1).returncode == 1
+        denied = probe('alice', status=1)
+        assert denied.returncode == 1 and 'inspect-sssd' in denied.stdout
         ok = probe('alice')
         assert ok.returncode == 0 and 'sss uid:gid=1001:10' in ok.stdout, ok
+        assert 'inspect-sssd' in ok.stdout and 'fresh password login' in ok.stdout
+        (root / 'system').mkdir()
+        assert 'systemctl start sssd' in probe('unknown').stderr
+
+
+def test_sssd_ad_policy() -> None:
+    """No system settings, PAM, directory service, or real credentials involved."""
+    path = ROOT / 'packaging/assets/bin/xb-sssd-ad.py'
+    _assert_python36_ast(path.read_text(), str(path))
+    ad = load_module('xb_sssd_ad_test', path)
+    base = ('[sssd]\ndomains = hpc.test\n[domain/hpc.test]\nid_provider = ad\naccess_provider = ad\n'
+            'ldap_default_authtok = DO-NOT-PRINT%1\n')
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        snippets = root / 'conf.d'
+        snippets.mkdir(mode=0o700)
+        conf = root / 'sssd.conf'
+        conf.touch(mode=0o600)
+        conf.write_text(base)
+        managed = snippets / '90-xbridge-hpc.test.conf'
+
+        def run(action='', domain=None, fail='', checks=()):
+            args = SimpleNamespace(apply=action == 'apply', remove=action == 'remove', domain=domain)
+            output = io.StringIO()
+            calls = []
+            existed = managed.exists()
+
+            def validate(*argv, **kw):
+                assert argv[0] == ['/usr/sbin/sssctl', 'config-check']
+                calls.append(managed.exists())
+                return SimpleNamespace(returncode=checks[len(calls) - 1])
+
+            with patch.object(ad.subprocess, 'run', validate), redirect_stdout(output):
+                try:
+                    status = ad.run(root, args)
+                except (OSError, ad.PolicyError) as exc:
+                    assert fail and fail in str(exc), exc
+                    print(exc)
+                else:
+                    assert not fail and (status == 0 or not action)
+            assert 'DO-NOT-PRINT' not in output.getvalue()
+            assert calls == [existed, True][:len(checks)]
+            return output.getvalue()
+
+        assert '--domain hpc.test --apply' in run() and not managed.exists()
+        run('apply', fail='validation failed', checks=(1,))
+        run('apply', fail='validation failed', checks=(0, 1))
+        assert not list(snippets.iterdir())
+        assert 'NOT been restarted' in run('apply', checks=(0, 0))
+        assert managed.stat().st_mode & 0o777 == 0o600
+        rules = [s for s in managed.read_text().splitlines() if not s.startswith('#')]
+        assert rules == ['[domain/hpc.test]', 'ad_gpo_map_remote_interactive = +xbridge, +xbridge-session']
+        inode = managed.stat().st_ino
+        assert 'Both PAM services' in run('apply') and inode == managed.stat().st_ino
+        data = managed.read_bytes()
+        managed.write_bytes(data + b'# site edits\n')
+        run('remove', fail='modified')
+        managed.write_bytes(data)
+        run('remove')
+        assert not managed.exists() and conf.read_text() == base
+        managed.symlink_to(conf)
+        run('apply', fail='symlink')
+        managed.unlink()
+        managed.touch(mode=0o600)
+        managed.write_text('# unrelated\n')
+        run('apply', fail='File exists', checks=(0,))
+        assert managed.read_text() == '# unrelated\n'
+        managed.unlink()
+        for key, err in (
+            ('ad_gpo_map_deny = +xbridge', 'ad_gpo_map_deny'),
+            ('ad_gpo_map_service = +xbridge-session', 'ad_gpo_map_service'),
+            ('ad_gpo_map_remote_interactive = -xbridge', 'Existing rule'),
+            ('ad_gpo_default_right = network', 'Custom'),
+            ('ad_gpo_access_control = permissive', 'enforcement'),
+            ('ad_gpo_access_control = disabled', 'enforcement'),
+        ):
+            conf.write_text(base + '    ' + key + '\n')
+            run('apply', fail=err)
+            assert not managed.exists()
+        conf.write_text(base.replace('access_provider = ad', 'access_provider = simple'))
+        run('apply', fail='simple access provider')
+        conf.write_text(base + 'ad_gpo_default_right = remote_interactive\n')
+        assert 'Both PAM services' in run('apply') and not managed.exists()
+        conf.write_text(base.replace('domains = hpc.test', 'domains = hpc.test, second.test') +
+                        '[domain/second.test]\nid_provider=ad\naccess_provider=ad\n')
+        run('apply', fail='Multiple domains')
+        run('apply', domain='../other', fail='active domain')
+        run('apply', domain='hpc.test', checks=(0, 0))
+        assert 'second.test' not in managed.read_text()
+        conf.write_text(base + 'ad_gpo_map_remote_interactive = +custom\n')
+        run('apply', domain='hpc.test', fail='Ambiguous')
+        run('remove', domain='../other', fail='Invalid domain')
+        run('remove', domain='hpc.test')
+        conf.write_text(base)
+        custom = snippets / '10-site.conf'
+        custom.touch(mode=0o600)
+        custom.write_text('[domain/hpc.test]\nad_gpo_map_remote_interactive = +site, +xbridge, -cockpit\n')
+        assert 'append only: +xbridge-session' in run('apply', fail='append only')
+        assert '+site, +xbridge, -cockpit' in custom.read_text() and not managed.exists()
+        custom.write_text('[domain/hpc.test]\nDO-NOT-PRINT malformed line\n')
+        run('apply', fail='parse')
+        custom.chmod(0o644)
+        run('apply', fail='permissions')
 
 
 def test_service_preflight() -> None:
@@ -625,6 +735,7 @@ def main() -> int:
     test_github_safe_preview_filenames_and_defaults()
     test_runtime_on_minimal_desktops()
     test_auth_preflight()
+    test_sssd_ad_policy()
     test_service_preflight()
     test_personal_port_conflict_and_own_service()
     test_deb_sshd_dropin_and_install_hints()

@@ -429,7 +429,7 @@ XBRIDGE_SESSION_EXTRA_ARGS='--clipboard-policy c2s-only --file-policy upload-onl
 
 ### 原生直连的域账号登录
 
-系统包将口令登录交给 PAM 服务 `xbridge`，按需启动用户桌面时 systemd 还会通过 `xbridge-session` 检查账号。两者保留独立的服务名和 `pam_nologin` 检查。EL 环境升级前应核对站点在 `system-auth` 和 `password-auth` 中配置的访问限制和多因素规则。若 RPM 保留了本地修改，请比较 `/etc/pam.d/xbridge*.rpmnew`，合并时保留站点规则。DEB 继续使用 `common-auth`、`common-account` 和 `common-session`。
+系统网关的 `XBRIDGE_PASSWORD_AUTH=auto` 先查 X-Bridge 独立口令记录，未找到时使用 PAM 服务 `xbridge`。站点要求所有口令登录走 PAM 时可选 `pam`。按需启动用户桌面时 systemd 还会通过 `xbridge-session` 检查账号。两者保留独立的服务名和 `pam_nologin` 检查，均不依赖 SSH。EL 环境升级前应核对站点在 `system-auth` 和 `password-auth` 中配置的访问限制和多因素规则。若 RPM 保留了本地修改，请比较 `/etc/pam.d/xbridge*.rpmnew`，合并时保留站点规则。DEB 继续使用 `common-auth`、`common-account` 和 `common-session`。
 
 用实际的短用户名或域用户名替换 `alice`，用网关日志中的客户端 IP 替换示例地址。以下检查不会提交密码、配对设备或启动桌面。
 
@@ -448,7 +448,23 @@ sudo journalctl -u xbridge-node -u xbridge-pam --since "10 minutes ago" --no-pag
 | `auth_backend_error` | 检查 `xbridge-pam.service`、代理套接字、认证模块及目录服务可用性 |
 | `invalid_credentials` | 检查 X-Bridge 独立口令文件。`auto` 会优先匹配已有记录 |
 
-使用 AD GPO 的站点应先结合同时段的 `/var/log/sssd/sssd_*.log` 确认拒绝原因。仅当确认缺少服务映射且站点批准按远程交互式登录授权时，将 `+xbridge, +xbridge-session` 合并到对应域的 `ad_gpo_map_remote_interactive` 列表，保留已有映射。先检查服务名在其他映射中的归属，再运行 `sssctl config-check` 并按站点流程应用。参见 [SSSD AD 服务映射](https://manpages.debian.org/trixie/sssd-ad/sssd-ad.5.en.html)。安装包不会更改域策略或 NSS 配置。
+#### AD 与 SSSD 的远程登录授权
+
+`pam_sss(xbridge:auth): authentication success` 后紧接 `pam_sss(xbridge:account): Access denied` 表示该次密码验证已成功，账户授权被拒。单独执行 `sssctl user-checks -a acct` 可能成功。请对照登录时间、用户名、来源 IP 和对应域的 `/var/log/sssd/sssd_*.log` 查明原因。若 SSSD 已停止，先按站点部署恢复服务。
+
+RPM 和 DEB 包提供只读检查 `sudo /opt/xbridge/xb-sssd-ad`。以 root 运行 `--auth` 且 SSSD 身份与网关一致时也会显示此报告。报告检查磁盘配置，不能证明某次拒绝来自 GPO，也不会更改正在运行的 SSSD。安装、升级和卸载均不代改 SSSD 或 AD。
+
+在 AD 强制执行 GPO 且未映射的服务默认被拒绝时，SSSD 可能已识别 `sshd`，仍未识别两个 X-Bridge 服务。**仅当报告显示 `Unmapped under AD default deny`、域日志支持此判断，且站点已批准两个服务使用远程交互式登录权限时**，才执行下面的命令。用报告中的域名替换 `example.com`，单域可省略 `--domain example.com`。需要 `sssd-tools` 提供的 `sssctl`。重启 SSSD 会短暂影响本机其他目录服务用户，保留可用的管理员终端，在维护窗口执行。
+
+~~~bash
+sudo /opt/xbridge/xb-sssd-ad --domain example.com --apply
+sudo sssctl config-check && sudo systemctl restart sssd
+sudo /opt/xbridge/check-runtime.sh --auth alice 192.0.2.1
+~~~
+
+工具在写入前后执行配置校验，仅新建 root 专用的 `/etc/sssd/conf.d/90-xbridge-<域名>.conf`，写入后校验失败则撤回。映射为 `ad_gpo_map_remote_interactive = +xbridge, +xbridge-session`，账号仍受 AD 的允许和拒绝规则约束。工具不会重启服务。若已有自定义远程交互列表，按报告在原配置中只追加缺项，保留原有加减项。遇到明确拒绝、服务已归入其他类别、域配置冲突或使用其他访问提供者时，交由站点管理员检查相应策略。参见 [SSSD 服务映射](https://manpages.debian.org/trixie/sssd-ad/sssd-ad.5.en.html)及[配置片段优先级](https://manpages.debian.org/trixie/sssd-common/sssd.conf.5.en.html)。
+
+最后用 Windows 客户端选择临时登录，从原客户端重新验证密码登录和启动桌面两步。已配对设备的免密连接不会测试网关口令流程。若仍被拒绝，检查账号状态、域访问过滤和远程交互登录权。要撤销本工具生成的未修改片段，在卸载软件前执行 `sudo /opt/xbridge/xb-sssd-ad --domain example.com --remove`，再按上面的步骤校验、重启并复查。
 
 **PAM 双因素（2FA）**　网关口令登录经 `xbridge-pam.service` 使用 `/etc/pam.d/xbridge`。安装一次性口令模块后（Debian/Ubuntu 为 `libpam-google-authenticator`，RHEL 系为 EPEL 的 `google-authenticator`），在 `auth` 行之后增加：
 

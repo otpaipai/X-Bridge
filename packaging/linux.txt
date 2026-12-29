@@ -12,6 +12,8 @@ X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可�
 共享节点多个账号使用个人服务时，端口 14501 会冲突：请在 ~/.config/xbridge/user.env 设置 XBRIDGE_NO_LISTEN=1（仅 SSH）或换用其他回环端口。
 同一节点每个账号只选一种托管服务。xb-server list 显示当前入口，不会自动启动服务。
 系统包可用 sudo /opt/xbridge/check-runtime.sh --auth USER [CLIENT_IP] 预检 NSS 身份和两处 PAM 账号授权，不提交密码。
+AD 域用户请先执行 sudo /opt/xbridge/xb-sssd-ad 只读检查两个 PAM 服务的映射。若确认缺失，按部署文档第 6 节申请远程交互登录权限。
+安装程序不会更改 SSSD。管理员可按报告执行 --apply，工具会校验配置且不会自动重启服务。
 EL 使用 password-auth 进行口令认证和账号授权。升级时请保留站点策略并检查 /etc/pam.d/xbridge*.rpmnew，详见部署文档第 6 节。
 需要 SSH 时管理员执行 sudo /opt/xbridge/check-runtime.sh --ssh 检查子系统。
 启动命令、入口配置、操作和卸载见 docs/deployment.md。核对配套 Windows 包 BUILD.txt 的源码摘要。

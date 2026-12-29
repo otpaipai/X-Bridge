@@ -32,6 +32,8 @@ SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.pr
 
 After installing, run `/opt/xbridge/check-runtime.sh --desktop auto --real-home` as the desktop user. For remote access, start the system gateway with `sudo systemctl enable --now xbridge-node` and connect to `HOST:14500`. The personal service requires linger and defaults to loopback at `127.0.0.1:14501`. Choose one service per account. Press F8 for connection details, canvas limits and transfer paths.
 
+For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. The system packages include `sudo /opt/xbridge/xb-sssd-ad` for a read-only review of SSSD service mappings. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权) before applying a change.
+
 ## `v1.0.0-preview` highlights
 
 - **`XBR2` wire baseline & `XEDA v3`**: mixed `12 B` `b"XM"` micro-headers and `32 B` `b"XBR2"` headers, `48 KiB` High/Bulk priority-chunked multiplexing with `PacketGuard` cancel poisoning, compact `i16`/`u16` `Rect`/`Blit`, `34 B` microsecond `Receipt` with clock-jump recovery, and `XEDA v3` (single-pass `64×64` scanner, stamped 256-color hash palette, alpha plane, smoothness-gated `PLANAR_RCT`, `u64` bit-packing, parallel super-tiles). **Breaking change: incompatible with legacy `XBR1` (`0.9.x` and earlier).**

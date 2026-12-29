@@ -21,13 +21,18 @@ if [[ "${1:-}" == --auth ]]; then
     nss_ids() {
         "${lookup[@]}" /usr/bin/env -i /usr/bin/getent "$@" passwd -- "$user" | cut -s -d: -f3,4
     }
+    sources=$(awk '$1 == "passwd:" {sub(/#.*/, ""); print; exit}' /etc/nsswitch.conf)
+    if [[ $sources =~ [[:space:]]sss([[:space:]]|$) && -d /run/systemd/system ]] &&
+       ! systemctl is-active --quiet sssd.service; then
+        echo "SSSD is not active. For SSSD accounts restore the service with sudo systemctl start sssd before testing." >&2
+    fi
     if ! ids=$(nss_ids) || [[ ! $ids =~ ^[0-9]+:[0-9]+$ ]]; then
         echo "Gateway NSS lookup failed. Check the configured identity providers." >&2
         exit 1
     fi
     echo "Gateway NSS uid:gid=$ids"
-    sources=$(awk '$1 == "passwd:" {sub(/#.*/, ""); print; exit}' /etc/nsswitch.conf)
     failed=0
+    sss_match=0
     for src in files sss nis; do
         [[ $sources =~ [[:space:]]$src([[:space:]]|$) ]] || continue
         if found=$(nss_ids -s "$src") && [[ $found =~ ^[0-9]+:[0-9]+$ ]]; then
@@ -35,6 +40,8 @@ if [[ "${1:-}" == --auth ]]; then
             if [[ $found != "$ids" ]]; then
                 echo "Conflicting account identities. Verify NSS order and domain names." >&2
                 failed=1
+            elif [[ $src == sss ]]; then
+                sss_match=1
             fi
         else
             echo "$src returned no account or is unavailable"
@@ -52,11 +59,18 @@ if [[ "${1:-}" == --auth ]]; then
             exit 1
         fi
     done
+    # An isolated account check can succeed even after an actual login denial.
+    # Report on-disk policy separately. Only the administrator can opt in to a change.
+    if (( EUID == 0 )) && (( sss_match && !failed )) && [[ -x ./xb-sssd-ad ]]; then
+        echo "SSSD domain policy on disk (read-only, verify the user's domain against the SSSD logs):"
+        ./xb-sssd-ad || echo "Review the SSSD report separately from the account check below." >&2
+    fi
     echo "Checking PAM account policy only. No password, MFA, or desktop session is tested."
     if ! ./xb-pam-auth --check-account "${@:2}"; then
         echo "Check the PAM service rules and identity provider logs. For AD, verify remote interactive policy for both services." >&2
         exit 1
     fi
+    echo "Verify with a fresh password login. For a denial check journalctl -u xbridge-pam -u xbridge-node and the matching SSSD domain log."
     exit "$failed"
 fi
 if [[ "${1:-}" == --ssh ]]; then
