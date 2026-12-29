@@ -19,13 +19,18 @@
 #include "windowstr.h"
 #include "gcstruct.h"
 #include "pixmapstr.h"
+#include "propertyst.h"
 #include "damage.h"
+#include "damagestr.h"
 #include "dix.h"
 #include "dixstruct.h"
 #include "globals.h"
+#include <X11/Xatom.h>
 #include <X11/Xproto.h>
 #include "privates.h"
 #include "randrstr.h"
+#include "picturestr.h"
+#include "glyphstr.h"
 #include "xb_abi_limits.h"
 #include "xb_capture.h"
 
@@ -35,14 +40,27 @@
 #define MAX_WORK (16U * MAX_PIXELS)
 #define MAX_TREE_BYTES (192U * 1024U)
 #define MAX_MASK_ROWS (16U * 1024U)
+#define MAX_ALPHA_GLYPHS XB_MAX_ALPHA_GLYPHS
+#define MAX_ALPHA_GLYPH_BYTES XB_MAX_ALPHA_GLYPH_BYTES
+#define MAX_ALPHA_RUN_GLYPHS 256U
+#define MAX_ALPHA_HASH 8192U
+#define MAX_COMPOSITE_LAYERS XB_MAX_COMPOSITE_LAYERS
+#define MAX_LAYER_META_BYTES XB_MAX_LAYER_META_BYTES
+#define MAX_LAYER_SECTION_BYTES (XB_RESOURCE_BUDGET + MAX_LAYER_META_BYTES)
+#define MAX_LAYER_DROPS 64U
+#define MAX_LAYER_CLIPS 256U
+#define MAX_TOTAL_LAYER_CLIPS 4096U
 #define MAX_NODES 1024
 #define MAX_LEARNS 128
 #define RESOURCE_BUDGET XB_RESOURCE_BUDGET
 #define RGB 0x00ffffffU
+#define TAG_XBA1 0x31414258U
+#define TAG_XBL1 0x314c4258U
 enum { XB_CREATE = 1, XB_DROP, XB_FILL, XB_COPY, XB_MOVE, XB_PATCH, XB_SAVE,
-       XB_LOGIC, XB_LINE, XB_GLYPH };
+       XB_LOGIC, XB_LINE, XB_GLYPH, XB_ALPHA_GLYPH };
 enum { RESET = 1, OVERFLOW = 2, BUSY = 4, FORCED = 8, PIXELS = 16,
        UNPROVEN = 32 };
+enum { XB_LAYERS_FALLBACK = 1, XB_LAYERS_ACTIVE = 2 };
 typedef struct {
     uint32_t kind, dst, dgen, src, sgen, x, y, w, h, sx, sy, value;
 } Op;
@@ -88,8 +106,44 @@ static Bool with_tree;
 static Bool visible_pixmaps;
 static Bool raster_ops;
 static Bool with_masks;
+static Bool with_alpha_glyphs;
+static Bool with_layers;
 static unsigned mask_rows, mask_count;
 static uint32_t mask_data[MAX_MASK_ROWS];
+/* Frame-local XBA1 alpha glyph staging buffers. */
+typedef struct {
+    uint32_t offset, hash;
+    uint8_t width, height;
+} AlphaDefMeta;
+static unsigned char alpha_defs_buf[MAX_ALPHA_GLYPH_BYTES];
+static unsigned char alpha_runs_buf[MAX_ALPHA_GLYPH_BYTES];
+static AlphaDefMeta alpha_def_meta[MAX_ALPHA_GLYPHS];
+static uint16_t alpha_hash[MAX_ALPHA_HASH]; /* index + 1, 0 = empty */
+static uint32_t alpha_defs, alpha_runs, alpha_defs_len, alpha_runs_len;
+static uint64_t alpha_work;
+/* Tracked redirected top-level composite layers (XB_LAYERS=1). */
+typedef struct {
+    WindowPtr win;
+    PixmapPtr pix;
+    uint32_t id, gen;
+    Bool opaque, announced;
+    DamagePtr damage;
+    RegionRec invalid;
+} Layer;
+typedef struct {
+    uint32_t id, gen;
+} LayerDrop;
+static Layer layers[MAX_COMPOSITE_LAYERS];
+static LayerDrop pending_layer_drops[MAX_LAYER_DROPS];
+static unsigned pending_layer_drop_count;
+static Bool layers_in_fallback;
+static Bool layers_need_fallback;
+static Bool layers_root_draw_seen;
+static unsigned suppress_root_depth;
+static Bool suppress_root_saved;
+static unsigned suppress_move_depth;
+static Layer *suppress_move_layer;
+static Bool suppress_move_saved;
 static struct {
     Bool active, failed;
     unsigned ops, glyphs, rows;
@@ -179,6 +233,257 @@ static inline unsigned
 object_limit(void)
 {
     return root_only ? 1 : MAX_OBJECTS - (with_tree ? 1 : 0);
+}
+
+static void
+clear_alpha_state(void)
+{
+    alpha_defs = alpha_runs = alpha_defs_len = alpha_runs_len = 0;
+    alpha_work = 0;
+    memset(alpha_hash, 0, sizeof(alpha_hash));
+}
+
+static Layer *
+find_layer_by_pix(PixmapPtr p)
+{
+    if (!p)
+        return NULL;
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i)
+        if (layers[i].pix == p)
+            return &layers[i];
+    return NULL;
+}
+
+static Layer *
+find_layer_by_win(WindowPtr win)
+{
+    if (!win)
+        return NULL;
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i)
+        if (layers[i].pix && layers[i].win == win)
+            return &layers[i];
+    return NULL;
+}
+
+static Bool
+has_any_layer(void)
+{
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i)
+        if (layers[i].pix)
+            return TRUE;
+    return FALSE;
+}
+
+static void
+queue_layer_drop(uint32_t id, uint32_t gen)
+{
+    if (pending_layer_drop_count >= MAX_LAYER_DROPS) {
+        layers_need_fallback = TRUE;
+        return;
+    }
+    pending_layer_drops[pending_layer_drop_count++] = (LayerDrop){ id, gen };
+}
+
+static void
+on_layer_damage_destroy(DamagePtr dmg, void *closure)
+{
+    Layer *L = closure;
+    if (!L || L->damage != dmg)
+        return;
+    if (L->pix) {
+        size_t sz = (size_t)L->pix->drawable.width * L->pix->drawable.height * 4U;
+        if (tracked_bytes >= sz)
+            tracked_bytes -= sz;
+        else
+            tracked_bytes = 0;
+    }
+    if (L->announced)
+        queue_layer_drop(L->id, L->gen);
+    RegionUninit(&L->invalid);
+    *L = (Layer){0};
+}
+
+static void
+forget_layer(Layer *L, Bool queue_drop)
+{
+    if (!L->pix)
+        return;
+    DamagePtr dmg = L->damage;
+    size_t sz = (size_t)L->pix->drawable.width * L->pix->drawable.height * 4U;
+    if (tracked_bytes >= sz)
+        tracked_bytes -= sz;
+    else
+        tracked_bytes = 0;
+    if (queue_drop && L->announced)
+        queue_layer_drop(L->id, L->gen);
+    RegionUninit(&L->invalid);
+    *L = (Layer){0};
+    if (dmg)
+        DamageDestroy(dmg);
+}
+
+static void
+forget_all_layers(Bool queue_drop)
+{
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i)
+        forget_layer(&layers[i], queue_drop);
+    if (!queue_drop)
+        pending_layer_drop_count = 0;
+}
+
+static Bool
+layer_pixmap_ok(WindowPtr win, PixmapPtr pix)
+{
+    if (!win || !pix || !objects[0].pix || pix == objects[0].pix)
+        return FALSE;
+    if (!win->parent || win->parent != win->drawable.pScreen->root ||
+        win->drawable.class == InputOnly || win->redirectDraw == RedirectDrawNone)
+        return FALSE;
+    unsigned d = pix->drawable.depth;
+    if ((d != 24 && d != 32) || pix->drawable.bitsPerPixel != 32)
+        return FALSE;
+    if (pix->drawable.width == 0 || pix->drawable.height == 0 ||
+        pix->drawable.width > XB_MAX_SIDE || pix->drawable.height > XB_MAX_SIDE)
+        return FALSE;
+    return TRUE;
+}
+
+static Layer *
+enroll_layer(WindowPtr win, PixmapPtr pix)
+{
+    if (!layer_pixmap_ok(win, pix) || generation == UINT32_MAX)
+        return NULL;
+    Layer *existing = find_layer_by_pix(pix);
+    if (existing) {
+        existing->win = win;
+        return existing;
+    }
+    size_t sz = (size_t)pix->drawable.width * (size_t)pix->drawable.height * 4U;
+    if (sz > RESOURCE_BUDGET || tracked_bytes > RESOURCE_BUDGET - sz)
+        return NULL;
+    Layer *free_slot = NULL;
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
+        if (!layers[i].pix) {
+            free_slot = &layers[i];
+            break;
+        }
+    }
+    if (!free_slot)
+        return NULL;
+    DamagePtr dmg = DamageCreate(NULL, on_layer_damage_destroy, DamageReportNone,
+                                 FALSE, pix->drawable.pScreen, free_slot);
+    if (!dmg)
+        return NULL;
+    DamageRegister(&pix->drawable, dmg);
+    BoxRec full = { 0, 0, pix->drawable.width, pix->drawable.height };
+    *free_slot = (Layer){
+        .win = win,
+        .pix = pix,
+        .id = (uint32_t)(free_slot - layers) + 1U,
+        .gen = ++generation,
+        .opaque = (pix->drawable.depth == 24),
+        .announced = FALSE,
+        .damage = dmg,
+    };
+    RegionInit(&free_slot->invalid, &full, 1);
+    tracked_bytes += sz;
+    return free_slot;
+}
+
+static uint8_t
+layer_opacity(WindowPtr win)
+{
+    if (!win || !win->optional || !win->optional->userProps)
+        return 255;
+    Atom atom = MakeAtom("_NET_WM_WINDOW_OPACITY",
+                         sizeof("_NET_WM_WINDOW_OPACITY") - 1, FALSE);
+    if (atom == None)
+        return 255;
+    for (PropertyPtr prop = win->optional->userProps; prop; prop = prop->next) {
+        if (prop->propertyName == atom && prop->type == XA_CARDINAL &&
+            prop->format == 32 && prop->size == 1 && prop->data) {
+            uint32_t raw;
+            memcpy(&raw, prop->data, sizeof(raw));
+            return (uint8_t)(raw >> 24);
+        }
+    }
+    return 255;
+}
+
+void
+xb_layer_alloc(WindowPtr win)
+{
+    if (!with_layers || !slot || publishing || layers_in_fallback ||
+        noCompositeExtension || !win || !win->parent ||
+        win->parent != win->drawable.pScreen->root)
+        return;
+    PixmapPtr pix = win->drawable.pScreen->GetWindowPixmap(win);
+    if (!layer_pixmap_ok(win, pix)) {
+        if (win->redirectDraw != RedirectDrawNone && win->drawable.class != InputOnly)
+            layers_need_fallback = TRUE;
+        return;
+    }
+    if (!enroll_layer(win, pix))
+        layers_need_fallback = TRUE;
+}
+
+void
+xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap)
+{
+    if (!with_layers || !slot || publishing || layers_in_fallback || !win)
+        return;
+    Layer *old = find_layer_by_win(win);
+    if (old && old->pix != new_pixmap)
+        forget_layer(old, TRUE);
+    if (!win->parent || win->parent != win->drawable.pScreen->root)
+        return;
+    if (!layer_pixmap_ok(win, new_pixmap)) {
+        if (win->redirectDraw != RedirectDrawNone && win->drawable.class != InputOnly)
+            layers_need_fallback = TRUE;
+        return;
+    }
+    if (!enroll_layer(win, new_pixmap))
+        layers_need_fallback = TRUE;
+}
+
+void
+xb_layer_drop(WindowPtr win)
+{
+    if (!with_layers || !win)
+        return;
+    Layer *L = find_layer_by_win(win);
+    if (L)
+        forget_layer(L, TRUE);
+}
+
+void
+xb_comp_move_notify_begin(WindowPtr win)
+{
+    if (!with_layers || !slot || publishing || layers_in_fallback || !win)
+        return;
+    if (suppress_move_depth++ == 0) {
+        Layer *L = find_layer_by_win(win);
+        if (L && L->damage && L->damage->pDrawable) {
+            suppress_move_layer = L;
+            suppress_move_saved = TRUE;
+            DamageUnregister(L->damage);
+        }
+    }
+}
+
+void
+xb_comp_move_notify_end(WindowPtr win)
+{
+    (void)win;
+    if (!suppress_move_depth)
+        return;
+    if (--suppress_move_depth == 0 && suppress_move_saved) {
+        Layer *L = suppress_move_layer;
+        suppress_move_layer = NULL;
+        suppress_move_saved = FALSE;
+        if (L && L->pix && L->damage && !L->damage->pDrawable)
+            DamageRegister(&L->pix->drawable, L->damage);
+    }
 }
 
 static inline size_t
@@ -435,8 +740,11 @@ written(Object *dst, BoxPtr b, Bool known)
         cancel_learns(dst, b, NULL);
     unsigned area = (b->x2 - b->x1) * (b->y2 - b->y1);
     ++examined;
-    if (dst == objects)
+    if (dst == objects) {
         include(&dirty, b);
+        if (with_layers && !layers_in_fallback && has_any_layer())
+            layers_root_draw_seen = TRUE;
+    }
     if (!known) {
         ++rejected;
         rejected_area += min(area, UINT32_MAX - rejected_area);
@@ -563,6 +871,8 @@ finish_text(void)
         cancel_learns(objects,NULL,damage);
     RegionUnion(&dirty,&dirty,damage);
     check_region(&dirty);
+    if (with_layers && !layers_in_fallback && has_any_layer())
+        layers_root_draw_seen = TRUE;
     /* No newly valid rectangular claim. Transparent glyphs leave holes. */
     DamageEmpty(objects->damage);
     count += text_batch.ops;
@@ -772,6 +1082,8 @@ xb_lines(DrawablePtr d, GCPtr gc, int n, xPoint *points, xSegment *segments,
         cancel_learns(objects, NULL, damage);
     RegionUnion(&dirty, &dirty, damage);
     check_region(&dirty);
+    if (with_layers && !layers_in_fallback && has_any_layer())
+        layers_root_draw_seen = TRUE;
     /* Leave any previous invalid area invalid. The final patch after all
      * operations repairs such pixels, even for XOR against an unknown value. */
     DamageEmpty(objects->damage);
@@ -928,6 +1240,323 @@ xb_composite_auto(WindowPtr parent, RegionPtr region)
         metrics[COMPOSITE_AUTO] += area(region);
 }
 
+void
+xb_composite_auto_begin(WindowPtr win, WindowPtr parent, RegionPtr region)
+{
+    xb_composite_auto(parent, region);
+    if (!with_layers || !slot || publishing || layers_in_fallback ||
+        !win || !parent || parent != win->drawable.pScreen->root)
+        return;
+    if (suppress_root_depth++ == 0) {
+        Layer *L = find_layer_by_win(win);
+        if (L && !layers_root_draw_seen && objects[0].damage &&
+            objects[0].damage->pDrawable) {
+            suppress_root_saved = TRUE;
+            DamageUnregister(objects[0].damage);
+        }
+    }
+}
+
+void
+xb_composite_auto_end(void)
+{
+    if (!suppress_root_depth)
+        return;
+    if (--suppress_root_depth == 0 && suppress_root_saved) {
+        suppress_root_saved = FALSE;
+        if (objects[0].pix && objects[0].damage && !objects[0].damage->pDrawable)
+            DamageRegister(&objects[0].pix->drawable, objects[0].damage);
+    }
+}
+
+static uint32_t
+fnv1a(const unsigned char *data, size_t len, uint8_t width, uint8_t height)
+{
+    uint32_t hash = 2166136261U;
+    hash = (hash ^ width) * 16777619U;
+    hash = (hash ^ height) * 16777619U;
+    for (size_t i = 0; i < len; ++i)
+        hash = (hash ^ data[i]) * 16777619U;
+    return hash;
+}
+
+static void
+put_u16_le(unsigned char *dst, uint16_t v)
+{
+    dst[0] = (unsigned char)(v & 0xffU);
+    dst[1] = (unsigned char)((v >> 8) & 0xffU);
+}
+
+static void
+put_u32_le(unsigned char *dst, uint32_t v)
+{
+    dst[0] = (unsigned char)(v & 0xffU);
+    dst[1] = (unsigned char)((v >> 8) & 0xffU);
+    dst[2] = (unsigned char)((v >> 16) & 0xffU);
+    dst[3] = (unsigned char)((v >> 24) & 0xffU);
+}
+
+void
+xb_alpha_glyphs_begin(void)
+{
+    if (!with_alpha_glyphs || !slot || flags || publishing)
+        return;
+    xb_request_done();
+}
+
+void
+xb_alpha_glyphs(CARD8 op, PicturePtr pSrc, PicturePtr pDst,
+                PictFormatPtr maskFormat, INT16 xSrc, INT16 ySrc,
+                int nlist, GlyphListPtr lists, GlyphPtr *glyphs)
+{
+    (void)xSrc;
+    (void)ySrc;
+    if (!with_alpha_glyphs || !slot || flags || publishing)
+        return;
+    if (op != PictOpOver || !pSrc || !pDst || !maskFormat || nlist <= 0 ||
+        !lists || !glyphs)
+        return;
+    PictFormatShort mf_code = (PictFormatShort)(maskFormat->format |
+                                                ((CARD32)maskFormat->depth << 24));
+    if (mf_code != PICT_a8 || maskFormat->depth != 8 ||
+        (PICT_FORMAT_A(mf_code) != 0 && PICT_FORMAT_RGB(mf_code) != 0))
+        return;
+    if (pSrc->pDrawable || !pSrc->pSourcePict ||
+        pSrc->pSourcePict->type != SourcePictTypeSolidFill ||
+        pSrc->alphaMap || pSrc->transform || pSrc->componentAlpha)
+        return;
+    PictSolidFill *solid = &pSrc->pSourcePict->solidFill;
+    if (solid->fullcolor.alpha != 0xffffU)
+        return;
+    if (!pDst->pDrawable || pDst->pDrawable->type != DRAWABLE_WINDOW ||
+        (pDst->format != PICT_x8r8g8b8 && pDst->format != PICT_a8r8g8b8) ||
+        pDst->alphaMap || pDst->transform || pDst->componentAlpha ||
+        !pDst->pCompositeClip || RegionBroken(pDst->pCompositeClip) ||
+        RegionNumRects(pDst->pCompositeClip) != 1)
+        return;
+
+    ScreenPtr pScreen = pDst->pDrawable->pScreen;
+    PixmapPtr dst_pix = pScreen->GetWindowPixmap((WindowPtr)pDst->pDrawable);
+    if (!dst_pix)
+        return;
+    Bool is_root = (dst_pix == objects[0].pix);
+    Layer *dst_layer = NULL;
+    uint32_t dst_id = 0, dst_gen = 1;
+    int dst_w = (int)w, dst_h = (int)h;
+    DamagePtr dst_dmg = objects[0].damage;
+    RegionPtr dst_invalid = &objects[0].invalid;
+    if (!is_root) {
+        if (!with_layers || layers_in_fallback || layers_need_fallback)
+            return;
+        dst_layer = find_layer_by_pix(dst_pix);
+        if (!dst_layer || !dst_layer->announced || !dst_layer->damage)
+            return;
+        dst_id = dst_layer->id;
+        dst_gen = dst_layer->gen;
+        dst_w = (int)dst_pix->drawable.width;
+        dst_h = (int)dst_pix->drawable.height;
+        dst_dmg = dst_layer->damage;
+        dst_invalid = &dst_layer->invalid;
+    }
+    if (!dst_dmg)
+        return;
+    RegionPtr damage = DamageRegion(dst_dmg);
+    if (!RegionNotEmpty(damage) || RegionBroken(damage))
+        return;
+    if (count >= limit || alpha_runs >= MAX_OPS)
+        return;
+
+    BoxPtr clip_src = RegionExtents(pDst->pCompositeClip);
+    int cx1 = clip_src->x1 - dst_pix->screen_x;
+    int cy1 = clip_src->y1 - dst_pix->screen_y;
+    int cx2 = clip_src->x2 - dst_pix->screen_x;
+    int cy2 = clip_src->y2 - dst_pix->screen_y;
+    if (cx1 < 0)
+        cx1 = 0;
+    if (cy1 < 0)
+        cy1 = 0;
+    if (cx2 > dst_w)
+        cx2 = dst_w;
+    if (cy2 > dst_h)
+        cy2 = dst_h;
+    if (cx1 >= cx2 || cy1 >= cy2)
+        return;
+
+    int origin_x = pDst->pDrawable->x - dst_pix->screen_x;
+    int origin_y = pDst->pDrawable->y - dst_pix->screen_y;
+
+    typedef struct {
+        uint16_t index;
+        int16_t x, y;
+        BoxRec box;
+    } StagedGlyph;
+    StagedGlyph staged[MAX_ALPHA_RUN_GLYPHS];
+    uint16_t inserted_slots[MAX_ALPHA_RUN_GLYPHS];
+    unsigned n_staged = 0, n_inserted = 0;
+    uint32_t saved_defs = alpha_defs, saved_defs_len = alpha_defs_len;
+    uint32_t saved_runs = alpha_runs, saved_runs_len = alpha_runs_len;
+    uint64_t saved_work = alpha_work;
+
+    int64_t x = 0, y = 0;
+    for (int li = 0; li < nlist; ++li) {
+        x += lists[li].xOff;
+        y += lists[li].yOff;
+        int n = lists[li].len;
+        for (int gi = 0; gi < n; ++gi) {
+            GlyphPtr glyph = *glyphs++;
+            if (!glyph)
+                goto reject;
+            unsigned gw = glyph->info.width;
+            unsigned gh = glyph->info.height;
+            if (gw == 0 || gh == 0) {
+                x += glyph->info.xOff;
+                y += glyph->info.yOff;
+                continue;
+            }
+            if (gw > 64 || gh > 64)
+                goto reject;
+            int64_t px = x - glyph->info.x + origin_x;
+            int64_t py = y - glyph->info.y + origin_y;
+            if (px < INT16_MIN || px > INT16_MAX || py < INT16_MIN || py > INT16_MAX)
+                goto reject;
+            BoxRec gbox = { (int)px, (int)py, (int)(px + gw), (int)(py + gh) };
+            x += glyph->info.xOff;
+            y += glyph->info.yOff;
+            if (gbox.x2 <= cx1 || gbox.x1 >= cx2 || gbox.y2 <= cy1 || gbox.y1 >= cy2)
+                continue;
+            if (n_staged >= MAX_ALPHA_RUN_GLYPHS)
+                goto reject;
+            BoxRec cbox = {
+                max(gbox.x1, cx1), max(gbox.y1, cy1),
+                min(gbox.x2, cx2), min(gbox.y2, cy2)
+            };
+            if (dst_layer && RegionContainsRect(dst_invalid, &cbox) != rgnOUT)
+                goto reject;
+            /* A8 maskFormat accumulates with PictOpAdd; reject overlaps so
+               per-glyph sequential PictOpOver is bit-exact with Pixman. */
+            for (unsigned prev = 0; prev < n_staged; ++prev) {
+                if (overlap(&gbox, &staged[prev].box))
+                    goto reject;
+            }
+            PicturePtr gpict = GetGlyphPicture(glyph, pScreen);
+            if (!gpict || gpict->format != PICT_a8 ||
+                gpict->componentAlpha || gpict->alphaMap || gpict->transform ||
+                !gpict->pDrawable || gpict->pDrawable->type != DRAWABLE_PIXMAP ||
+                gpict->pDrawable->depth != 8 || gpict->pDrawable->bitsPerPixel != 8 ||
+                gpict->pDrawable->width != gw || gpict->pDrawable->height != gh ||
+                gpict->pDrawable->pScreen != pScreen)
+                goto reject;
+            int row_stride = PixmapBytePad((int)gw, 8);
+            if (row_stride <= 0 || row_stride > 64)
+                goto reject;
+            unsigned char tmp[64 * 64];
+            pScreen->GetImage(gpict->pDrawable, 0, 0, (int)gw, (int)gh,
+                              ZPixmap, 0xff, (char *)tmp);
+            unsigned char packed[64 * 64];
+            for (unsigned row = 0; row < gh; ++row)
+                memcpy(packed + row * gw, tmp + row * (unsigned)row_stride, gw);
+            size_t alpha_len = (size_t)gw * (size_t)gh;
+            uint32_t hval = fnv1a(packed, alpha_len, (uint8_t)gw, (uint8_t)gh);
+            uint32_t slot_idx = hval & (MAX_ALPHA_HASH - 1U);
+            uint16_t found = UINT16_MAX;
+            for (unsigned probe = 0; probe < MAX_ALPHA_HASH; ++probe) {
+                uint16_t entry = alpha_hash[slot_idx];
+                if (!entry)
+                    break;
+                uint16_t idx = entry - 1U;
+                AlphaDefMeta *m = &alpha_def_meta[idx];
+                if (m->hash == hval && m->width == gw && m->height == gh &&
+                    !memcmp(alpha_defs_buf + m->offset + 4U, packed, alpha_len)) {
+                    found = idx;
+                    break;
+                }
+                slot_idx = (slot_idx + 1U) & (MAX_ALPHA_HASH - 1U);
+            }
+            if (found == UINT16_MAX) {
+                size_t rec_len = 4U + alpha_len;
+                if (alpha_defs >= MAX_ALPHA_GLYPHS ||
+                    8U + (size_t)alpha_defs_len + rec_len + (size_t)alpha_runs_len +
+                        4U + (size_t)(n_staged + 1U) * 6U > MAX_ALPHA_GLYPH_BYTES)
+                    goto reject;
+                found = (uint16_t)alpha_defs++;
+                unsigned char *out = alpha_defs_buf + alpha_defs_len;
+                put_u16_le(out, found);
+                out[2] = (uint8_t)gw;
+                out[3] = (uint8_t)gh;
+                memcpy(out + 4U, packed, alpha_len);
+                alpha_def_meta[found] = (AlphaDefMeta){
+                    .offset = alpha_defs_len,
+                    .hash = hval,
+                    .width = (uint8_t)gw,
+                    .height = (uint8_t)gh,
+                };
+                alpha_defs_len += (uint32_t)rec_len;
+                alpha_hash[slot_idx] = (uint16_t)(found + 1U);
+                inserted_slots[n_inserted++] = (uint16_t)slot_idx;
+            }
+            staged[n_staged++] = (StagedGlyph){
+                .index = found,
+                .x = (int16_t)px,
+                .y = (int16_t)py,
+                .box = gbox,
+            };
+            alpha_work += (uint64_t)(cbox.x2 - cbox.x1) * (uint64_t)(cbox.y2 - cbox.y1);
+        }
+    }
+
+    if (!n_staged)
+        goto reject;
+    size_t run_rec_len = 4U + (size_t)n_staged * 6U;
+    if (8U + (size_t)alpha_defs_len + (size_t)alpha_runs_len + run_rec_len >
+        MAX_ALPHA_GLYPH_BYTES)
+        goto reject;
+
+    unsigned char *rout = alpha_runs_buf + alpha_runs_len;
+    put_u32_le(rout, n_staged);
+    rout += 4U;
+    for (unsigned i = 0; i < n_staged; ++i) {
+        put_u16_le(rout, staged[i].index);
+        put_u16_le(rout + 2U, (uint16_t)staged[i].x);
+        put_u16_le(rout + 4U, (uint16_t)staged[i].y);
+        rout += 6U;
+    }
+    alpha_runs_len += (uint32_t)run_rec_len;
+
+    if (is_root) {
+        if (nlearns)
+            cancel_learns(objects, NULL, damage);
+        RegionUnion(&dirty, &dirty, damage);
+        check_region(&dirty);
+        if (with_layers && !layers_in_fallback && has_any_layer())
+            layers_root_draw_seen = TRUE;
+    }
+    DamageEmpty(dst_dmg);
+    ops[count++] = (Op){
+        .kind = XB_ALPHA_GLYPH,
+        .dst = dst_id,
+        .dgen = dst_gen,
+        .src = alpha_runs++,
+        .sgen = n_staged,
+        .x = (uint32_t)cx1,
+        .y = (uint32_t)cy1,
+        .w = (uint32_t)(cx2 - cx1),
+        .h = (uint32_t)(cy2 - cy1),
+        .sx = 0,
+        .sy = 0,
+        .value = solid->color & RGB,
+    };
+    return;
+
+reject:
+    for (unsigned i = 0; i < n_inserted; ++i)
+        alpha_hash[inserted_slots[i]] = 0;
+    alpha_defs = saved_defs;
+    alpha_defs_len = saved_defs_len;
+    alpha_runs = saved_runs;
+    alpha_runs_len = saved_runs_len;
+    alpha_work = saved_work;
+}
+
 /* Residual Damage can overlap hook coverage and other requests. Only the
  * final, canonical region at publish time is a measure of bytes read. */
 static void
@@ -994,10 +1623,45 @@ xb_request_done(void)
                 if (!i) {
                     RegionUnion(&dirty, &dirty, &clipped);
                     check_region(&dirty);
+                    if (with_layers && !layers_in_fallback && has_any_layer())
+                        layers_root_draw_seen = TRUE;
                 }
             }
             RegionUninit(&clipped);
             DamageEmpty(o->damage);
+        }
+    }
+    if (with_layers && !layers_in_fallback) {
+        for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
+            Layer *L = &layers[i];
+            if (!L->pix || !L->damage)
+                continue;
+            RegionPtr r = DamageRegion(L->damage);
+            if (RegionBroken(r) || RegionNumRects(r) > MAX_OPS) {
+                layers_need_fallback = TRUE;
+                DamageEmpty(L->damage);
+                continue;
+            }
+            if (RegionNotEmpty(r)) {
+                BoxRec bounds = {
+                    0, 0,
+                    (int)L->pix->drawable.width,
+                    (int)L->pix->drawable.height,
+                };
+                RegionRec clipped;
+                RegionInit(&clipped, &bounds, 1);
+                RegionIntersect(&clipped, &clipped, r);
+                if (RegionBroken(&clipped) || RegionNumRects(&clipped) > MAX_OPS) {
+                    layers_need_fallback = TRUE;
+                } else if (RegionNotEmpty(&clipped)) {
+                    RegionUnion(&L->invalid, &L->invalid, &clipped);
+                    if (RegionBroken(&L->invalid) ||
+                        RegionNumRects(&L->invalid) > MAX_OPS)
+                        layers_need_fallback = TRUE;
+                }
+                RegionUninit(&clipped);
+                DamageEmpty(L->damage);
+            }
         }
     }
 }
@@ -1042,6 +1706,10 @@ open_slot(WindowPtr root)
         len += sizeof(mask_data);
     if (with_metrics)
         len += sizeof(metrics);
+    if (with_alpha_glyphs)
+        len += MAX_ALPHA_GLYPH_BYTES;
+    if (with_layers)
+        len += MAX_LAYER_SECTION_BYTES;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != (off_t)len)
         return FALSE;
     int seals = fcntl(fd, F_GET_SEALS);
@@ -1169,10 +1837,12 @@ invalidate_pixmap(Object *o)
 static Bool
 within_budget(RegionPtr residual)
 {
-    uint64_t work = area(residual), allocated = 0, scratch = 0;
+    uint64_t work = area(residual) + alpha_work, allocated = 0, scratch = 0;
     uint32_t last_group = 0;
     for (unsigned i = 0; i < count; ++i) {
         const Op *op = &ops[i];
+        if (op->kind == XB_ALPHA_GLYPH)
+            continue;
         uint64_t n = (uint64_t)op->w * op->h;
         if (op->kind == XB_CREATE) {
             allocated += n * 4;
@@ -1255,6 +1925,249 @@ commit_learns(void)
     nlearns = 0;
 }
 
+static Bool
+layers_can_resume(WindowPtr root)
+{
+    if (noCompositeExtension || !root || xb_comp_overlay_mapped(root->drawable.pScreen))
+        return FALSE;
+    ScreenPtr screen = root->drawable.pScreen;
+    unsigned visible_redir = 0;
+    size_t budget = 0;
+    for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
+        if (!win->viewable || win->drawable.class == InputOnly ||
+            win->redirectDraw == RedirectDrawNone)
+            continue;
+        PixmapPtr pix = screen->GetWindowPixmap(win);
+        if (!layer_pixmap_ok(win, pix))
+            return FALSE;
+        if (++visible_redir > MAX_COMPOSITE_LAYERS)
+            return FALSE;
+        size_t sz = (size_t)pix->drawable.width * (size_t)pix->drawable.height * 4U;
+        if (sz > RESOURCE_BUDGET || budget > RESOURCE_BUDGET - sz)
+            return FALSE;
+        budget += sz;
+    }
+    return TRUE;
+}
+
+static Bool
+build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
+                     uint32_t *out_bytes, uint32_t *out_count)
+{
+    *out_bytes = 0;
+    *out_count = 0;
+    if (noCompositeExtension || layers_need_fallback || !root)
+        return FALSE;
+    ScreenPtr screen = root->drawable.pScreen;
+    if (xb_comp_overlay_mapped(screen))
+        return FALSE;
+
+    Layer *scene[MAX_COMPOSITE_LAYERS];
+    Bool seen[MAX_COMPOSITE_LAYERS] = {0};
+    unsigned scene_count = 0;
+    Bool has_manual = FALSE, has_translucent = FALSE, unredir_above = FALSE;
+
+    for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
+        if (!win->viewable || win->drawable.class == InputOnly)
+            continue;
+        if (win->redirectDraw == RedirectDrawNone) {
+            if (scene_count)
+                unredir_above = TRUE;
+            continue;
+        }
+        PixmapPtr pix = screen->GetWindowPixmap(win);
+        if (!layer_pixmap_ok(win, pix))
+            return FALSE;
+        Layer *L = find_layer_by_pix(pix);
+        if (!L)
+            L = enroll_layer(win, pix);
+        if (!L)
+            return FALSE;
+        L->win = win;
+        if (scene_count >= MAX_COMPOSITE_LAYERS)
+            return FALSE;
+        unsigned idx = (unsigned)(L - layers);
+        if (seen[idx])
+            return FALSE;
+        seen[idx] = TRUE;
+        scene[scene_count++] = L;
+        if (win->redirectDraw == RedirectDrawManual)
+            has_manual = TRUE;
+        if (!L->opaque)
+            has_translucent = TRUE;
+    }
+
+    /* Unredirected root draw while manual/translucent/occluded-by-unredirected
+       layer exists falls back cleanly to lossless root capture. */
+    if (layers_root_draw_seen && (has_manual || has_translucent || unredir_above))
+        return FALSE;
+
+    /* Drop previously tracked layers that are no longer visible top-level children. */
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
+        if (layers[i].pix && !seen[i])
+            forget_layer(&layers[i], TRUE);
+    }
+    if (layers_need_fallback)
+        return FALSE;
+
+    /* Verify any XB_ALPHA_GLYPH targeting a layer still matches a live layer. */
+    for (unsigned i = 0; i < count; ++i) {
+        if (ops[i].kind == XB_ALPHA_GLYPH && ops[i].dst != 0) {
+            Bool ok = FALSE;
+            for (unsigned j = 0; j < scene_count; ++j) {
+                if (scene[j]->id == ops[i].dst && scene[j]->gen == ops[i].dgen) {
+                    ok = TRUE;
+                    break;
+                }
+            }
+            if (!ok)
+                return FALSE;
+        }
+    }
+
+    uint32_t drop_count = pending_layer_drop_count;
+    uint32_t def_count = 0, patch_count = 0, total_clips = 0;
+    for (unsigned i = 0; i < scene_count; ++i) {
+        if (!scene[i]->announced)
+            ++def_count;
+    }
+    if (cap < 16U + (size_t)drop_count * 8U + (size_t)def_count * 20U)
+        return FALSE;
+
+    unsigned char *p = dst + 16U;
+    unsigned char *end = dst + cap;
+    for (uint32_t i = 0; i < drop_count; ++i) {
+        put_u32_le(p, pending_layer_drops[i].id);
+        put_u32_le(p + 4U, pending_layer_drops[i].gen);
+        p += 8U;
+    }
+    for (unsigned i = 0; i < scene_count; ++i) {
+        Layer *L = scene[i];
+        if (L->announced)
+            continue;
+        put_u32_le(p, L->id);
+        put_u32_le(p + 4U, L->gen);
+        put_u32_le(p + 8U, L->pix->drawable.width);
+        put_u32_le(p + 12U, L->pix->drawable.height);
+        put_u32_le(p + 16U, L->opaque ? 1U : 0U);
+        p += 20U;
+    }
+
+    BoxRec screen_box = { 0, 0, (int)w, (int)h };
+    RegionRec screen_rgn;
+    RegionInit(&screen_rgn, &screen_box, 1);
+    for (unsigned i = 0; i < scene_count; ++i) {
+        Layer *L = scene[i];
+        int lx = L->pix->screen_x;
+        int ly = L->pix->screen_y;
+        unsigned lw = L->pix->drawable.width;
+        unsigned lh = L->pix->drawable.height;
+        if (lx < INT16_MIN || lx > INT16_MAX || ly < INT16_MIN || ly > INT16_MAX) {
+            RegionUninit(&screen_rgn);
+            return FALSE;
+        }
+        RegionPtr raw_clip = xb_comp_redirect_clip(L->win);
+        if (!raw_clip || RegionBroken(raw_clip)) {
+            RegionUninit(&screen_rgn);
+            return FALSE;
+        }
+        RegionRec vis;
+        RegionNull(&vis);
+        RegionIntersect(&vis, raw_clip, &screen_rgn);
+        int nclip = RegionNumRects(&vis);
+        if (RegionBroken(&vis) || nclip < 0 || (unsigned)nclip > MAX_LAYER_CLIPS ||
+            total_clips + (unsigned)nclip > MAX_TOTAL_LAYER_CLIPS ||
+            (size_t)(end - p) < 36U + (size_t)nclip * 16U) {
+            RegionUninit(&vis);
+            RegionUninit(&screen_rgn);
+            return FALSE;
+        }
+        uint8_t opacity = layer_opacity(L->win);
+        put_u32_le(p, L->id);
+        put_u32_le(p + 4U, L->gen);
+        put_u32_le(p + 8U, (uint32_t)lx);
+        put_u32_le(p + 12U, (uint32_t)ly);
+        put_u32_le(p + 16U, lw);
+        put_u32_le(p + 20U, lh);
+        put_u32_le(p + 24U, opacity);
+        put_u32_le(p + 28U, L->opaque ? 1U : 0U);
+        put_u32_le(p + 32U, (uint32_t)nclip);
+        p += 36U;
+        BoxPtr cb = RegionRects(&vis);
+        for (int j = 0; j < nclip; ++j, ++cb) {
+            put_u32_le(p, (uint32_t)cb->x1);
+            put_u32_le(p + 4U, (uint32_t)cb->y1);
+            put_u32_le(p + 8U, (uint32_t)(cb->x2 - cb->x1));
+            put_u32_le(p + 12U, (uint32_t)(cb->y2 - cb->y1));
+            p += 16U;
+        }
+        total_clips += (unsigned)nclip;
+        RegionUninit(&vis);
+    }
+    RegionUninit(&screen_rgn);
+
+    for (unsigned i = 0; i < scene_count; ++i) {
+        Layer *L = scene[i];
+        int lw = (int)L->pix->drawable.width;
+        int lh = (int)L->pix->drawable.height;
+        BoxRec bounds = { 0, 0, lw, lh };
+        RegionRec lclip;
+        RegionInit(&lclip, &bounds, 1);
+        RegionIntersect(&L->invalid, &L->invalid, &lclip);
+        RegionUninit(&lclip);
+        if (RegionBroken(&L->invalid))
+            return FALSE;
+        int nrect = RegionNumRects(&L->invalid);
+        BoxPtr b = RegionRects(&L->invalid);
+        for (int j = 0; j < nrect; ++j, ++b) {
+            int pw = b->x2 - b->x1;
+            int ph = b->y2 - b->y1;
+            if (pw <= 0 || ph <= 0 || b->x1 < 0 || b->y1 < 0 ||
+                b->x2 > lw || b->y2 > lh)
+                return FALSE;
+            size_t pix_bytes = (size_t)pw * (size_t)ph * 4U;
+            if (patch_count >= MAX_OPS ||
+                (size_t)(end - p) < 24U + pix_bytes)
+                return FALSE;
+            put_u32_le(p, L->id);
+            put_u32_le(p + 4U, L->gen);
+            put_u32_le(p + 8U, (uint32_t)b->x1);
+            put_u32_le(p + 12U, (uint32_t)b->y1);
+            put_u32_le(p + 16U, (uint32_t)pw);
+            put_u32_le(p + 20U, (uint32_t)ph);
+            unsigned char *img = p + 24U;
+            unsigned long pm = L->opaque ? RGB : 0xffffffffUL;
+            screen->GetImage(&L->pix->drawable, b->x1, b->y1, pw, ph,
+                             ZPixmap, pm, (char *)img);
+            if (L->opaque) {
+                for (size_t off = 3; off < pix_bytes; off += 4)
+                    img[off] = 0xff;
+            }
+            p += 24U + pix_bytes;
+            ++patch_count;
+        }
+    }
+
+    size_t total = (size_t)(p - dst);
+    if (total > MAX_LAYER_SECTION_BYTES || total > UINT32_MAX)
+        return FALSE;
+    put_u32_le(dst, drop_count);
+    put_u32_le(dst + 4U, def_count);
+    put_u32_le(dst + 8U, patch_count);
+    put_u32_le(dst + 12U, scene_count);
+    for (unsigned i = 0; i < scene_count; ++i) {
+        scene[i]->announced = TRUE;
+        RegionEmpty(&scene[i]->invalid);
+        if (scene[i]->damage)
+            DamageEmpty(scene[i]->damage);
+    }
+    pending_layer_drop_count = 0;
+    layers_root_draw_seen = FALSE;
+    *out_bytes = (uint32_t)total;
+    *out_count = scene_count;
+    return TRUE;
+}
+
 static void
 publish(WindowPtr root, CARD32 frame)
 {
@@ -1314,7 +2227,13 @@ publish(WindowPtr root, CARD32 frame)
     }
     if (flags & (RESET | PIXELS)) {
         mask_rows = mask_count = 0;
+        clear_alpha_state();
         nlearns = 0;
+        if (with_layers) {
+            forget_all_layers(FALSE);
+            layers_root_draw_seen = FALSE;
+            layers_need_fallback = FALSE;
+        }
         for (unsigned i = 1; i < object_limit(); ++i) {
             Object *o = &objects[i];
             /* Growing the root can reduce the available pixmap budget.
@@ -1326,6 +2245,34 @@ publish(WindowPtr root, CARD32 frame)
                 forget(o);
             }
         }
+    }
+    /* Check whether XB_LAYERS needs to enter or stay in fallback BEFORE reading root. */
+    uint32_t layers_bytes = 0, layers_count = 0, layer_flags = 0;
+    Bool try_layers = with_layers && !(flags & (RESET | PIXELS));
+    if (with_layers && layers_in_fallback) {
+        if (!layers_root_draw_seen && layers_can_resume(root)) {
+            layers_in_fallback = FALSE;
+            layers_need_fallback = FALSE;
+        } else {
+            layers_root_draw_seen = FALSE;
+            try_layers = FALSE;
+            layer_flags = XB_LAYERS_FALLBACK;
+        }
+    }
+    if (try_layers && layers_need_fallback) {
+        layers_in_fallback = TRUE;
+        layers_need_fallback = FALSE;
+        layers_root_draw_seen = FALSE;
+        forget_all_layers(FALSE);
+        clear_alpha_state();
+        mask_count = mask_rows = 0;
+        force_reset(UNPROVEN);
+        count = 0;
+        BoxRec full = { 0, 0, w, h };
+        RegionReset(residual, &full);
+        RegionReset(&dirty, &full);
+        try_layers = FALSE;
+        layer_flags = XB_LAYERS_FALLBACK;
     }
     if (nlearns)
         prepare_learns(RegionNumRects(residual)+mask_count);
@@ -1347,6 +2294,78 @@ publish(WindowPtr root, CARD32 frame)
     }
     if (nlearns)
         commit_learns();
+    snapshot_tree(root, bytes);
+    if (with_masks && mask_rows) {
+        slot->reserved[5] = mask_rows * sizeof(uint32_t);
+        memcpy(slot->pixels + bytes + slot->reserved[1], mask_data, slot->reserved[5]);
+    }
+    size_t metrics_reserve = with_metrics ? sizeof(metrics) : 0;
+    size_t ext_end = bytes + slot->reserved[1] + slot->reserved[5] + metrics_reserve;
+    size_t alpha_bytes = 0;
+    if (with_alpha_glyphs && alpha_runs) {
+        size_t total_alpha = 8U + (size_t)alpha_defs_len + (size_t)alpha_runs_len;
+        size_t slot_pixels_cap = slot_len - sizeof(Slot);
+        if (total_alpha <= MAX_ALPHA_GLYPH_BYTES &&
+            ext_end <= slot_pixels_cap && total_alpha <= slot_pixels_cap - ext_end) {
+            unsigned char *ap = slot->pixels + ext_end;
+            put_u32_le(ap, alpha_defs);
+            put_u32_le(ap + 4U, alpha_runs);
+            memcpy(ap + 8U, alpha_defs_buf, alpha_defs_len);
+            memcpy(ap + 8U + alpha_defs_len, alpha_runs_buf, alpha_runs_len);
+            slot->reserved[8] = TAG_XBA1;
+            slot->reserved[9] = (uint32_t)total_alpha;
+            slot->reserved[10] = alpha_defs;
+            alpha_bytes = total_alpha;
+            ext_end += alpha_bytes;
+        } else {
+            force_reset(OVERFLOW);
+            __atomic_add_fetch(&slot->losses, 1, __ATOMIC_RELAXED);
+            publishing = FALSE;
+            return;
+        }
+    }
+    if (try_layers) {
+        size_t slot_pixels_cap = slot_len - sizeof(Slot);
+        size_t layer_cap = ext_end <= slot_pixels_cap ? slot_pixels_cap - ext_end : 0;
+        if (layer_cap > MAX_LAYER_SECTION_BYTES)
+            layer_cap = MAX_LAYER_SECTION_BYTES;
+        if (build_layers_section(root, slot->pixels + ext_end, layer_cap,
+                                 &layers_bytes, &layers_count)) {
+            slot->reserved[11] = TAG_XBL1;
+            slot->reserved[12] = layers_bytes;
+            slot->reserved[13] = layers_count;
+            slot->reserved[14] = XB_LAYERS_ACTIVE;
+        } else {
+            layers_in_fallback = TRUE;
+            layers_need_fallback = FALSE;
+            layers_root_draw_seen = FALSE;
+            forget_all_layers(FALSE);
+            clear_alpha_state();
+            mask_count = mask_rows = 0;
+            count = 0;
+            BoxRec full = { 0, 0, w, h };
+            force_reset(UNPROVEN);
+            RegionReset(residual, &full);
+            RegionReset(&dirty, &full);
+            bytes = 0;
+            Op *op = record(XB_PATCH, objects, &full);
+            screen->GetImage(&root->drawable, op->x, op->y, op->w, op->h,
+                             ZPixmap, RGB, (char *)slot->pixels);
+            bytes = (size_t)op->w * op->h * 4;
+            snapshot_tree(root, bytes);
+            slot->reserved[14] = XB_LAYERS_FALLBACK;
+        }
+    } else if (with_layers) {
+        slot->reserved[14] = layer_flags;
+    }
+    if (with_metrics) {
+        slot->reserved[6] = 0x31444258; /* XBD1 */
+        slot->reserved[7] = sizeof(metrics);
+        metrics[READBACK_END_US] = now_us();
+        memcpy(slot->pixels + bytes + slot->reserved[1] + slot->reserved[5],
+               metrics, sizeof(metrics));
+        memset(metrics, 0, sizeof(metrics));
+    }
     memcpy(slot->entries, ops, count * sizeof(Op));
     slot->magic = 0x31434258;
     slot->flags = flags;
@@ -1360,20 +2379,8 @@ publish(WindowPtr root, CARD32 frame)
     slot->rejected = rejected;
     slot->accepted_area = accepted_area;
     slot->rejected_area = rejected_area;
-    snapshot_tree(root, bytes);
-    if (with_masks && mask_rows) {
-        slot->reserved[5] = mask_rows * sizeof(uint32_t);
-        memcpy(slot->pixels + bytes + slot->reserved[1], mask_data, slot->reserved[5]);
-    }
-    if (with_metrics) {
-        slot->reserved[6] = 0x31444258; /* XBD1 */
-        slot->reserved[7] = sizeof(metrics);
-        metrics[READBACK_END_US] = now_us();
-        memcpy(slot->pixels + bytes + slot->reserved[1] + slot->reserved[5],
-               metrics, sizeof(metrics));
-        memset(metrics, 0, sizeof(metrics));
-    }
     mask_count = mask_rows = 0;
+    clear_alpha_state();
     RegionEmpty(residual);
     RegionEmpty(&dirty);
     DamageEmpty(objects->damage);
@@ -1621,6 +2628,15 @@ xb_reset_state(void)
 {
     for (unsigned i = 0; i < MAX_OBJECTS; ++i)
         forget(&objects[i]);
+    forget_all_layers(FALSE);
+    layers_in_fallback = FALSE;
+    layers_need_fallback = FALSE;
+    layers_root_draw_seen = FALSE;
+    suppress_root_depth = 0;
+    suppress_root_saved = FALSE;
+    suppress_move_depth = 0;
+    suppress_move_layer = NULL;
+    suppress_move_saved = FALSE;
     tracked_bytes = 0;
     nlearns = 0;
     memset(learns, 0, sizeof(learns));
@@ -1639,6 +2655,7 @@ xb_reset_state(void)
     publishing = FALSE;
     wake_armed = FALSE;
     mask_rows = mask_count = 0;
+    clear_alpha_state();
     memset(&text_batch, 0, sizeof(text_batch));
     span_request = filled_screen = FALSE;
     memset(&line_batch, 0, sizeof(line_batch));
@@ -1664,7 +2681,12 @@ xb_init(void)
     visible_pixmaps = capture && getenv("XB_VISIBLE_PIXMAPS") != NULL;
     raster_ops = capture && getenv("XB_RASTER") != NULL;
     with_masks = capture && getenv("XB_MASKS") != NULL;
+    with_alpha_glyphs = capture && getenv("XB_ALPHA_GLYPHS") != NULL;
+    with_layers = capture && getenv("XB_LAYERS") != NULL;
+    if ((with_layers || with_tree) && generation == 1)
+        generation = 2;
     root_only = !visible_pixmaps && (with_tree || raster_ops || with_masks ||
+                                    with_alpha_glyphs || with_layers ||
                                     live || getenv("XB_ROOT_ONLY") != NULL);
     if (visible_pixmaps && !dixRegisterPrivateKey(&ordinary_key, PRIVATE_PIXMAP, 0))
         FatalError("X-Bridge: could not allocate pixmap identities\n");

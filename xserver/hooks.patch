@@ -8,7 +8,9 @@
  #include <X11/fonts/fontstruct.h>
  #include <X11/fonts/libxfont2.h>
  #include "dixfontstr.h"
-@@ -550,6 +551,8 @@
+@@ -548,8 +549,10 @@
+                     result = XaceHookDispatch(client, client->majorOp);
+                     if (result == Success) {
                          currentClient = client;
 +                        xb_request_begin(client->majorOp);
                          result =
@@ -217,14 +219,14 @@
  #include "servermd.h"
  #define PSZ 8
  #include "fb.h"
-@@ -959,6 +960,7 @@
+@@ -958,6 +959,7 @@
+     int i;
      int NumFormats = 0;
  
 +    xb_init();
      /* initialize pixmap formats */
  
      /* must have a pixmap depth to match every screen depth */
-     for (i = 0; i < vfbNumScreens; i++) {
 @@ -1012,5 +1014,6 @@
              FatalError("Couldn't add screen %d", i);
          }
@@ -309,11 +311,121 @@
  
  #ifdef PANORAMIX
  #include "panoramiXsrv.h"
-@@ -714,6 +715,7 @@
+@@ -559,7 +560,11 @@
+         RegionTranslate(prgnSrc,
+                         pWin->drawable.x - ptOldOrg.x,
+                         pWin->drawable.y - ptOldOrg.y);
++        if (pWin->redirectDraw != RedirectDrawNone)
++            xb_comp_move_notify_begin(pWin);
+         DamageDamageRegion(&pWin->drawable, prgnSrc);
++        if (pWin->redirectDraw != RedirectDrawNone)
++            xb_comp_move_notify_end(pWin);
+     }
+     cs->CopyWindow = pScreen->CopyWindow;
+     pScreen->CopyWindow = compCopyWindow;
+@@ -649,7 +654,9 @@
+     /*
+      * Report that as damaged so it will be redrawn
+      */
++    xb_comp_move_notify_begin(pWin);
+     DamageDamageRegion(&pWin->drawable, &damage);
++    xb_comp_move_notify_end(pWin);
+     RegionUninit(&damage);
+     /*
+      * Save the new border clip region
+@@ -667,6 +674,22 @@
+     return &cw->borderClip;
+ }
+ 
++RegionPtr
++xb_comp_redirect_clip(WindowPtr pWin)
++{
++    CompWindowPtr cw = pWin ? GetCompWindow(pWin) : NULL;
++
++    return cw ? &cw->borderClip : NULL;
++}
++
++Bool
++xb_comp_overlay_mapped(ScreenPtr pScreen)
++{
++    CompScreenPtr cs = pScreen ? GetCompScreen(pScreen) : NULL;
++
++    return cs && cs->pOverlayWin && cs->pOverlayWin->viewable;
++}
++
+ static void
+ compWindowUpdateAutomatic(WindowPtr pWin)
+ {
+@@ -714,12 +737,14 @@
      /*
       * And paint
       */
-+    xb_composite_auto(pParent, pRegion);
++    xb_composite_auto_begin(pWin, pParent, pRegion);
      CompositePicture(PictOpSrc, pSrcPicture, 0, pDstPicture,
                       0, 0,      /* src_x, src_y */
                       0, 0,      /* msk_x, msk_y */
+                      pSrcPixmap->screen_x - pParent->drawable.x,
+                      pSrcPixmap->screen_y - pParent->drawable.y,
+                      pSrcPixmap->drawable.width, pSrcPixmap->drawable.height);
++    xb_composite_auto_end();
+     FreePicture(pSrcPicture, 0);
+     FreePicture(pDstPicture, 0);
+     /*
+--- a/composite/compalloc.c
++++ b/composite/compalloc.c
+@@ -46,6 +46,7 @@
+ #endif
+ 
+ #include "compint.h"
++#include "xb_capture.h"
+ 
+ static Bool
+ compScreenUpdate(ClientPtr pClient, void *closure)
+@@ -634,6 +635,9 @@
+     cw->borderClipX = pWin->drawable.x;
+     cw->borderClipY = pWin->drawable.y;
+ 
++    if (status)
++        xb_layer_alloc(pWin);
++
+     return status;
+ }
+ 
+@@ -644,6 +648,7 @@
+     PixmapPtr pParentPixmap;
+     CompWindowPtr cw = GetCompWindow(pWin);
+ 
++    xb_layer_drop(pWin);
+     if (cw->damageRegistered) {
+         DamageUnregister(cw->damage);
+         cw->damageRegistered = FALSE;
+@@ -691,6 +696,7 @@
+             return FALSE;
+         cw->pOldPixmap = pOld;
+         compSetPixmap(pWin, pNew, bw);
++        xb_layer_realloc(pWin, pNew);
+     }
+     else {
+         pNew = pOld;
+--- a/render/glyph.c
++++ b/render/glyph.c
+@@ -44,6 +44,7 @@
+ #include "picturestr.h"
+ #include "glyphstr.h"
+ #include "mipict.h"
++#include "xb_capture.h"
+ 
+ /*
+  * From Knuth -- a good choice for hash/rehash values is p, p-2 where
+@@ -554,8 +555,11 @@
+ 
+     ValidatePicture(pSrc);
+     ValidatePicture(pDst);
++    xb_alpha_glyphs_begin();
+     (*ps->Glyphs) (op, pSrc, pDst, maskFormat, xSrc, ySrc, nlist, lists,
+                    glyphs);
++    xb_alpha_glyphs(op, pSrc, pDst, maskFormat, xSrc, ySrc, nlist, lists,
++                    glyphs);
+ }
+ 
+ Bool
