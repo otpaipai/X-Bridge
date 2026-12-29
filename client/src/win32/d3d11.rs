@@ -12,6 +12,7 @@
 //!   windowed reconnect banner, or runtime device loss).
 use super::launcher;
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     ptr::{null, null_mut},
     sync::OnceLock,
@@ -28,14 +29,18 @@ use windows::{
             },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_SINGLETHREADED,
+                D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+                D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
                 D3D11_REQ_TEXTURE1D_U_DIMENSION, D3D11_SDK_VERSION,
                 D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
                 D3D11_SUBRESOURCE_DATA, D3D11_TEX1D_ARRAY_SRV, D3D11_TEXTURE1D_DESC,
-                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer,
-                ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-                ID3D11ShaderResourceView, ID3D11Texture1D, ID3D11Texture2D, ID3D11VertexShader,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11BlendState,
+                ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+                ID3D11Texture1D, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::{
                 Common::{
@@ -60,8 +65,9 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION},
 };
-use xb_client::interaction::Viewport;
-use xb_protocol::{Rect, Size};
+use xb_client::{damage::LayerDirty, interaction::Viewport};
+use xb_protocol::{Handle, LayerPlacement, MAX_LAYERS, Rect, Size};
+use xb_raster::Desktop;
 
 type FnD3D11CreateDevice = unsafe extern "system" fn(
     padapter: *mut c_void,
@@ -179,7 +185,7 @@ struct ShaderParams {
     src_h: i32,
     dst_w: i32,
     dst_h: i32,
-    pad0: u32,
+    opacity: f32,
     pad1: u32,
 }
 
@@ -193,7 +199,7 @@ cbuffer Params : register(b0) {
     int src_h;
     int dst_w;
     int dst_h;
-    uint pad0;
+    float opacity;
     uint pad1;
 };
 
@@ -209,6 +215,14 @@ float4 ps_copy(float4 pos : SV_Position) : SV_Target {
         int2(src_w - 1, src_h - 1)
     );
     return float4(src_tex.Load(int3(ij, 0)).rgb, 1.0);
+}
+
+float4 ps_layer(float4 pos : SV_Position) : SV_Target {
+    int2 ij = int2(int(floor(pos.x - origin_x)), int(floor(pos.y - origin_y)));
+    if (ij.x < 0 || ij.y < 0 || ij.x >= src_w || ij.y >= src_h) {
+        discard;
+    }
+    return src_tex.Load(int3(ij, 0)) * opacity;
 }
 
 float4 ps_horiz(float4 pos : SV_Position) : SV_Target {
@@ -347,6 +361,84 @@ fn merge_rects(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
         rects.push(bounds);
     }
     rects
+}
+
+/// Decompose the union of `clips` intersected with `base` into pairwise
+/// disjoint rectangles via Y-slab sweep so translucent layers are blended at
+/// most once per pixel even when clip rectangles overlap.
+fn disjoint_clip_rects(base: PixelRect, clips: &[Rect]) -> Vec<PixelRect> {
+    if base.is_empty() {
+        return Vec::new();
+    }
+    if clips.is_empty() {
+        return vec![base];
+    }
+    let mut clipped = Vec::with_capacity(clips.len());
+    let mut ys = Vec::with_capacity(clips.len() * 2);
+    for c in clips {
+        let pr = PixelRect {
+            x0: c.x.max(base.x0),
+            y0: c.y.max(base.y0),
+            x1: c.x.saturating_add(c.size.w as i32).min(base.x1),
+            y1: c.y.saturating_add(c.size.h as i32).min(base.y1),
+        };
+        if !pr.is_empty() {
+            clipped.push(pr);
+            ys.push(pr.y0);
+            ys.push(pr.y1);
+        }
+    }
+    if clipped.is_empty() {
+        return Vec::new();
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    let mut out: Vec<PixelRect> = Vec::new();
+    let mut prev_band: Vec<usize> = Vec::new();
+    let mut cur_band: Vec<usize> = Vec::new();
+    let mut spans: Vec<(i32, i32)> = Vec::with_capacity(clipped.len());
+    for pair in ys.windows(2) {
+        let (y0, y1) = (pair[0], pair[1]);
+        if y0 >= y1 {
+            continue;
+        }
+        spans.clear();
+        for r in &clipped {
+            if r.y0 <= y0 && r.y1 >= y1 {
+                spans.push((r.x0, r.x1));
+            }
+        }
+        if spans.is_empty() {
+            prev_band.clear();
+            continue;
+        }
+        spans.sort_unstable_by_key(|&(x0, _)| x0);
+        cur_band.clear();
+        let mut cur = spans[0];
+        let mut emit = |x0: i32, x1: i32| {
+            if let Some(&idx) = prev_band
+                .iter()
+                .find(|&&i| out[i].y1 == y0 && out[i].x0 == x0 && out[i].x1 == x1)
+            {
+                out[idx].y1 = y1;
+                cur_band.push(idx);
+            } else {
+                cur_band.push(out.len());
+                out.push(PixelRect { x0, y0, x1, y1 });
+            }
+        };
+        for &(x0, x1) in &spans[1..] {
+            if x0 <= cur.1 {
+                cur.1 = cur.1.max(x1);
+            } else {
+                emit(cur.0, cur.1);
+                cur = (x0, x1);
+            }
+        }
+        emit(cur.0, cur.1);
+        std::mem::swap(&mut prev_band, &mut cur_band);
+    }
+    out
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -680,6 +772,73 @@ impl MidTarget {
     }
 }
 
+struct GpuLayer {
+    handle: Handle,
+    size: Size,
+    opaque: bool,
+    tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+}
+
+impl GpuLayer {
+    fn create(
+        device: &ID3D11Device,
+        handle: Handle,
+        size: Size,
+        opaque: bool,
+        data: &[u8],
+    ) -> Result<Self, String> {
+        let min_len = (size.w as usize)
+            .checked_mul(size.h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "layer dimensions overflow".to_owned())?;
+        if size.w == 0 || size.h == 0 || data.len() < min_len {
+            return Err("invalid layer pixel buffer".to_owned());
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.w,
+            Height: size.h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: size.w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(layer): {e}"))?;
+        }
+        let tex = tex.ok_or_else(|| "missing layer texture".to_owned())?;
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .map_err(|e| format!("CreateShaderResourceView(layer): {e}"))?;
+        }
+        let srv = srv.ok_or_else(|| "missing layer SRV".to_owned())?;
+        Ok(Self {
+            handle,
+            size,
+            opaque,
+            tex,
+            srv,
+        })
+    }
+}
+
 type ViewKey = (i32, i32, i32, i32, i32, i32, i32, i32, Size, u32);
 
 struct DeviceState {
@@ -689,8 +848,11 @@ struct DeviceState {
     context: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
     ps_copy: ID3D11PixelShader,
+    ps_layer: ID3D11PixelShader,
     ps_horiz: ID3D11PixelShader,
     ps_vert: ID3D11PixelShader,
+    blend_over: ID3D11BlendState,
+    rast_scissor: ID3D11RasterizerState,
     params: ID3D11Buffer,
     swapchain: Option<IDXGISwapChain>,
     swapchain1: Option<IDXGISwapChain1>,
@@ -708,6 +870,12 @@ struct DeviceState {
     src_tex: Option<ID3D11Texture2D>,
     src_srv: Option<ID3D11ShaderResourceView>,
     src_size: Size,
+    layers: BTreeMap<u32, GpuLayer>,
+    layers_epoch: Option<u64>,
+    active_scene: Vec<LayerPlacement>,
+    scene_target: Option<MidTarget>,
+    scene_valid: bool,
+    scene_was_active: bool,
     mid: Option<MidTarget>,
     mid_valid: bool,
     mid_valid_vp: Option<(i32, i32, i32, i32)>,
@@ -715,7 +883,7 @@ struct DeviceState {
     v_lut: Option<FilterLut>,
     uploaded_epoch: Option<u64>,
     full_stamp: Option<(u64, u64)>,
-    pending_src_dirty: Option<Vec<Rect>>,
+    pending_scene_dirty: Option<Vec<Rect>>,
 }
 
 fn is_running_under_wine() -> bool {
@@ -889,8 +1057,48 @@ fn create_device(allow_software: bool) -> Result<DeviceState, String> {
     }
     let vs = vs.ok_or_else(|| "missing vertex shader".to_owned())?;
     let ps_copy = create_pixel_shader(&device, libs, b"ps_copy\0", "copy")?;
+    let ps_layer = create_pixel_shader(&device, libs, b"ps_layer\0", "layer")?;
     let ps_horiz = create_pixel_shader(&device, libs, b"ps_horiz\0", "horiz")?;
     let ps_vert = create_pixel_shader(&device, libs, b"ps_vert\0", "vert")?;
+
+    let mut blend_desc = D3D11_BLEND_DESC::default();
+    blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D11_BLEND_ONE,
+        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ONE,
+        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut blend_over: Option<ID3D11BlendState> = None;
+    unsafe {
+        device
+            .CreateBlendState(&blend_desc, Some(&mut blend_over))
+            .map_err(|e| format!("CreateBlendState: {e}"))?;
+    }
+    let blend_over = blend_over.ok_or_else(|| "missing blend state".to_owned())?;
+
+    let rast_desc = D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_SOLID,
+        CullMode: D3D11_CULL_NONE,
+        FrontCounterClockwise: false.into(),
+        DepthBias: 0,
+        DepthBiasClamp: 0.0,
+        SlopeScaledDepthBias: 0.0,
+        DepthClipEnable: true.into(),
+        ScissorEnable: true.into(),
+        MultisampleEnable: false.into(),
+        AntialiasedLineEnable: false.into(),
+    };
+    let mut rast_scissor: Option<ID3D11RasterizerState> = None;
+    unsafe {
+        device
+            .CreateRasterizerState(&rast_desc, Some(&mut rast_scissor))
+            .map_err(|e| format!("CreateRasterizerState: {e}"))?;
+    }
+    let rast_scissor = rast_scissor.ok_or_else(|| "missing rasterizer state".to_owned())?;
 
     let cb_desc = D3D11_BUFFER_DESC {
         ByteWidth: std::mem::size_of::<ShaderParams>() as u32,
@@ -920,8 +1128,11 @@ fn create_device(allow_software: bool) -> Result<DeviceState, String> {
         context,
         vs,
         ps_copy,
+        ps_layer,
         ps_horiz,
         ps_vert,
+        blend_over,
+        rast_scissor,
         params,
         swapchain: None,
         swapchain1: None,
@@ -936,6 +1147,12 @@ fn create_device(allow_software: bool) -> Result<DeviceState, String> {
         src_tex: None,
         src_srv: None,
         src_size: Size { w: 0, h: 0 },
+        layers: BTreeMap::new(),
+        layers_epoch: None,
+        active_scene: Vec::new(),
+        scene_target: None,
+        scene_valid: false,
+        scene_was_active: false,
         mid: None,
         mid_valid: false,
         mid_valid_vp: None,
@@ -943,7 +1160,7 @@ fn create_device(allow_software: bool) -> Result<DeviceState, String> {
         v_lut: None,
         uploaded_epoch: None,
         full_stamp: None,
-        pending_src_dirty: None,
+        pending_scene_dirty: None,
     })
 }
 
@@ -961,12 +1178,25 @@ impl DeviceState {
         self.v_lut = None;
     }
 
+    fn clear_scene_resources(&mut self) {
+        self.layers.clear();
+        self.layers_epoch = None;
+        self.active_scene.clear();
+        self.scene_target = None;
+        self.scene_valid = false;
+        self.scene_was_active = false;
+        self.pending_scene_dirty = None;
+    }
+
     fn detach_swapchain(&mut self) {
         unsafe {
             self.context.PSSetShaderResources(0, Some(&[None, None]));
             self.context.OMSetRenderTargets(None, None);
+            self.context.OMSetBlendState(None, None, u32::MAX);
+            self.context.RSSetState(None);
         }
         self.clear_mid_resources();
+        self.clear_scene_resources();
         self.rtv = None;
         self.swapchain1 = None;
         self.swapchain = None;
@@ -974,7 +1204,6 @@ impl DeviceState {
         self.present1_supported = false;
         self.invalidate_swap_baseline();
         self.last_view = None;
-        self.pending_src_dirty = None;
         self.swap_size = (0, 0);
         self.swap_hwnd = 0;
         unsafe {
@@ -1211,13 +1440,33 @@ impl DeviceState {
         self.src_tex = Some(tex);
         self.src_srv = Some(srv);
         self.src_size = size;
+        self.layers.clear();
+        self.layers_epoch = None;
+        self.active_scene.clear();
+        self.scene_target = None;
+        self.scene_valid = false;
+        self.scene_was_active = false;
         self.mid_valid = false;
         self.mid_valid_vp = None;
         self.invalidate_swap_baseline();
-        self.pending_src_dirty = None;
+        self.pending_scene_dirty = None;
         self.uploaded_epoch = Some(stamp.0);
         self.full_stamp = Some(stamp);
         Ok(true)
+    }
+
+    fn record_scene_dirty(&mut self, scene_dirty: Option<&[Rect]>) {
+        let Some(rects) = scene_dirty else {
+            self.pending_scene_dirty = None;
+            return;
+        };
+        if let Some(pending) = self.pending_scene_dirty.as_mut() {
+            if pending.len() + rects.len() <= MAX_PENDING_SRC_DIRTY {
+                pending.extend_from_slice(rects);
+            } else {
+                self.pending_scene_dirty = None;
+            }
+        }
     }
 
     fn upload_desktop(
@@ -1225,7 +1474,8 @@ impl DeviceState {
         size: Size,
         pixels: &[u8],
         stamp: (u64, u64),
-        dirty_src: Option<&[Rect]>,
+        root_dirty: Option<&[Rect]>,
+        scene_dirty: Option<&[Rect]>,
     ) -> Result<u32, String> {
         let min_len = (size.w as usize)
             .checked_mul(size.h as usize)
@@ -1239,13 +1489,21 @@ impl DeviceState {
             return Ok(full_pixels);
         }
         let stride = size.w * 4;
-        let need_full = self.uploaded_epoch != Some(stamp.0) || dirty_src.is_none();
+        let epoch_changed = self.uploaded_epoch != Some(stamp.0);
+        let need_full = epoch_changed || root_dirty.is_none();
+        if epoch_changed {
+            self.layers.clear();
+            self.layers_epoch = None;
+            self.active_scene.clear();
+            self.scene_valid = false;
+        }
         if need_full {
-            if dirty_src.is_none() {
-                self.pending_src_dirty = None;
-                self.invalidate_swap_baseline();
-            }
-            if self.full_stamp == Some(stamp) {
+            self.pending_scene_dirty = None;
+            self.scene_valid = false;
+            self.mid_valid = false;
+            self.mid_valid_vp = None;
+            self.invalidate_swap_baseline();
+            if !epoch_changed && self.full_stamp == Some(stamp) {
                 return Ok(full_pixels);
             }
             let tex = self.src_tex.as_ref().unwrap();
@@ -1255,17 +1513,22 @@ impl DeviceState {
             }
             self.uploaded_epoch = Some(stamp.0);
             self.full_stamp = Some(stamp);
+            return Ok(full_pixels);
+        }
+        let rects = root_dirty.unwrap_or(&[]);
+        if scene_dirty.is_none() {
+            self.pending_scene_dirty = None;
+            self.scene_valid = false;
             self.mid_valid = false;
             self.mid_valid_vp = None;
             self.invalidate_swap_baseline();
-            self.pending_src_dirty = None;
-            return Ok(full_pixels);
+        } else {
+            self.record_scene_dirty(scene_dirty);
         }
-        let tex = self.src_tex.as_ref().unwrap();
-        let rects = dirty_src.unwrap_or(&[]);
         if rects.is_empty() {
             return Ok(0);
         }
+        let tex = self.src_tex.as_ref().unwrap();
         let mut uploaded = 0u32;
         for r in rects {
             let rx0 = r.x.clamp(0, size.w as i32) as u32;
@@ -1295,24 +1558,145 @@ impl DeviceState {
                 );
             }
             uploaded = uploaded.saturating_add((rx1 - rx0).saturating_mul(ry1 - ry0));
-            if let Some(pending) = self.pending_src_dirty.as_mut() {
-                if pending.len() < MAX_PENDING_SRC_DIRTY {
-                    pending.push(Rect {
-                        x: rx0 as i32,
-                        y: ry0 as i32,
-                        size: Size {
-                            w: rx1 - rx0,
-                            h: ry1 - ry0,
-                        },
-                    });
-                } else {
-                    self.pending_src_dirty = None;
-                }
-            }
         }
         self.uploaded_epoch = Some(stamp.0);
         self.full_stamp = None;
         Ok(uploaded)
+    }
+
+    fn upload_layer_rects(
+        context: &ID3D11DeviceContext,
+        gpu: &GpuLayer,
+        data: &[u8],
+        rects: Option<&[Rect]>,
+    ) -> u32 {
+        let stride = gpu.size.w * 4;
+        let Some(rects) = rects else {
+            unsafe {
+                context.UpdateSubresource(&gpu.tex, 0, None, data.as_ptr().cast(), stride, 0);
+            }
+            return gpu.size.w.saturating_mul(gpu.size.h);
+        };
+        let mut uploaded = 0u32;
+        for r in rects {
+            let rx0 = r.x.clamp(0, gpu.size.w as i32) as u32;
+            let ry0 = r.y.clamp(0, gpu.size.h as i32) as u32;
+            let rx1 =
+                r.x.saturating_add(r.size.w as i32)
+                    .clamp(0, gpu.size.w as i32) as u32;
+            let ry1 =
+                r.y.saturating_add(r.size.h as i32)
+                    .clamp(0, gpu.size.h as i32) as u32;
+            if rx0 >= rx1 || ry0 >= ry1 {
+                continue;
+            }
+            let b = D3D11_BOX {
+                left: rx0,
+                top: ry0,
+                front: 0,
+                right: rx1,
+                bottom: ry1,
+                back: 1,
+            };
+            let off = (ry0 as usize * gpu.size.w as usize + rx0 as usize) * 4;
+            unsafe {
+                context.UpdateSubresource(
+                    &gpu.tex,
+                    0,
+                    Some(&b),
+                    data[off..].as_ptr().cast(),
+                    stride,
+                    0,
+                );
+            }
+            uploaded = uploaded.saturating_add((rx1 - rx0).saturating_mul(ry1 - ry0));
+        }
+        uploaded
+    }
+
+    fn sync_layers(
+        &mut self,
+        epoch: u64,
+        desktop: &Desktop,
+        layer_dirty: Option<&[LayerDirty]>,
+    ) -> Result<u32, String> {
+        if self.layers_epoch != Some(epoch) {
+            self.layers.clear();
+            self.scene_valid = false;
+            self.layers_epoch = Some(epoch);
+        }
+        let scene = desktop.scene();
+        self.layers.retain(|&id, gpu| {
+            desktop.layer(gpu.handle).is_some_and(|(info, _)| {
+                info.handle.id == id && info.size == gpu.size && info.opaque == gpu.opaque
+            })
+        });
+        let mut uploaded = 0u32;
+        if let Some(dirty_list) = layer_dirty {
+            for ld in dirty_list {
+                let Some(gpu) = self.layers.get(&ld.handle.id) else {
+                    continue;
+                };
+                if gpu.handle != ld.handle {
+                    continue;
+                }
+                if let Some((_, data)) = desktop.layer(ld.handle) {
+                    uploaded = uploaded.saturating_add(Self::upload_layer_rects(
+                        &self.context,
+                        gpu,
+                        data,
+                        ld.rects.as_deref(),
+                    ));
+                }
+            }
+        } else {
+            self.layers
+                .retain(|&id, _| scene.iter().any(|p| p.layer.id == id));
+            for p in scene {
+                if let Some(gpu) = self.layers.get(&p.layer.id)
+                    && gpu.handle == p.layer
+                    && let Some((_, data)) = desktop.layer(p.layer)
+                {
+                    uploaded = uploaded.saturating_add(Self::upload_layer_rects(
+                        &self.context,
+                        gpu,
+                        data,
+                        None,
+                    ));
+                }
+            }
+        }
+        for p in scene {
+            if self.layers.contains_key(&p.layer.id) {
+                continue;
+            }
+            if self.layers.len() >= MAX_LAYERS {
+                return Err("layer cache limit exceeded".to_owned());
+            }
+            if let Some((info, data)) = desktop.layer(p.layer) {
+                let gpu =
+                    GpuLayer::create(&self.device, info.handle, info.size, info.opaque, data)?;
+                uploaded = uploaded.saturating_add(info.size.w.saturating_mul(info.size.h));
+                self.layers.insert(info.handle.id, gpu);
+            }
+        }
+        self.active_scene.clear();
+        self.active_scene.extend_from_slice(scene);
+        Ok(uploaded)
+    }
+
+    fn ensure_scene_target(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if self
+            .scene_target
+            .as_ref()
+            .is_none_or(|t| t.width != width || t.height != height)
+        {
+            self.scene_target = Some(MidTarget::create(&self.device, width, height)?);
+            self.scene_valid = false;
+            self.mid_valid = false;
+            self.mid_valid_vp = None;
+        }
+        Ok(())
     }
 
     fn draw_pass(
@@ -1340,6 +1724,8 @@ impl DeviceState {
                 0,
             );
             self.context.OMSetRenderTargets(Some(&rtvs), None);
+            self.context.OMSetBlendState(None, None, u32::MAX);
+            self.context.RSSetState(None);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             self.context.VSSetShader(&self.vs, None);
@@ -1368,6 +1754,174 @@ impl DeviceState {
         }
     }
 
+    fn draw_layers_over(
+        &self,
+        rtv: &ID3D11RenderTargetView,
+        base_x: i32,
+        base_y: i32,
+        dst_rects: &[PixelRect],
+    ) {
+        if self.active_scene.is_empty() || dst_rects.is_empty() {
+            return;
+        }
+        let root_bounds = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: self.src_size.w as i32,
+            y1: self.src_size.h as i32,
+        };
+        let rtvs = [Some(rtv.clone())];
+        let cbs = [Some(self.params.clone())];
+        unsafe {
+            self.context.OMSetRenderTargets(Some(&rtvs), None);
+            self.context
+                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.context.VSSetShader(&self.vs, None);
+            self.context.PSSetShader(&self.ps_layer, None);
+            self.context.PSSetConstantBuffers(0, Some(&cbs));
+            self.context.RSSetState(&self.rast_scissor);
+        }
+        let mut draw_rects = Vec::new();
+        for p in &self.active_scene {
+            if p.opacity == 0 {
+                continue;
+            }
+            let Some(gpu) = self.layers.get(&p.layer.id) else {
+                continue;
+            };
+            if gpu.handle != p.layer {
+                continue;
+            }
+            let layer_box = PixelRect {
+                x0: i32::from(p.x),
+                y0: i32::from(p.y),
+                x1: i32::from(p.x).saturating_add(gpu.size.w as i32),
+                y1: i32::from(p.y).saturating_add(gpu.size.h as i32),
+            }
+            .intersect(root_bounds);
+            let clips = disjoint_clip_rects(layer_box, &p.clip);
+            if clips.is_empty() {
+                continue;
+            }
+            draw_rects.clear();
+            for c in clips {
+                let c_rt = PixelRect {
+                    x0: base_x.saturating_add(c.x0),
+                    y0: base_y.saturating_add(c.y0),
+                    x1: base_x.saturating_add(c.x1),
+                    y1: base_y.saturating_add(c.y1),
+                };
+                for dr in dst_rects {
+                    let hit = c_rt.intersect(*dr);
+                    if !hit.is_empty() {
+                        draw_rects.push(hit);
+                    }
+                }
+            }
+            if draw_rects.is_empty() {
+                continue;
+            }
+            let params = ShaderParams {
+                origin_x: (base_x + i32::from(p.x)) as f32,
+                origin_y: (base_y + i32::from(p.y)) as f32,
+                src_w: gpu.size.w as i32,
+                src_h: gpu.size.h as i32,
+                dst_w: gpu.size.w as i32,
+                dst_h: gpu.size.h as i32,
+                opacity: f32::from(p.opacity) / 255.0,
+                pad1: 0,
+            };
+            let blend = if gpu.opaque && p.opacity == 255 {
+                None
+            } else {
+                Some(&self.blend_over)
+            };
+            let srvs = [Some(gpu.srv.clone()), None];
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.params,
+                    0,
+                    None,
+                    (&params as *const ShaderParams).cast(),
+                    std::mem::size_of::<ShaderParams>() as u32,
+                    0,
+                );
+                self.context.OMSetBlendState(blend, None, u32::MAX);
+                self.context.PSSetShaderResources(0, Some(&srvs));
+                for hit in &draw_rects {
+                    let vp = D3D11_VIEWPORT {
+                        TopLeftX: hit.x0 as f32,
+                        TopLeftY: hit.y0 as f32,
+                        Width: (hit.x1 - hit.x0) as f32,
+                        Height: (hit.y1 - hit.y0) as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+                    let sc = hit.to_win_rect();
+                    self.context.RSSetViewports(Some(&[vp]));
+                    self.context.RSSetScissorRects(Some(&[sc]));
+                    self.context.Draw(4, 0);
+                }
+            }
+        }
+        unsafe {
+            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context.OMSetRenderTargets(None, None);
+            self.context.OMSetBlendState(None, None, u32::MAX);
+            self.context.RSSetState(None);
+        }
+    }
+
+    fn update_scene_pass(&mut self, pending_scene: Option<&[Rect]>) -> Result<(), String> {
+        self.ensure_scene_target(self.src_size.w, self.src_size.h)?;
+        let src_bounds = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: self.src_size.w as i32,
+            y1: self.src_size.h as i32,
+        };
+        let scene_rects = if self.scene_valid {
+            let Some(src_rects) = pending_scene else {
+                return Ok(());
+            };
+            if src_rects.is_empty() {
+                return Ok(());
+            }
+            let clamped: Vec<PixelRect> = src_rects
+                .iter()
+                .filter_map(|&r| rect_within(r, src_bounds.x1, src_bounds.y1))
+                .collect();
+            merge_rects(clamped)
+        } else {
+            vec![src_bounds]
+        };
+        if !scene_rects.is_empty() {
+            let scene_target = self.scene_target.as_ref().unwrap();
+            let src_srv = self.src_srv.as_ref().unwrap();
+            let params = ShaderParams {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                src_w: self.src_size.w as i32,
+                src_h: self.src_size.h as i32,
+                dst_w: self.src_size.w as i32,
+                dst_h: self.src_size.h as i32,
+                opacity: 1.0,
+                pad1: 0,
+            };
+            self.draw_pass(
+                &scene_target.rtv,
+                &self.ps_copy,
+                src_srv,
+                None,
+                &params,
+                &scene_rects,
+            );
+            self.draw_layers_over(&scene_target.rtv, 0, 0, &scene_rects);
+        }
+        self.scene_valid = true;
+        Ok(())
+    }
+
     fn update_horiz_pass(
         &mut self,
         vp_x: i32,
@@ -1375,6 +1929,7 @@ impl DeviceState {
         my_vp0: i32,
         my_vp1: i32,
         pending_src: Option<&[Rect]>,
+        use_scene_target: bool,
     ) {
         let req_mid_vp = (vp_x, my_vp0, vp_w, my_vp1);
         let rects = if self.mid_valid && self.mid_valid_vp == Some(req_mid_vp) {
@@ -1414,7 +1969,11 @@ impl DeviceState {
         if !rects.is_empty() {
             let mid = self.mid.as_ref().unwrap();
             let h_lut = self.h_lut.as_ref().unwrap();
-            let src_srv = self.src_srv.as_ref().unwrap();
+            let input_srv = if use_scene_target {
+                &self.scene_target.as_ref().unwrap().srv
+            } else {
+                self.src_srv.as_ref().unwrap()
+            };
             let params = ShaderParams {
                 origin_x: 0.0,
                 origin_y: 0.0,
@@ -1422,13 +1981,13 @@ impl DeviceState {
                 src_h: self.src_size.h as i32,
                 dst_w: mid.width as i32,
                 dst_h: mid.height as i32,
-                pad0: 0,
+                opacity: 1.0,
                 pad1: 0,
             };
             self.draw_pass(
                 &mid.rtv,
                 &self.ps_horiz,
-                src_srv,
+                input_srv,
                 Some(&h_lut.srv),
                 &params,
                 &rects,
@@ -1452,10 +2011,13 @@ impl DeviceState {
                 src_h: self.src_size.h as i32,
                 dst_w: self.src_size.w as i32,
                 dst_h: self.src_size.h as i32,
-                pad0: 0,
+                opacity: 1.0,
                 pad1: 0,
             };
             self.draw_pass(rtv, &self.ps_copy, src_srv, None, &params, rects);
+            if !self.active_scene.is_empty() {
+                self.draw_layers_over(rtv, v.left, v.top, rects);
+            }
         } else {
             let mid = self.mid.as_ref().unwrap();
             let v_lut = self.v_lut.as_ref().unwrap();
@@ -1466,7 +2028,7 @@ impl DeviceState {
                 src_h: mid.height as i32,
                 dst_w: v.width.max(1),
                 dst_h: v.height.max(1),
-                pad0: 0,
+                opacity: 1.0,
                 pad1: 0,
             };
             self.draw_pass(
@@ -1535,10 +2097,11 @@ impl DeviceState {
             return Ok(());
         }
         self.ensure_swapchain(hwnd, client_w, client_h)?;
-        let pending_src = self.pending_src_dirty.replace(Vec::new());
+        let pending_src = self.pending_scene_dirty.replace(Vec::new());
         let unscaled = v.width == v.source.w as i32 && v.height == v.source.h as i32;
         let mode: u32 = if unscaled { 0 } else { 1 };
         let has_vp = vp_w > 0 && vp_h > 0 && self.src_srv.is_some();
+        let scene_active = !self.active_scene.is_empty();
 
         let view_key: ViewKey = (
             v.left,
@@ -1556,11 +2119,26 @@ impl DeviceState {
             self.invalidate_swap_baseline();
             self.last_view = Some(view_key);
         }
+        if scene_active != self.scene_was_active {
+            self.mid_valid = false;
+            self.mid_valid_vp = None;
+            self.scene_valid = false;
+            self.scene_was_active = scene_active;
+            if !scene_active {
+                self.scene_target = None;
+            }
+        }
         if pending_src.is_none() {
             self.invalidate_swap_baseline();
         }
-        if mode == 0 && self.mid.is_some() {
-            self.clear_mid_resources();
+        if mode == 0 {
+            if self.mid.is_some() {
+                self.clear_mid_resources();
+            }
+            if self.scene_target.is_some() {
+                self.scene_target = None;
+                self.scene_valid = false;
+            }
         }
 
         let client_bounds = PixelRect {
@@ -1581,13 +2159,23 @@ impl DeviceState {
             let dst_w = v.width.max(1) as u32;
             let dst_h = v.height.max(1) as u32;
             self.ensure_scaled_resources(self.src_size.w, self.src_size.h, dst_w, dst_h)?;
+            if scene_active {
+                self.update_scene_pass(pending_src.as_deref())?;
+            }
             let (my_vp0, my_vp1) = self
                 .v_lut
                 .as_ref()
                 .unwrap()
                 .src_range(vp_y, vp_y + vp_h)
                 .unwrap_or((0, self.src_size.h as i32));
-            self.update_horiz_pass(vp_x, vp_w, my_vp0, my_vp1, pending_src.as_deref());
+            self.update_horiz_pass(
+                vp_x,
+                vp_w,
+                my_vp0,
+                my_vp1,
+                pending_src.as_deref(),
+                scene_active,
+            );
             pending_src.as_ref().map(|src_rects| {
                 let h_lut = self.h_lut.as_ref().unwrap();
                 let v_lut = self.v_lut.as_ref().unwrap();
@@ -1787,17 +2375,34 @@ impl Renderer {
         }
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.state.is_some()
+    }
+
     pub fn upload_desktop(
         &mut self,
         size: Size,
         pixels: &[u8],
         stamp: (u64, u64),
-        dirty_src: Option<&[Rect]>,
+        root_dirty: Option<&[Rect]>,
+        scene_dirty: Option<&[Rect]>,
     ) -> Result<u32, String> {
         let Some(state) = &mut self.state else {
             return Err("D3D11 device unavailable".to_owned());
         };
-        state.upload_desktop(size, pixels, stamp, dirty_src)
+        state.upload_desktop(size, pixels, stamp, root_dirty, scene_dirty)
+    }
+
+    pub fn sync_layers(
+        &mut self,
+        epoch: u64,
+        desktop: &Desktop,
+        layer_dirty: Option<&[LayerDirty]>,
+    ) -> Result<u32, String> {
+        let Some(state) = &mut self.state else {
+            return Err("D3D11 device unavailable".to_owned());
+        };
+        state.sync_layers(epoch, desktop, layer_dirty)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1846,6 +2451,108 @@ mod tests {
     fn shader_has_no_sin_calls() {
         assert!(!HLSL_SRC.contains("sin("));
         assert!(!HLSL_SRC.contains("sinc("));
+        assert!(HLSL_SRC.contains("ps_layer"));
+    }
+
+    #[test]
+    fn disjoint_clip_rects_prevent_overlap_and_preserve_exact_coverage() {
+        let base = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 20,
+            y1: 20,
+        };
+        assert_eq!(disjoint_clip_rects(base, &[]), vec![base]);
+
+        // Overlapping diagonal + nested + partially out-of-bounds clips.
+        let clips = [
+            Rect {
+                x: -5,
+                y: 2,
+                size: Size { w: 15, h: 10 },
+            },
+            Rect {
+                x: 5,
+                y: 6,
+                size: Size { w: 10, h: 10 },
+            },
+            Rect {
+                x: 6,
+                y: 7,
+                size: Size { w: 4, h: 4 },
+            },
+            Rect {
+                x: 25,
+                y: 25,
+                size: Size { w: 5, h: 5 },
+            },
+        ];
+        let out = disjoint_clip_rects(base, &clips);
+        assert!(!out.is_empty());
+        // Verify pairwise disjointness and exact pixel coverage match.
+        for i in 0..out.len() {
+            assert!(!out[i].is_empty());
+            for j in i + 1..out.len() {
+                assert!(
+                    out[i].intersect(out[j]).is_empty(),
+                    "overlapping rects: {:?} vs {:?}",
+                    out[i],
+                    out[j]
+                );
+            }
+        }
+        for y in 0..20 {
+            for x in 0..20 {
+                let expected = clips.iter().any(|c| {
+                    x >= c.x && y >= c.y && x < c.x + c.size.w as i32 && y < c.y + c.size.h as i32
+                });
+                let hits = out
+                    .iter()
+                    .filter(|r| x >= r.x0 && y >= r.y0 && x < r.x1 && y < r.y1)
+                    .count();
+                assert_eq!(
+                    hits,
+                    usize::from(expected),
+                    "pixel ({x},{y}) expected={expected} hits={hits}"
+                );
+            }
+        }
+        // Disjoint offscreen clips yield empty list.
+        assert!(
+            disjoint_clip_rects(
+                base,
+                &[Rect {
+                    x: 30,
+                    y: 30,
+                    size: Size { w: 4, h: 4 },
+                }]
+            )
+            .is_empty()
+        );
+        // Nested clips coalesce back to a single rectangle.
+        assert_eq!(
+            disjoint_clip_rects(
+                base,
+                &[
+                    Rect {
+                        x: 2,
+                        y: 2,
+                        size: Size { w: 12, h: 12 },
+                    },
+                    Rect {
+                        x: 4,
+                        y: 4,
+                        size: Size { w: 4, h: 4 },
+                    },
+                ]
+            ),
+            vec![PixelRect {
+                x0: 2,
+                y0: 2,
+                x1: 14,
+                y1: 14,
+            }]
+        );
     }
 
     #[test]

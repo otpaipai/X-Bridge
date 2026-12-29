@@ -1,6 +1,7 @@
 use super::{layout::Scale, *};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -13,7 +14,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use xb_client::{
     connection::Connection,
-    damage::{Damage, source_clip, unscaled},
+    damage::{Damage, LayerDirty, source_clip, unscaled},
     interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button, x11_key},
     live::View,
     reconnect::{
@@ -22,7 +23,7 @@ use xb_client::{
     scaler::ScaledSurface,
 };
 use xb_protocol::{
-    Rect, Size,
+    Handle, MAX_LAYERS, Rect, Size,
     control::{ClipboardPolicy, ClusterInfo, Control, DlpPolicy, Id, ShadowAccess, Ticket},
     live::{AssistNotice, CursorShape, Input, InputStream},
     window::Window as UpdateWindowConfig,
@@ -189,6 +190,8 @@ struct Shared {
     minimized: AtomicBool,
 }
 
+type LayerDirtyMap = BTreeMap<u32, (u32, Option<Vec<Rect>>)>;
+
 struct Window {
     size: Cell<Size>,
     resizing: Cell<bool>,
@@ -205,6 +208,8 @@ struct Window {
     scaled: RefCell<ScaledSurface>,
     scaled_dirty: RefCell<Option<Vec<Rect>>>,
     d3d_dirty: RefCell<Option<Vec<Rect>>>,
+    d3d_root_dirty: RefCell<Option<Vec<Rect>>>,
+    d3d_layer_dirty: RefCell<Option<LayerDirtyMap>>,
     renderer: RefCell<d3d11::Renderer>,
     paint_buf: RefCell<Vec<u8>>,
     key_hook: RefCell<Option<ffi::KeyboardHookGuard>>,
@@ -911,7 +916,7 @@ impl Window {
             exchange::DIRTY => {
                 self.dirty.set(!self.dirty.get());
                 *self.scaled_dirty.borrow_mut() = None;
-                *self.d3d_dirty.borrow_mut() = None;
+                self.reset_d3d_dirty();
                 // A mode change always starts with a complete exposure. The
                 // streaming thread can keep accumulating damage concurrently.
                 unsafe {
@@ -938,7 +943,7 @@ impl Window {
                     r.summary()
                 };
                 *self.scaled_dirty.borrow_mut() = None;
-                *self.d3d_dirty.borrow_mut() = None;
+                self.reset_d3d_dirty();
                 unsafe {
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -975,35 +980,78 @@ impl Window {
         }
     }
 
+    fn reset_d3d_dirty(&self) {
+        *self.d3d_dirty.borrow_mut() = None;
+        *self.d3d_root_dirty.borrow_mut() = None;
+        *self.d3d_layer_dirty.borrow_mut() = None;
+    }
+
+    fn merge_d3d_rects(slot: &RefCell<Option<Vec<Rect>>>, incoming: Option<&[Rect]>) {
+        let mut guard = slot.borrow_mut();
+        match incoming {
+            Some(rects) => {
+                if let Some(existing) = guard.as_mut() {
+                    if existing.len() + rects.len() <= 64 {
+                        existing.extend_from_slice(rects);
+                    } else {
+                        *guard = None;
+                    }
+                }
+            }
+            None => *guard = None,
+        }
+    }
+
     fn invalidate_updates(&self, hwnd: HWND) {
         // Release the accumulator before calling user32. The next committed
         // frame can immediately start a new batch, even during a repaint.
         let v = self.viewport(hwnd);
         let mapped = if self.dirty.get() && self.actions.reconnect_banner().is_empty() {
             v.and_then(|vp| {
-                let batch = std::mem::take(&mut *self.shared.damage.lock().ok()?);
-                {
-                    let mut d3d_slot = self.d3d_dirty.borrow_mut();
-                    match batch.source_rects(vp.source) {
-                        Some(src_rects) => {
-                            if let Some(existing) = d3d_slot.as_mut() {
-                                if existing.len() + src_rects.len() <= 64 {
-                                    existing.extend_from_slice(src_rects);
-                                } else {
-                                    *d3d_slot = None;
+                let mut batch = self.shared.damage.lock().ok()?.take_pending();
+                if self.renderer.borrow().is_ready() {
+                    Self::merge_d3d_rects(&self.d3d_dirty, batch.source_rects(vp.source));
+                    let root_rects = batch.root_source_rects(vp.source);
+                    let root_full = root_rects.is_none();
+                    Self::merge_d3d_rects(&self.d3d_root_dirty, root_rects);
+                    let layer_updates = batch.take_layer_dirty();
+                    let mut layer_slot = self.d3d_layer_dirty.borrow_mut();
+                    if root_full {
+                        *layer_slot = None;
+                    } else if let Some(map) = layer_slot.as_mut() {
+                        for ld in layer_updates {
+                            match map.get_mut(&ld.handle.id) {
+                                Some((generation, rects))
+                                    if *generation == ld.handle.generation =>
+                                {
+                                    match (rects.as_mut(), ld.rects) {
+                                        (Some(existing), Some(incoming))
+                                            if existing.len() + incoming.len() <= 64 =>
+                                        {
+                                            existing.extend(incoming);
+                                        }
+                                        _ => *rects = None,
+                                    }
+                                }
+                                _ => {
+                                    map.insert(ld.handle.id, (ld.handle.generation, ld.rects));
                                 }
                             }
                         }
-                        None => *d3d_slot = None,
+                        if map.len() > MAX_LAYERS {
+                            *layer_slot = None;
+                        }
                     }
+                } else {
+                    self.reset_d3d_dirty();
                 }
                 batch.take_scaled(vp)
             })
         } else {
             if let Ok(mut d) = self.shared.damage.lock() {
-                let _ = std::mem::take(&mut *d);
+                d.clear_pending();
             }
-            *self.d3d_dirty.borrow_mut() = None;
+            self.reset_d3d_dirty();
             None
         };
         let partial = match mapped {
@@ -1113,19 +1161,47 @@ impl Window {
                                 self.scaled.borrow_mut().clear();
                                 *self.scaled_dirty.borrow_mut() = None;
                                 let stamp = guard.stamp();
-                                let src_dirty = if self.dirty.get() {
-                                    self.d3d_dirty.borrow_mut().replace(Vec::new())
+                                let (scene_dirty, root_dirty, layer_dirty) = if self.dirty.get() {
+                                    let scene_dirty =
+                                        self.d3d_dirty.borrow_mut().replace(Vec::new());
+                                    let root_dirty =
+                                        self.d3d_root_dirty.borrow_mut().replace(Vec::new());
+                                    let layer_map =
+                                        self.d3d_layer_dirty.borrow_mut().replace(BTreeMap::new());
+                                    let layer_dirty = layer_map.map(|map| {
+                                        map.into_iter()
+                                            .map(|(id, (generation, rects))| LayerDirty {
+                                                handle: Handle { id, generation },
+                                                rects,
+                                            })
+                                            .collect::<Vec<_>>()
+                                    });
+                                    (scene_dirty, root_dirty, layer_dirty)
                                 } else {
-                                    *self.d3d_dirty.borrow_mut() = None;
-                                    None
+                                    self.reset_d3d_dirty();
+                                    (None, None, None)
                                 };
-                                match self.renderer.borrow_mut().upload_desktop(
+                                let mut renderer = self.renderer.borrow_mut();
+                                match renderer.upload_desktop(
                                     size,
                                     pixels,
                                     (stamp.epoch, stamp.frame),
-                                    src_dirty.as_deref(),
+                                    root_dirty.as_deref(),
+                                    scene_dirty.as_deref(),
                                 ) {
-                                    Ok(n) => d3d_uploaded = n,
+                                    Ok(n) => {
+                                        d3d_uploaded = n;
+                                        match renderer.sync_layers(
+                                            stamp.epoch,
+                                            &guard,
+                                            layer_dirty.as_deref(),
+                                        ) {
+                                            Ok(ln) => {
+                                                d3d_uploaded = d3d_uploaded.saturating_add(ln);
+                                            }
+                                            Err(err) => d3d_err = Some(err),
+                                        }
+                                    }
                                     Err(err) => d3d_err = Some(err),
                                 }
                             }
@@ -1167,7 +1243,7 @@ impl Window {
                         }
                         if let Some(err) = d3d_err {
                             self.renderer.borrow_mut().handle_runtime_error(err);
-                            *self.d3d_dirty.borrow_mut() = None;
+                            self.reset_d3d_dirty();
                             *self.scaled_dirty.borrow_mut() = None;
                             have_frame = false;
                         }
@@ -1175,80 +1251,100 @@ impl Window {
 
                     if let Some(ok) = d3d_drawn {
                         drawn = Some(ok);
-                    } else if let Ok(guard) = active_desktop.read() {
-                        if let Some((size, pixels)) = guard.image()
-                            && size == v.source
-                        {
-                            have_frame = true;
-                            frame_no = guard.stamp().frame;
-                            if unscaled(v) {
-                                self.scaled.borrow_mut().clear();
-                                *self.scaled_dirty.borrow_mut() = None;
-                                let partial = self.dirty.get() && !banner_active;
-                                let clip = if partial {
-                                    source_clip(v, p.left, p.top, p.right, p.bottom)
-                                } else {
-                                    None
-                                };
-                                let rect = clip.unwrap_or(Rect {
-                                    x: vp_x,
-                                    y: vp_y,
-                                    size: Size {
-                                        w: vp_w as u32,
-                                        h: vp_h as u32,
-                                    },
-                                });
-                                let rx = rect.x.max(0) as usize;
-                                let ry = rect.y.max(0) as usize;
-                                let rw = (rect.size.w as usize).min(size.w as usize - rx);
-                                let rh = (rect.size.h as usize).min(size.h as usize - ry);
-                                if rw > 0 && rh > 0 {
-                                    let src_stride = size.w as usize * 4;
-                                    let dst_stride = rw * 4;
-                                    let mut buf = self.paint_buf.borrow_mut();
-                                    buf.resize(dst_stride * rh, 0);
-                                    for row in 0..rh {
-                                        let s = (ry + row) * src_stride + rx * 4;
-                                        let d = row * dst_stride;
-                                        buf[d..d + dst_stride]
-                                            .copy_from_slice(&pixels[s..s + dst_stride]);
-                                    }
-                                    unscaled_rect = Some(Rect {
-                                        x: rx as i32,
-                                        y: ry as i32,
+                    } else {
+                        let has_scene = active_desktop
+                            .read()
+                            .ok()
+                            .is_some_and(|g| !g.scene().is_empty());
+                        let mut handle_gdi_frame =
+                            |size: Size, pixels: &[u8], stamp: xb_protocol::Stamp| {
+                                if size != v.source {
+                                    return;
+                                }
+                                have_frame = true;
+                                frame_no = stamp.frame;
+                                if unscaled(v) {
+                                    self.scaled.borrow_mut().clear();
+                                    *self.scaled_dirty.borrow_mut() = None;
+                                    let partial = self.dirty.get() && !banner_active;
+                                    let clip = if partial {
+                                        source_clip(v, p.left, p.top, p.right, p.bottom)
+                                    } else {
+                                        None
+                                    };
+                                    let rect = clip.unwrap_or(Rect {
+                                        x: vp_x,
+                                        y: vp_y,
                                         size: Size {
-                                            w: rw as u32,
-                                            h: rh as u32,
+                                            w: vp_w as u32,
+                                            h: vp_h as u32,
                                         },
                                     });
+                                    let rx = rect.x.max(0) as usize;
+                                    let ry = rect.y.max(0) as usize;
+                                    let rw = (rect.size.w as usize).min(size.w as usize - rx);
+                                    let rh = (rect.size.h as usize).min(size.h as usize - ry);
+                                    if rw > 0 && rh > 0 {
+                                        let src_stride = size.w as usize * 4;
+                                        let dst_stride = rw * 4;
+                                        let mut buf = self.paint_buf.borrow_mut();
+                                        buf.resize(dst_stride * rh, 0);
+                                        for row in 0..rh {
+                                            let s = (ry + row) * src_stride + rx * 4;
+                                            let d = row * dst_stride;
+                                            buf[d..d + dst_stride]
+                                                .copy_from_slice(&pixels[s..s + dst_stride]);
+                                        }
+                                        unscaled_rect = Some(Rect {
+                                            x: rx as i32,
+                                            y: ry as i32,
+                                            size: Size {
+                                                w: rw as u32,
+                                                h: rh as u32,
+                                            },
+                                        });
+                                    }
+                                } else if vp_w > 0 && vp_h > 0 {
+                                    {
+                                        let mut pb = self.paint_buf.borrow_mut();
+                                        pb.clear();
+                                        pb.shrink_to_fit();
+                                    }
+                                    let dirty_rects =
+                                        self.scaled_dirty.borrow_mut().replace(Vec::new());
+                                    let mut scaler = self.scaled.borrow_mut();
+                                    let scaled_buf = scaler.resample_viewport(
+                                        size,
+                                        pixels,
+                                        (stamp.epoch, stamp.frame),
+                                        v.width as u32,
+                                        v.height as u32,
+                                        vp_x as u32,
+                                        vp_y as u32,
+                                        vp_w as u32,
+                                        vp_h as u32,
+                                        dirty_rects.as_deref(),
+                                    );
+                                    scaled_ready = !scaled_buf.is_empty();
                                 }
-                            } else if vp_w > 0 && vp_h > 0 {
-                                {
-                                    let mut pb = self.paint_buf.borrow_mut();
-                                    pb.clear();
-                                    pb.shrink_to_fit();
+                            };
+                        if !has_scene {
+                            // Zero-copy fast path when no compositing layers are active.
+                            if let Ok(guard) = active_desktop.read() {
+                                if let Some((size, pixels)) = guard.image() {
+                                    handle_gdi_frame(size, pixels, guard.stamp());
                                 }
-                                let stamp = guard.stamp();
-                                let dirty_rects =
-                                    self.scaled_dirty.borrow_mut().replace(Vec::new());
-                                let mut scaler = self.scaled.borrow_mut();
-                                let scaled_buf = scaler.resample_viewport(
-                                    size,
-                                    pixels,
-                                    (stamp.epoch, stamp.frame),
-                                    v.width as u32,
-                                    v.height as u32,
-                                    vp_x as u32,
-                                    vp_y as u32,
-                                    vp_w as u32,
-                                    vp_h as u32,
-                                    dirty_rects.as_deref(),
-                                );
-                                scaled_ready = !scaled_buf.is_empty();
+                                // Explicitly release Desktop RwLock read guard before any GDI call.
+                                drop(guard);
                             }
+                        } else if let Ok(mut guard) = active_desktop.write() {
+                            let stamp = guard.stamp();
+                            if let Some((size, pixels)) = guard.composited_bgra() {
+                                handle_gdi_frame(size, pixels, stamp);
+                            }
+                            // Explicitly release Desktop RwLock write guard before any GDI call.
+                            drop(guard);
                         }
-                        // Explicitly release Desktop RwLock read guard before any GDI call.
-                        drop(guard);
                     }
 
                     if drawn.is_some() {
@@ -2474,6 +2570,8 @@ pub fn open(
         scaled: RefCell::new(ScaledSurface::default()),
         scaled_dirty: RefCell::new(None),
         d3d_dirty: RefCell::new(None),
+        d3d_root_dirty: RefCell::new(None),
+        d3d_layer_dirty: RefCell::new(None),
         renderer: RefCell::new(d3d11::Renderer::default()),
         paint_buf: RefCell::new(Vec::new()),
         key_hook: RefCell::new(None),
