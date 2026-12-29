@@ -24,7 +24,8 @@ exec /opt/xbridge/xb-server node \
     --tls-dir "$STATE_DIR/tls" \
     --public-cert-out /run/xbridge-node/server.pem \
     --shared-authorized-root /var/lib/xbridge-auth \
-    --password-auth "${XBRIDGE_PASSWORD_AUTH:-auto}" \
+    --password-auth "${XBRIDGE_PASSWORD_AUTH:-pam}" \
+    --pam-check-devices \
     --pam-service xbridge \
     --admin-group "${XBRIDGE_ADMIN_GROUP:-xbridge-admins}" \
     "${ACTIVATE_ARGS[@]}" \

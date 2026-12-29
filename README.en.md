@@ -32,7 +32,9 @@ SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.pr
 
 After installing, run `/opt/xbridge/check-runtime.sh --desktop auto --real-home` as the desktop user. For remote access, start the system gateway with `sudo systemctl enable --now xbridge-node` and connect to `HOST:14500`. The personal service requires linger and defaults to loopback at `127.0.0.1:14501`. Choose one service per account. Press F8 for connection details, canvas limits and transfer paths.
 
-For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. The system packages include `sudo /opt/xbridge/xb-sssd-ad` for a read-only review of SSSD service mappings. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权) before applying a change.
+The packaged gateway and personal service default to Linux login through the dedicated `xbridge` PAM service. Paired devices need account approval on each new connection without another password prompt. The portable archive defaults to the separate password set with `xb-server passwd`.
+
+For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. Installations and upgrades check SSSD mappings read-only if configuration files are present. Run `sudo /opt/xbridge/xb-sssd-ad` to repeat the check. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权) before applying a change.
 
 ## `v1.0.0-preview` highlights
 

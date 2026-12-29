@@ -30,7 +30,9 @@ SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.pr
 
 安装后用目标账号执行 `/opt/xbridge/check-runtime.sh --desktop auto --real-home`。远程直连推荐系统网关，管理员执行 `sudo systemctl enable --now xbridge-node` 后连接 `HOST:14500`。个人服务需要 Linger，默认只监听服务器回环地址 `127.0.0.1:14501`。同一账号请选择[一种服务](docs/deployment.md#安装-deb-或-rpm-后先选一个入口)。按 F8 查看连接状态、桌面尺寸上限和文件路径。
 
-AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装包保留独立 PAM。若 SSSD 缺少服务映射，请按[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)检查并配置。
+系统包的网关和个人服务默认以独立的 `xbridge` PAM 服务校验 Linux 账号。已配对的设备每次新建连接都要通过账户权限检查，无需重输密码。便携包默认使用 `xb-server passwd` 设置的独立密码。
+
+AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装或升级时若检测到 SSSD 配置，安装器会只读检查 PAM 服务映射。若 SSSD 缺少服务映射，请按[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)检查并配置。
 
 ## `v1.0.0-preview` 亮点
 

@@ -9,6 +9,17 @@ if [[ "${1:-}" == --auth ]]; then
     fi
     cd "$(dirname "$0")"
     user=$2
+    if [[ -r /etc/xbridge/node.env ]]; then
+        # Never source a site configuration from a root diagnostic.
+        if grep -Eq '^[[:space:]]*XBRIDGE_PASSWORD_AUTH=(auto|passwd|off)([[:space:]]|$)' /etc/xbridge/node.env; then
+            echo "Gateway configuration overrides the PAM password default. Review XBRIDGE_PASSWORD_AUTH in /etc/xbridge/node.env."
+        fi
+        for updated in /etc/xbridge/node.env.{rpmnew,dpkg-dist}; do
+            if [[ -f $updated ]]; then
+                echo "Review $updated and retain site-specific settings."
+            fi
+        done
+    fi
     # Match the gateway's unprivileged NSS lookup. Never print password fields,
     # including on systems where a legacy passwd map still contains hashes.
     lookup=()

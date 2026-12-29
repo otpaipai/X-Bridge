@@ -41,7 +41,7 @@ Win32 / CLI ┬ TLS → xbridge-node 多用户网关（:14500，--auto-tls）─
 
 [`xbridge-node`](../server/src/node.rs) 是系统部署的多用户网关，以专用的 `xbridge-node` 无特权账户运行，统一承载 `14500` 端口。它负责 TLS、认证、集群会话聚合、`RouteNode` 节点转发和管理员协助旁路，不启动桌面，也不切换账户。信任边界如下：
 
-- **口令校验特权分离**：`xbridge-node.service` 不加入 `shadow` 组，读不到 `/etc/shadow`。口令验证经 `XB_PAM_SOCKET=/run/xbridge-pam/pam.sock` 交给独立的 `xbridge-pam.service`，由它调用 `/etc/pam.d/xbridge`。多轮 PAM 对话（OTP、Duo 等）以 `AuthChallenge` / `AuthRespond` 与客户端交互，挑战令牌只在当前连接内有效。网关侧的 PAM 代理客户端见 [authn/pam.rs](../server/src/authn/pam.rs)。
+- **口令校验特权分离**：`xbridge-node.service` 不加入 `shadow` 组，读不到 `/etc/shadow`。口令验证经 `XB_PAM_SOCKET=/run/xbridge-pam/pam.sock` 交给独立的 `xbridge-pam.service`，由它调用 `/etc/pam.d/xbridge`。多轮 PAM 对话（OTP、Duo 等）以 `AuthChallenge` / `AuthRespond` 与客户端交互，挑战令牌只在当前连接内有效。已配对设备通过 mTLS 后，系统服务在首条业务请求前用证书所属账号与来源 IP 单独执行 `pam_acct_mgmt`，每个新连接只检查一次。网关使用受限套接字，个人服务可用同目录的 `xb-pam-auth --account-stdio`。便携包默认使用独立密码。网关侧的 PAM 代理客户端见 [authn/pam.rs](../server/src/authn/pam.rs)。
 - **按需按 UID 激活**：网关认证得到 UID 后，向 `xbridge-activate.socket`（`/run/xbridge-activate/activate.sock`）请求启动 `xbridge-session@<UID>.service`。激活器只接受 `>= 1000` 的普通 UID（包括 LDAP/SSSD/AD 常见的 `>= 100000` 高 UID），拒绝 `65534` 与 `4294967295`。[激活客户端](../server/src/activator.rs) 区分“套接字不存在”和“存活但版本不兼容”，后者直接报错，不重复拉起进程。
 - **设备证书的单一权威**：已配对设备证书只由 [authn/store.rs](../server/src/authn/store.rs) 维护。TLS 握手回调只查内存中的 `CertIndex`，不访问 NFS 或 NSS。`RevokeDevice` 删除证书并刷新索引后，新的 mTLS 握手立即被拒绝。
 - **角色隔离**：管理员身份实时取自 NSS 组（[authn/nss.rs](../server/src/authn/nss.rs)）。管理员可协助普通用户，但不能查看另一位管理员或 `root` 的桌面，违者返回 `Forbidden`。[转发器](../server/src/proxy.rs) 对协同旁路按消息类型白名单过滤，禁止 Authorize、Bind、Resize、剪贴板 Watch、配对与吊销、创建、终止和 Attach。

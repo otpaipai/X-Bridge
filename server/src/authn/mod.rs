@@ -43,6 +43,12 @@ pub enum PasswordAuthMode {
     Auto,
 }
 
+impl PasswordAuthMode {
+    pub fn checks_device_accounts(self) -> bool {
+        matches!(self, Self::Pam | Self::Auto)
+    }
+}
+
 impl std::str::FromStr for PasswordAuthMode {
     type Err = String;
 

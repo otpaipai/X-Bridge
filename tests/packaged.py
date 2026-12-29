@@ -91,6 +91,12 @@ def verify_installation(root,linux):
                 ('installed helper',root,name))
     sp.run([opt/'xb-sssd-ad','--help'],check=True,stdout=sp.DEVNULL,timeout=5)
     require(not (root/'etc/sssd').exists(), 'SSSD policy must not be installed by default')
+    for role in ('user','node'):
+        config=(root/f'etc/xbridge/{role}.env').read_text()
+        wrapper=(opt/f'xb-{role}-serve').read_text()
+        require('XBRIDGE_PASSWORD_AUTH=pam' in config.splitlines() and
+                '--password-auth "${XBRIDGE_PASSWORD_AUTH:-pam}"' in wrapper and
+                '--pam-check-devices' in wrapper, ('system PAM defaults',role))
     for name in ('xb-server','xb-client','xb-replay'):
         require(os.readlink(root/'usr/bin'/name)==f'/opt/xbridge/{name}',('command symlink',root,name))
     units=root/'usr/lib/systemd/system'

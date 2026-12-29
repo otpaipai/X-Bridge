@@ -4,6 +4,10 @@
 //!   Test the packaged gateway and desktop PAM account stacks without credentials.
 //!   This mode cannot be requested over the broker socket or create a session.
 //!
+//! After mTLS only (broker or --account-stdio): @ACCOUNT/1\n<service>\n<user>\n<ip>\n
+//!   Runs only pam_acct_mgmt. ACCOUNT\tOK is deliberately distinct from a password
+//!   verdict. The marker is not a valid legacy service name.
+//!
 //! One-shot mode (no arguments):
 //!   Reads `<service>\n<username>\n<password>` from stdin (with no command-line secrets),
 //!   runs `pam_start` -> `pam_authenticate` -> `pam_acct_mgmt` -> `pam_end` via `libpam.so.0`,
@@ -84,6 +88,7 @@ mod linux {
     const INTERACTIVE_DEADLINE: Duration =
         Duration::from_secs(60 * (MAX_PROMPT_ROUNDS as u64) + 60);
     const INTERACTIVE_MAGIC: &[u8] = b"INTERACTIVE\n";
+    const ACCOUNT_MAGIC: &[u8] = b"@ACCOUNT/1\n";
 
     // Only the isolated child's exit status crosses back to the broker.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -267,20 +272,28 @@ mod linux {
             .unwrap_or(Verdict::ServiceError)
         }
 
-        /// Diagnostic only. The gateway always runs both checks in run().
-        fn check_accounts(self, user: &CStr, rhost: Option<&CString>) -> bool {
+        fn account_status(
+            self,
+            service: &CStr,
+            user: &CStr,
+            peer: Option<&CString>,
+        ) -> Result<c_int, c_int> {
             // Accept PAM informational messages, refuse any password or OTP prompt.
             let conv = PamConv {
                 conv: conversation,
                 appdata_ptr: ptr::null_mut(),
             };
+            self.with_handle(service, user, peer, &conv, |pamh| {
+                // SAFETY: with_handle owns the live handle until the callback returns.
+                let rc = unsafe { (self.pam_acct_mgmt)(pamh, 0) };
+                (rc, rc)
+            })
+        }
+
+        fn check_accounts(self, user: &CStr, rhost: Option<&CString>) -> bool {
             let mut ok = true;
             for (service, peer) in [(c"xbridge", rhost), (c"xbridge-session", None)] {
-                let result = self.with_handle(service, user, peer, &conv, |pamh| {
-                    // SAFETY: with_handle owns the live handle until the callback returns.
-                    let rc = unsafe { (self.pam_acct_mgmt)(pamh, 0) };
-                    (rc, rc)
-                });
+                let result = self.account_status(service, user, peer);
                 let name = service.to_string_lossy();
                 match result {
                     Ok(PAM_SUCCESS) => println!("{name} account OK"),
@@ -290,6 +303,49 @@ mod linux {
                 ok &= result == Ok(PAM_SUCCESS);
             }
             ok
+        }
+    }
+
+    fn parse_account_request(raw: &[u8]) -> Option<(CString, CString, CString)> {
+        if raw.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
+        let fields = raw.strip_prefix(ACCOUNT_MAGIC)?.strip_suffix(b"\n")?;
+        let mut fields = std::str::from_utf8(fields).ok()?.splitn(3, '\n');
+        let (service, user, peer) = (fields.next()?, fields.next()?, fields.next()?);
+        validate_identity(service, user, Some(peer))?;
+        if user.starts_with('-') || user.contains([':', '/', '\\']) {
+            return None;
+        }
+        let peer = peer.parse::<std::net::IpAddr>().ok()?;
+        Some((
+            CString::new(service).ok()?,
+            CString::new(user).ok()?,
+            CString::new(peer.to_string()).ok()?,
+        ))
+    }
+
+    fn device_verdict(api: PamApi, service: &CStr, user: &CStr, peer: &CString) -> Verdict {
+        match api.account_status(service, user, Some(peer)) {
+            Ok(PAM_SUCCESS) => Verdict::Approved,
+            Err(_)
+            | Ok(
+                PAM_OPEN_ERR..=PAM_BUF_ERR
+                | PAM_CRED_INSUFFICIENT
+                | PAM_AUTHINFO_UNAVAIL
+                | PAM_ABORT
+                | PAM_MODULE_UNKNOWN
+                | PAM_CONV_ERR,
+            ) => Verdict::ServiceError,
+            Ok(_) => Verdict::AccountDenied,
+        }
+    }
+
+    fn account_reply(verdict: Verdict) -> &'static [u8] {
+        match verdict {
+            Verdict::Approved => b"ACCOUNT\tOK\n",
+            Verdict::AccountDenied => b"ACCOUNT\tDENY\n",
+            _ => b"ACCOUNT\tERROR\n",
         }
     }
 
@@ -855,6 +911,7 @@ mod linux {
     enum Mode {
         OneShot,
         InteractiveStdio,
+        AccountStdio,
         CheckAccount {
             user: CString,
             peer: Option<CString>,
@@ -868,6 +925,9 @@ mod linux {
     fn parse_cli(args: &[String]) -> Result<Mode, String> {
         if args.is_empty() {
             return Ok(Mode::OneShot);
+        }
+        if args == ["--account-stdio"] {
+            return Ok(Mode::AccountStdio);
         }
         if args[0] == "--check-account" {
             if !(2..=3).contains(&args.len()) {
@@ -983,7 +1043,7 @@ mod linux {
         }
     }
 
-    /// Reads one request header: 4 lines (legacy) or 5 lines when the first
+    /// Reads one request header: 4 lines (legacy or account) or 5 lines when the first
     /// line is `INTERACTIVE`. Returns `(header, bytes read past the header)`.
     fn read_request<R: Read>(stream: &mut R) -> Option<(Vec<u8>, Vec<u8>)> {
         let mut buf = Vec::with_capacity(256);
@@ -1146,6 +1206,26 @@ mod linux {
             let _ = stream.write_all(b"DENY\n");
             return;
         };
+        if raw.starts_with(ACCOUNT_MAGIC) {
+            let parsed = parse_account_request(&raw).filter(|_| leftover.is_empty());
+            zeroize_bytes(&mut raw);
+            zeroize_bytes(&mut leftover);
+            let verdict = if let Some((service, user, peer)) = parsed {
+                let pid = unsafe { libc::fork() };
+                if pid < 0 {
+                    Verdict::ServiceError
+                } else if pid == 0 {
+                    let result = device_verdict(api, &service, &user, &peer);
+                    unsafe { libc::_exit(result as c_int) };
+                } else {
+                    wait_child(pid, Some(Duration::from_secs(10)))
+                }
+            } else {
+                Verdict::ServiceError
+            };
+            let _ = stream.write_all(account_reply(verdict));
+            return;
+        }
         if raw.starts_with(INTERACTIVE_MAGIC) {
             let parsed = parse_interactive_request(&raw);
             zeroize_bytes(&mut raw);
@@ -1318,6 +1398,22 @@ mod linux {
         let args: Vec<String> = std::env::args().skip(1).collect();
         match parse_cli(&args) {
             Ok(Mode::OneShot) => run_oneshot(),
+            Ok(Mode::AccountStdio) => {
+                let mut raw = Vec::new();
+                if io::stdin()
+                    .take(MAX_REQUEST_BYTES as u64 + 1)
+                    .read_to_end(&mut raw)
+                    .is_err()
+                {
+                    return 3;
+                }
+                let Some((service, user, peer)) = parse_account_request(&raw) else {
+                    return 3;
+                };
+                let Some(api) = PamApi::load() else { return 4 };
+                let verdict = device_verdict(api, &service, &user, &peer);
+                i32::from(!write_all_fd(libc::STDOUT_FILENO, account_reply(verdict)))
+            }
             Ok(Mode::CheckAccount { user, peer }) => {
                 let Some(api) = PamApi::load() else {
                     eprintln!("libpam.so.0 unavailable");
@@ -1636,6 +1732,47 @@ mod linux {
             assert_eq!(Verdict::from_status(2 << 8), Verdict::AccountDenied);
             assert_eq!(Verdict::from_status(127 << 8), Verdict::ServiceError);
             assert_eq!(Verdict::from_status(libc::SIGKILL), Verdict::ServiceError);
+        }
+
+        #[test]
+        fn device_check_requires_a_complete_account_request_and_only_runs_account() {
+            for malformed in [
+                "xbridge\nalice\n127.0.0.1\npw\n",
+                "@ACCOUNT/1\nxbridge\nalice\n\n",
+                "@ACCOUNT/1\nxbridge\nalice\nnot-an-ip\n",
+                "@ACCOUNT/1\nxbridge\nalice\n127.0.0.1",
+                "@ACCOUNT/1\nxbridge\nalice\n127.0.0.1\nextra\n",
+                "@ACCOUNT/1\n/invalid\nalice\n127.0.0.1\n",
+                "@ACCOUNT/1\nxbridge\n-invalid\n127.0.0.1\n",
+            ] {
+                assert!(parse_account_request(malformed.as_bytes()).is_none());
+            }
+            assert!(validate_identity("@ACCOUNT/1", "alice", None).is_none());
+            let raw = b"@ACCOUNT/1\nxbridge\nalice\n2001:db8::1\n";
+            let (header, extra) = read_request(&mut &raw[..]).unwrap();
+            assert!(extra.is_empty());
+            let (service, user, peer) = parse_account_request(&header).unwrap();
+            assert_eq!(service.as_bytes(), b"xbridge");
+            assert_eq!(user.as_bytes(), b"alice");
+            for (idx, (rc, expected)) in [
+                (PAM_SUCCESS, "ACCOUNT\tOK\n"),
+                (6, "ACCOUNT\tDENY\n"),
+                (12, "ACCOUNT\tDENY\n"), // PAM_NEW_AUTHTOK_REQD
+                (13, "ACCOUNT\tDENY\n"), // PAM_ACCT_EXPIRED
+                (PAM_AUTHINFO_UNAVAIL, "ACCOUNT\tERROR\n"),
+                (PAM_CONV_ERR, "ACCOUNT\tERROR\n"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                MOCK_ACCOUNT.set(rc);
+                // mock_authenticate would require a password conversation scenario.
+                let result = device_verdict(mock_api(), &service, &user, &peer);
+                assert_eq!(account_reply(result), expected.as_bytes());
+                assert_eq!(ACCOUNT_CALLS.get() as usize, idx + 1);
+                assert_eq!(MOCK_RHOST.take().as_deref(), Some("2001:db8::1"));
+                assert!(MOCK_ENDED.take());
+            }
         }
 
         #[test]

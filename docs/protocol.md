@@ -116,6 +116,8 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 | 105 | Canvas | `FEAT_DESKTOP_INFO` | 初始尺寸、画布尺寸、固定上限 u8 |
 | 106 | DesktopDetails | `FEAT_DESKTOP_INFO` | ID、节点名、显示号 u32、画布尺寸、交换目录和授权文件路径（各 u16 字节数及 UTF-8，最多 4096 字节）。仅发送路径 |
 
+启用 PAM 账户复查时，已配对设备在每条新连接的首条业务请求上也可能收到 `Denied 7`。服务端用本次连接的来源 IP 复查证书所属账户，失败原因仅进入本机审计。账户检查使用本机代理，不增加 XBR2 消息或 MFA 挑战。
+
 编号 92 已由上表 Assist 占用。`Policy` 为网关、用户会话服务和桌面规格三方策略逐方向取交集的结果。方向以远端会话为参照：`allows_clipboard_read` 表示远端可以读取查看器剪贴板，对应 c2s（本机 → 远端，客户端发送 Write）；`allows_clipboard_write` 表示远端可以写入查看器剪贴板，对应 s2c（远端 → 本机，客户端发送 Read 或 Watch）。`FilePolicy` 的上传是查看器 → Inbox，下载是 Outbox → 查看器。
 
 ### 能力协商

@@ -83,11 +83,12 @@ def scenario_personal_single_server(work):
         '--tls-dir', str(tls_dir),
         '--authorized-dir', str(auth_dir),
         '--passwd-file', str(pw_file),
-        '--password-auth', 'passwd',
+        # The portable --auto-tls default is the independent password file.
         '--cluster-dir', str(base / 'cluster'),
         *source(profiles),
     ]
-    with process(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True) as srv:
+    env = dict(os.environ, XB_PAM_SOCKET=str(base / 'absent-pam.sock'))
+    with process(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, env=env) as srv:
         port = wait_ready_tls(srv)
         endpoint = f'127.0.0.1:{port}'
 

@@ -20,7 +20,8 @@ if [[ "${XBRIDGE_NO_LISTEN:-0}" != "1" && -n "${XBRIDGE_LISTEN-127.0.0.1:14501}"
     LISTEN_ARGS=(
         --listen "${XBRIDGE_LISTEN-127.0.0.1:14501}"
         --auto-tls
-        --password-auth "${XBRIDGE_PASSWORD_AUTH:-auto}"
+        --password-auth "${XBRIDGE_PASSWORD_AUTH:-pam}"
+        --pam-check-devices
         --pam-service xbridge
     )
 fi

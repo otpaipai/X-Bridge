@@ -116,6 +116,7 @@ struct Service {
     cert_cache: AuthorizedCertCache,
     cert_index: Arc<RwLock<CertIndex<()>>>,
     password_auth: PasswordAuthMode,
+    pam_check_devices: bool,
     pam_service: String,
     pam_socket: Option<PathBuf>,
     mfa_ttl: Duration,
@@ -284,7 +285,7 @@ impl Service {
         let mut shadow_conn = false;
         let mut pending_mfa: Option<PendingMfa<()>> = None;
         let mut session_dlp_hint: Option<DlpPolicy> = None;
-        for _ in 0..96 {
+        for request_index in 0..96 {
             let message = match wire.recv().await {
                 Ok(m) => m,
                 Err(e)
@@ -295,6 +296,20 @@ impl Service {
                 }
                 Err(e) => return Err(e),
             };
+            if request_index == 0
+                && self.pam_check_devices
+                && ctx.paired_fp.is_some()
+                && !authn::pam::authorize_device(
+                    &self.pam_service,
+                    &self.owner_user,
+                    ctx.peer_ip.context("missing certificate peer IP")?,
+                    self.pam_socket.as_deref(),
+                    &self.audit,
+                )
+                .await
+            {
+                return wire.control(Denied(Denial::Unauthorized)).await;
+            }
             if !ctx.authenticated {
                 match message {
                     WhoAmI => {
@@ -1351,7 +1366,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         .clone()
         .unwrap_or_else(|| cfg_root.join("passwd"));
     let effective_pw_auth = args.password_auth.unwrap_or(if args.auto_tls {
-        PasswordAuthMode::Auto
+        PasswordAuthMode::Passwd
     } else {
         PasswordAuthMode::Off
     });
@@ -1484,6 +1499,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         cert_cache,
         cert_index,
         password_auth: effective_pw_auth,
+        pam_check_devices: args.pam_check_devices || effective_pw_auth.checks_device_accounts(),
         pam_service: args.pam_service,
         pam_socket: None,
         mfa_ttl: MFA_CONVERSATION_TTL,
@@ -2152,6 +2168,7 @@ mod tests {
             cert_cache: AuthorizedCertCache::default(),
             cert_index: cert_index.clone(),
             password_auth: PasswordAuthMode::Off,
+            pam_check_devices: false,
             pam_service: "xbridge".into(),
             pam_socket: None,
             mfa_ttl: MFA_CONVERSATION_TTL,
@@ -2425,6 +2442,7 @@ mod tests {
             cert_cache: AuthorizedCertCache::default(),
             cert_index: Arc::new(RwLock::new(CertIndex::new())),
             password_auth: PasswordAuthMode::Pam,
+            pam_check_devices: true,
             pam_service: "xbridge".into(),
             pam_socket: Some(pam_sock.clone()),
             mfa_ttl: MFA_CONVERSATION_TTL,

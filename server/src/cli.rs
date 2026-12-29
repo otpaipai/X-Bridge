@@ -280,9 +280,12 @@ pub struct Serve {
     /// Public TLS port advertised during SSH PairDevice when an external node gateway owns TLS.
     #[arg(long)]
     pub public_tls_port: Option<u16>,
-    /// Password login mode on --listen: 'off', 'passwd', 'pam', or 'auto'.
+    /// Password login on --listen: 'off', 'passwd' (default with --auto-tls), 'pam', or 'auto'.
     #[arg(long)]
     pub password_auth: Option<PasswordAuthMode>,
+    /// Require PAM account approval on device connections even in passwd/off mode.
+    #[arg(long)]
+    pub pam_check_devices: bool,
     /// Linux PAM service name when password-auth uses PAM.
     #[arg(long, default_value = "xbridge")]
     pub pam_service: String,

@@ -594,7 +594,7 @@ SCENARIOS = {
 
 
 class MockPamBroker:
-    """Unix-socket PAM broker speaking the xb-pam-auth INTERACTIVE protocol."""
+    """Unix-socket broker for interactive authentication and account checks."""
 
     def __init__(self, path: Path, scenarios):
         # AF_UNIX paths are limited to 108 bytes; keep the socket in a short private dir.
@@ -602,6 +602,7 @@ class MockPamBroker:
         path = self.dir / 'pam.sock'
         self.path = path
         self.scenarios = scenarios
+        self.account_reply = b'ACCOUNT\tOK\n'
         self.events = []
         self.lock = threading.Lock()
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -643,11 +644,15 @@ class MockPamBroker:
         user = '?'
         answers = []
         try:
-            header = [f.readline().decode().rstrip('\n') for _ in range(5)]
-            mode, service, user, rhost, hexpw = header
+            mode, service, user, rhost = [f.readline().decode().rstrip('\n') for _ in range(4)]
+            if mode == '@ACCOUNT/1':
+                self.record(user=user, end='account', answers=answers, service=service, rhost=rhost)
+                f.write(self.account_reply)
+                return
             if mode != 'INTERACTIVE':
                 self.record(user=user, end='bad-mode', answers=answers)
                 return
+            hexpw = f.readline().decode().rstrip('\n')
             password = bytes.fromhex(hexpw).decode()
             expected_pw, steps = self.scenarios.get(user, (None, []))
             if password != expected_pw:
@@ -725,7 +730,7 @@ def test_item3_mfa_node(work: Path) -> None:
     env = dict(os.environ, XB_PAM_SOCKET=str(broker.path))
     try:
         with process([str(SERVER), 'node', '--listen', '127.0.0.1:0', '--auto-tls', '--tls-dir', str(base / 'tls'),
-                      '--password-auth', 'pam', '--accounts-file', str(accounts), '--node-name', 'mfa09',
+                      '--quic', '--password-auth', 'pam', '--accounts-file', str(accounts), '--node-name', 'mfa09',
                       '--audit-log', str(audit)], stdout=sp.PIPE, stderr=sp.PIPE, text=True, env=env) as node:
             ep = f'127.0.0.1:{wait_ready_tls(node)}'
 
@@ -755,9 +760,26 @@ def test_item3_mfa_node(work: Path) -> None:
             cert = pair_dir / 'client.pem'
             key = pair_dir / 'client.key'
             require(cert.is_file() and key.is_file() and not (key.stat().st_mode & 0o077), 'paired device files')
-            r2 = cli(['--tls', ep, '--tofu', '--cert', cert, '--key', key], 'whoami')
-            require(r2['user'] == 'carol' and r2['paired_fingerprint'] == r['paired_fingerprint'], ('paired mTLS login', r2))
-            log('  2FA + one-click TLS device pairing via CLI prompter (XB_OTP_RESPONSE), then mTLS without PAM passed')
+            device = ['--tls', ep, '--tofu', '--cert', cert, '--key', key]
+            for transport in ('--tls', '--quic'):
+                device[0] = transport
+                r2 = cli(device, 'whoami')
+                require(r2['user'] == 'carol' and r2['paired_fingerprint'] == r['paired_fingerprint'], ('paired mTLS login', r2))
+                event = broker.last('carol')
+                require(event == dict(user='carol', end='account', answers=[], service='xbridge', rhost='127.0.0.1'), event)
+                broker.account_reply = b'ACCOUNT\tDENY\n'
+                for command in ('whoami', 'cluster-list'):
+                    err = cli(device, command, error=True)
+                    require('authentication required or login denied' in err, (transport, command, err))
+                broker.account_reply = b'ACCOUNT\tOK\n'
+            device[0] = '--tls'
+            for malformed in (b'ACCOUNT\tERROR\n', b'OK\n', b''):
+                broker.account_reply = malformed
+                err = cli(device, 'whoami', error=True)
+                require('authentication required or login denied' in err, err)
+            broker.account_reply = b'ACCOUNT\tOK\n'
+            require(cli(device, 'whoami')['authenticated'], 'account permission restored')
+            log('  MFA pairing, TLS/QUIC device rechecks, denial, backend failure and policy restoration passed')
 
             kind, value, _ = mfa_login(ep, 'mallory', 'Mallory-Pass!4', ['000000'])
             require(kind == 'denied' and value == UNAUTHORIZED, ('wrong OTP', kind, value))
@@ -786,10 +808,45 @@ def test_item3_mfa_node(work: Path) -> None:
             require({('alice', 'ok'), ('bob', 'ok'), ('carol', 'ok'), ('mallory', 'denied'), ('trudy', 'denied')} <= logins,
                     ('auth_login audit', logins))
             require(any(r['event'] == 'device_pair' and r['user'] == 'carol' for r in recs), 'device_pair audit')
+            device_reasons = [r['details'].get('reason') for r in recs if r['event'] == 'auth_login'
+                              and r['user'] == 'carol' and r['details'].get('method') == 'device']
+            require(device_reasons.count('pam_account_denied') == 4 and device_reasons.count('auth_backend_error') == 3
+                    and device_reasons.count(None) == 3, ('device audit reasons', device_reasons))
             raw = audit.read_text() + (node.stderr.read() if node.poll() is not None else '')
             for secret in ('123456', '654321', '246810', 'Alice-Pass!1', 'Carol-Pass!3'):
                 require(secret not in raw, f'secret {secret!r} leaked into audit log')
             log('  audit: auth_mfa_challenge per round, auth_login outcomes, device_pair, no secrets logged')
+    finally:
+        broker.close()
+
+
+def test_item3_personal_device(work: Path) -> None:
+    base = work / 'personal-device'
+    base.mkdir(mode=0o700)
+    for name in ('profiles', 'tls', 'allowed', 'nodes'):
+        (base / name).mkdir(mode=0o700)
+    broker = MockPamBroker(base / 'pam.sock', {'demo': ('Demo-Local-test', [])})
+    env = dict(os.environ, XB_PAM_SOCKET=str(broker.path))
+    args = [str(SERVER), 'serve', '--socket', str(base / 'session.sock'), '--listen', '127.0.0.1:0',
+            '--auto-tls', '--tls-dir', str(base / 'tls'), '--authorized-dir', str(base / 'allowed'),
+            '--owner-user', 'demo', '--cluster-dir', str(base / 'nodes'), '--pam-service', 'site-pam',
+            *map(str, source(base / 'profiles', audit=False))]
+    pair = base / 'paired'
+    try:
+        for mode in (['--password-auth', 'pam'], ['--password-auth', 'off', '--pam-check-devices']):
+            with process(args + mode, stdout=sp.PIPE, stderr=sp.PIPE, text=True, env=env) as service:
+                target = ['--tls', f'127.0.0.1:{wait_ready_tls(service)}', '--tofu']
+                if not pair.exists():
+                    cli(target + ['--user', 'demo', '--password-stdin', '--pair-cert-out', pair], 'whoami',
+                        password='Demo-Local-test')
+                    require(broker.last('demo')['end'] == 'ok', 'no second check during pairing')
+                device = target + ['--cert', pair / 'client.pem', '--key', pair / 'client.key']
+                broker.account_reply = b'ACCOUNT\tDENY\n'
+                require('authentication required' in cli(device, 'list', error=True), 'account denial before list')
+                require(broker.last('demo')['service'] == 'site-pam', 'honor configured service')
+                broker.account_reply = b'ACCOUNT\tOK\n'
+                require(cli(device, 'whoami')['user'] == 'demo', 'personal device approval')
+        log('  personal server rechecks even with password login disabled')
     finally:
         broker.close()
 
@@ -903,6 +960,7 @@ def main():
         if args.only in (None, '3'):
             log('[3] interactive multi-round 2FA')
             test_item3_mfa_node(work)
+            test_item3_personal_device(work)
             if not args.skip_gui:
                 test_item3_wine_gui(work)
     log('v0.9 commercial readiness checks passed')

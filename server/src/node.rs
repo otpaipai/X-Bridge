@@ -80,8 +80,11 @@ pub struct Options {
     #[arg(long)]
     pub key: Option<PathBuf>,
     /// Password authentication backend: 'auto' (passwd then PAM), 'pam', 'passwd', or 'off'.
-    #[arg(long, default_value = "auto")]
+    #[arg(long, default_value = "passwd")]
     pub password_auth: PasswordAuthMode,
+    /// Require PAM account approval on device connections even in passwd/off mode.
+    #[arg(long)]
+    pub pam_check_devices: bool,
     /// Linux PAM service name when using PAM authentication.
     #[arg(long, default_value = "xbridge")]
     pub pam_service: String,
@@ -385,6 +388,7 @@ struct NodeGateway {
     accounts: AccountDirectory,
     admin_groups: Arc<BTreeSet<String>>,
     password_auth: PasswordAuthMode,
+    pam_check_devices: bool,
     pam_service: String,
     pam_socket: Option<PathBuf>,
     passwd_file: Option<PathBuf>,
@@ -565,6 +569,7 @@ pub async fn run(args: Options) -> Result<()> {
         accounts,
         admin_groups: Arc::new(args.admin_groups.into_iter().collect()),
         password_auth: args.password_auth,
+        pam_check_devices: args.pam_check_devices || args.password_auth.checks_device_accounts(),
         pam_service: args.pam_service,
         pam_socket: None,
         passwd_file: args.passwd_file,
@@ -897,6 +902,7 @@ impl NodeGateway {
             _ => None,
         };
 
+        let check_device = self.pam_check_devices && initial_user.is_some();
         let (caller, mut paired_fp) = match initial_user {
             Some((acct, fp)) => (acct, Some(fp)),
             None => {
@@ -1319,7 +1325,7 @@ impl NodeGateway {
         };
         let mut own_backend: Option<Wire> = None;
 
-        for _ in 0..96 {
+        for request_index in 0..96 {
             let msg = match wire.recv().await {
                 Ok(m) => m,
                 Err(e)
@@ -1334,6 +1340,22 @@ impl NodeGateway {
                 Err(e) => return Err(e),
             };
 
+            // Check the certificate owner once, before any command (including
+            // Bind, RouteNode or WhoAmI), never on a certificate just enrolled
+            // by this connection's password/MFA transaction.
+            if request_index == 0
+                && check_device
+                && !crate::authn::pam::authorize_device(
+                    &self.pam_service,
+                    &caller.user,
+                    peer_ip,
+                    self.pam_socket.as_deref(),
+                    &self.audit,
+                )
+                .await
+            {
+                return wire.control(Control::Denied(Denial::Unauthorized)).await;
+            }
             match msg {
                 Control::WhoAmI => {
                     wire.control(Control::Identity(AuthState {
@@ -2254,6 +2276,7 @@ mod tests {
             accounts: AccountDirectory::with_shared_auth(Some(acct_file), None)?,
             admin_groups: Arc::new(BTreeSet::new()),
             password_auth: PasswordAuthMode::Off,
+            pam_check_devices: false,
             pam_service: "xbridge".into(),
             pam_socket: None,
             passwd_file: None,
@@ -2520,6 +2543,7 @@ mod tests {
             accounts: AccountDirectory::with_shared_auth(Some(acct_file), None)?,
             admin_groups: Arc::new(BTreeSet::new()),
             password_auth: PasswordAuthMode::Pam,
+            pam_check_devices: true,
             pam_service: "xbridge".into(),
             pam_socket: Some(pam_sock),
             passwd_file: None,
@@ -2797,6 +2821,7 @@ mod tests {
             accounts: AccountDirectory::with_shared_auth(Some(acct_file), None)?,
             admin_groups: Arc::new(BTreeSet::new()),
             password_auth: PasswordAuthMode::Off,
+            pam_check_devices: false,
             pam_service: "xbridge".into(),
             pam_socket: None,
             passwd_file: None,

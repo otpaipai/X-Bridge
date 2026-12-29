@@ -429,7 +429,13 @@ XBRIDGE_SESSION_EXTRA_ARGS='--clipboard-policy c2s-only --file-policy upload-onl
 
 ### 原生直连的域账号登录
 
-系统网关的 `XBRIDGE_PASSWORD_AUTH=auto` 先查 X-Bridge 独立口令记录，未找到时使用 PAM 服务 `xbridge`。站点要求所有口令登录走 PAM 时可选 `pam`。按需启动用户桌面时 systemd 还会通过 `xbridge-session` 检查账号。两者保留独立的服务名和 `pam_nologin` 检查，均不依赖 SSH。EL 环境升级前应核对站点在 `system-auth` 和 `password-auth` 中配置的访问限制和多因素规则。若 RPM 保留了本地修改，请比较 `/etc/pam.d/xbridge*.rpmnew`，合并时保留站点规则。DEB 继续使用 `common-auth`、`common-account` 和 `common-session`。
+RPM 和 DEB 新装的 `xbridge-node.service` 与 `systemctl --user` 个人服务默认使用 `XBRIDGE_PASSWORD_AUTH=pam`。本机普通账号使用现有 Linux 密码，不需要 SSSD、域账号或另设 X-Bridge 密码。升级保留现有站点配置，请核对 `/etc/xbridge/node.env`、`/etc/xbridge/user.env` 和个人覆盖文件 `~/.config/xbridge/user.env`。旧的 `auto` 会先查独立口令，仅在无对应记录时尝试 PAM。如需改为 `pam`，修改后重启相应服务。重启网关会短暂断开连接，重启个人服务会关闭其桌面，请先保存工作。
+
+便携包直接启动 `xb-server serve --auto-tls` 或 `xb-server node` 时默认使用 `passwd` 独立口令，先用 `xb-server passwd --stdin` 设置。手动启动时可指定 `--password-auth pam`。未启用自动 TLS 的 `serve` 默认关闭密码登录。
+
+**已配对设备**　在系统服务上，TLS 或 QUIC 校验证书之后，每条新连接的第一条业务请求都要通过 `xbridge` 的 PAM 账户检查。它使用证书对应的用户名和本次来源 IP，不询问密码或 OTP，也不缓存批准结果。拒绝、超时或代理异常都会阻止该次连接。已建立的连接不受此次复查影响，目录变更的可见时间取决于站点与 SSSD 的缓存策略。手工启动时 `pam`、`auto` 模式自动复查，系统服务另传 `--pam-check-devices`，即使显式关闭密码登录也保留账户检查。
+
+按需启动用户桌面时 systemd 还会通过 `xbridge-session` 检查账号。两者保留独立的服务名和 `pam_nologin` 检查，均不依赖 SSH。EL 环境升级前应核对站点在 `system-auth` 和 `password-auth` 中配置的访问限制和多因素规则。若 RPM 保留了本地修改，请比较 `/etc/pam.d/xbridge*.rpmnew`，合并时保留站点规则。DEB 继续使用 `common-auth`、`common-account` 和 `common-session`。
 
 用实际的短用户名或域用户名替换 `alice`，用网关日志中的客户端 IP 替换示例地址。以下检查不会提交密码、配对设备或启动桌面。
 
@@ -444,7 +450,7 @@ sudo journalctl -u xbridge-node -u xbridge-pam --since "10 minutes ago" --no-pag
 |---|---|
 | `unknown_user` | 网关查不到系统账号或收到不支持的用户名格式 |
 | `pam_auth_denied` | PAM 认证未通过，包括验证码失败。旧版代理的通用拒绝也会归在这里 |
-| `pam_account_denied` | PAM 认证已通过，账号授权阶段被拒绝。核对账号有效期、远程登录限制及域日志 |
+| `pam_account_denied` | 账号授权阶段被拒绝。若 `method=device`，这是配对证书的账户复查。核对账号有效期、远程登录限制及域日志 |
 | `auth_backend_error` | 检查 `xbridge-pam.service`、代理套接字、认证模块及目录服务可用性 |
 | `invalid_credentials` | 检查 X-Bridge 独立口令文件。`auto` 会优先匹配已有记录 |
 
@@ -452,7 +458,7 @@ sudo journalctl -u xbridge-node -u xbridge-pam --since "10 minutes ago" --no-pag
 
 `pam_sss(xbridge:auth): authentication success` 后紧接 `pam_sss(xbridge:account): Access denied` 表示该次密码验证已成功，账户授权被拒。单独执行 `sssctl user-checks -a acct` 可能成功。请对照登录时间、用户名、来源 IP 和对应域的 `/var/log/sssd/sssd_*.log` 查明原因。若 SSSD 已停止，先按站点部署恢复服务。
 
-RPM 和 DEB 包提供只读检查 `sudo /opt/xbridge/xb-sssd-ad`。以 root 运行 `--auth` 且 SSSD 身份与网关一致时也会显示此报告。报告检查磁盘配置，不能证明某次拒绝来自 GPO，也不会更改正在运行的 SSSD。安装、升级和卸载均不代改 SSSD 或 AD。
+安装或升级 RPM 和 DEB 时，检测到 `/etc/sssd/sssd.conf` 或 `/etc/sssd/conf.d/*.conf` 会自动只读检查服务映射。检测异常会给出提示，不阻断安装，也不重启 SSSD。可运行 `sudo /opt/xbridge/xb-sssd-ad` 重看报告。以 root 运行 `--auth` 且 SSSD 身份与网关一致时也会显示此报告。报告检查磁盘配置，不能证明某次拒绝来自 GPO，也不会更改正在运行的 SSSD。安装、升级和卸载均不代改 SSSD 或 AD。
 
 在 AD 强制执行 GPO 且未映射的服务默认被拒绝时，SSSD 可能已识别 `sshd`，仍未识别两个 X-Bridge 服务。**仅当报告显示 `Unmapped under AD default deny`、域日志支持此判断，且站点已批准两个服务使用远程交互式登录权限时**，才执行下面的命令。用报告中的域名替换 `example.com`，单域可省略 `--domain example.com`。需要 `sssd-tools` 提供的 `sssctl`。重启 SSSD 会短暂影响本机其他目录服务用户，保留可用的管理员终端，在维护窗口执行。
 
@@ -474,5 +480,5 @@ auth required pam_google_authenticator.so nullok
 
 各用户先运行 `google-authenticator` 登记；全部登记后去掉 `nullok`。这是 PAM 配置，`/etc/pam.d/xbridge` 作为配置文件升级时保留。会话服务的 `/etc/pam.d/xbridge-session` 只包含 `account` 与 `session`，不要加入 `auth`。修改后用测试账户验证再对外开放；PAM 失败计数写入 `/run/faillock`，锁定的账户请用 `faillock --user <名> --reset` 解除。
 
-网关把 PAM 的追加提示（OTP、Duo 菜单等，最多 6 轮、整段对话 90 秒内完成）以 `AuthChallenge` 转发给客户端：Windows 查看器弹出“双因素身份验证 / Two-Factor Authentication”对话框，`xb-client` 命令行在终端提示输入（关闭回显）；无终端的自动化脚本可设置 `XB_OTP_RESPONSE`。挑战令牌仅在当前连接内有效，断开即取消 PAM 对话。0.8 及更早的客户端无法完成多因素登录，会收到 `Unauthorized`；已配对设备证书（mTLS）登录不经过 PAM，不受影响。
+网关把 PAM 的追加提示（OTP、Duo 菜单等，最多 6 轮、整段对话 90 秒内完成）以 `AuthChallenge` 转发给客户端：Windows 查看器弹出“双因素身份验证 / Two-Factor Authentication”对话框，`xb-client` 命令行在终端提示输入（关闭回显）；无终端的自动化脚本可设置 `XB_OTP_RESPONSE`。挑战令牌仅在当前连接内有效，断开即取消 PAM 对话。0.8 及更早的客户端无法完成多因素登录，会收到 `Unauthorized`；已配对设备免输密码和 OTP，系统服务仍会检查 PAM 账户权限。
 

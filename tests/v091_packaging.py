@@ -240,6 +240,29 @@ def test_auth_preflight() -> None:
         assert 'systemctl start sssd' in probe('unknown').stderr
 
 
+def test_sssd_install_check() -> None:
+    """Exercise both scriptlets without systemd or a host SSSD installation."""
+    for rel in ('debian/postinst', 'rpm/postin.sh'):
+        script = (ROOT / 'packaging/assets' / rel).read_text()
+        section = script.split('# Read-only SSSD preflight', 1)[1].split('# End SSSD preflight', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = root / 'probe'
+            probe.write_text('#!/bin/sh\necho "probe $#"; exit 1\n')
+            probe.chmod(0o755)
+            section = section.replace('/etc/sssd', tmp).replace('/opt/xbridge/xb-sssd-ad', str(probe))
+            def check():
+                return sp.run(['sh', '-eu', '-c', section], capture_output=True, text=True, check=True)
+            assert 'probe' not in check().stdout
+            (root / 'conf.d').mkdir()
+            for path in (root / 'conf.d/01-site.conf', root / 'sssd.conf'):
+                path.write_text('[sssd]\n')
+                result = check()
+                assert result.stdout.splitlines().count('probe 0') == 1
+                assert '--auth USER CLIENT_IP' in result.stderr
+                assert path.read_text() == '[sssd]\n'
+
+
 def test_sssd_ad_policy() -> None:
     """No system settings, PAM, directory service, or real credentials involved."""
     path = ROOT / 'packaging/assets/bin/xb-sssd-ad.py'
@@ -735,6 +758,7 @@ def main() -> int:
     test_github_safe_preview_filenames_and_defaults()
     test_runtime_on_minimal_desktops()
     test_auth_preflight()
+    test_sssd_install_check()
     test_sssd_ad_policy()
     test_service_preflight()
     test_personal_port_conflict_and_own_service()

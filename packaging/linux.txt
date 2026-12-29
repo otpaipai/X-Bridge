@@ -13,13 +13,15 @@ X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可�
 同一节点每个账号只选一种托管服务。xb-server list 显示当前入口，不会自动启动服务。
 系统包可用 sudo /opt/xbridge/check-runtime.sh --auth USER [CLIENT_IP] 预检 NSS 身份和两处 PAM 账号授权，不提交密码。
 AD 域用户请先执行 sudo /opt/xbridge/xb-sssd-ad 只读检查两个 PAM 服务的映射。若确认缺失，按部署文档第 6 节申请远程交互登录权限。
-安装程序不会更改 SSSD。管理员可按报告执行 --apply，工具会校验配置且不会自动重启服务。
+安装及升级自动检测 SSSD 配置并只读检查服务映射，不更改 SSSD。管理员可按报告执行 --apply，工具会校验配置且不会自动重启服务。
 EL 使用 password-auth 进行口令认证和账号授权。升级时请保留站点策略并检查 /etc/pam.d/xbridge*.rpmnew，详见部署文档第 6 节。
 需要 SSH 时管理员执行 sudo /opt/xbridge/check-runtime.sh --ssh 检查子系统。
 启动命令、入口配置、操作和卸载见 docs/deployment.md。核对配套 Windows 包 BUILD.txt 的源码摘要。
 预检要求 D-Bus、xkbcomp、XKB 键盘规则和程序运行库。XFCE 为推荐桌面，可选组件缺失只提示。
 --desktop xterm 需要 xterm，light-eda 需要 xfwm4 和一种终端（xfce4-terminal 或 xterm）。使用 xstartup 时请检查脚本所需的命令。
-首次配置原生直连推荐用 --auto-tls（配合 xb-server passwd 或系统 PAM 口令认证，支持临时登录与多客户端热配对），
+RPM / DEB 的网关和个人服务默认使用 Linux PAM。升级时核对 /etc/xbridge/node.env 或 user.env 中的 XBRIDGE_PASSWORD_AUTH=pam。
+已配对设备每次新连接都要通过账户权限检查，免输密码。PAM 不可用时会拒绝新连接。
+便携包用 ./xb-server passwd --stdin 设置独立口令，./xb-server serve --auto-tls 配合 --listen 使用，支持临时登录与多客户端热配对。
 也保留 ./xb-server init-tls 离线证书生成（需 OpenSSL 1.1.1 或 3.x），详见 docs/deployment.md 第 1 节与第 4 节。
 多用户/HPC 集群节点可使用 ./xb-server node 对接 NIS/LDAP 用户组与模式 1 管理员协同同屏（自动隔离其他管理员桌面）。
 服务端本机可用 ./xb-server create [--desktop-profile ID] / list / kill 直连本地 service.sock 预建或管理后台会话；

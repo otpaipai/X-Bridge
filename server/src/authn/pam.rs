@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     process::Command,
     time::timeout,
@@ -32,6 +32,7 @@ pub const PAM_ROUND_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_PAM_ROUNDS: usize = 6;
 pub const MFA_CONVERSATION_TTL: Duration = Duration::from_secs(90);
 const PAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_PAM_LINE_BYTES: usize = 8192;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -211,10 +212,122 @@ pub async fn verify_pam_socket(
     }
 }
 
-pub fn configured_pam_socket() -> PathBuf {
+fn configured_pam_socket() -> Option<PathBuf> {
     std::env::var_os("XB_PAM_SOCKET")
         .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from(DEFAULT_PAM_SOCKET), PathBuf::from)
+        .map(PathBuf::from)
+}
+
+/// An explicitly configured broker is mandatory. Only the unprivileged,
+/// standalone service may use a sibling helper when the default socket is absent
+/// or private to the system gateway.
+async fn connect_broker(socket: Option<&Path>) -> Result<Option<UnixStream>> {
+    let configured = configured_pam_socket();
+    let explicit = socket.or(configured.as_deref());
+    let path = explicit.unwrap_or_else(|| Path::new(DEFAULT_PAM_SOCKET));
+    match timeout(PAM_IO_TIMEOUT, UnixStream::connect(path))
+        .await
+        .context("PAM broker connect timeout")?
+    {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e)
+            if explicit.is_none()
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("connecting to PAM broker {}", path.display())),
+    }
+}
+
+fn helper_path() -> Result<PathBuf> {
+    Ok(std::env::current_exe()
+        .context("locate xb-server executable")?
+        .parent()
+        .context("executable directory")?
+        .join("xb-pam-auth"))
+}
+
+// One verdict per connection. Require EOF, so a partial or extended response
+// cannot be mistaken for an approval. The caller bounds the entire exchange.
+async fn device_reply(reader: impl AsyncRead + Unpin) -> Result<bool> {
+    let mut reply = Vec::new();
+    reader.take(32).read_to_end(&mut reply).await?;
+    match reply.as_slice() {
+        b"ACCOUNT\tOK\n" => Ok(true),
+        b"ACCOUNT\tDENY\n" => Ok(false),
+        _ => anyhow::bail!("invalid or unavailable PAM account verdict"),
+    }
+}
+
+/// Only for an identity already authenticated by the transport. No password
+/// or OTP is sent, and a legacy "OK" can never authorize a device.
+async fn device_account(
+    service: &str,
+    user: &str,
+    ip: IpAddr,
+    socket: Option<&Path>,
+) -> Result<bool> {
+    validate_pam_interactive_inputs(service, user, "", None)?;
+    let request = format!("@ACCOUNT/1\n{service}\n{user}\n{ip}\n");
+    if let Some(mut stream) = connect_broker(socket).await? {
+        stream.write_all(request.as_bytes()).await?;
+        device_reply(stream).await
+    } else {
+        let mut child = Command::new(helper_path()?)
+            .arg("--account-stdio")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().context("missing PAM helper stdin")?;
+        stdin.write_all(request.as_bytes()).await?;
+        drop(stdin);
+        let reply = device_reply(child.stdout.take().context("missing PAM helper stdout")?).await?;
+        ensure!(child.wait().await?.success(), "account helper failed");
+        Ok(reply)
+    }
+}
+
+pub async fn authorize_device(
+    service: &str,
+    user: &str,
+    ip: IpAddr,
+    socket: Option<&Path>,
+    audit: &crate::audit::AuditLogger,
+) -> bool {
+    let result = timeout(DEVICE_TIMEOUT, device_account(service, user, ip, socket)).await;
+    let approved = matches!(result, Ok(Ok(true)));
+    let (outcome, details) = match result {
+        Ok(Ok(true)) => ("ok", serde_json::json!({"method":"device"})),
+        failure => {
+            let reason = match failure {
+                Ok(Ok(false)) => AuthFailure::PamAccount,
+                _ => AuthFailure::Backend,
+            };
+            eprintln!("device account check denied: {}", reason.reason());
+            (
+                "denied",
+                serde_json::json!({"method":"device", "reason":reason.reason()}),
+            )
+        }
+    };
+    audit.emit(
+        "auth_login",
+        Some(user),
+        Some(&ip.to_string()),
+        None,
+        outcome,
+        details,
+    );
+    approved
 }
 
 pub async fn verify_pam(
@@ -224,15 +337,14 @@ pub async fn verify_pam(
     peer_ip: Option<&str>,
 ) -> Result<bool> {
     validate_pam_inputs(pam_service, user, password, peer_ip)?;
-    let sock = configured_pam_socket();
-    if fs::symlink_metadata(&sock).is_ok() {
-        return verify_pam_socket(&sock, pam_service, user, password, peer_ip).await;
+    let explicit = configured_pam_socket();
+    let sock = explicit
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_PAM_SOCKET));
+    if explicit.is_some() || fs::symlink_metadata(sock).is_ok() {
+        return verify_pam_socket(sock, pam_service, user, password, peer_ip).await;
     }
-    let exe = std::env::current_exe().context("locate xb-server executable")?;
-    let helper = exe
-        .parent()
-        .context("executable directory")?
-        .join("xb-pam-auth");
+    let helper = helper_path()?;
     ensure!(
         helper.is_file(),
         "PAM helper binary missing at {}",
@@ -378,36 +490,11 @@ impl PamConversationSession {
         peer_ip: Option<&str>,
     ) -> Result<PamStartOutcome> {
         validate_pam_interactive_inputs(pam_service, user, password, peer_ip)?;
-        if let Some(explicit) = std::env::var_os("XB_PAM_SOCKET").filter(|v| !v.is_empty()) {
-            return Self::start_socket(Path::new(&explicit), pam_service, user, password, peer_ip)
+        if let Some(stream) = connect_broker(None).await? {
+            return Self::start_connected_socket(stream, pam_service, user, password, peer_ip)
                 .await;
         }
-        let default_sock = Path::new(DEFAULT_PAM_SOCKET);
-        match timeout(PAM_IO_TIMEOUT, UnixStream::connect(default_sock)).await {
-            Ok(Ok(stream)) => {
-                return Self::start_connected_socket(stream, pam_service, user, password, peer_ip)
-                    .await;
-            }
-            Ok(Err(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound
-                        | std::io::ErrorKind::PermissionDenied
-                        | std::io::ErrorKind::ConnectionRefused
-                ) => {}
-            Ok(Err(e)) => {
-                return Err(e).with_context(|| {
-                    format!("connecting to PAM broker {}", default_sock.display())
-                });
-            }
-            Err(_) => anyhow::bail!("PAM broker connect timeout"),
-        }
-
-        let exe = std::env::current_exe().context("locate xb-server executable")?;
-        let helper = exe
-            .parent()
-            .context("executable directory")?
-            .join("xb-pam-auth");
+        let helper = helper_path()?;
         Self::start_stdio_helper(&helper, pam_service, user, password, peer_ip).await
     }
 
@@ -722,6 +809,42 @@ mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
     use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn device_check_needs_an_explicit_account_verdict() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("xb-acct-{}", getrandom::u64().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let sock = root.join("pam.sock");
+        let ip = "192.0.2.5".parse()?;
+        let check = || device_account("xbridge", "alice", ip, Some(&sock));
+        assert!(check().await.is_err());
+        let listener = UnixListener::bind(&sock)?;
+        for (reply, expected) in [
+            ("ACCOUNT\tOK\n", Some(true)),
+            ("ACCOUNT\tDENY\n", Some(false)),
+            ("ACCOUNT\tERROR\n", None),
+            ("OK\n", None),
+            ("ACCOUNT\tOK", None),
+            ("ACCOUNT\tOK\nextra", None),
+            ("", None),
+        ] {
+            let broker = async {
+                let (mut stream, _) = listener.accept().await?;
+                let request = b"@ACCOUNT/1\nxbridge\nalice\n192.0.2.5\n";
+                let mut received = vec![0; request.len()];
+                stream.read_exact(&mut received).await?;
+                assert_eq!(&received, request);
+                stream.write_all(reply.as_bytes()).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, sent) = tokio::join!(check(), broker);
+            sent?;
+            assert_eq!(result.ok(), expected);
+        }
+        drop(listener);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn verify_pam_socket_speaks_broker_protocol() -> Result<()> {

@@ -45,6 +45,15 @@ if [ -d /run/systemd/system ]; then
     done
 fi
 
+# Read-only SSSD preflight
+for cfg in /etc/sssd/sssd.conf /etc/sssd/conf.d/*.conf; do
+    [ -f "$cfg" ] || continue
+    echo "X-Bridge detected SSSD configuration. Checking PAM service mappings without changing policy."
+    /opt/xbridge/xb-sssd-ad || echo "Review the SSSD report and test with sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP." >&2
+    break
+done
+# End SSSD preflight
+
 if [ "$1" -eq 1 ]; then
     cat <<'MSG'
 ----------------------------------------------------------------------
@@ -62,6 +71,7 @@ Install footprints (on headless nodes):
 
   System gateway (recommended for remote / multi-user connections):
     sudo systemctl enable --now xbridge-node
+    Native login defaults to PAM. Paired devices also require account approval.
     Check account policy without a password using
     sudo /opt/xbridge/check-runtime.sh --auth USER [CLIENT_IP]
     AD with SSSD: review both PAM service mappings with sudo /opt/xbridge/xb-sssd-ad
