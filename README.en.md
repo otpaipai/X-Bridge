@@ -2,7 +2,7 @@
 
 **English** · [中文](README.md)
 
-> **v0.9.9-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads
+> **v1.0.0-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
 
 *Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
 
@@ -12,8 +12,8 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
-- A unified **TLS 1.3** native port and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
-- **Not compatible with RFB (VNC) or Xpra.** Prefer matching 0.9.9 builds on Linux and Windows. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除) for cross-version checks.
+- A unified **TLS 1.3** native port (with opt-in native **QUIC**, `--quic` / `quic://`, `ALPN = "xbr2"`) and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
+- **Not compatible with RFB (VNC), Xpra, or legacy `XBR1` (`0.9.x` and earlier).** `v1.0.0-preview` introduces the breaking **`XBR2`** wire baseline (`VERSION = 2`); run matching `1.0.0` builds on clients, gateways, and servers. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
 
 ## One-command installation
 
@@ -21,16 +21,22 @@ All Linux binaries are built against **glibc 2.28+**, so one set of binaries cov
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-0.9.9.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.9.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.9.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.9.preview-1_amd64.deb` |
-| Other Linux (portable) | `X-Bridge-0.9.9-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| Windows x64 | `X-Bridge-0.9.9-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.0.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.0.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.0.0.preview-1_amd64.deb` |
+| Other Linux (portable) | `X-Bridge-1.0.0-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-1.0.0-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
 
-On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_0.9.9.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
+On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.0.0.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
 
 SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.preview` to match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), while `.deb`/`.rpm` internal metadata retains `~preview` for proper package sorting. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
 
 After installing, run `/opt/xbridge/check-runtime.sh --desktop auto --real-home` as the desktop user. For remote access, start the system gateway with `sudo systemctl enable --now xbridge-node` and connect to `HOST:14500`. The personal service requires linger and defaults to loopback at `127.0.0.1:14501`. Choose one service per account. Press F8 for connection details, canvas limits and transfer paths.
+
+## `v1.0.0-preview` highlights
+
+- **`XBR2` wire baseline & `XEDA v3`**: mixed `12 B` `b"XM"` micro-headers and `32 B` `b"XBR2"` headers, `48 KiB` High/Bulk priority-chunked multiplexing with `PacketGuard` cancel poisoning, compact `i16`/`u16` `Rect`/`Blit`, `34 B` microsecond `Receipt` with clock-jump recovery, and `XEDA v3` (single-pass `64×64` scanner, stamped 256-color hash palette, alpha plane, smoothness-gated `PLANAR_RCT`, `u64` bit-packing, parallel super-tiles). **Breaking change: incompatible with legacy `XBR1` (`0.9.x` and earlier).**
+- **Phase 2 native graphics & D3D11 GPU engine**: XRender 8-bit A8 glyph cache (4096-entry dictionary, Pixman rounding) and Composite `RedirectDrawManual` `ARGB32` window layers (up to 16 layers, `LAYER_ID_BASE = 193`, zero root readback on moves, `XShape` clipping). Zero-static-import dynamic D3D11 presenter with 1D filter LUT textures (zero `sin()` in HLSL), 2-pass separable scaling, `Present1` dirty-rect contract, hardware premultiplied `PictOpOver` layer compositing, and Y-slab disjoint scissor clips.
+- **Phase 3 & server runtime**: `256×256` `TileGrid` CoW mirror, persistent `RenderWorker`, BBR-style adaptive window **enabled by default for `depth >= 3`**; dual-tier progressive frames (`Op::PreviewPatch` + starvation-free `80 ms` idle lossless convergence); opt-in native **QUIC** transport (`--quic` / `quic://`, `ALPN = "xbr2"`, Wine UDP fallback; see [QUIC.md](crates/transport/QUIC.md)); and VirtualGL GPU linkage (`profiles.d` `opengl=auto|vgl|software`).
 
 ## Enterprise and cluster features
 

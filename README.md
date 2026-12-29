@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **中文**
 
-> **v0.9.9-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面
+> **v1.0.0-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面（`XBR2` 协议）
 
 ## 核心价值
 
@@ -10,8 +10,8 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
-- 统一的 **TLS 1.3** 原生端口与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
-- **不兼容 RFB（VNC）或 Xpra 协议**，两端请优先配套使用同一批 0.9.9 构建（历史版本的双向连接和网关接回验证见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
+- 统一的 **TLS 1.3** 原生端口（可选原生 **QUIC**，`--quic` / `quic://`，`ALPN = "xbr2"`）与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
+- **不兼容 RFB（VNC）、Xpra 或历史 `XBR1`（`0.9.x` 及更早版本）协议**：`v1.0.0-preview` 启用全新 **`XBR2`** 字节流（`VERSION = 2`），两端与网关请配套使用 `1.0.0` 构建（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
@@ -19,16 +19,22 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-0.9.9.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-0.9.9.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_0.9.9.preview-1_amd64.deb` | `sudo apt install ./xbridge_0.9.9.preview-1_amd64.deb` |
-| 其他 Linux（便携） | `X-Bridge-0.9.9-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| Windows x64 | `X-Bridge-0.9.9-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.0.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.0.0.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.0.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.0.0.preview-1_amd64.deb` |
+| 其他 Linux（便携） | `X-Bridge-1.0.0-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| Windows x64 | `X-Bridge-1.0.0-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
 
-Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_0.9.9.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
+Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_1.0.0.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
 
 SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.preview`（与 GitHub Release 下载名完全一致，可直接 `sha256sum -c SHA256SUMS` 校验），包内 Debian/RPM 元数据保留 `~preview` 以保证正确排序。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
 
 安装后用目标账号执行 `/opt/xbridge/check-runtime.sh --desktop auto --real-home`。远程直连推荐系统网关，管理员执行 `sudo systemctl enable --now xbridge-node` 后连接 `HOST:14500`。个人服务需要 Linger，默认只监听服务器回环地址 `127.0.0.1:14501`。同一账号请选择[一种服务](docs/deployment.md#安装-deb-或-rpm-后先选一个入口)。按 F8 查看连接状态、桌面尺寸上限和文件路径。
+
+## `v1.0.0-preview` 亮点
+
+- **`XBR2` 协议与 `XEDA v3`**：12 B `XM` 微首部与 32 B `XBR2` 首部混用、48 KiB High/Bulk 优先级分片多路复用与 `PacketGuard` 取消毒化、紧凑 `i16`/`u16` `Rect`/`Blit`、34 B 微秒 `Receipt`（含时钟跳变恢复）；`XEDA v3` 单遍融合 `64×64` 扫描、带戳哈希调色板、Alpha 平面、`PLANAR_RCT` 与并行超瓦片。**破坏性变更：不再兼容旧版 `XBR1`（`0.9.x` 及更早版本）。**
+- **Phase 2 原生图形与 D3D11 GPU 引擎**：XRender 8-bit A8 抗锯齿字形缓存（4096 项字典，Pixman 舍入）与 Composite `RedirectDrawManual` `ARGB32` 窗口层（至多 16 层，移动零根读回，`XShape` 裁剪）；零静态 PE 导入的动态 D3D11 呈现器（1D 滤波 LUT 零 `sin()`、两趟可分离缩放、`Present1` 脏区契约、硬件 `PictOpOver` 图层合成与 Y-slab 裁剪）。
+- **Phase 3 与运行时升级**：`256×256` `TileGrid` CoW 镜像、常驻 `RenderWorker`、`depth >= 3` 默认开启 BBR 风格自适应窗口；双层渐进帧（`Op::PreviewPatch` + 防饿死 `80 ms` 无损收敛）、可选原生 **QUIC** 传输（`--quic` / `quic://`，`ALPN = "xbr2"`，含 Wine UDP 回退，见 [QUIC.md](crates/transport/QUIC.md)）与 `profiles.d` `opengl=auto|vgl|software` VirtualGL GPU 联动。
 
 ## 企业与集群功能
 
