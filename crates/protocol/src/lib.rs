@@ -12,7 +12,10 @@ mod masks;
 pub use masks::MaskHistory;
 pub mod window;
 pub use codec::{
-    HEADER, MAX_BODY, Packet, Reader, applied, decode_frame, encode_frame, parse_applied,
+    APPLIED, FRAME, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
+    OP_ALPHA_GLYPH_DEF, OP_PREVIEW_PATCH, OP_RESERVED_13, OP_RESERVED_14, OP_RESERVED_15,
+    OP_RESERVED_16, OP_RESERVED_17, Packet, Reader, applied, decode_frame, encode_frame,
+    parse_applied,
 };
 
 pub const MAX_SIDE: u32 = 8192;
@@ -31,7 +34,7 @@ pub const ROOT: Handle = Handle {
     id: 0,
     generation: 1,
 };
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

@@ -51,24 +51,260 @@ fn stream_boundaries_and_truncation() {
     let p = encode_frame(&sample()).unwrap();
     let mut bytes = Vec::new();
     p.write(&mut bytes).unwrap();
-    assert_eq!(&bytes[0..8], b"XBR1\x01\x00\x01\x00");
+    assert_eq!(&bytes[0..8], b"XBR2\x02\x00\x01\x00");
     for end in 0..bytes.len() {
         assert!(Packet::read(&bytes[..end], MAX_BODY).is_err());
     }
     let ack = applied(p.stamp, true);
-    ack.write(&mut bytes).unwrap();
+    let mut ack_bytes = Vec::new();
+    ack.write(&mut ack_bytes).unwrap();
+    assert_eq!(ack_bytes.len(), MICRO_HEADER);
+    assert_eq!(&ack_bytes[0..2], MICRO_MAGIC);
+    bytes.extend_from_slice(&ack_bytes);
     let mut stream = Fragmented(&bytes);
     assert_eq!(Packet::read(&mut stream, MAX_BODY).unwrap(), p);
     assert_eq!(Packet::read(&mut stream, 0).unwrap(), ack);
     assert!(stream.0.is_empty());
+    // Reject truncated micro-header, oversized micro-header, bad magic/version, and oversized full len.
+    for end in 0..ack_bytes.len() {
+        assert!(Packet::read(&ack_bytes[..end], MAX_BODY).is_err());
+    }
+    let micro_with_body = Packet {
+        tag: 42,
+        flags: 0,
+        stamp: Stamp {
+            epoch: u32::MAX as u64,
+            frame: u32::MAX as u64,
+        },
+        body: (0..255u8).collect(),
+    };
+    let mut mb = Vec::new();
+    micro_with_body.write(&mut mb).unwrap();
+    assert_eq!(mb.len(), MICRO_HEADER + 255);
+    assert_eq!(
+        Packet::read(&mb[..], 254).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let mut truncated_mb = mb;
+    truncated_mb.pop();
+    assert_eq!(truncated_mb.len(), MICRO_HEADER + 254);
+    assert_eq!(
+        Packet::read(&truncated_mb[..], 255).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    // Reject legacy XBR1 and unknown prefixes.
+    let mut legacy = bytes[..HEADER].to_vec();
+    legacy[..4].copy_from_slice(b"XBR1");
+    assert_eq!(
+        Packet::read(&legacy[..], MAX_BODY).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        Packet::read(&b"XN0000000000"[..], MAX_BODY)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
     bytes[4] = 0;
     assert!(Packet::read(&bytes[..], MAX_BODY).is_err());
-    bytes[4] = 1;
+    bytes[4] = VERSION as u8;
     bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(
         Packet::read(&bytes[..HEADER], MAX_BODY).unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn micro_headers_mix_seamlessly_and_fallback_on_boundaries() {
+    let cases = [
+        // Exact micro-header boundary: tag=255, len=255, epoch/frame=u32::MAX, flags=0
+        (
+            Packet {
+                tag: 255,
+                flags: 0,
+                stamp: Stamp {
+                    epoch: u32::MAX as u64,
+                    frame: u32::MAX as u64,
+                },
+                body: vec![0xab; 255],
+            },
+            true,
+        ),
+        // Body too large (256) -> full header
+        (
+            Packet {
+                tag: 1,
+                flags: 0,
+                stamp: Stamp { epoch: 1, frame: 2 },
+                body: vec![0xcd; 256],
+            },
+            false,
+        ),
+        // Tag > 255 -> full header
+        (
+            Packet {
+                tag: 256,
+                flags: 0,
+                stamp: Stamp { epoch: 1, frame: 2 },
+                body: vec![1, 2, 3],
+            },
+            false,
+        ),
+        // flags != 0 -> full header
+        (
+            Packet {
+                tag: 1,
+                flags: 1,
+                stamp: Stamp { epoch: 1, frame: 2 },
+                body: vec![1, 2, 3],
+            },
+            false,
+        ),
+        // epoch > u32::MAX -> full header
+        (
+            Packet {
+                tag: 1,
+                flags: 0,
+                stamp: Stamp {
+                    epoch: u32::MAX as u64 + 1,
+                    frame: 0,
+                },
+                body: vec![],
+            },
+            false,
+        ),
+        // frame > u32::MAX -> full header
+        (
+            Packet {
+                tag: 1,
+                flags: 0,
+                stamp: Stamp {
+                    epoch: 0,
+                    frame: u32::MAX as u64 + 1,
+                },
+                body: vec![],
+            },
+            false,
+        ),
+    ];
+    let mut wire = Vec::new();
+    for (pkt, expect_micro) in &cases {
+        assert_eq!(pkt.can_use_micro_header(), *expect_micro);
+        assert_eq!(
+            pkt.header().unwrap().len(),
+            if *expect_micro { MICRO_HEADER } else { HEADER }
+        );
+        pkt.write(&mut wire).unwrap();
+    }
+    let mut stream = Fragmented(&wire);
+    for (expected, _) in &cases {
+        assert_eq!(Packet::read(&mut stream, MAX_BODY).unwrap(), *expected);
+    }
+    assert!(stream.0.is_empty());
+}
+
+#[test]
+fn compact_rect_and_blit_reject_overflow_and_reserved_opcodes() {
+    let mut f = sample();
+    let encoded = encode_frame(&f).unwrap();
+    // Prefix 20 + Create 20 + Fill 24 + Copy 36 + Drop 12 + Patch (20 + 1024) = 1156
+    assert_eq!(encoded.body.len(), 20 + 20 + 24 + 36 + 12 + 20 + 1024);
+    assert_eq!(decode_frame(&encoded).unwrap(), f);
+
+    // Rect x/y overflow never truncates silently.
+    for bad_rect in [
+        Rect {
+            x: i16::MAX as i32 + 1,
+            y: 0,
+            size: Size { w: 1, h: 1 },
+        },
+        Rect {
+            x: i16::MIN as i32 - 1,
+            y: 0,
+            size: Size { w: 1, h: 1 },
+        },
+        Rect {
+            x: 0,
+            y: 0,
+            size: Size { w: 0, h: 1 },
+        },
+        Rect {
+            x: 0,
+            y: 0,
+            size: Size {
+                w: MAX_SIDE + 1,
+                h: 1,
+            },
+        },
+        Rect {
+            x: 0,
+            y: 0,
+            size: Size { w: 7680, h: 2161 },
+        },
+    ] {
+        let bad = Frame {
+            ops: vec![Op::Fill {
+                dst: ROOT,
+                rect: bad_rect,
+                rgb: 0,
+            }],
+            ..f.clone()
+        };
+        assert_eq!(encode_frame(&bad), Err(Error::Bounds));
+    }
+
+    // Blit sx/sy overflow never truncates silently.
+    for (sx, sy) in [(i32::MAX, 0), (0, i32::MIN), (i16::MAX as i32 + 1, 0)] {
+        let bad = Frame {
+            ops: vec![Op::Copy {
+                src: ROOT,
+                dst: ROOT,
+                rects: vec![Blit {
+                    sx,
+                    sy,
+                    to: Rect {
+                        x: 0,
+                        y: 0,
+                        size: Size { w: 1, h: 1 },
+                    },
+                }],
+            }],
+            ..f.clone()
+        };
+        assert_eq!(encode_frame(&bad), Err(Error::Bounds));
+    }
+
+    // Decode rejects compact Rect exceeding MAX_PIXELS or MAX_SIDE.
+    let mut over_pixels = encode_frame(&Frame {
+        ops: vec![Op::Fill {
+            dst: ROOT,
+            rect: f.size.full(),
+            rgb: 0,
+        }],
+        ..f.clone()
+    })
+    .unwrap();
+    // Fill body: prefix 20 + op_header 12 + x(2) y(2) w(2) h(2) rgb(4)
+    over_pixels.body[36..38].copy_from_slice(&7680u16.to_le_bytes());
+    over_pixels.body[38..40].copy_from_slice(&2161u16.to_le_bytes());
+    assert_eq!(decode_frame(&over_pixels), Err(Error::Bounds));
+
+    // Reserved Wave 2+ opcodes (12..=18) decode as Unsupported.
+    f.ops = vec![Op::Drop(ROOT)];
+    let mut reserved = encode_frame(&f).unwrap();
+    for op in [
+        OP_ALPHA_GLYPH_DEF,
+        OP_RESERVED_13,
+        OP_RESERVED_14,
+        OP_RESERVED_15,
+        OP_RESERVED_16,
+        OP_RESERVED_17,
+        OP_PREVIEW_PATCH,
+    ] {
+        reserved.body[20..24].copy_from_slice(&op.to_le_bytes());
+        assert_eq!(decode_frame(&reserved), Err(Error::Unsupported));
+    }
 }
 
 #[test]
@@ -81,7 +317,7 @@ fn bad_lengths_tags_counts_and_flags() {
         corrupt.body.truncate(n);
         assert!(decode_frame(&corrupt).is_err());
     }
-    for n in [16, 20, 20 + 20 + 32 + 20, p.body.len() - 1024 - 4] {
+    for n in [16, 20, 64 + 20, p.body.len() - 1024 - 4] {
         let mut corrupt = p.clone();
         corrupt.body[n..n + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_frame(&corrupt).is_err());
@@ -345,22 +581,24 @@ fn mask_fields_are_bounded_and_bit_order_is_preserved() {
     ];
     let packet = encode_frame(&f).unwrap();
     assert_eq!(decode_frame(&packet).unwrap(), f);
-    for (word, value) in [
-        (6, 2),
-        (7, 2),
-        (8, 0),
-        (8, 31),
-        (8, 33),
-        (9, 0),
-        (9, 65),
-        (18, 2 * MAX_MASKS as u32),
-        (18, u32::MAX),
-        (19, 0x1000000),
-        (20, 0x1000000),
+    // Prefix(20) + DefineMask(header 12 + width 4 + h 4 + row 4 = 24)
+    // + Mask(header 12 + rect 8 + index 4 + fg 4 + bg 4 = 32)
+    for (byte, value) in [
+        (24, 2u32),
+        (28, 2),
+        (32, 0),
+        (32, 31),
+        (32, 33),
+        (36, 0),
+        (36, 65),
+        (64, 2 * MAX_MASKS as u32),
+        (64, u32::MAX),
+        (68, 0x1000000),
+        (72, 0x1000000),
     ] {
         let mut bad = packet.clone();
-        bad.body[word * 4..word * 4 + 4].copy_from_slice(&u32::to_le_bytes(value));
-        assert!(decode_frame(&bad).is_err(), "{word}={value}");
+        bad.body[byte..byte + 4].copy_from_slice(&u32::to_le_bytes(value));
+        assert!(decode_frame(&bad).is_err(), "{byte}={value}");
     }
     for n in 0..packet.body.len() {
         let mut bad = packet.clone();

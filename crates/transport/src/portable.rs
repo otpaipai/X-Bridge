@@ -495,21 +495,17 @@ async fn tcp(host: &str, port: u16) -> Result<TcpStream> {
 
 async fn open_xbridge_channel(hops: Vec<Connection>) -> Result<Wire> {
     let last = hops.last().context("missing SSH session")?;
-    // A strict legacy responder closes its subsystem after Incompatible.
-    // Keep the authenticated SSH connection, including any jump, for the retry.
-    let mut wire = Wire::connect_compatible(|| async {
-        let mut session = last.channel_open_session().await?;
-        session.request_subsystem(true, "xbridge").await?;
-        loop {
-            match session.wait().await {
-                Some(ChannelMsg::Success) => break,
-                Some(ChannelMsg::WindowAdjusted { .. }) => continue,
-                _ => bail!("SSH target rejected xbridge subsystem. Ask the administrator to run sudo /opt/xbridge/check-runtime.sh --ssh"),
-            }
+    let mut session = last.channel_open_session().await?;
+    session.request_subsystem(true, "xbridge").await?;
+    loop {
+        match session.wait().await {
+            Some(ChannelMsg::Success) => break,
+            Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+            _ => bail!("SSH target rejected xbridge subsystem. Ask the administrator to run sudo /opt/xbridge/check-runtime.sh --ssh"),
         }
-        Ok(Wire::new(session.into_stream()))
-    })
-    .await?;
+    }
+    let mut wire = Wire::new(session.into_stream());
+    wire.hello().await?;
     wire.hops = hops;
     Ok(wire)
 }

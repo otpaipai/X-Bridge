@@ -10,18 +10,37 @@ pub use endpoint::{
 };
 
 use anyhow::{Result, bail, ensure};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::process::Child;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::{Instant, timeout, timeout_at};
 use xb_protocol::{
-    HEADER, MAX_BODY, Packet,
-    control::{
-        Control, Denial, FEAT_V07_INPUT_CLIP, MAX_CONTROL, NEGOTIATE, Negotiated, Requirements,
-    },
-    live::{INPUT, LegacyInput, POLL},
+    Error, HEADER, MAX_BODY, MICRO_HEADER, MICRO_MAGIC, MAGIC, Packet,
+    control::{Control, Denial, MAX_CONTROL, NEGOTIATE, Negotiated, Requirements},
 };
+
+/// Maximum payload bytes carried in a single multiplexed wire chunk.
+pub const WIRE_CHUNK_SIZE: usize = 48 * 1024;
+/// Wire header length flag indicating more chunks follow for this lane's packet.
+pub const WIRE_CHUNK_MORE: u32 = 1 << 30;
+/// Wire header length flag routing this chunk to the Bulk lane instead of High.
+pub const WIRE_LANE_BULK: u32 = 1 << 31;
+const WIRE_LEN_MASK: u32 = !(WIRE_CHUNK_MORE | WIRE_LANE_BULK);
+
+/// Returns true for bulk-lane tags (`FRAME` and `FileMessage` channel tags).
+/// Keeping all messages of a single channel on one lane preserves strict FIFO order.
+pub fn is_bulk_tag(tag: u16) -> bool {
+    tag == xb_protocol::FRAME || matches!(tag, 48..=63 | 66..=74)
+}
+
+fn bad(e: Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolFailure {
@@ -68,19 +87,66 @@ pub struct Wire {
     hops: Vec<portable::Connection>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    High,
+    Bulk,
+}
+
+struct Assembly {
+    tag: u16,
+    flags: u32,
+    stamp: xb_protocol::Stamp,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ActiveRead {
+    Prefix,
+    Header(usize),
+    Body {
+        lane: Lane,
+        start: usize,
+        end: usize,
+        has_more: bool,
+    },
+}
+
 /// A gateway may switch directions, or a desktop may check a timer, while
-/// only part of a packet is available. The bytes and their bounds belong
-/// to the connection, not to the temporary future polled by select!.
-#[derive(Default)]
+/// only part of a header or chunk is available. Two independent lane
+/// assemblies let High-priority packets complete mid-stream inside a Bulk frame.
 struct Incoming {
     header: [u8; HEADER],
-    packet: Option<Packet>,
+    active: ActiveRead,
     filled: usize,
+    high_assembly: Option<Assembly>,
+    bulk_assembly: Option<Assembly>,
     partial: Option<(Instant, usize)>,
     failed: bool,
 }
 
+impl Default for Incoming {
+    fn default() -> Self {
+        Self {
+            header: [0; HEADER],
+            active: ActiveRead::Prefix,
+            filled: 0,
+            high_assembly: None,
+            bulk_assembly: None,
+            partial: None,
+            failed: false,
+        }
+    }
+}
+
 impl Incoming {
+    fn slot_mut(&mut self, lane: Lane) -> &mut Option<Assembly> {
+        match lane {
+            Lane::High => &mut self.high_assembly,
+            Lane::Bulk => &mut self.bulk_assembly,
+        }
+    }
+
     async fn read(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
@@ -89,9 +155,9 @@ impl Incoming {
     ) -> Result<Packet> {
         ensure!(!self.failed, "packet reader already failed");
         // A subscription may have no data for hours. Only the wait for
-        // the first byte is exempt from the normal packet deadline.
-        if allow_idle && self.partial.is_none() {
-            let n = reader.read(&mut self.header).await?;
+        // the first byte of a chunk is exempt from the normal deadline.
+        if allow_idle && self.partial.is_none() && matches!(self.active, ActiveRead::Prefix) {
+            let n = reader.read(&mut self.header[..MICRO_HEADER]).await?;
             if n == 0 {
                 return Err(
                     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "early eof").into(),
@@ -100,7 +166,7 @@ impl Incoming {
             self.filled = n;
             self.partial = Some((Instant::now() + TRANSFER, limit));
         }
-        let (deadline, limit) = match &mut self.partial {
+        let (mut deadline, mut cap) = match &mut self.partial {
             Some((deadline, cap)) => {
                 ensure!(Instant::now() < *deadline, "packet read timed out");
                 *cap = limit.min(*cap);
@@ -108,86 +174,398 @@ impl Incoming {
             }
             None => (Instant::now() + TRANSFER, limit),
         };
-        if let Some(pkt) = &self.packet {
-            ensure!(pkt.body.len() <= limit, "partial packet exceeds read limit");
+        if let ActiveRead::Body { end, .. } = self.active {
+            ensure!(end <= cap.min(MAX_BODY), "partial packet exceeds read limit");
         }
-        timeout_at(deadline, async {
-            loop {
-                let buf: &mut [u8] = match &mut self.packet {
-                    Some(pkt) => &mut pkt.body,
-                    None => &mut self.header,
-                };
-                if self.filled < buf.len() {
-                    // AsyncReadExt::read is cancellation safe. Commit each
-                    // successful read before the next possible suspension.
-                    let n = reader.read(&mut buf[self.filled..]).await?;
-                    if n == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            if self.partial.is_some() {
-                                "truncated packet"
-                            } else {
-                                "early eof"
-                            },
-                        )
-                        .into());
+        loop {
+            match self.active {
+                ActiveRead::Prefix => {
+                    if self.filled < 2 {
+                        let n =
+                            timeout_at(deadline, reader.read(&mut self.header[self.filled..MICRO_HEADER]))
+                                .await??;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                if self.partial.is_some()
+                                    || self.high_assembly.is_some()
+                                    || self.bulk_assembly.is_some()
+                                {
+                                    "truncated packet"
+                                } else {
+                                    "early eof"
+                                },
+                            )
+                            .into());
+                        }
+                        self.filled += n;
+                        self.partial = Some((deadline, cap));
+                        if self.filled < 2 {
+                            continue;
+                        }
                     }
-                    self.filled += n;
-                    self.partial = Some((deadline, limit));
-                    if self.filled < buf.len() {
-                        continue;
+                    let prefix = &self.header[..2];
+                    if prefix == MICRO_MAGIC {
+                        self.active = ActiveRead::Header(MICRO_HEADER);
+                    } else if prefix == &MAGIC[..2] {
+                        self.active = ActiveRead::Header(HEADER);
+                    } else {
+                        return Err(bad(Error::Unsupported).into());
                     }
                 }
-                self.filled = 0;
-                if let Some(pkt) = self.packet.take() {
+                ActiveRead::Header(target) => {
+                    if self.filled < target {
+                        let n =
+                            timeout_at(deadline, reader.read(&mut self.header[self.filled..target]))
+                                .await??;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "truncated packet",
+                            )
+                            .into());
+                        }
+                        self.filled += n;
+                        self.partial = Some((deadline, cap));
+                        if self.filled < target {
+                            continue;
+                        }
+                    }
+                    let max_allowed = cap.min(MAX_BODY);
+                    if target == MICRO_HEADER {
+                        let micro: [u8; MICRO_HEADER] = self.header[..MICRO_HEADER].try_into().unwrap();
+                        let pkt = Packet::from_micro_header(&micro, max_allowed)?;
+                        if self.high_assembly.is_some() {
+                            return Err(bad(Error::Sequence).into());
+                        }
+                        let chunk_len = pkt.body.len();
+                        self.filled = 0;
+                        if chunk_len == 0 {
+                            self.active = ActiveRead::Prefix;
+                            self.partial = None;
+                            return Ok(pkt);
+                        }
+                        self.high_assembly = Some(Assembly {
+                            tag: pkt.tag,
+                            flags: 0,
+                            stamp: pkt.stamp,
+                            body: pkt.body,
+                        });
+                        self.active = ActiveRead::Body {
+                            lane: Lane::High,
+                            start: 0,
+                            end: chunk_len,
+                            has_more: false,
+                        };
+                    } else {
+                        let (tag, raw_len, flags, stamp) =
+                            Packet::parse_header_fields(&self.header)?;
+                        let has_more = (raw_len & WIRE_CHUNK_MORE) != 0;
+                        let is_bulk = (raw_len & WIRE_LANE_BULK) != 0;
+                        let chunk_len = (raw_len & WIRE_LEN_MASK) as usize;
+                        let lane = if is_bulk { Lane::Bulk } else { Lane::High };
+                        if has_more && chunk_len == 0 {
+                            return Err(bad(Error::Length).into());
+                        }
+                        if has_more && chunk_len > WIRE_CHUNK_SIZE {
+                            return Err(bad(Error::Limit).into());
+                        }
+                        self.filled = 0;
+                        let slot = self.slot_mut(lane);
+                        if let Some(asm) = slot {
+                            if asm.tag != tag || asm.flags != flags || asm.stamp != stamp {
+                                return Err(bad(Error::Sequence).into());
+                            }
+                            if chunk_len == 0 || chunk_len > WIRE_CHUNK_SIZE {
+                                return Err(bad(Error::Limit).into());
+                            }
+                            let total = asm
+                                .body
+                                .len()
+                                .checked_add(chunk_len)
+                                .ok_or_else(|| bad(Error::Limit))?;
+                            if total > max_allowed {
+                                return Err(bad(Error::Limit).into());
+                            }
+                            let start = asm.body.len();
+                            asm.body.resize(total, 0);
+                            self.active = ActiveRead::Body {
+                                lane,
+                                start,
+                                end: total,
+                                has_more,
+                            };
+                        } else {
+                            if chunk_len > max_allowed {
+                                return Err(bad(Error::Limit).into());
+                            }
+                            if chunk_len == 0 {
+                                self.active = ActiveRead::Prefix;
+                                self.partial = None;
+                                return Ok(Packet {
+                                    tag,
+                                    flags,
+                                    stamp,
+                                    body: Vec::new(),
+                                });
+                            }
+                            *slot = Some(Assembly {
+                                tag,
+                                flags,
+                                stamp,
+                                body: vec![0; chunk_len],
+                            });
+                            self.active = ActiveRead::Body {
+                                lane,
+                                start: 0,
+                                end: chunk_len,
+                                has_more,
+                            };
+                        }
+                    }
+                }
+                ActiveRead::Body {
+                    lane,
+                    start,
+                    end,
+                    has_more,
+                } => {
+                    ensure!(end <= cap.min(MAX_BODY), "partial packet exceeds read limit");
+                    let pos = start + self.filled;
+                    if pos < end {
+                        let buf = &mut self.slot_mut(lane).as_mut().unwrap().body[pos..end];
+                        let n = timeout_at(deadline, reader.read(buf)).await??;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "truncated packet",
+                            )
+                            .into());
+                        }
+                        self.filled += n;
+                        self.partial = Some((deadline, cap));
+                        if start + self.filled < end {
+                            continue;
+                        }
+                    }
+                    self.filled = 0;
+                    self.active = ActiveRead::Prefix;
                     self.partial = None;
-                    return Ok(pkt);
+                    if !has_more {
+                        let asm = self.slot_mut(lane).take().unwrap();
+                        return Ok(Packet {
+                            tag: asm.tag,
+                            flags: asm.flags,
+                            stamp: asm.stamp,
+                            body: asm.body,
+                        });
+                    }
+                    deadline = Instant::now() + TRANSFER;
+                    cap = limit;
                 }
-                self.packet = Some(Packet::from_header(&self.header, limit)?);
             }
-        })
-        .await?
+        }
     }
 }
 
-/// A single framed writing lane, independent of any pending read. The lock
-/// covers a complete packet, including flush. Cancelling a write is fatal:
-/// callers must discard the whole connection, never retry a partial packet.
+/// Priority-scheduled framed writer. Each lane serializes packets FIFO, while
+/// the underlying stream guard is held for at most one 48 KiB chunk so
+/// High-priority packets preempt in-flight Bulk frames at chunk boundaries.
+/// Cancelling an active chunk write permanently poisons the stream.
 #[derive(Clone)]
-pub struct Writer(Arc<Mutex<Outbound>>);
+pub struct Writer(Arc<WriterInner>);
+
+struct WriterInner {
+    high_lane: Mutex<()>,
+    bulk_lane: Mutex<()>,
+    gate: StdMutex<Gate>,
+}
+
+struct Gate {
+    outbound: Option<Outbound>,
+    reserved_for: Option<u64>,
+    next_id: u64,
+    high_waiters: VecDeque<(u64, Arc<Notify>)>,
+    bulk_waiters: VecDeque<(u64, Arc<Notify>)>,
+}
+
+impl Gate {
+    fn handoff(&mut self) {
+        let next = self
+            .high_waiters
+            .pop_front()
+            .or_else(|| self.bulk_waiters.pop_front());
+        if let Some((id, notify)) = next {
+            self.reserved_for = Some(id);
+            notify.notify_one();
+        } else {
+            self.reserved_for = None;
+        }
+    }
+}
 
 struct Outbound {
     stream: WriteHalf<Box<dyn ByteStream>>,
-    legacy_input: Option<LegacyInput>,
     interrupted: bool,
 }
 
+struct ChunkGuard {
+    inner: Arc<WriterInner>,
+    outbound: Option<Outbound>,
+}
+
+impl Drop for ChunkGuard {
+    fn drop(&mut self) {
+        if let Some(outbound) = self.outbound.take()
+            && let Ok(mut gate) = self.inner.gate.lock()
+        {
+            gate.outbound = Some(outbound);
+            gate.handoff();
+        }
+    }
+}
+
+struct WaiterGuard<'a> {
+    inner: &'a WriterInner,
+    lane: Lane,
+    id: u64,
+    disarmed: bool,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut gate) = self.inner.gate.lock() {
+            if gate.reserved_for == Some(self.id) {
+                gate.handoff();
+            } else {
+                let queue = match self.lane {
+                    Lane::High => &mut gate.high_waiters,
+                    Lane::Bulk => &mut gate.bulk_waiters,
+                };
+                queue.retain(|(wid, _)| *wid != self.id);
+            }
+        }
+    }
+}
+
 impl Writer {
+    async fn acquire_chunk(&self, lane: Lane) -> ChunkGuard {
+        let (id, notify) = {
+            let mut gate = self.0.gate.lock().unwrap();
+            if gate.reserved_for.is_none()
+                && let Some(outbound) = gate.outbound.take()
+            {
+                return ChunkGuard {
+                    inner: self.0.clone(),
+                    outbound: Some(outbound),
+                };
+            }
+            let id = gate.next_id;
+            gate.next_id = gate.next_id.wrapping_add(1);
+            let notify = Arc::new(Notify::new());
+            match lane {
+                Lane::High => gate.high_waiters.push_back((id, notify.clone())),
+                Lane::Bulk => gate.bulk_waiters.push_back((id, notify.clone())),
+            }
+            (id, notify)
+        };
+        let mut waiter = WaiterGuard {
+            inner: &self.0,
+            lane,
+            id,
+            disarmed: false,
+        };
+        loop {
+            notify.notified().await;
+            let mut gate = self.0.gate.lock().unwrap();
+            if gate.reserved_for == Some(id) {
+                gate.reserved_for = None;
+                let outbound = gate.outbound.take().expect("outbound present when reserved");
+                waiter.disarmed = true;
+                return ChunkGuard {
+                    inner: self.0.clone(),
+                    outbound: Some(outbound),
+                };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn has_high_waiter(&self) -> bool {
+        !self.0.gate.lock().unwrap().high_waiters.is_empty()
+    }
+
     pub async fn send(&self, p: &Packet) -> Result<()> {
         timeout(TRANSFER, async {
-            let mut lane = self.0.lock().await;
-            ensure!(!lane.interrupted, "previous packet write interrupted");
-            let translated;
-            let p = if matches!(p.tag, POLL | INPUT)
-                && let Some(legacy) = &mut lane.legacy_input
-            {
-                let Some(packet) = legacy.translate(p)? else {
-                    return Ok(());
-                };
-                translated = packet;
-                &translated
+            ensure!(p.body.len() <= MAX_BODY, Error::Limit);
+            let lane = if is_bulk_tag(p.tag) {
+                Lane::Bulk
             } else {
-                p
+                Lane::High
             };
-            let header = p.header()?;
-            // Cancellation releases the mutex, but cannot roll back bytes
-            // already sent. All writer clones must reject later packets,
-            // including best-effort Complete / Rejected on error paths.
-            lane.interrupted = true;
-            lane.stream.write_all(&header).await?;
-            lane.stream.write_all(&p.body).await?;
-            lane.stream.flush().await?;
-            lane.interrupted = false;
+            let _lane_guard = match lane {
+                Lane::High => self.0.high_lane.lock().await,
+                Lane::Bulk => self.0.bulk_lane.lock().await,
+            };
+            if lane == Lane::High
+                && let Some(micro) = p.micro_header()
+            {
+                let mut guard = self.acquire_chunk(lane).await;
+                let outbound = guard.outbound.as_mut().unwrap();
+                ensure!(!outbound.interrupted, "previous packet write interrupted");
+                outbound.interrupted = true;
+                outbound.stream.write_all(&micro).await?;
+                outbound.stream.write_all(&p.body).await?;
+                outbound.stream.flush().await?;
+                outbound.interrupted = false;
+                return Ok(());
+            }
+            if p.body.is_empty() {
+                let len_field = if lane == Lane::Bulk {
+                    WIRE_LANE_BULK
+                } else {
+                    0
+                };
+                let header = Packet::encode_full_header(p.tag, len_field, p.flags, p.stamp);
+                let mut guard = self.acquire_chunk(lane).await;
+                let outbound = guard.outbound.as_mut().unwrap();
+                ensure!(!outbound.interrupted, "previous packet write interrupted");
+                outbound.interrupted = true;
+                outbound.stream.write_all(&header).await?;
+                outbound.stream.flush().await?;
+                outbound.interrupted = false;
+                return Ok(());
+            }
+            let mut offset = 0usize;
+            while offset < p.body.len() {
+                let end = (offset + WIRE_CHUNK_SIZE).min(p.body.len());
+                let chunk = &p.body[offset..end];
+                let has_more = end < p.body.len();
+                let mut len_field = chunk.len() as u32;
+                if has_more {
+                    len_field |= WIRE_CHUNK_MORE;
+                }
+                if lane == Lane::Bulk {
+                    len_field |= WIRE_LANE_BULK;
+                }
+                let header = Packet::encode_full_header(p.tag, len_field, p.flags, p.stamp);
+                let mut guard = self.acquire_chunk(lane).await;
+                let outbound = guard.outbound.as_mut().unwrap();
+                ensure!(!outbound.interrupted, "previous packet write interrupted");
+                // Cancellation releases the guard, but cannot roll back bytes
+                // already sent. All writer clones must reject later packets,
+                // including best-effort Complete / Rejected on error paths.
+                outbound.interrupted = true;
+                outbound.stream.write_all(&header).await?;
+                outbound.stream.write_all(chunk).await?;
+                outbound.stream.flush().await?;
+                outbound.interrupted = false;
+                drop(guard);
+                offset = end;
+            }
             Ok(())
         })
         .await?
@@ -201,11 +579,20 @@ impl Wire {
         Self {
             reader,
             incoming: Incoming::default(),
-            writer: Writer(Arc::new(Mutex::new(Outbound {
-                stream: writer,
-                legacy_input: None,
-                interrupted: false,
-            }))),
+            writer: Writer(Arc::new(WriterInner {
+                high_lane: Mutex::new(()),
+                bulk_lane: Mutex::new(()),
+                gate: StdMutex::new(Gate {
+                    outbound: Some(Outbound {
+                        stream: writer,
+                        interrupted: false,
+                    }),
+                    reserved_for: None,
+                    next_id: 0,
+                    high_waiters: VecDeque::new(),
+                    bulk_waiters: VecDeque::new(),
+                }),
+            })),
             child: None,
             negotiated: None,
             #[cfg(feature = "portable-ssh")]
@@ -224,13 +611,13 @@ impl Wire {
     pub async fn send(&mut self, p: &Packet) -> Result<()> {
         self.writer.send(p).await
     }
-    /// Cancellation preserves a partial packet. An error (including timeout)
-    /// is fatal to the stream.
+    /// Cancellation preserves a partial header or chunk. An error (including
+    /// timeout) is fatal to the stream.
     pub async fn read(&mut self, limit: usize) -> Result<Packet> {
         self.read_packet(limit, false).await
     }
     /// For subscriptions and relays with their own idle policy. Once a
-    /// packet starts it has exactly the same limits as a normal read.
+    /// chunk starts it has exactly the same limits as a normal read.
     pub async fn read_stream(&mut self, limit: usize) -> Result<Packet> {
         self.read_packet(limit, true).await
     }
@@ -250,11 +637,6 @@ impl Wire {
         if let Control::Denied(reason) = m {
             return Err(anyhow::Error::new(ProtocolFailure::Denied(reason)));
         }
-        if matches!(m, Control::Attached(_)) && !self.negotiated().has(FEAT_V07_INPUT_CLIP) {
-            // Input serials belong to an attachment, not the transport. Even
-            // two different desktops can both start at epoch 1 on one wire.
-            self.writer.0.lock().await.legacy_input = Some(LegacyInput::default());
-        }
         Ok(m)
     }
     pub async fn request(&mut self, m: Control) -> Result<Control> {
@@ -262,76 +644,18 @@ impl Wire {
         self.recv().await
     }
     pub async fn hello(&mut self) -> Result<()> {
-        self.negotiate(Requirements::local(), false).await?;
-        Ok(())
-    }
-
-    /// The original 0.6 and 0.7 responders require an exact Hello and close
-    /// the stream on mismatch. Retry only those published contracts, on a
-    /// fresh verified transport, before any X-Bridge application request.
-    pub async fn connect_compatible<F: Future<Output = Result<Self>>>(
-        mut open: impl FnMut() -> F,
-    ) -> Result<Self> {
-        let (wire, ()) = Self::connect_verified(|| {
-            let connection = open();
-            async move { Ok((connection.await?, ())) }
-        })
-        .await?;
-        Ok(wire)
-    }
-
-    async fn connect_verified<T: PartialEq, F: Future<Output = Result<(Self, T)>>>(
-        mut open: impl FnMut() -> F,
-    ) -> Result<(Self, T)> {
-        let (mut wire, identity) = open().await?;
-        if let Some(legacy) = wire.negotiate(Requirements::local(), true).await? {
-            drop(wire);
-            let (mut fresh, verified) = open().await?;
-            ensure!(
-                identity == verified,
-                "server identity changed during negotiation"
-            );
-            fresh.negotiate(legacy, false).await?;
-            wire = fresh;
-        }
-        Ok((wire, identity))
-    }
-
-    async fn negotiate(
-        &mut self,
-        offer: Requirements,
-        retry: bool,
-    ) -> Result<Option<Requirements>> {
-        const V06_LIMIT: u32 = 36 * 1024 * 1024;
-        const V07_LIMIT: u32 = 72 * 1024 * 1024;
-        let response = timeout(HANDSHAKE, self.request(Control::Hello(offer.clone()))).await??;
         let local = Requirements::local();
+        let response = timeout(HANDSHAKE, self.request(Control::Hello(local.clone()))).await??;
         match response {
             Control::Welcome(peer) => {
-                let Some(neg) = local
-                    .negotiate(&peer)
-                    .filter(|_| offer == local || offer == peer)
-                else {
+                let Some(neg) = local.negotiate(&peer) else {
                     return Err(anyhow::Error::new(ProtocolFailure::Incompatible {
                         local,
                         peer,
                     }));
                 };
-                if !neg.has(FEAT_V07_INPUT_CLIP) {
-                    self.writer.0.lock().await.legacy_input = Some(LegacyInput::default());
-                }
                 self.negotiated = Some(neg);
-                Ok(None)
-            }
-            Control::Incompatible(peer)
-                if retry
-                    && matches!(
-                        (peer.version.as_str(), peer.features, peer.max_body),
-                        ("0.6.0", 0x7fff, V06_LIMIT) | ("0.7.0", 0xffff, V07_LIMIT)
-                    )
-                    && local.negotiate(&peer).is_some() =>
-            {
-                Ok(Some(peer))
+                Ok(())
             }
             Control::Incompatible(peer) => Err(anyhow::Error::new(ProtocolFailure::Incompatible {
                 local,
@@ -353,30 +677,20 @@ impl Wire {
             }));
         };
         self.negotiated = Some(neg);
-        let reply = if (local.features & peer.features) == peer.features
-            && local.max_body >= peer.max_body
-        {
-            // Echo peer's requirements so strict 0.6.0/0.7.0 initiators continue to connect.
-            Requirements {
-                features: peer.features,
-                max_body: peer.max_body,
-                version: peer.version,
-            }
-        } else {
-            Requirements {
-                features: neg.features,
-                max_body: neg.max_body,
-                version: local.version,
-            }
+        let reply = Requirements {
+            features: neg.features,
+            max_body: neg.max_body,
+            version: local.version,
         };
         self.control(Control::Welcome(reply)).await
     }
     pub async fn finish(mut self) -> Result<()> {
         timeout(HANDSHAKE, async {
-            let mut lane = self.writer.0.lock().await;
-            ensure!(!lane.interrupted, "previous packet write interrupted");
-            lane.interrupted = true;
-            lane.stream.shutdown().await?;
+            let mut guard = self.writer.acquire_chunk(Lane::High).await;
+            let outbound = guard.outbound.as_mut().unwrap();
+            ensure!(!outbound.interrupted, "previous packet write interrupted");
+            outbound.interrupted = true;
+            outbound.stream.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -403,6 +717,8 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use xb_protocol::Stamp;
 
     fn pair() -> (Wire, Wire) {
@@ -424,76 +740,86 @@ mod tests {
     async fn cancelled_reads_keep_header_body_and_next_packet() -> Result<()> {
         use xb_protocol::{live::idle, window::Receipt};
         let stamp = Stamp { epoch: 1, frame: 2 };
-        let ack = Receipt {
-            stamp,
-            serial: 1,
-            applied: true,
-            renew: true,
-        }
-        .encode()?;
+        let ack = Receipt::new(stamp, 1, true, true)
+            .with_timestamps(100, 250, 400)
+            .encode()?;
         let idle = idle(stamp);
         for packet in [&ack, &idle] {
             let mut bytes = Vec::new();
             packet.write(&mut bytes)?;
+            assert_eq!(&bytes[..2], MICRO_MAGIC);
             let (mut tx, rx) = tokio::io::duplex(256);
             let mut wire = Wire::new(rx);
             let mut deadline = None;
             for byte in &bytes[..bytes.len() - 1] {
                 tx.write_all(&[*byte]).await?;
-                interrupt_read(&mut wire, 16).await;
+                interrupt_read(&mut wire, 64).await;
                 let (current, _) = wire.incoming.partial.unwrap();
                 assert_eq!(*deadline.get_or_insert(current), current);
                 tokio::task::yield_now().await;
             }
             tx.write_all(&bytes[bytes.len() - 1..]).await?;
             tx.write_all(&bytes).await?;
-            assert_eq!(wire.read(16).await?, *packet);
+            assert_eq!(wire.read(64).await?, *packet);
             assert!(wire.incoming.partial.is_none());
-            assert_eq!(wire.read(16).await?, *packet);
+            assert_eq!(wire.read(64).await?, *packet);
         }
         Ok(())
     }
 
     #[tokio::test]
     async fn interrupted_packet_respects_both_limits_and_rejects_truncation() -> Result<()> {
-        let mut data = Vec::new();
-        Control::Hello(Requirements::local())
-            .encode()?
-            .write(&mut data)?;
-        for (prefix, initial, resumed) in [(HEADER - 1, 1, MAX_BODY), (HEADER + 1, MAX_BODY, 1)] {
-            let (mut tx, rx) = tokio::io::duplex(256);
-            let mut wire = Wire::new(rx);
-            tx.write_all(&data[..prefix]).await?;
-            interrupt_read(&mut wire, initial).await;
-            tx.write_all(&data[prefix..]).await?;
-            drop(tx);
-            assert!(wire.read(resumed).await.is_err());
-        }
-        // Neither waiting with a tighter limit nor changing direction
-        // after the deadline can grant a fresh budget to a partial header.
-        for expired in [false, true] {
-            let (mut tx, rx) = tokio::io::duplex(256);
-            let mut wire = Wire::new(rx);
-            tx.write_all(&data[..1]).await?;
-            interrupt_read(&mut wire, MAX_BODY).await;
-            if expired {
-                wire.incoming.partial.as_mut().unwrap().0 = Instant::now();
-            } else {
-                interrupt_read(&mut wire, 1).await;
+        let micro_pkt = Control::Hello(Requirements::local()).encode()?;
+        let full_pkt = Packet {
+            tag: 1,
+            flags: 0,
+            stamp: Stamp { epoch: 1, frame: 2 },
+            body: vec![0x5a; 300],
+        };
+        for (packet, hdr_len) in [(&micro_pkt, MICRO_HEADER), (&full_pkt, HEADER)] {
+            let mut data = Vec::new();
+            packet.write(&mut data)?;
+            assert_eq!(
+                data.len(),
+                hdr_len + packet.body.len(),
+                "expected header length {hdr_len}"
+            );
+            for (prefix, initial, resumed) in [(hdr_len - 1, 1, MAX_BODY), (hdr_len + 1, MAX_BODY, 1)]
+            {
+                let (mut tx, rx) = tokio::io::duplex(512);
+                let mut wire = Wire::new(rx);
+                tx.write_all(&data[..prefix]).await?;
+                interrupt_read(&mut wire, initial).await;
+                tx.write_all(&data[prefix..]).await?;
+                drop(tx);
+                assert!(wire.read(resumed).await.is_err());
             }
-            tx.write_all(&data[1..]).await?;
-            assert!(wire.read(MAX_BODY).await.is_err());
+            // Neither waiting with a tighter limit nor changing direction
+            // after the deadline can grant a fresh budget to a partial header.
+            for expired in [false, true] {
+                let (mut tx, rx) = tokio::io::duplex(512);
+                let mut wire = Wire::new(rx);
+                tx.write_all(&data[..1]).await?;
+                interrupt_read(&mut wire, MAX_BODY).await;
+                if expired {
+                    wire.incoming.partial.as_mut().unwrap().0 = Instant::now();
+                } else {
+                    interrupt_read(&mut wire, 1).await;
+                }
+                tx.write_all(&data[1..]).await?;
+                assert!(wire.read(MAX_BODY).await.is_err());
+            }
+            let (mut tx, rx) = tokio::io::duplex(512);
+            let mut wire = Wire::new(rx);
+            tx.write_all(&data[..hdr_len + 1]).await?;
+            interrupt_read(&mut wire, MAX_BODY).await;
+            drop(tx);
+            let err = wire.read(MAX_BODY).await.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
         }
-        let (mut tx, rx) = tokio::io::duplex(256);
-        let mut wire = Wire::new(rx);
-        tx.write_all(&data[..HEADER + 1]).await?;
-        interrupt_read(&mut wire, MAX_BODY).await;
-        drop(tx);
-        let err = wire.read(MAX_BODY).await.unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::UnexpectedEof
-        );
         Ok(())
     }
 
@@ -502,7 +828,8 @@ mod tests {
         let packet = Control::Hello(Requirements::local()).encode()?;
         let mut bytes = Vec::new();
         packet.write(&mut bytes)?;
-        for cut in [1, HEADER - 1, HEADER, HEADER + 1, bytes.len() - 1] {
+        assert_eq!(&bytes[..2], MICRO_MAGIC);
+        for cut in [1, MICRO_HEADER - 1, MICRO_HEADER, MICRO_HEADER + 1, bytes.len() - 1] {
             let (tx, mut rx) = tokio::io::duplex(cut);
             let mut wire = Wire::new(tx);
             let writer = wire.writer();
@@ -527,7 +854,7 @@ mod tests {
     async fn cancelling_a_queued_write_keeps_the_active_writer_usable() -> Result<()> {
         let (mut sender, mut peer) = pair();
         let writer = sender.writer();
-        let held = writer.0.lock().await;
+        let held = writer.acquire_chunk(Lane::High).await;
         tokio::select! {
             biased;
             result = sender.control(Control::WhoAmI) => panic!("unexpected write: {result:?}"),
@@ -575,77 +902,233 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn handshake_negotiates_v06_v07_v08_and_rejects_missing_baseline() -> Result<()> {
-        use xb_protocol::control::{FEAT_DEVICE_MGMT, FEAT_V07_INPUT_CLIP};
+    /// Gate wrapper that pauses chunk 0's flush until the test confirms a
+    /// High-priority message has entered the writer queue.
+    struct PauseFirstFlush {
+        inner: tokio::io::DuplexStream,
+        paused_once: bool,
+        on_pause: Arc<Notify>,
+        release: Arc<Notify>,
+        release_wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    }
 
-        // 0.8.0 <-> 0.8.0
+    impl AsyncRead for PauseFirstFlush {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for PauseFirstFlush {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.paused_once {
+                self.paused_once = true;
+                self.on_pause.notify_one();
+                self.release_wait = Some(Box::pin(self.release.clone().notified_owned()));
+            }
+            if let Some(wait) = self.release_wait.as_mut() {
+                match wait.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => self.release_wait = None,
+                }
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn high_priority_message_overtakes_inflight_512kib_frame_deterministically() -> Result<()> {
+        use xb_protocol::window::Receipt;
+
+        let (tx, rx) = tokio::io::duplex(2 * 1024 * 1024);
+        let on_pause = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gated = PauseFirstFlush {
+            inner: tx,
+            paused_once: false,
+            on_pause: on_pause.clone(),
+            release: release.clone(),
+            release_wait: None,
+        };
+        let wire_tx = Wire::new(gated);
+        let bulk_writer = wire_tx.writer();
+        let high_writer = wire_tx.writer();
+
+        let frame_body: Vec<u8> = (0..512 * 1024).map(|i| (i * 31 + 7) as u8).collect();
+        let frame = Packet {
+            tag: 1,
+            flags: 0,
+            stamp: Stamp { epoch: 2, frame: 9 },
+            body: frame_body,
+        };
+        let urgent = Receipt::new(Stamp { epoch: 2, frame: 8 }, 42, true, true)
+            .with_timestamps(1_000, 2_000, 3_000)
+            .encode()?;
+
+        let frame_clone = frame.clone();
+        let bulk_task = tokio::spawn(async move { bulk_writer.send(&frame_clone).await });
+
+        // Wait until chunk 0 (48 KiB) has been written and is paused in flush.
+        on_pause.notified().await;
+
+        let urgent_clone = urgent.clone();
+        let high_task = tokio::spawn(async move { high_writer.send(&urgent_clone).await });
+        while !wire_tx.writer.has_high_waiter() {
+            tokio::task::yield_now().await;
+        }
+        // Release chunk 0's flush: ChunkGuard hands the stream to High before chunk 1.
+        release.notify_one();
+
+        bulk_task.await??;
+        high_task.await??;
+        drop(wire_tx);
+
+        // Verify raw wire ordering: chunk 0 of FRAME, then entire XM urgent message, then tail chunks.
+        let mut raw = Vec::new();
+        let mut rx_reader = rx;
+        rx_reader.read_to_end(&mut raw).await?;
+
+        let c0_hdr: [u8; HEADER] = raw[..HEADER].try_into().unwrap();
+        let (tag0, len0, flags0, stamp0) = Packet::parse_header_fields(&c0_hdr)?;
+        assert_eq!((tag0, flags0, stamp0), (1, 0, frame.stamp));
+        assert_eq!(len0, WIRE_LANE_BULK | WIRE_CHUNK_MORE | (WIRE_CHUNK_SIZE as u32));
+
+        let after_c0 = HEADER + WIRE_CHUNK_SIZE;
+        assert_eq!(&raw[after_c0..after_c0 + 2], MICRO_MAGIC);
+        let micro_hdr: [u8; MICRO_HEADER] = raw[after_c0..after_c0 + MICRO_HEADER]
+            .try_into()
+            .unwrap();
+        let parsed_hdr = Packet::from_micro_header(&micro_hdr, MAX_BODY)?;
+        assert_eq!(parsed_hdr.tag, urgent.tag);
+        assert_eq!(parsed_hdr.body.len(), urgent.body.len());
+
+        // Verify Wire receiver returns urgent completely BEFORE the 512 KiB FRAME.
+        let mut wire_rx = Wire::new(std::io::Cursor::new(raw));
+        assert_eq!(wire_rx.read(MAX_BODY).await?, urgent);
+        assert_eq!(wire_rx.read(MAX_BODY).await?, frame);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_chunk_headers_cannot_bypass_limits() -> Result<()> {
+        let stamp = Stamp { epoch: 1, frame: 1 };
+        let cases = [
+            // Zero-length chunk with WIRE_CHUNK_MORE set
+            Packet::encode_full_header(1, WIRE_LANE_BULK | WIRE_CHUNK_MORE, 0, stamp),
+            // Oversized chunk (> WIRE_CHUNK_SIZE) with WIRE_CHUNK_MORE set
+            Packet::encode_full_header(
+                1,
+                WIRE_LANE_BULK | WIRE_CHUNK_MORE | ((WIRE_CHUNK_SIZE + 1) as u32),
+                0,
+                stamp,
+            ),
+            // Single chunk exceeding MAX_BODY even with lane flag set
+            Packet::encode_full_header(1, WIRE_LANE_BULK | ((MAX_BODY + 1) as u32), 0, stamp),
+            // Length mask overflow
+            Packet::encode_full_header(1, u32::MAX, 0, stamp),
+        ];
+        for hdr in cases {
+            let mut wire = Wire::new(std::io::Cursor::new(hdr.to_vec()));
+            assert!(wire.read(MAX_BODY).await.is_err());
+        }
+
+        // Reassembly exceeding caller's limit must fail even across valid 48 KiB chunks.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&Packet::encode_full_header(
+            1,
+            WIRE_LANE_BULK | WIRE_CHUNK_MORE | (WIRE_CHUNK_SIZE as u32),
+            0,
+            stamp,
+        ));
+        raw.extend(vec![1u8; WIRE_CHUNK_SIZE]);
+        raw.extend_from_slice(&Packet::encode_full_header(
+            1,
+            WIRE_LANE_BULK | 1024,
+            0,
+            stamp,
+        ));
+        raw.extend(vec![2u8; 1024]);
+        let mut wire = Wire::new(std::io::Cursor::new(raw.clone()));
+        assert!(wire.read(WIRE_CHUNK_SIZE + 1023).await.is_err());
+        let mut wire_ok = Wire::new(std::io::Cursor::new(raw));
+        let pkt = wire_ok.read(WIRE_CHUNK_SIZE + 1024).await?;
+        assert_eq!(pkt.body.len(), WIRE_CHUNK_SIZE + 1024);
+
+        // Mismatched stamp on continuation chunk fails with InvalidData.
+        let mut mismatch = Vec::new();
+        mismatch.extend_from_slice(&Packet::encode_full_header(
+            1,
+            WIRE_LANE_BULK | WIRE_CHUNK_MORE | 8,
+            0,
+            stamp,
+        ));
+        mismatch.extend([0u8; 8]);
+        mismatch.extend_from_slice(&Packet::encode_full_header(
+            1,
+            WIRE_LANE_BULK | 8,
+            0,
+            Stamp { epoch: 1, frame: 2 },
+        ));
+        mismatch.extend([0u8; 8]);
+        let mut wire_bad = Wire::new(std::io::Cursor::new(mismatch));
+        assert!(wire_bad.read(MAX_BODY).await.is_err());
+
+        // High-lane micro-header cannot interrupt an incomplete High-lane chunked message.
+        let mut high_interrupt = Vec::new();
+        high_interrupt.extend_from_slice(&Packet::encode_full_header(
+            34,
+            WIRE_CHUNK_MORE | 8,
+            0,
+            stamp,
+        ));
+        high_interrupt.extend([0u8; 8]);
+        let micro = xb_protocol::live::idle(stamp);
+        micro.write(&mut high_interrupt)?;
+        let mut wire_hi = Wire::new(std::io::Cursor::new(high_interrupt));
+        assert!(wire_hi.read(MAX_BODY).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_requires_unified_xbr2_baseline() -> Result<()> {
+        // Matching XBR2 peers succeed.
         let (mut left, mut right) = pair();
         tokio::try_join!(left.hello(), right.accept_hello())?;
         let local = Requirements::local();
         assert_eq!(left.negotiated().features, local.features);
         assert_eq!(right.negotiated().features, local.features);
-        assert!(left.negotiated().has(FEAT_DEVICE_MGMT));
 
-        // Legacy 0.6.0 and 0.7.0 initiators connecting to 0.8.0 server
-        for legacy in [
-            Requirements {
-                features: 0x7fff,
-                max_body: 36 * 1024 * 1024,
-                version: "0.6.0".into(),
-            },
-            Requirements {
-                features: 0xffff,
-                max_body: 72 * 1024 * 1024,
-                version: "0.7.0".into(),
-            },
-        ] {
-            let (mut client, mut server) = pair();
-            let (reply, srv) = tokio::join!(
-                client.request(Control::Hello(legacy.clone())),
-                server.accept_hello()
-            );
-            srv?;
-            // Server echoes exact legacy requirements so strict `peer == local` clients succeed.
-            assert_eq!(reply?, Control::Welcome(legacy.clone()));
-            assert_eq!(server.negotiated().features, legacy.features);
-            assert_eq!(server.negotiated().max_body, legacy.max_body);
-            assert!(!server.negotiated().has(FEAT_DEVICE_MGMT));
-        }
-
-        // 0.8.0 initiator connecting to capability-negotiated 0.6.0 / 0.7.0 server
-        for peer in [
-            Requirements {
-                features: 0x7fff,
-                max_body: 36 * 1024 * 1024,
-                version: "0.6.0".into(),
-            },
-            Requirements {
-                features: 0xffff,
-                max_body: 72 * 1024 * 1024,
-                version: "0.7.0".into(),
-            },
-        ] {
-            let (mut client, mut server) = pair();
-            let (cli, srv) = tokio::join!(client.hello(), async {
-                assert_eq!(server.recv().await?, Control::Hello(local.clone()));
-                server.control(Control::Welcome(peer.clone())).await
-            });
-            srv?;
-            cli?;
-            assert_eq!(client.negotiated().features, peer.features);
-            assert_eq!(client.negotiated().max_body, peer.max_body);
-            assert_eq!(
-                client.negotiated().has(FEAT_V07_INPUT_CLIP),
-                peer.features >= 0xffff
-            );
-        }
-
-        // Missing baseline feature bit or max_body < 4 MiB is rejected with typed Incompatible
+        // Missing any baseline feature bit or max_body < 4 MiB is rejected with Incompatible.
         for bad_peer in [
             Requirements {
                 features: local.features ^ 128,
                 ..local.clone()
+            },
+            Requirements {
+                features: 0x7fff,
+                max_body: 36 * 1024 * 1024,
+                version: "0.6.0".into(),
             },
             Requirements {
                 max_body: 4 * 1024 * 1024 - 1,
@@ -677,180 +1160,6 @@ mod tests {
                 assert!(message.contains(&local.to_string()));
             }
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn strict_responders_retry_once_on_a_fresh_verified_stream() -> Result<()> {
-        let local = Requirements::local();
-        for (version, features, mib) in [("0.6.0", 0x7fff, 36), ("0.7.0", 0xffff, 72)] {
-            let legacy = Requirements {
-                version: version.into(),
-                features,
-                max_body: mib * 1024 * 1024,
-            };
-            for second in [
-                Control::Welcome(legacy.clone()),
-                Control::Incompatible(legacy.clone()),
-                Control::Welcome(local.clone()),
-            ] {
-                let (first, mut a) = pair();
-                let (retry, mut b) = pair();
-                let mut connections = [first, retry].into_iter();
-                let (result, server) = tokio::join!(
-                    Wire::connect_compatible(|| std::future::ready(Ok(connections
-                        .next()
-                        .unwrap()))),
-                    async {
-                        assert_eq!(a.recv().await?, Control::Hello(local.clone()));
-                        a.control(Control::Incompatible(legacy.clone())).await?;
-                        drop(a);
-                        assert_eq!(b.recv().await?, Control::Hello(legacy.clone()));
-                        b.control(second.clone()).await
-                    }
-                );
-                server?;
-                assert_eq!(connections.len(), 0);
-                if second == Control::Welcome(legacy.clone()) {
-                    assert_eq!(result?.negotiated(), local.negotiate(&legacy).unwrap());
-                } else {
-                    assert!(is_incompatible(&result.err().unwrap()));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn v06_auto_lock_sync_preserves_polls_input_serials_and_geometry() -> Result<()> {
-        use xb_protocol::{
-            Size,
-            live::{Input, InputStream, poll},
-        };
-        let (mut client, mut server) = pair();
-        let writer = client.writer();
-        let legacy = Requirements {
-            version: "0.6.0".into(),
-            features: 0x7fff,
-            max_body: 36 * 1024 * 1024,
-        };
-        tokio::try_join!(client.hello(), async {
-            assert_eq!(server.recv().await?, Control::Hello(Requirements::local()));
-            server.control(Control::Welcome(legacy)).await
-        })?;
-        let stamp = Stamp { epoch: 3, frame: 7 };
-        let sync = Input::SyncLocks {
-            caps: true,
-            num: false,
-        };
-        let motion = Input::Motion { x: 12, y: 19 };
-        let key = Input::Key {
-            code: 45,
-            down: false,
-        };
-        let (mut tx, mut rx) = (InputStream::new(3), InputStream::new(3));
-        let size = Size { w: 640, h: 480 };
-        tokio::try_join!(
-            async {
-                client.send(&poll(stamp, &[sync])?).await?;
-                writer.send(&tx.encode(&[sync])?).await?;
-                writer.send(&tx.encode(&[sync, motion, key])?).await?;
-                tx.resized()?;
-                client.send(&tx.encode(&[sync, sync])?).await?;
-                writer.send(&tx.encode(&[motion])?).await
-            },
-            async {
-                assert_eq!(server.read(256).await?, poll(stamp, &[])?);
-                assert_eq!(rx.decode(&server.read(256).await?, size)?, [motion, key]);
-                rx.resized()?;
-                assert_eq!(rx.decode(&server.read(256).await?, size)?, [motion]);
-                Ok(())
-            }
-        )?;
-        // A later attachment can have the same numeric epoch and a
-        // freshly initialized input lane, including a cloned Writer.
-        let attached = Control::Attached(xb_protocol::control::Info {
-            id: xb_protocol::control::Id([7; 16]),
-            name: "second".into(),
-            size,
-            epoch: 3,
-            busy: true,
-            live: true,
-        });
-        tokio::try_join!(
-            async {
-                assert_eq!(client.recv().await?, attached);
-                writer.send(&InputStream::new(3).encode(&[motion])?).await
-            },
-            async {
-                server.control(attached.clone()).await?;
-                assert_eq!(
-                    InputStream::new(3).decode(&server.read(256).await?, size)?,
-                    [motion]
-                );
-                Ok(())
-            }
-        )?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn unrelated_failures_and_identity_changes_never_replay_hello() -> Result<()> {
-        let legacy = Requirements {
-            version: "0.6.0".into(),
-            features: 0x7fff,
-            max_body: 36 * 1024 * 1024,
-        };
-        for response in [
-            Control::Incompatible(Requirements {
-                version: "0.6.1".into(),
-                ..legacy.clone()
-            }),
-            Control::Incompatible(Requirements {
-                features: 0xffff,
-                ..legacy.clone()
-            }),
-            Control::Incompatible(Requirements {
-                max_body: 72 * 1024 * 1024,
-                ..legacy.clone()
-            }),
-            Control::Welcome(Requirements {
-                features: 0,
-                ..legacy.clone()
-            }),
-            Control::Denied(Denial::Forbidden),
-        ] {
-            let (first, mut a) = pair();
-            let mut only = Some(first);
-            let (result, server) = tokio::join!(
-                Wire::connect_compatible(|| std::future::ready(Ok(only.take().unwrap()))),
-                async {
-                    assert_eq!(a.recv().await?, Control::Hello(Requirements::local()));
-                    a.control(response).await
-                }
-            );
-            server?;
-            assert!(result.is_err());
-        }
-        let (first, mut a) = pair();
-        let (retry, mut b) = pair();
-        let mut connections = [(first, 1), (retry, 2)].into_iter();
-        let (result, server) = tokio::join!(
-            Wire::connect_verified(|| std::future::ready(Ok(connections.next().unwrap()))),
-            async {
-                assert_eq!(a.recv().await?, Control::Hello(Requirements::local()));
-                a.control(Control::Incompatible(legacy)).await
-            }
-        );
-        server?;
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("identity changed")
-        );
-        assert!(b.recv().await.is_err());
         Ok(())
     }
 

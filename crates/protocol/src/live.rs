@@ -32,6 +32,7 @@ pub enum Compression {
 #[derive(Debug, Clone)]
 pub struct RateEstimator {
     min_rtt_us: u64,
+    min_owd_us: Option<i64>,
     ring: [u64; 16],
     count: usize,
     cursor: usize,
@@ -41,6 +42,7 @@ impl Default for RateEstimator {
     fn default() -> Self {
         Self {
             min_rtt_us: u64::MAX,
+            min_owd_us: None,
             ring: [0; 16],
             count: 0,
             cursor: 0,
@@ -49,6 +51,14 @@ impl Default for RateEstimator {
 }
 
 impl RateEstimator {
+    fn record_bps(&mut self, write_bytes: usize, transfer_us: u64) {
+        let bps = (write_bytes as u128 * 1_000_000 / u128::from(transfer_us.max(250)))
+            .min(u128::from(u64::MAX)) as u64;
+        self.ring[self.cursor] = bps;
+        self.cursor = (self.cursor + 1) % self.ring.len();
+        self.count = (self.count + 1).min(self.ring.len());
+    }
+
     pub fn observe(&mut self, write_bytes: usize, rtt_us: u64) {
         if rtt_us == 0 || rtt_us >= 5_000_000 {
             return;
@@ -69,16 +79,44 @@ impl RateEstimator {
         }
         let transfer_us = rtt_us.saturating_sub(base).max(250);
         if write_bytes >= 32 * 1024 {
-            let bps = (write_bytes as u128 * 1_000_000 / u128::from(transfer_us))
-                .min(u128::from(u64::MAX)) as u64;
-            self.ring[self.cursor] = bps;
-            self.cursor = (self.cursor + 1) % self.ring.len();
-            self.count = (self.count + 1).min(self.ring.len());
+            self.record_bps(write_bytes, transfer_us);
+        }
+    }
+
+    /// Observe one-way server-to-client delivery using microsecond timestamps
+    /// from `window::Receipt`. Constant clock offset, negative skew, `u64`
+    /// wrap-around, and non-monotonic backward jumps are handled safely with
+    /// pure integer arithmetic (never panics or produces NaN).
+    pub fn observe_one_way(&mut self, write_bytes: usize, server_send_us: u64, client_recv_us: u64) {
+        if write_bytes == 0 || server_send_us == 0 || client_recv_us == 0 {
+            return;
+        }
+        let owd_us = client_recv_us.wrapping_sub(server_send_us) as i64;
+        let Some(base) = self.min_owd_us else {
+            // First sample calibrates the unknown clock offset + unloaded OWD floor.
+            self.min_owd_us = Some(owd_us);
+            return;
+        };
+        let delta = i128::from(owd_us) - i128::from(base);
+        if delta < 0 {
+            // Lower delay or backward clock jump: refresh floor without emitting a bogus sample.
+            self.min_owd_us = Some(owd_us);
+            return;
+        }
+        if delta >= 5_000_000 || write_bytes <= 1024 {
+            return;
+        }
+        if write_bytes >= 32 * 1024 {
+            self.record_bps(write_bytes, delta as u64);
         }
     }
 
     pub fn min_rtt_us(&self) -> Option<u64> {
         (self.min_rtt_us != u64::MAX).then_some(self.min_rtt_us)
+    }
+
+    pub fn min_owd_us(&self) -> Option<i64> {
+        self.min_owd_us
     }
 
     pub fn estimated_bytes_per_sec(&self) -> Option<u64> {
@@ -209,50 +247,6 @@ impl InputStream {
     }
 }
 
-/// A 0.6 desktop cannot decode the automatic Caps/Num lock sync sent by
-/// newer viewers. Polls still need their reply. A standalone sync on the
-/// asynchronous lane has no reply and must not leave a gap in its serials.
-#[derive(Default)]
-pub struct LegacyInput {
-    skipped: u64,
-}
-
-impl LegacyInput {
-    pub fn translate(&mut self, p: &Packet) -> Result<Option<Packet>> {
-        if p.stamp.epoch == 0 || p.flags != 0 {
-            return Err(Error::Sequence);
-        }
-        let prefix = match p.tag {
-            POLL => 0,
-            INPUT if p.body.len() > 8 => 8,
-            _ => return Err(Error::Length),
-        };
-        // The destination still verifies coordinates against its current
-        // desktop. A relay only knows the protocol-wide dimensions.
-        let mut events = parse_events(
-            &p.body[prefix..],
-            Size {
-                w: MAX_SIDE,
-                h: MAX_SIDE,
-            },
-        )?;
-        events.retain(|event| !matches!(event, Input::SyncLocks { .. }));
-        let mut stamp = p.stamp;
-        if p.tag == INPUT {
-            stamp.frame = stamp
-                .frame
-                .checked_sub(self.skipped)
-                .filter(|n| *n > 0)
-                .ok_or(Error::Sequence)?;
-            if events.is_empty() {
-                self.skipped = self.skipped.checked_add(1).ok_or(Error::Sequence)?;
-                return Ok(None);
-            }
-        }
-        packet(p.tag, stamp, &p.body[..prefix], &events).map(Some)
-    }
-}
-
 fn parse_events(mut bytes: &[u8], size: Size) -> Result<Vec<Input>> {
     let mut out = Vec::new();
     while !bytes.is_empty() {
@@ -353,6 +347,29 @@ fn should_row_delta(frame: &Frame) -> bool {
     sampled_channels >= 96 && smooth_channels > flat_channels + sampled_channels / 16
 }
 
+/// Reusable buffers and Zstd contexts for live frame encoding and decoding.
+#[derive(Default)]
+pub struct LiveCodecScratch {
+    frame_buf: Vec<u8>,
+    compress_buf: Vec<u8>,
+    decode_buf: Vec<u8>,
+    zstd_enc_l1: Option<zstd_native::Compressor>,
+    zstd_enc_l4: Option<zstd_native::Compressor>,
+    zstd_dec: Option<zstd_native::Decompressor>,
+}
+
+impl LiveCodecScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.frame_buf.clear();
+        self.compress_buf.clear();
+        self.decode_buf.clear();
+    }
+}
+
 pub fn encode_live(frame: &Frame) -> Result<Packet> {
     encode_live_with(frame, false)
 }
@@ -366,50 +383,100 @@ pub fn encode_live_with_compression(
     xeda: bool,
     compression: Compression,
 ) -> Result<Packet> {
+    let mut scratch = LiveCodecScratch::default();
+    encode_live_with_scratch(frame, xeda, compression, &mut scratch)
+}
+
+pub fn encode_live_with_scratch(
+    frame: &Frame,
+    xeda: bool,
+    compression: Compression,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Packet> {
     let want_delta = compression != Compression::Lz4 && should_row_delta(frame);
-    let (mut p, used_delta) = super::codec::encode_frame_options(frame, xeda, want_delta)?;
-    if p.body.len() < 1024 {
+    let used_delta =
+        super::codec::encode_frame_options_into(frame, xeda, want_delta, &mut scratch.frame_buf)?;
+    let raw_len = scratch.frame_buf.len();
+    if raw_len < 1024 {
         if used_delta {
-            p = super::codec::encode_frame_with(frame, xeda)?;
+            super::codec::encode_frame_options_into(frame, xeda, false, &mut scratch.frame_buf)?;
         }
-        return Ok(p);
+        return Ok(Packet {
+            tag: super::codec::FRAME,
+            flags: 0,
+            stamp: frame.stamp,
+            body: scratch.frame_buf.clone(),
+        });
     }
     match compression {
         Compression::Lz4 => {
-            let data = lz4_flex::block::compress_prepend_size(&p.body);
-            if data.len() < p.body.len() {
-                p.flags = LZ4;
-                p.body = data;
+            let max_out = lz4_flex::block::get_maximum_output_size(raw_len);
+            scratch.compress_buf.resize(4 + max_out, 0);
+            scratch.compress_buf[..4].copy_from_slice(&(raw_len as u32).to_le_bytes());
+            if let Ok(written) =
+                lz4_flex::block::compress_into(&scratch.frame_buf, &mut scratch.compress_buf[4..])
+                && 4 + written < raw_len
+            {
+                return Ok(Packet {
+                    tag: super::codec::FRAME,
+                    flags: LZ4,
+                    stamp: frame.stamp,
+                    body: scratch.compress_buf[..4 + written].to_vec(),
+                });
             }
         }
         Compression::Zstd1 | Compression::Zstd4 => {
-            let level = if compression == Compression::Zstd4 {
-                4
+            let enc = if compression == Compression::Zstd4 {
+                scratch
+                    .zstd_enc_l4
+                    .get_or_insert_with(|| zstd_native::Compressor::new(4))
             } else {
-                1
+                scratch
+                    .zstd_enc_l1
+                    .get_or_insert_with(|| zstd_native::Compressor::new(1))
             };
-            if let Ok(compressed) = zstd_native::compress(&p.body, level)
-                && 4 + compressed.len() < p.body.len()
+            // Only keep compressed output when strictly smaller than raw_len.
+            scratch.compress_buf.resize(raw_len - 1, 0);
+            scratch.compress_buf[..4].copy_from_slice(&(raw_len as u32).to_le_bytes());
+            if let Ok(written) =
+                enc.compress_to_slice(&scratch.frame_buf, &mut scratch.compress_buf[4..])
+                && 4 + written < raw_len
             {
-                let mut out = Vec::with_capacity(4 + compressed.len());
-                out.extend((p.body.len() as u32).to_le_bytes());
-                out.extend_from_slice(&compressed);
-                p.flags = ZSTD | if used_delta { ROW_DELTA } else { 0 };
-                p.body = out;
+                return Ok(Packet {
+                    tag: super::codec::FRAME,
+                    flags: ZSTD | if used_delta { ROW_DELTA } else { 0 },
+                    stamp: frame.stamp,
+                    body: scratch.compress_buf[..4 + written].to_vec(),
+                });
             } else if used_delta {
                 // Never emit ROW_DELTA without a shrinking compressed frame.
-                p = super::codec::encode_frame_with(frame, xeda)?;
+                super::codec::encode_frame_options_into(
+                    frame,
+                    xeda,
+                    false,
+                    &mut scratch.frame_buf,
+                )?;
             }
         }
     }
-    Ok(p)
+    Ok(Packet {
+        tag: super::codec::FRAME,
+        flags: 0,
+        stamp: frame.stamp,
+        body: scratch.frame_buf.clone(),
+    })
 }
 
 pub fn decode_live(p: &Packet) -> Result<Frame> {
+    let mut scratch = LiveCodecScratch::default();
+    decode_live_with_scratch(p, &mut scratch)
+}
+
+pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> Result<Frame> {
     if p.flags == 0 {
         return decode_frame(p);
     }
-    if p.tag != 1 || p.flags & !(CODEC_MASK | ROW_DELTA) != 0 {
+    if p.tag != super::codec::FRAME || p.flags & !(CODEC_MASK | ROW_DELTA) != 0 {
         return Err(Error::Unsupported);
     }
     let codec = p.flags & CODEC_MASK;
@@ -423,11 +490,11 @@ pub fn decode_live(p: &Packet) -> Result<Frame> {
         return Err(Error::Limit);
     }
     let payload = &p.body[4..];
-    let mut body = vec![0; len];
+    scratch.decode_buf.resize(len, 0);
     match codec {
         LZ4 => {
-            let expanded =
-                lz4_flex::block::decompress_into(payload, &mut body).map_err(|_| Error::Length)?;
+            let expanded = lz4_flex::block::decompress_into(payload, &mut scratch.decode_buf)
+                .map_err(|_| Error::Length)?;
             if expanded != len {
                 return Err(Error::Length);
             }
@@ -441,23 +508,19 @@ pub fn decode_live(p: &Packet) -> Result<Frame> {
             {
                 return Err(Error::Length);
             }
-            let expanded =
-                zstd_native::decompress_to_slice(payload, &mut body).map_err(|_| Error::Length)?;
+            let dec = scratch
+                .zstd_dec
+                .get_or_insert_with(zstd_native::Decompressor::new);
+            let expanded = dec
+                .decompress_to_slice(payload, &mut scratch.decode_buf)
+                .map_err(|_| Error::Length)?;
             if expanded != len {
                 return Err(Error::Length);
             }
         }
         _ => unreachable!(),
     }
-    super::codec::decode_frame_options(
-        &Packet {
-            tag: p.tag,
-            flags: 0,
-            stamp: p.stamp,
-            body,
-        },
-        row_delta,
-    )
+    super::codec::decode_frame_body(p.stamp, &scratch.decode_buf, row_delta)
 }
 
 /// At most one cursor update may precede the response to a Poll. The frame

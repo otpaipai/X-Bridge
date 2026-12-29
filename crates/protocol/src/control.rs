@@ -18,21 +18,26 @@ pub const MAX_CHALLENGE_PROMPT: usize = 256;
 pub const MAX_CHALLENGE_INFO: usize = 512;
 /// User answer to one challenge round (may legitimately be empty, e.g. Duo push).
 pub const MAX_CHALLENGE_RESPONSE: usize = 256;
-// Base, raster, masks, opaque XEDA, local cursor, auxiliary streams, resize,
-// asynchronous input, bounded update windows, lossless scroll patches,
-// per-download sender rate, Zstd / row-delta coding, and mask history.
-pub const MIN_COMPAT_FEATURES: u32 =
-    1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096;
-pub const FEAT_CLUSTER_SHADOW: u32 = 8192;
-pub const FEAT_LAUNCH_CATALOG: u32 = 16384;
-pub const FEAT_V07_INPUT_CLIP: u32 = 32768;
-pub const FEAT_DEVICE_MGMT: u32 = 65536;
-/// v0.9: multi-round PAM / 2FA challenge-response (`AuthChallenge` /
-/// `AuthRespond`) and data-loss-prevention policy (`QueryPolicy` / `Policy`).
-pub const FEAT_MFA_DLP: u32 = 131072;
-/// Optional owner-only session details. Existing Info and Catalog remain unchanged.
+/// XBR2 capability bitmask. All feature bits below are unified into
+/// `MIN_COMPAT_FEATURES = NEGOTIATE` (no v0.6–v0.9 partial-capability shims).
+/// - Bits 0..=12 (`0x1fff`): base, raster, masks, opaque XEDA, local cursor,
+///   auxiliary streams, resize, async input, bounded update windows, lossless
+///   scroll patches, per-download sender rate, Zstd / row-delta coding, mask history.
+pub const BASE_FEATURES: u32 = 0x1fff;
+/// Cluster session listing, routing, and shadow/assist viewing.
+pub const FEAT_CLUSTER_SHADOW: u32 = 1 << 13;
+/// Desktop launch profile catalog and `CreateDesktop`.
+pub const FEAT_LAUNCH_CATALOG: u32 = 1 << 14;
+/// Unified input/clipboard contract (part of the mandatory XBR2 baseline).
+pub const FEAT_V07_INPUT_CLIP: u32 = 1 << 15;
+/// Paired client device listing and revocation.
+pub const FEAT_DEVICE_MGMT: u32 = 1 << 16;
+/// Multi-round PAM / 2FA challenge-response (`AuthChallenge` / `AuthRespond`)
+/// and data-loss-prevention policy (`QueryPolicy` / `Policy`).
+pub const FEAT_MFA_DLP: u32 = 1 << 17;
+/// Optional owner-only session details (`QueryDesktop` / `Canvas` / `DesktopDetails`).
 pub const FEAT_DESKTOP_INFO: u32 = 1 << 18;
-/// One bounded, sorted Outbox listing over multiple authenticated packets.
+/// Bounded, sorted Outbox listing over multiple authenticated packets.
 pub const FEAT_FILE_PAGES: u32 = 1 << 19;
 /// Single-direction batches and typed, component-by-component folder traversal.
 pub const FEAT_FILE_TREE: u32 = 1 << 20;
@@ -40,8 +45,10 @@ pub const FEAT_FILE_TREE: u32 = 1 << 20;
 pub const FEAT_FILE_RESUME: u32 = 1 << 21;
 /// Explicit, version-checked edits in the session exchange folders.
 pub const FEAT_FILE_MANAGE: u32 = 1 << 22;
+/// Control tag for `Control::QueryDesktop`.
 pub const TAG_QUERY_DESKTOP: u16 = 104;
-pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
+/// Full XBR2 feature bitset advertised by this build.
+pub const NEGOTIATE: u32 = BASE_FEATURES
     | FEAT_CLUSTER_SHADOW
     | FEAT_LAUNCH_CATALOG
     | FEAT_V07_INPUT_CLIP
@@ -52,6 +59,8 @@ pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES
     | FEAT_FILE_TREE
     | FEAT_FILE_RESUME
     | FEAT_FILE_MANAGE;
+/// Minimum required peer feature mask in clean-slate XBR2 (unified with `NEGOTIATE`).
+pub const MIN_COMPAT_FEATURES: u32 = NEGOTIATE;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2342,87 +2351,36 @@ mod tests {
     }
 
     #[test]
-    fn requirements_negotiate_ignores_version_and_checks_baseline() {
-        let v06 = Requirements {
-            features: 0x7fff,
-            max_body: 36 * 1024 * 1024,
-            version: "0.6.0".into(),
-        };
-        let v07 = Requirements {
-            features: 0xffff,
-            max_body: 72 * 1024 * 1024,
-            version: "0.7.0".into(),
-        };
+    fn requirements_negotiate_requires_unified_xbr2_baseline() {
         let current = Requirements::local();
         assert_eq!(current.features, 0x7fffff);
-        let before_management = Requirements {
-            features: 0x3fffff,
-            ..current.clone()
-        };
-        assert!(
-            !current
-                .negotiate(&before_management)
-                .unwrap()
-                .has(FEAT_FILE_MANAGE)
-        );
-        let previous = Requirements {
-            features: 0x1fffff,
-            ..current.clone()
-        };
-        assert!(!current.negotiate(&previous).unwrap().has(FEAT_FILE_RESUME));
-        let v094 = Requirements {
-            features: 0xfffff,
-            version: "0.9.4".into(),
-            ..current.clone()
-        };
-        assert!(!current.negotiate(&v094).unwrap().has(FEAT_FILE_TREE));
-        assert!(current.negotiate(&current).unwrap().has(FEAT_FILE_TREE));
-        let v093 = Requirements {
-            features: 0x7ffff,
-            version: "0.9.3".into(),
-            ..current.clone()
-        };
-        assert!(!current.negotiate(&v093).unwrap().has(FEAT_FILE_PAGES));
-        assert!(current.negotiate(&current).unwrap().has(FEAT_FILE_PAGES));
-        let v092 = Requirements {
-            features: 0x3ffff,
-            version: "0.9.2".into(),
-            ..current.clone()
-        };
-        assert!(!current.negotiate(&v092).unwrap().has(FEAT_DESKTOP_INFO));
-        assert!(!v092.negotiate(&current).unwrap().has(FEAT_DESKTOP_INFO));
-        assert!(current.negotiate(&current).unwrap().has(FEAT_DESKTOP_INFO));
+        assert_eq!(MIN_COMPAT_FEATURES, NEGOTIATE);
         assert_eq!(
-            current.negotiate(&v06),
+            current.negotiate(&current),
             Some(Negotiated {
-                features: 0x7fff,
-                max_body: 36 * 1024 * 1024
+                features: NEGOTIATE,
+                max_body: MAX_BODY as u32,
             })
         );
-        assert_eq!(
-            v06.negotiate(&current),
-            Some(Negotiated {
-                features: 0x7fff,
-                max_body: 36 * 1024 * 1024
-            })
-        );
-        assert_eq!(
-            current.negotiate(&v07),
-            Some(Negotiated {
-                features: 0xffff,
-                max_body: 72 * 1024 * 1024
-            })
-        );
-        let neg = current.negotiate(&current).unwrap();
-        assert!(neg.has(FEAT_DEVICE_MGMT));
-        assert!(!current.negotiate(&v07).unwrap().has(FEAT_DEVICE_MGMT));
-
-        let missing_base = Requirements {
-            features: MIN_COMPAT_FEATURES ^ 128,
-            ..current.clone()
+        let with_future_bit = Requirements {
+            features: NEGOTIATE | (1 << 23),
+            max_body: 36 * 1024 * 1024,
+            version: "2.0.0".into(),
         };
-        assert_eq!(current.negotiate(&missing_base), None);
-
+        assert_eq!(
+            current.negotiate(&with_future_bit),
+            Some(Negotiated {
+                features: NEGOTIATE,
+                max_body: 36 * 1024 * 1024,
+            })
+        );
+        for bit in 0..23u32 {
+            let missing = Requirements {
+                features: NEGOTIATE ^ (1 << bit),
+                ..current.clone()
+            };
+            assert_eq!(current.negotiate(&missing), None, "bit {bit}");
+        }
         let tiny_body = Requirements {
             max_body: 4 * 1024 * 1024 - 1,
             ..current.clone()

@@ -2,11 +2,23 @@ use super::*;
 use std::io::{self, Read, Write};
 
 pub const HEADER: usize = 32;
+pub const MICRO_HEADER: usize = 12;
 pub const MAX_BODY: usize = 72 * 1024 * 1024;
-const MAGIC: &[u8; 4] = b"XBR1";
+pub const MAGIC: &[u8; 4] = b"XBR2";
+pub const MICRO_MAGIC: &[u8; 2] = b"XM";
 pub const FRAME: u16 = 1;
 pub const APPLIED: u16 = 2;
 pub const INVALIDATE: u16 = 3;
+
+/// Reserved XBR2 opcode IDs (12..=18) for future waves.
+/// Wave 1 decoders reject these IDs with `Error::Unsupported`.
+pub const OP_ALPHA_GLYPH_DEF: u32 = 12;
+pub const OP_RESERVED_13: u32 = 13;
+pub const OP_RESERVED_14: u32 = 14;
+pub const OP_RESERVED_15: u32 = 15;
+pub const OP_RESERVED_16: u32 = 16;
+pub const OP_RESERVED_17: u32 = 17;
+pub const OP_PREVIEW_PATCH: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
@@ -17,20 +29,58 @@ pub struct Packet {
 }
 
 impl Packet {
-    pub fn header(&self) -> io::Result<Vec<u8>> {
+    pub fn can_use_micro_header(&self) -> bool {
+        self.flags == 0
+            && self.tag <= u8::MAX as u16
+            && self.body.len() <= u8::MAX as usize
+            && self.stamp.epoch <= u32::MAX as u64
+            && self.stamp.frame <= u32::MAX as u64
+    }
+
+    pub fn micro_header(&self) -> Option<[u8; MICRO_HEADER]> {
+        if !self.can_use_micro_header() {
+            return None;
+        }
+        let mut head = [0u8; MICRO_HEADER];
+        head[0..2].copy_from_slice(MICRO_MAGIC);
+        head[2] = self.tag as u8;
+        head[3] = self.body.len() as u8;
+        head[4..8].copy_from_slice(&(self.stamp.epoch as u32).to_le_bytes());
+        head[8..12].copy_from_slice(&(self.stamp.frame as u32).to_le_bytes());
+        Some(head)
+    }
+
+    pub fn full_header(&self) -> io::Result<[u8; HEADER]> {
         if self.body.len() > MAX_BODY {
             return Err(bad(Error::Limit));
         }
-        let mut head = Vec::with_capacity(HEADER);
-        head.extend(MAGIC);
-        head.extend(VERSION.to_le_bytes());
-        head.extend(self.tag.to_le_bytes());
-        head.extend((self.body.len() as u32).to_le_bytes());
-        head.extend(self.flags.to_le_bytes());
-        head.extend(self.stamp.epoch.to_le_bytes());
-        head.extend(self.stamp.frame.to_le_bytes());
-        Ok(head)
+        Ok(Self::encode_full_header(
+            self.tag,
+            self.body.len() as u32,
+            self.flags,
+            self.stamp,
+        ))
     }
+
+    pub fn encode_full_header(tag: u16, len_field: u32, flags: u32, stamp: Stamp) -> [u8; HEADER] {
+        let mut head = [0u8; HEADER];
+        head[0..4].copy_from_slice(MAGIC);
+        head[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        head[6..8].copy_from_slice(&tag.to_le_bytes());
+        head[8..12].copy_from_slice(&len_field.to_le_bytes());
+        head[12..16].copy_from_slice(&flags.to_le_bytes());
+        head[16..24].copy_from_slice(&stamp.epoch.to_le_bytes());
+        head[24..32].copy_from_slice(&stamp.frame.to_le_bytes());
+        head
+    }
+
+    pub fn header(&self) -> io::Result<Vec<u8>> {
+        if let Some(micro) = self.micro_header() {
+            return Ok(micro.to_vec());
+        }
+        Ok(self.full_header()?.to_vec())
+    }
+
     pub fn write(&self, mut stream: impl Write) -> io::Result<()> {
         stream.write_all(&self.header()?)?;
         stream.write_all(&self.body)?;
@@ -39,28 +89,65 @@ impl Packet {
 
     /// Callers must supply a smaller limit until admission succeeds.
     pub fn read(mut stream: impl Read, max: usize) -> io::Result<Self> {
-        let mut header = [0; HEADER];
-        stream.read_exact(&mut header)?;
-        let mut packet = Self::from_header(&header, max)?;
+        let mut prefix = [0u8; 2];
+        stream.read_exact(&mut prefix)?;
+        let mut packet = if &prefix == MICRO_MAGIC {
+            let mut header = [0u8; MICRO_HEADER];
+            header[..2].copy_from_slice(&prefix);
+            stream.read_exact(&mut header[2..])?;
+            Self::from_micro_header(&header, max)?
+        } else if prefix == MAGIC[..2] {
+            let mut header = [0u8; HEADER];
+            header[..2].copy_from_slice(&prefix);
+            stream.read_exact(&mut header[2..])?;
+            Self::from_header(&header, max)?
+        } else {
+            return Err(bad(Error::Unsupported));
+        };
         stream.read_exact(&mut packet.body)?;
         Ok(packet)
     }
 
-    pub fn from_header(header: &[u8; HEADER], max: usize) -> io::Result<Self> {
+    pub fn from_micro_header(header: &[u8; MICRO_HEADER], max: usize) -> io::Result<Self> {
+        if &header[..2] != MICRO_MAGIC {
+            return Err(bad(Error::Unsupported));
+        }
+        let tag = u16::from(header[2]);
+        let len = usize::from(header[3]);
+        if len > max.min(MAX_BODY) {
+            return Err(bad(Error::Limit));
+        }
+        let epoch = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap()));
+        let frame = u64::from(u32::from_le_bytes(header[8..12].try_into().unwrap()));
+        Ok(Self {
+            tag,
+            flags: 0,
+            stamp: Stamp { epoch, frame },
+            body: vec![0; len],
+        })
+    }
+
+    pub fn parse_header_fields(header: &[u8; HEADER]) -> io::Result<(u16, u32, u32, Stamp)> {
         let mut r = Reader::new(header);
         if r.take(4).map_err(bad)? != MAGIC || r.u16().map_err(bad)? != VERSION {
             return Err(bad(Error::Unsupported));
         }
         let tag = r.u16().map_err(bad)?;
-        let len = r.u32().map_err(bad)? as usize;
-        if len > max.min(MAX_BODY) {
-            return Err(bad(Error::Limit));
-        }
+        let len_field = r.u32().map_err(bad)?;
         let flags = r.u32().map_err(bad)?;
         let stamp = Stamp {
             epoch: r.u64().map_err(bad)?,
             frame: r.u64().map_err(bad)?,
         };
+        Ok((tag, len_field, flags, stamp))
+    }
+
+    pub fn from_header(header: &[u8; HEADER], max: usize) -> io::Result<Self> {
+        let (tag, raw_len, flags, stamp) = Self::parse_header_fields(header)?;
+        let len = raw_len as usize;
+        if len > max.min(MAX_BODY) {
+            return Err(bad(Error::Limit));
+        }
         let body = vec![0; len];
         Ok(Self {
             tag,
@@ -92,6 +179,9 @@ impl<'a> Reader<'a> {
             Err(Error::Length)
         }
     }
+    pub fn i16(&mut self) -> Result<i16> {
+        Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
     pub fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
@@ -114,11 +204,16 @@ impl<'a> Reader<'a> {
         })
     }
     pub fn rect(&mut self) -> Result<Rect> {
-        Ok(Rect {
-            x: self.u32()? as i32,
-            y: self.u32()? as i32,
-            size: self.size()?,
-        })
+        let x = i32::from(self.i16()?);
+        let y = i32::from(self.i16()?);
+        let size = Size {
+            w: u32::from(self.u16()?),
+            h: u32::from(self.u16()?),
+        };
+        if size.pixels()? > MAX_PIXELS {
+            return Err(Error::Bounds);
+        }
+        Ok(Rect { x, y, size })
     }
 }
 
@@ -130,45 +225,60 @@ fn words(v: &mut Vec<u8>, fields: &[u32]) {
 fn op_header(v: &mut Vec<u8>, tag: u32, dst: Handle) {
     words(v, &[tag, dst.id, dst.generation]);
 }
-fn rect(v: &mut Vec<u8>, r: Rect) {
-    words(v, &[r.x as u32, r.y as u32, r.size.w, r.size.h]);
+fn rect(v: &mut Vec<u8>, r: Rect) -> Result<()> {
+    let x = i16::try_from(r.x).map_err(|_| Error::Bounds)?;
+    let y = i16::try_from(r.y).map_err(|_| Error::Bounds)?;
+    let w = u16::try_from(r.size.w).map_err(|_| Error::Bounds)?;
+    let h = u16::try_from(r.size.h).map_err(|_| Error::Bounds)?;
+    if r.size.pixels()? > MAX_PIXELS {
+        return Err(Error::Bounds);
+    }
+    v.extend(x.to_le_bytes());
+    v.extend(y.to_le_bytes());
+    v.extend(w.to_le_bytes());
+    v.extend(h.to_le_bytes());
+    Ok(())
 }
 
 pub fn encode_frame(f: &Frame) -> Result<Packet> {
-    encode_frame_with(f, false)
+    let mut body = Vec::new();
+    encode_frame_options_into(f, false, false, &mut body)?;
+    Ok(Packet {
+        tag: FRAME,
+        flags: 0,
+        stamp: f.stamp,
+        body,
+    })
 }
 
-pub(crate) fn encode_frame_with(f: &Frame, xeda: bool) -> Result<Packet> {
-    Ok(encode_frame_options(f, xeda, false)?.0)
-}
-
-pub(crate) fn encode_frame_options(
+pub(crate) fn encode_frame_options_into(
     f: &Frame,
     xeda: bool,
     row_delta: bool,
-) -> Result<(Packet, bool)> {
+    v: &mut Vec<u8>,
+) -> Result<bool> {
     if f.ops.len() > MAX_OPS {
         return Err(Error::Limit);
     }
     let mut used_delta = false;
-    let mut v = Vec::new();
+    v.clear();
     v.extend(f.base.to_le_bytes());
-    words(&mut v, &[f.size.w, f.size.h, f.ops.len() as u32]);
+    words(v, &[f.size.w, f.size.h, f.ops.len() as u32]);
     let mut budget = MAX_OPS;
     let mut expanded = MAX_BODY;
     for op in &f.ops {
         budget = budget.checked_sub(1).ok_or(Error::Limit)?;
         match op {
             Op::Create { dst, size } => {
-                op_header(&mut v, 1, *dst);
-                words(&mut v, &[size.w, size.h]);
+                op_header(v, 1, *dst);
+                words(v, &[size.w, size.h]);
             }
-            Op::Drop(dst) => op_header(&mut v, 2, *dst),
+            Op::Drop(dst) => op_header(v, 2, *dst),
             Op::DefineMask(bitmap) => {
                 bitmap.check()?;
-                op_header(&mut v, 8, ROOT);
-                words(&mut v, &[bitmap.width, bitmap.rows.len() as u32]);
-                words(&mut v, &bitmap.rows);
+                op_header(v, 8, ROOT);
+                words(v, &[bitmap.width, bitmap.rows.len() as u32]);
+                words(v, &bitmap.rows);
             }
             Op::Mask {
                 dst,
@@ -183,32 +293,32 @@ pub(crate) fn encode_frame_options(
                 if *fg > 0xffffff || bg.is_some_and(|value| value > 0xffffff) {
                     return Err(Error::Pixels);
                 }
-                op_header(&mut v, 9, *dst);
-                rect(&mut v, *r);
-                words(&mut v, &[*index, *fg, bg.unwrap_or(TRANSPARENT)]);
+                op_header(v, 9, *dst);
+                rect(v, *r)?;
+                words(v, &[*index, *fg, bg.unwrap_or(TRANSPARENT)]);
             }
             Op::Fill { dst, rect: r, rgb } => {
-                op_header(&mut v, 3, *dst);
-                rect(&mut v, *r);
-                words(&mut v, &[*rgb]);
+                op_header(v, 3, *dst);
+                rect(v, *r)?;
+                words(v, &[*rgb]);
             }
             Op::Logic {
                 dst,
                 rect: r,
                 logic,
             } => {
-                op_header(&mut v, 6, *dst);
-                rect(&mut v, *r);
-                words(&mut v, &[logic.and, logic.xor]);
+                op_header(v, 6, *dst);
+                rect(v, *r)?;
+                words(v, &[logic.and, logic.xor]);
             }
             Op::Line {
                 dst,
                 segment: s,
                 logic,
             } => {
-                op_header(&mut v, 7, *dst);
+                op_header(v, 7, *dst);
                 words(
-                    &mut v,
+                    v,
                     &[
                         s.x as u32,
                         s.y as u32,
@@ -225,11 +335,14 @@ pub(crate) fn encode_frame_options(
                 budget = budget
                     .checked_sub(rects.len().checked_sub(1).ok_or(Error::Length)?)
                     .ok_or(Error::Limit)?;
-                op_header(&mut v, 4, *dst);
-                words(&mut v, &[src.id, src.generation, rects.len() as u32]);
+                op_header(v, 4, *dst);
+                words(v, &[src.id, src.generation, rects.len() as u32]);
                 for b in rects {
-                    words(&mut v, &[b.sx as u32, b.sy as u32]);
-                    rect(&mut v, b.to);
+                    let sx = i16::try_from(b.sx).map_err(|_| Error::Bounds)?;
+                    let sy = i16::try_from(b.sy).map_err(|_| Error::Bounds)?;
+                    v.extend(sx.to_le_bytes());
+                    v.extend(sy.to_le_bytes());
+                    rect(v, b.to)?;
                 }
             }
             Op::Scroll(patch) => {
@@ -241,9 +354,9 @@ pub(crate) fn encode_frame_options(
                 let (dx, dy) = patch.offset();
                 let bgra = patch.data();
                 expanded = expanded.checked_sub(bgra.len()).ok_or(Error::Limit)?;
-                op_header(&mut v, 11, ROOT);
-                rect(&mut v, r);
-                words(&mut v, &[dx as u32, dy as u32, patch.key()]);
+                op_header(v, 11, ROOT);
+                rect(v, r)?;
+                words(v, &[dx as u32, dy as u32, patch.key()]);
                 if xeda
                     && let Some(image) = match xb_image_codec::encode(r.size.w, r.size.h, bgra) {
                         Ok(img) => img,
@@ -251,10 +364,13 @@ pub(crate) fn encode_frame_options(
                         Err(_) => return Err(Error::Pixels),
                     }
                 {
-                    words(&mut v, &[image.len() as u32]);
+                    if 4 + image.len() > MAX_BODY.saturating_sub(v.len()) {
+                        return Err(Error::Limit);
+                    }
+                    words(v, &[image.len() as u32]);
                     v.extend_from_slice(&image);
                 } else {
-                    words(&mut v, &[0]);
+                    words(v, &[0]);
                     if bgra.len() > MAX_BODY.saturating_sub(v.len()) {
                         return Err(Error::Limit);
                     }
@@ -275,14 +391,17 @@ pub(crate) fn encode_frame_options(
                         Err(_) => return Err(Error::Pixels),
                     }
                 {
-                    op_header(&mut v, 10, *dst);
-                    rect(&mut v, *r);
-                    words(&mut v, &[image.len() as u32]);
+                    op_header(v, 10, *dst);
+                    rect(v, *r)?;
+                    if 4 + image.len() > MAX_BODY.saturating_sub(v.len()) {
+                        return Err(Error::Limit);
+                    }
+                    words(v, &[image.len() as u32]);
                     v.extend_from_slice(&image);
                     continue;
                 }
-                op_header(&mut v, 5, *dst);
-                rect(&mut v, *r);
+                op_header(v, 5, *dst);
+                rect(v, *r)?;
                 if bgra.len() > MAX_BODY.saturating_sub(v.len()) {
                     return Err(Error::Limit);
                 }
@@ -305,30 +424,22 @@ pub(crate) fn encode_frame_options(
     if v.len() > MAX_BODY {
         return Err(Error::Limit);
     }
-    Ok((
-        Packet {
-            tag: FRAME,
-            flags: 0,
-            stamp: f.stamp,
-            body: v,
-        },
-        used_delta,
-    ))
+    Ok(used_delta)
 }
 
 pub fn decode_frame(p: &Packet) -> Result<Frame> {
-    decode_frame_options(p, false)
-}
-
-pub(crate) fn decode_frame_options(p: &Packet, row_delta: bool) -> Result<Frame> {
     if p.tag != FRAME || p.flags != 0 {
         return Err(Error::Unsupported);
     }
-    if p.body.len() > MAX_BODY {
+    decode_frame_body(p.stamp, &p.body, false)
+}
+
+pub(crate) fn decode_frame_body(stamp: Stamp, body: &[u8], row_delta: bool) -> Result<Frame> {
+    if body.len() > MAX_BODY {
         return Err(Error::Limit);
     }
     let mut restored_delta = false;
-    let mut r = Reader::new(&p.body);
+    let mut r = Reader::new(body);
     let base = r.u64()?;
     let size = r.size()?;
     let n = r.u32()? as usize;
@@ -388,8 +499,8 @@ pub(crate) fn decode_frame_options(p: &Packet, row_delta: bool) -> Result<Frame>
                 let mut rects = Vec::with_capacity(count);
                 for _ in 0..count {
                     rects.push(Blit {
-                        sx: r.u32()? as i32,
-                        sy: r.u32()? as i32,
+                        sx: i32::from(r.i16()?),
+                        sy: i32::from(r.i16()?),
                         to: r.rect()?,
                     });
                 }
@@ -494,7 +605,7 @@ pub(crate) fn decode_frame_options(p: &Packet, row_delta: bool) -> Result<Frame>
         return Err(Error::Unsupported);
     }
     Ok(Frame {
-        stamp: p.stamp,
+        stamp,
         base,
         size,
         ops,
