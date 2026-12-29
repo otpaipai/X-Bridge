@@ -14,7 +14,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -101,6 +101,7 @@ struct Assembly {
     flags: u32,
     stamp: xb_protocol::Stamp,
     body: Vec<u8>,
+    cap: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -125,6 +126,7 @@ struct Incoming {
     high_assembly: Option<Assembly>,
     bulk_assembly: Option<Assembly>,
     partial: Option<(Instant, usize)>,
+    max_body: usize,
     failed: bool,
 }
 
@@ -137,12 +139,20 @@ impl Default for Incoming {
             high_assembly: None,
             bulk_assembly: None,
             partial: None,
+            max_body: MAX_BODY,
             failed: false,
         }
     }
 }
 
 impl Incoming {
+    fn slot(&self, lane: Lane) -> &Option<Assembly> {
+        match lane {
+            Lane::High => &self.high_assembly,
+            Lane::Bulk => &self.bulk_assembly,
+        }
+    }
+
     fn slot_mut(&mut self, lane: Lane) -> &mut Option<Assembly> {
         match lane {
             Lane::High => &mut self.high_assembly,
@@ -157,6 +167,7 @@ impl Incoming {
         allow_idle: bool,
     ) -> Result<Packet> {
         ensure!(!self.failed, "packet reader already failed");
+        let max_body = self.max_body.min(MAX_BODY);
         // A subscription may have no data for hours. Only the wait for
         // the first byte of a chunk is exempt from the normal deadline.
         if allow_idle && self.partial.is_none() && matches!(self.active, ActiveRead::Prefix) {
@@ -177,11 +188,16 @@ impl Incoming {
             }
             None => (Instant::now() + TRANSFER, limit),
         };
-        if let ActiveRead::Body { end, .. } = self.active {
-            ensure!(
-                end <= cap.min(MAX_BODY),
-                "partial packet exceeds read limit"
-            );
+        if let ActiveRead::Body { lane, end, .. } = self.active {
+            let lane_cap = self
+                .slot(lane)
+                .as_ref()
+                .map_or(cap, |asm| asm.cap.min(cap))
+                .min(max_body);
+            if let Some(asm) = self.slot_mut(lane).as_mut() {
+                asm.cap = lane_cap;
+            }
+            ensure!(end <= lane_cap, "partial packet exceeds read limit");
         }
         loop {
             match self.active {
@@ -241,7 +257,7 @@ impl Incoming {
                             continue;
                         }
                     }
-                    let max_allowed = cap.min(MAX_BODY);
+                    let max_allowed = cap.min(max_body);
                     if target == MICRO_HEADER {
                         let micro: [u8; MICRO_HEADER] =
                             self.header[..MICRO_HEADER].try_into().unwrap();
@@ -261,6 +277,7 @@ impl Incoming {
                             flags: 0,
                             stamp: pkt.stamp,
                             body: pkt.body,
+                            cap: max_allowed,
                         });
                         self.active = ActiveRead::Body {
                             lane: Lane::High,
@@ -295,7 +312,10 @@ impl Incoming {
                                 .len()
                                 .checked_add(chunk_len)
                                 .ok_or_else(|| bad(Error::Limit))?;
-                            if total > max_allowed {
+                            // Persist the tightest budget seen on this lane across
+                            // chunk boundaries and intervening reads on the other lane.
+                            asm.cap = asm.cap.min(max_allowed);
+                            if total > asm.cap {
                                 return Err(bad(Error::Limit).into());
                             }
                             let start = asm.body.len();
@@ -325,6 +345,7 @@ impl Incoming {
                                 flags,
                                 stamp,
                                 body: vec![0; chunk_len],
+                                cap: max_allowed,
                             });
                             self.active = ActiveRead::Body {
                                 lane,
@@ -341,10 +362,15 @@ impl Incoming {
                     end,
                     has_more,
                 } => {
-                    ensure!(
-                        end <= cap.min(MAX_BODY),
-                        "partial packet exceeds read limit"
-                    );
+                    let lane_cap = self
+                        .slot(lane)
+                        .as_ref()
+                        .unwrap()
+                        .cap
+                        .min(cap)
+                        .min(max_body);
+                    self.slot_mut(lane).as_mut().unwrap().cap = lane_cap;
+                    ensure!(end <= lane_cap, "partial packet exceeds read limit");
                     let pos = start + self.filled;
                     if pos < end {
                         let buf = &mut self.slot_mut(lane).as_mut().unwrap().body[pos..end];
@@ -393,6 +419,7 @@ struct WriterInner {
     high_lane: Mutex<()>,
     bulk_lane: Mutex<()>,
     poisoned: AtomicBool,
+    max_body: AtomicUsize,
     gate: StdMutex<Gate>,
 }
 
@@ -555,7 +582,8 @@ impl Writer {
 
     pub async fn send(&self, p: &Packet) -> Result<()> {
         timeout(TRANSFER, async {
-            ensure!(p.body.len() <= MAX_BODY, Error::Limit);
+            let max_body = self.0.max_body.load(Ordering::Acquire).min(MAX_BODY);
+            ensure!(p.body.len() <= max_body, Error::Limit);
             ensure!(!self.0.is_poisoned(), "previous packet write interrupted");
             let lane = if is_bulk_tag(p.tag) {
                 Lane::Bulk
@@ -648,6 +676,7 @@ impl Wire {
                 high_lane: Mutex::new(()),
                 bulk_lane: Mutex::new(()),
                 poisoned: AtomicBool::new(false),
+                max_body: AtomicUsize::new(MAX_BODY),
                 gate: StdMutex::new(Gate {
                     outbound: Some(Outbound { stream: writer }),
                     reserved_for: None,
@@ -661,6 +690,12 @@ impl Wire {
             #[cfg(feature = "portable-ssh")]
             hops: Vec::new(),
         }
+    }
+    fn apply_negotiated(&mut self, neg: Negotiated) {
+        let max_body = (neg.max_body as usize).min(MAX_BODY);
+        self.negotiated = Some(neg);
+        self.incoming.max_body = max_body;
+        self.writer.0.max_body.store(max_body, Ordering::Release);
     }
     pub fn negotiated(&self) -> Negotiated {
         self.negotiated.unwrap_or(Negotiated {
@@ -717,7 +752,7 @@ impl Wire {
                         peer,
                     }));
                 };
-                self.negotiated = Some(neg);
+                self.apply_negotiated(neg);
                 Ok(())
             }
             Control::Incompatible(peer) => Err(anyhow::Error::new(ProtocolFailure::Incompatible {
@@ -739,7 +774,7 @@ impl Wire {
                 peer,
             }));
         };
-        self.negotiated = Some(neg);
+        self.apply_negotiated(neg);
         let reply = Requirements {
             features: neg.features,
             max_body: neg.max_body,
@@ -1252,6 +1287,163 @@ mod tests {
         assert!(wire2.writer().send(&frame2).await.is_err());
         assert!(wire2.finish().await.is_err());
         drop(rx2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gate1_resume_consistent_packet_budget() -> Result<()> {
+        let (tx, rx) = tokio::io::duplex(4 * WIRE_CHUNK_SIZE);
+        let mut receiver = Wire::new(rx);
+        let release = Arc::new(Notify::new());
+        let paused = Arc::new(Notify::new());
+        let mut sender = Wire::new(PauseFirstFlush {
+            inner: tx,
+            paused_once: false,
+            on_pause: paused.clone(),
+            release: release.clone(),
+            release_wait: None,
+        });
+        let send = tokio::spawn(async move {
+            let data =
+                xb_protocol::exchange::FileMessage::Data(0, vec![3; xb_protocol::exchange::CHUNK])
+                    .encode(3)?;
+            sender.send(&data).await
+        });
+        paused.notified().await;
+        interrupt_read(&mut receiver, WIRE_CHUNK_SIZE).await;
+        release.notify_one();
+        send.await??;
+        assert!(
+            receiver.read(xb_protocol::exchange::CHUNK).await.is_err(),
+            "original per-message budget was lost on cancellation between chunks"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gate1_agreed_body_budget() -> Result<()> {
+        let (a, b) = tokio::io::duplex(6 * 1024 * 1024);
+        let mut server = Wire::new(a);
+        let mut peer = Wire::new(b);
+        let mut requirements = Requirements::local();
+        requirements.max_body = 4 * 1024 * 1024;
+        peer.control(Control::Hello(requirements.clone())).await?;
+        let accepted = server.accept_hello().await;
+        let agreed = match peer.recv().await? {
+            Control::Incompatible(_) => return Ok(()),
+            Control::Welcome(r) => r,
+            _ => panic!("missing Welcome"),
+        };
+        accepted?;
+        assert_eq!(agreed.max_body, requirements.max_body);
+        let frame = xb_protocol::Frame {
+            stamp: Stamp { epoch: 3, frame: 1 },
+            base: 0,
+            size: xb_protocol::Size { w: 1280, h: 1024 },
+            ops: vec![xb_protocol::Op::Patch {
+                dst: xb_protocol::ROOT,
+                rect: xb_protocol::Size { w: 1280, h: 1024 }.full(),
+                bgra: vec![255; 1280 * 1024 * 4],
+            }],
+        };
+        let packet = xb_protocol::encode_frame(&frame)?;
+        assert!(
+            server.writer().send(&packet).await.is_err(),
+            "accepted {} bytes with agreed max_body {}",
+            packet.body.len(),
+            agreed.max_body
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_caps_are_isolated_and_negotiated_max_body_is_bidirectional() -> Result<()> {
+        // 1. Bulk's interrupted chunk-0 budget persists across an interleaved
+        // High packet without bleeding into the High lane.
+        let stamp_b = Stamp { epoch: 7, frame: 1 };
+        let stamp_h = Stamp { epoch: 7, frame: 2 };
+        let high_len = WIRE_CHUNK_SIZE + 128;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&Packet::encode_full_header(
+            1,
+            WIRE_LANE_BULK | WIRE_CHUNK_MORE | (WIRE_CHUNK_SIZE as u32),
+            0,
+            stamp_b,
+        ));
+        raw.extend(vec![1u8; WIRE_CHUNK_SIZE]);
+        raw.extend_from_slice(&Packet::encode_full_header(
+            34,
+            high_len as u32,
+            0,
+            stamp_h,
+        ));
+        raw.extend(vec![2u8; high_len]);
+        raw.extend_from_slice(&Packet::encode_full_header(
+            1,
+            WIRE_LANE_BULK | 64,
+            0,
+            stamp_b,
+        ));
+        raw.extend(vec![3u8; 64]);
+
+        let (mut tx, rx) = tokio::io::duplex(raw.len() + 1024);
+        let mut receiver = Wire::new(rx);
+        let c0_end = HEADER + WIRE_CHUNK_SIZE;
+        tx.write_all(&raw[..c0_end]).await?;
+        interrupt_read(&mut receiver, WIRE_CHUNK_SIZE).await;
+        tx.write_all(&raw[c0_end..]).await?;
+        let high_pkt = receiver.read(MAX_BODY).await?;
+        assert_eq!(high_pkt.tag, 34);
+        assert_eq!(high_pkt.body.len(), high_len);
+        assert!(receiver.read(MAX_BODY).await.is_err());
+
+        // 2. Negotiated max_body applies to pre-handshake cloned writers AND
+        // incoming reads (even when peer bypasses its Writer), while payloads
+        // at or below the negotiated cap still succeed.
+        let cap = 4 * 1024 * 1024;
+        let (a, mut b) = tokio::io::duplex(cap + 4096);
+        let mut server = Wire::new(a);
+        let pre_clone = server.writer();
+        let req = Requirements {
+            max_body: cap as u32,
+            ..Requirements::local()
+        };
+        let hello = Control::Hello(req).encode()?;
+        let mut hello_bytes = Vec::new();
+        hello.write(&mut hello_bytes)?;
+        b.write_all(&hello_bytes).await?;
+        server.accept_hello().await?;
+
+        let ok_pkt = Packet {
+            tag: 1,
+            flags: 0,
+            stamp: Stamp { epoch: 8, frame: 1 },
+            body: vec![0x42; cap],
+        };
+        let over_pkt = Packet {
+            tag: 1,
+            flags: 0,
+            stamp: Stamp { epoch: 8, frame: 2 },
+            body: vec![0x42; cap + 1],
+        };
+        assert!(pre_clone.send(&over_pkt).await.is_err());
+        assert!(server.writer().send(&over_pkt).await.is_err());
+        let mut ok_bytes = Vec::new();
+        ok_pkt.write(&mut ok_bytes)?;
+        let _welcome = b.read(&mut vec![0u8; 256]).await?;
+        let write_ok = tokio::spawn(async move {
+            b.write_all(&ok_bytes).await?;
+            let hdr = Packet::encode_full_header(
+                1,
+                WIRE_LANE_BULK | ((cap + 1) as u32),
+                0,
+                Stamp { epoch: 8, frame: 3 },
+            );
+            b.write_all(&hdr).await
+        });
+        assert_eq!(server.read(MAX_BODY).await?.body.len(), cap);
+        assert!(server.read(MAX_BODY).await.is_err());
+        write_ok.await??;
         Ok(())
     }
 
