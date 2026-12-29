@@ -68,9 +68,10 @@ Win32 的输入与图形走同一条双向主连接。发送端只在写一条�
 
 [GDI 呈现器](../client/src/win32/gdi.rs) 将本地已经按客户区尺寸生成的像素按不超过 1 MiB 的条带传给 `SetDIBitsToDevice`。扫描行不足或启动阶段检测到有内容的条带在窗口 DC 中回读为黑时，改用兼容位图和 `BitBlt`。窗口首帧会在 200 ms 后完整重绘一次，普通局部更新不会取消这次重绘。写入失败时最多再定时重绘三次。检查只在查看器自身的绘制区域内进行，不保存采样像素，无法观测外层 RDP 客户端的最终画面。
 
+- **DXGI Waitable SwapChain（`v1.1.0`）**：创建交换链时请求 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 并调用 `SetMaximumFrameLatency(1)` 将呈现队列压至 1 帧。遵循严格 1:1 `WAIT_OBJECT_0` 信号量令牌语义：每次实际 `Present` / `Present1` 前仅在 `WAIT_OBJECT_0` 时消费令牌，`WAIT_TIMEOUT`（`FRAME_LATENCY_WAIT_MS = 16` ms）时保留脏矩形并延后重试、不发 `Present`；`ResizeBuffers` 通过 `resize_swapchain_flags` 保留原创建标志；若驱动不支持或等待出错则平滑回退非 waitable 模式。
 - **GPU 两趟可分离缩放**：预计算 1D 滤波权重 LUT 纹理（`FilterLut`，Lanczos-2 缩小 / Catmull-Rom 放大，HLSL 着色器中零 `sin()` 调用），经中间纹理 `mid`（`MidTarget`）完成两趟可分离缩放。
 - **局部脏区呈现**：支持 `IDXGISwapChain1::Present1` 脏矩形呈现，并严格维护 `draw_rects` 契约——与重绘矩形保持完全一致。
-- **原生窗口层硬件合成**：为每个 `ARGB32` 窗口层维护独立的 GPU `ID3D11Texture2D`，通过硬件预乘 `PictOpOver` 混合与 Y-slab 不相交裁剪（scissor clips）直接合成至输出目标；CPU 回退路径使用 [scaler.rs](../client/src/scaler.rs) 的 `ScaledSurface`（14 位定点缓存权重，仅对可见视口和脏矩形重采样）。
+- **原生窗口层硬件合成**：为每个 `ARGB32` 窗口层维护独立的 GPU `ID3D11Texture2D`，通过硬件预乘 `PictOpOver` 混合与 Y-slab 不相交裁剪（scissor clips）直接合成至输出目标；CPU 回退路径使用 [scaler.rs](../client/src/scaler.rs) 的 `ScaledSurface`（14 位定点缓存权重，仅对可见视口和脏矩形重采样），GDI 与 D3D11 均以 `Desktop::visible_revision` 作为显示缓存键，确保同戳预览更新与叠加层清除不会误用旧图像。
 
 全屏时 `WH_KEYBOARD_LL` 钩子把 `Alt+Tab`、`Win`、`Alt+F4` 等系统键转发到远端，`F8` 是唯一的本地热键。点击菜单或开启尺寸跟随后，主连接在帧间申请更改远端根屏幕。Xvfb 在固定容量和步幅内切换可见区域，通过 RandR 通知应用。变更保留会话身份，更新目录，释放旧按键，重建像素基准和对象目录，已确认的新坐标系才能接收输入。仅使用一个远端输出，未模拟各显示器独立 DPI 和布局。
 
@@ -105,7 +106,7 @@ Win32 的输入与图形走同一条双向主连接。发送端只在写一条�
 
 离线核对可用 `python3 -B tests/capture.py --case windows --modes stock unified` 采集，再用 `target/release/xb-replay build/traces/windows unified` 对照原版 Xvfb。场景名还可选 `resources`、`raster` 和 `text`。实时核对用 `python3 -B tests/desktop.py --layers --masks`，该脚本的 `--masks` 会一并传入 `--pixmaps --raster`。
 
-发送端另有四个可独立启用的选项。`--delta` 维护一份按指令顺序更新的回放副本，比较行内短段并合并相邻变化。没有变化时可回复 Idle。`--image-cache` 在命令回放与前帧差分之后，使用至多 64 个专用离屏槽位和 16 MiB 预算缓存重复出现的残余图像矩形，摘要命中后经逐字节核对改为本地复制。`--xeda` 对较大的根屏幕补图尝试 64×64 索引色块，未缩小时保留原像素。`--compression` 选择整帧无损压缩策略（默认 `lz4`，可选 `zstd1`、`zstd4` 或按已确认帧有效带宽自动切换的 `auto`；Zstd 档位在采样检测到连续色调或抗锯齿渐变时对剩余原始补图启用可逆行内字节差分）。另外，`--numa`（默认 `auto`）在多路服务器上按会话轮询绑定 NUMA 节点并在启动前预检 `/dev/shm` 可用容量。`--profile eda` 一键启用上述无损图形复用、跨帧掩码、残余图像缓存、平移、XEDA、唤醒、自适应窗口与 `auto` 帧压缩。
+发送端另有四个可独立启用的选项。`--delta` 维护一份按指令顺序更新的回放副本，比较行内短段并合并相邻变化（`v1.1.0` 使用安全无 `unsafe` 的 `[u8; 32]` 自动向量化微内核做单遍 16 像素/64 字节块扫描，配合 `xb_shm_put_image_fast` 在 C 侧对 `MIT-SHM` 做 `64×64` 脏瓦片预过滤，大幅降低全屏 SHM 推送的读回与比较开销）。没有变化时可回复 Idle。`--image-cache` 在命令回放与前帧差分之后，使用至多 64 个专用离屏槽位和 16 MiB 预算缓存重复出现的残余图像矩形，摘要命中后经逐字节核对改为本地复制。`--xeda` 对较大的根屏幕补图尝试 64×64 索引色块，未缩小时保留原像素。`--compression` 选择整帧无损压缩策略（默认 `lz4`，可选 `zstd1`、`zstd4` 或按已确认帧有效带宽自动切换的 `auto`；`v1.1.0` 对 Zstd 档位启用 512 KiB 有界滑动窗口 `window_log = 19` 的流式 Zstd 帧 `ZSTD_STREAM` / `ZSTD_STREAM_RESET`，并在采样检测到连续色调或抗锯齿渐变时对剩余原始补图启用可逆行内字节差分）。另外，`--numa`（默认 `auto`）在多路服务器上按会话轮询绑定 NUMA 节点并在启动前预检 `/dev/shm` 可用容量。`--profile eda` 一键启用上述无损图形复用、跨帧掩码、残余图像缓存、平移、XEDA、唤醒、自适应窗口与 `auto` 帧压缩。
 
 ### 同一帧内连续移动
 
@@ -157,15 +158,16 @@ Win32 的输入与图形走同一条双向主连接。发送端只在写一条�
 
 Xpra 参考模块见[计划第 8 节](../PLAN.md#8-建议仓库结构与可复用资产)。设计独立实现，不包含 ETX 提取物、私有消息表或 Xpra 源码。ETX 观察只能解释试验设计，无法证明对方实际在线编码、策略或性能。
 
-### Phase 2 原生图形：A8 字形缓存与 Composite 窗口层
+### Phase 2 / v1.1 原生图形：字形缓存与 `XBL1` 窗口层
 
-- **XRender 8-bit A8 抗锯齿字形缓存**：服务端与定制 `Xvfb` 提取 XRender 8 位覆盖度字形，经 `Op::DefineAlphaGlyph`（12）写入 4096 项字典（`MAX_ALPHA_GLYPHS = 4096`，单字形边长 `1..=64`），再以 `Op::GlyphRun`（13）携带紧包围盒裁剪框与字形位置列表下发。客户端与 `xb-replay` 使用精确的 Pixman `UN8` 舍入公式执行 `PictOpOver`，避免把重复出现的抗锯齿文字作为大块像素反复上传。
-- **Composite `RedirectDrawManual` `ARGB32` 窗口层**：当未检测到外部合成器接管时，Xvfb 将顶层 `RedirectDrawManual` 窗口作为独立离屏 `ARGB32` 层捕获，使用与根/捕获/缓存空间严格不相交的编号（`LAYER_ID_BASE = 193`，最多 `MAX_LAYERS = 16` 层），通过 `Op::CreateLayer`（14）、`Op::UpdateLayer`（15）、`Op::DropLayer`（16）和 `Op::SetScene`（17）驱动。窗口移动仅更新 `SetScene` 坐标与 `XShape` `borderSize` 裁剪矩形，**实现零根画面读回**；变化唤醒（`ARM_WAKE = 64`）同时覆盖窗口层更新。外部合成器存在时自动共存，超出 16 层或资源预算时无缝回退到根画面路径。
+- **XRender 8-bit A8 与 LCD 亚像素字形缓存**：服务端与定制 `Xvfb` 提取 XRender 8 位灰度覆盖度字形，并在 `v1.1.0`（`FEAT_V11_GRAPHICS_STREAM`）新增 `A8R8G8B8` LCD 亚像素组件 Alpha 字形（`DefineAlphaGlyph` `width | 0x80`），经 `Op::DefineAlphaGlyph`（12）写入 4096 项字典（`MAX_ALPHA_GLYPHS = 4096`，单字形边长 `1..=64`），再以 `Op::GlyphRun`（13）携带紧包围盒裁剪框与字形位置列表下发。客户端与 `xb-replay` 使用精确的 Pixman `UN8` 舍入公式执行 `PictOpOver`，避免把重复出现的抗锯齿及次像素文字作为大块像素反复上传。
+- **Composite `RedirectDrawManual` 与 `RedirectDrawAutomatic` 原生 `XBL1` 窗口层**：当未检测到外部合成器接管时，Xvfb 将顶层 `RedirectDrawManual` `ARGB32` 窗口、隐式 depth-32 窗口以及自动重定向（`RedirectDrawAutomatic`）的顶层 depth-24 子窗口均纳入 `XBL1` 原生 GPU 层（depth-24 自动重定向层标记 `opaque = true`，与 `PictOpSrc` 语义一致），使用与根/捕获/缓存空间严格不相交的编号（`LAYER_ID_BASE = 193`，最多 `MAX_LAYERS = 16` 层），通过 `Op::CreateLayer`（14）、`Op::UpdateLayer`（15）、`Op::DropLayer`（16）和 `Op::SetScene`（17）驱动。窗口移动仅更新 `SetScene` 坐标与 `XShape` `borderSize` 裁剪矩形，**实现拖动零根画面读回**，同时保持 `DoGetImage` / `ProcShmGetImage` 叠加读取兼容性；变化唤醒（`ARM_WAKE = 64`）覆盖窗口层更新。外部合成器存在、超出 16 层或资源预算时无缝刷新（flush）并取消重定向，平滑回退到根画面路径。
 
-### Phase 3 能力：双层渐进帧、原生 QUIC 与 VirtualGL
+### Phase 3 / v1.1 能力：多流 QUIC、临时 `PREVIEW_FRAME`、流式 Zstd 与 VirtualGL
 
-- **双层渐进帧与 80 ms 无损收敛**（[server/src/live/render.rs](../server/src/live/render.rs)）：在拥塞或高抖动（`high_churn`）条件下，对边长 ≥ 128 px 且预览严格更小的更新矩形先下发半分辨率 `Op::PreviewPatch`（18，`sample_size = ceil(w/2) × ceil(h/2)`）。内置防饿死定时器保证即使持续有小更新（如光标闪烁），待收敛区域在经过 **`IDLE_CONVERGENCE_DELAY = 80 ms`** 后仍会发出精确无损 `Op::Patch` 逐像素收敛。离屏读回路径配有保守屏障，通过 `Underlay::advance_convergence` 推进收敛状态；出现状态失配或回滚时置位 `force_next_capture_reset`，强制下一帧从 `base=0` 重新建立采集基准。
-- **可选原生 QUIC 传输**（[crates/transport/QUIC.md](../crates/transport/QUIC.md)）：默认保持 TCP + TLS 1.3。为 `xb-server serve` / `node` / `ingress` 追加 `--quic` 后在同一地址端口额外监听 UDP（`ALPN = "xbr2"`，TLS 1.3，禁用 0-RTT，共用 CA / mTLS 设备证书 / TOFU 与登录配对流程）。客户端支持 `--quic HOST[:PORT]`、`--tls quic://...`、Windows 启动器 `quic://` 地址及集群 `--peer-node NAME=quic://...`；直连 QUIC 失败不会静默降级至 TCP。在缺少增强 UDP 选项的 Windows / Wine 套接字提供程序上自动使用基础 UDP 套接字承载同一 QUIC 流程（证书校验失败不触发重试）。
+- **双层渐进帧、临时 `PREVIEW_FRAME` 与 80 ms 无损收敛**（[server/src/live/render.rs](../server/src/live/render.rs)、[crates/raster/src/lib.rs](../crates/raster/src/lib.rs)）：在拥塞或高抖动（`high_churn`）条件下，对边长 ≥ 128 px 且预览严格更小的更新矩形先下发半分辨率 `Op::PreviewPatch`（18，`sample_size = ceil(w/2) × ceil(h/2)`）。`v1.1.0` 在多流 QUIC 上将纯预览帧拆分为独立单向流上的可丢弃 `PREVIEW_FRAME`（`tag = 4`）与可靠的零操作配对 `FRAME` 标记；客户端通过 `View::advance_or_preview` 立即唤醒展示、`Desktop::apply_ephemeral_preview` 写入与无损状态等价判定隔离的 `preview_overlay` 并递增 `visible_revision` 失效显示缓存，确保丢包或取消零像素漂移。内置防饿死定时器保证即使持续有小更新（如光标闪烁），待收敛区域在经过 **`IDLE_CONVERGENCE_DELAY = 80 ms`** 后仍会发出精确无损 `Op::Patch` 逐像素收敛。混合帧与非多流传输继续走可靠 `FRAME` 路径；出现状态失配或回滚时置位 `force_next_capture_reset`，强制下一帧从 `base=0` 重新建立采集基准。
+- **可选原生多流 QUIC 传输**（[crates/transport/QUIC.md](../crates/transport/QUIC.md)）：默认保持 TCP + TLS 1.3。为 `xb-server serve` / `node` / `ingress` 追加 `--quic` 后在同一地址端口额外监听 UDP（`ALPN = "xbr2"`，TLS 1.3，禁用 0-RTT，共用 CA / mTLS 设备证书 / TOFU 与登录配对流程）。`v1.1.0` 支持外部 QUIC 跳点逐跳协商（扩展位 `1 << 31`）的双可靠流（Stream 0 `High` + 8 B 依赖序号、Stream 1 `Bulk` + 16 B 依赖与 `preview_floor`）与服务端 `open_uni()`（`max_concurrent_uni_streams`：客户端 4，服务端 0）`RESET_STREAM(1)` 取消通道，配合非续发 `Receipt` 的 `retired_preview` 戳水位过滤排空后残留的过期预览。客户端支持 `--quic HOST[:PORT]`、`--tls quic://...`、Windows 启动器 `quic://` 地址及集群 `--peer-node NAME=quic://...`；直连 QUIC 失败不会静默降级至 TCP。在缺少增强 UDP 选项的 Windows / Wine 套接字提供程序上自动使用基础 UDP 套接字承载同一 QUIC 流程（证书校验失败不触发重试）。
+- **流式 Zstd 与 `MIT-SHM` 预过滤**：`crates/protocol` 对可靠 Zstd 实时帧启用有界 512 KiB 窗口（`window_log = 19`）的流式帧标志 `ZSTD_STREAM` / `ZSTD_STREAM_RESET`；`crates/raster` 采用安全无 `unsafe` 的 `[u8; 32]` 自动向量化块扫描微内核；`xserver` 新增 `xb_shm_put_image_fast` 在 C 侧对 `MIT-SHM` 执行 `64×64` 脏瓦片预过滤。
 - **VirtualGL GPU 加速联动**（[server/src/display/catalog.rs](../server/src/display/catalog.rs)）：`/etc/xbridge/profiles.d/*.conf` 支持 `opengl=auto|vgl|software`。`software` 强制软件 GLX；`auto` 在 `PATH` 存在可执行 `vglrun` 且 `/dev/dri/renderD*` 可读写时自动使用 `vglrun -d <render_node>` 包装启动，否则平滑回退默认环境；`vgl` 则严格要求 `vglrun` 与渲染节点就绪，缺失时拒绝启动并报错。
 
 ### 按回执限制在途数量
@@ -196,4 +198,4 @@ Xpra 参考模块见[计划第 8 节](../PLAN.md#8-建议仓库结构与可复�
 
 ## 能力边界
 
-实验探针限定小端、单屏、24 位真彩根屏幕（支持最多 16 个 `RedirectDrawManual` `ARGB32` Composite 窗口层）、32 位存储。离线标记仅用于隔离测试。实时改尺寸仅限服务端预留范围。部分平面和 XOR 已在约简后的实色及线段子集验证；XRender 8-bit A8 抗锯齿字形已通过字典与 `GlyphRun` 精确复现（Pixman `UN8` 舍入）。MIT-SHM PutImage、复杂线型和任意非实色绘制仍主要依赖最终像素补图（拥塞时可先发 `PreviewPatch`，80 ms 后无损收敛）。GLX 硬件加速通过 `profiles.d` 的 `opengl=auto|vgl|software` 按需接入 VirtualGL。映射内存的任意直接修改、软件光标、同一扩展请求内部的混合读写和意外 X Server 重置尚无通用正确性证明。线上桌面必须先用经过核对的像素路径，再单独启用已验证的操作。隐藏内容、其他用户资源及未初始化的内存不能通过推测性图像读取进入网络。
+实验探针限定小端、单屏、24 位真彩根屏幕（支持最多 16 个 `RedirectDrawManual` / `RedirectDrawAutomatic` `XBL1` 原生窗口层）、32 位存储。离线标记仅用于隔离测试。实时改尺寸仅限服务端预留范围。部分平面和 XOR 已在约简后的实色及线段子集验证；XRender 8-bit A8 及 `A8R8G8B8` LCD 亚像素组件 Alpha 字形已通过字典与 `GlyphRun` 精确复现（Pixman `UN8` 舍入）。`MIT-SHM` PutImage 通过 `xb_shm_put_image_fast` `64×64` 脏瓦片预过滤降低无效比对开销，复杂线型和任意非实色绘制仍主要依赖最终像素补图（拥塞时可先发 `PreviewPatch` / 临时 `PREVIEW_FRAME`，80 ms 后无损收敛）。GLX 硬件加速通过 `profiles.d` 的 `opengl=auto|vgl|software` 按需接入 VirtualGL。映射内存的任意直接修改、软件光标、同一扩展请求内部的混合读写和意外 X Server 重置尚无通用正确性证明。线上桌面必须先用经过核对的像素路径，再单独启用已验证的操作。隐藏内容、其他用户资源及未初始化的内存不能通过推测性图像读取进入网络。

@@ -122,8 +122,8 @@ def test_github_safe_preview_filenames_and_defaults() -> None:
     assert ver == bundle.VERSION
     assert '~' not in deb.DEB_NAME and deb.DEB_NAME == f'xbridge_{ver}.preview-1_amd64.deb'
     assert deb.DEB_VERSION == f'{ver}~preview-1'
-    assert '~' not in rpm.RPM_NAME and rpm.RPM_NAME == f'xbridge-{ver}.preview-2.el8.x86_64.rpm'
-    assert rpm.VERSION == f'{ver}~preview' and rpm.EVR == f'{ver}~preview-2.el8'
+    assert '~' not in rpm.RPM_NAME and rpm.RPM_NAME == f'xbridge-{ver}.preview-1.el8.x86_64.rpm'
+    assert rpm.VERSION == f'{ver}~preview' and rpm.EVR == f'{ver}~preview-1.el8'
 
     # Default compat mode on both .deb and .rpm builders (#06).
     assert 'compat: bool = True' in (ROOT / 'packaging/deb.py').read_text(encoding='utf-8')

@@ -281,7 +281,7 @@ def verify_rpm_package(dist,work,linux_archive,extracted_linux):
         require(rules==expected, f'unexpected remote PAM rules in {name}: {rules}')
     rebuilt=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm',epoch=epoch)
     require(candidate.read_bytes()==rebuilt.read_bytes(),'.rpm differs from its deterministic rebuild')
-    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-2.el8.x86_64.rpm','unexpected .rpm name')
+    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el8.x86_64.rpm','unexpected .rpm name')
     require(rpm_mod.VERSION==rpm_mod.deb.VERSION+'~preview','unexpected internal .rpm VERSION')
     data=candidate.read_bytes()
     require(data[:4]==bytes.fromhex('edabeedb'),'.rpm lead magic')

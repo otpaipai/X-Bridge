@@ -2,7 +2,7 @@
 
 [共享定义](../crates/protocol/src/lib.rs) · [编码](../crates/protocol/src/codec.rs) · [槽转换](../crates/capture/src/lib.rs) · [可选 QUIC 传输](../crates/transport/QUIC.md)
 
-从 `v1.0.0-preview` 起，X-Bridge 切换为全新的 **`XBR2`（`VERSION = 2`）** 字节流协议，与历史 `XBR1`（`0.9.x` 及更早版本）**不兼容**。已移除 v0.6–v0.9 遗留兼容层（`LegacyInput`、`connect_compatible` 以及旧版 `Welcome` 原样回显垫片），两端须配套使用 `XBR2` 构建。
+从 `v1.0.0-preview` 起，X-Bridge 切换为全新的 **`XBR2`（`VERSION = 2`）** 字节流协议，与历史 `XBR1`（`0.9.x` 及更早版本）**不兼容**。已移除 v0.6–v0.9 遗留兼容层（`LegacyInput`、`connect_compatible` 以及旧版 `Welcome` 原样回显垫片）。`v1.1.0-preview` 在 `XBR2` 上新增能力位 `FEAT_V11_GRAPHICS_STREAM = 1 << 23`（`NEGOTIATE = 0xffffff`），两端须配套使用 `1.1.0` 构建。
 
 所有数值为小端固定宽度，无隐式填充。下文未标明宽度的整数为 u32。坐标为紧凑 `i16`、宽高为 `u16` 且不为零（编码上限 `MAX_SIDE = 8192`），矩形 `Rect` 为 8 字节（`x:i16, y:i16, w:u16, h:u16`），复制项 `Blit` 为 12 字节（`sx:i16, sy:i16` 加 `Rect`），左闭右开、上闭下开。窗口可在屏幕外，传给根屏幕光栅化器前必须裁剪好。每个像素按 B、G、R、A 顺序占四字节，行自上而下、无额外行距。根屏幕（`ROOT`）保持不透明（A=255）；X11 depth 24 的未定义高字节只在槽转换时归一化；`ARGB32` 窗口层（`LAYER_ID_BASE = 193`）保留预乘 alpha 语义。
 
@@ -40,7 +40,9 @@
 
 类型 2 为 Applied，类型 3 为 Invalidate，均无正文，用同一个 epoch 和 frame 确认整个事务。失败粒度为整帧，保留本地诊断原因并请求完整重建。单帧模式只接受当前唯一在途帧的确认，重复、过早或过期的确认不推进基准。未知类型、标志、版本、错误长度和无法解析的消息返回错误，网络端可直接关闭损坏的流。不得把收包、入队或解码当作已经显示。
 
-除默认 TCP + TLS 1.3 外，`XBR2` 可选用原生 **QUIC** 传输（`--quic` / `quic://`，`ALPN = "xbr2"`，TLS 1.3，禁用 0-RTT，单条客户端发起双向流，沿用上述 48 KiB 分片、优先级调度、双向 `neg.max_body` 与中断毒化语义），详见 [crates/transport/QUIC.md](../crates/transport/QUIC.md)。
+类型 4 为临时预览帧 `PREVIEW_FRAME`（`tag = 4`），正文布局与 `FRAME` 相同但仅允许携带 `PreviewPatch`（op 18）等可丢弃叠加更新，不推进可靠基准、`frame` 确认或流水额度。在多流 QUIC 上由服务端经独立单向流非阻塞发送，并与可靠的零操作配对 `FRAME` 标记配合，通过 `Desktop::apply_ephemeral_preview` 写入独立 `preview_overlay` 叠加层（不参与无损状态等价比较），确保丢包或取消后零像素漂移。
+
+除默认 TCP + TLS 1.3 外，`XBR2` 可选用原生 **QUIC** 传输（`--quic` / `quic://`，`ALPN = "xbr2"`，TLS 1.3，禁用 0-RTT）。`v1.1.0-preview` 支持外部 QUIC 跳点逐跳协商（扩展位 `1 << 31`）的**多流布局**：Stream 0（`High`，8 B 依赖序号）与 Stream 1（`Bulk`，魔数 `XBL2`，8 B 依赖序号 + 8 B `preview_floor`）物理隔离控制与大帧/文件流，并由服务端经 `open_uni()` 发送可取消（`RESET_STREAM(1)`）的 `PREVIEW_FRAME`（`tag = 4`），配合非续发 `Receipt` 的 `retired_preview` 水位防止排空后陈旧预览进入控制读路径。详见 [crates/transport/QUIC.md](../crates/transport/QUIC.md)。
 
 ## 控制、输入与实时画面
 
@@ -90,7 +92,7 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 
 输入与图形使用同一个双向认证字节流，无需第二次登录。客户端串行写出完整上行消息，避免 Input、Poll 和 Applied 互相穿插。服务端单读者按顺序分发，编码、发送帧或等待 Applied 期间仍能处理输入，无额外输入 ACK，后续图形响应不代表特定输入已在应用中生效。每次等待下一条控制消息或 ACK 的 30 秒限时不会被 Input 续期。断线后取消的异步任务在取得显示锁时仍须检查原控制权。CLI 默认将输入附在 Poll 上以便逐次实验，也可使用 `observe --separate-input`。
 
-实时类型 1 的标志低两位选择整帧无损压缩：0 为未压缩，1 为 LZ4 原始块，2 为单个 RFC 8878 Zstandard 帧；两种压缩都在原始帧正文前加 u32 展开长度，且只有编码后严格更小时使用。标志位 4（`ROW_DELTA`，仅与 Zstd 组合为标志 6）表示帧内所有宽至少 4、至少 1024 字节的原始 tag 5 补图已按行执行可逆水平通道字节差分。接收端先核对类型、标志、单帧边界、上限和展开长度，再按固定预算解码并还原差分，实际长度必须相等。普通 Poll 的图像提交后回复 Applied。依赖失效时请求完整新基准。
+实时类型 1 的标志低两位选择整帧无损压缩：0 为未压缩，1 为 LZ4 原始块，2 为单个 RFC 8878 Zstandard 帧；两种压缩都在原始帧正文前加 u32 展开长度，且只有编码后严格更小时使用。标志位 4（`ROW_DELTA`，仅与 Zstd 组合为标志 6）表示帧内所有宽至少 4、至少 1024 字节的原始 tag 5 补图已按行执行可逆水平通道字节差分。`v1.1.0-preview` 新增流式 Zstd 标志位 `ZSTD_STREAM = 8` 与 `ZSTD_STREAM_RESET = 16`（有界 512 KiB 滑动窗口 `window_log = 19`）：首帧、重置、`base = 0`、窗口/档位变化或发生回退时携带 `ZSTD | ZSTD_STREAM | ZSTD_STREAM_RESET` 重置上下文，后续连续帧以 `EndOp::Flush` 携带 `ZSTD | ZSTD_STREAM` 跨帧复用窗口词典。接收端先核对类型、标志、单帧边界、上限和展开长度，再按固定预算解码并还原差分，实际长度必须相等。普通 Poll 的图像提交后回复 Applied。依赖失效时请求完整新基准。
 
 ### 身份、集群、设备与策略消息（80–103）
 
@@ -122,7 +124,7 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 
 ### 能力协商
 
-基础能力集合已统一为 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x7fffff`（包含 `BASE_FEATURES = 0x1fff` 与下列全部扩展位，不再保留 v0.6–v0.9 局部能力子集兼容）：`0x01` 包含基础指令和无损实时帧，`0x02` 为 Logic、Line，`0x04` 为 DefineMask、Mask，`0x08` 为 XEDA，`0x10` 为光标，`0x20` 为附加通道，`0x40` 为动态尺寸，`0x80` 为独立输入消息，`0x100` 为有界流水发送，`0x200` 为无损 Scroll，`0x400` 为下载限速，`0x800` 为 Zstd 与可逆行内字节差分帧编码，`0x1000` 为跨帧掩码引用。可选能力位定义如下（`XBR2` 下全部为必选基线）：
+基础能力集合已统一为 `MIN_COMPAT_FEATURES = NEGOTIATE = 0xffffff`（`v1.0.0` 为 `0x7fffff`，`v1.1.0` 新增 `FEAT_V11_GRAPHICS_STREAM = 1 << 23`；包含 `BASE_FEATURES = 0x1fff` 与下列全部扩展位，不再保留 v0.6–v0.9 局部能力子集兼容）：`0x01` 包含基础指令和无损实时帧，`0x02` 为 Logic、Line，`0x04` 为 DefineMask、Mask，`0x08` 为 XEDA，`0x10` 为光标，`0x20` 为附加通道，`0x40` 为动态尺寸，`0x80` 为独立输入消息，`0x100` 为有界流水发送，`0x200` 为无损 Scroll，`0x400` 为下载限速，`0x800` 为 Zstd 与可逆行内字节差分帧编码，`0x1000` 为跨帧掩码引用。可选能力位定义如下（`XBR2` 下全部为必选基线）：
 
 | 位 | 名称 | 引入版本 | 内容 |
 |---|---|---|---|
@@ -136,10 +138,11 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 | `0x100000` | `FEAT_FILE_TREE` | 0.9.5 | 单方向批次与逐级目录操作（60–63） |
 | `0x200000` | `FEAT_FILE_RESUME` | 0.9.5 | 文件前缀校验与断点续传（66–71） |
 | `0x400000` | `FEAT_FILE_MANAGE` | 0.9.5 | 交换目录内的版本核对与单项操作（72–74） |
+| `0x800000` | `FEAT_V11_GRAPHICS_STREAM` | 1.1 | LCD 亚像素组件 Alpha 字形（`width | 0x80`）、512 KiB 流式 Zstd（`ZSTD_STREAM` / `ZSTD_STREAM_RESET`）与临时 `PREVIEW_FRAME`（`tag = 4`） |
 
-实现能力与服务端实际启用的优化开关分离。
+实现能力与服务端实际启用的优化开关分离。外部 QUIC 多流布局使用独立的逐跳位 31（`1 << 31`），不计入 `NEGOTIATE`。
 
-`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x7fffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
+`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = NEGOTIATE = 0xffffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。`v1.0.0`（`0x7fffff`）与 `v1.1.0`（`0xffffff`）因缺失位 23 不会互通，升级时请同步更新客户端、网关与服务端。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
 
 历史 `XBR1`（`0.9.x` 及更早版本）连接、`LegacyInput`、0.6.0/0.7.0 原样回显垫片以及 `connect_compatible` 重试逻辑已在 `XBR2` 中移除。旧版客户端收到 `Incompatible` 或因魔数不符断开连接，升级时请同步更新客户端、网关与服务端。
 
@@ -226,7 +229,7 @@ DLP 策略在服务端执行：禁止 s2c 时 Read 返回 Unsupported，Watch �
 | 9 | Mask | `rect,index,fg,bg`。在矩形左上角对齐并沿两轴重复，1 写入 fg，0 写入 bg。颜色均为 24 位，bg 也可取 `0xffffffff` 保留原像素 |
 | 10 | XEDA | 仅限根屏幕。`rect,len` 和 len 个 **XEDA v3**（`b"XEDA\x03\x00"`）字节。解码为同位置的不透明 Patch |
 | 11 | Scroll | 仅限根屏幕增量帧。`rect,dx:i32,dy:i32,key,len`，随后是原始 BGRA 或 XEDA v3 |
-| 12 | `DefineAlphaGlyph` | 仅限 `ROOT`。`index:u16, width:u8, height:u8` 及 `width × height` 字节 8-bit A8 覆盖度。维护 4096 项字典（`MAX_ALPHA_GLYPHS = 4096`），单字形边长 1–64（`MAX_ALPHA_GLYPH_SIDE = 64`） |
+| 12 | `DefineAlphaGlyph` | 仅限 `ROOT`。`index:u16, width:u8, height:u8` 及像素覆盖度。维护 4096 项字典（`MAX_ALPHA_GLYPHS = 4096`），单字形边长 1–64（`MAX_ALPHA_GLYPH_SIDE = 64`）。`width` 最高位 `0x80` 置位时（`v1.1.0` `FEAT_V11_GRAPHICS_STREAM`）表示 XRender `A8R8G8B8` LCD 亚像素组件 Alpha 字形（每像素 3/4 字节通道覆盖度），否则为 8-bit A8 灰度覆盖度 |
 | 13 | `GlyphRun` | `dst` 可为 `ROOT` 或窗口层。紧凑紧包围盒裁剪 `rect`, `fg:u32`（24 位 RGB）, `count:u16`（最多 `MAX_GLYPH_RUN = 4096`），后接 count 项 `index:u16, x:i16, y:i16`。逐字形按 Pixman `UN8` 舍入语义执行 `PictOpOver` |
 | 14 | `CreateLayer` | `dst` 为窗口层句柄（`id >= LAYER_ID_BASE = 193`），`w:u16, h:u16, opaque:u8`。创建最多 16 个（`MAX_LAYERS = 16`）`ARGB32` 窗口层 |
 | 15 | `UpdateLayer` | `dst` 为窗口层句柄，紧凑 `rect`, `len:u32` 及原始预乘 ARGB32（`len == 0`）或 XEDA v3 字节（`len > 0`） |
