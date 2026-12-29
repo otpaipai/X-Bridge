@@ -362,13 +362,7 @@ impl Incoming {
                     end,
                     has_more,
                 } => {
-                    let lane_cap = self
-                        .slot(lane)
-                        .as_ref()
-                        .unwrap()
-                        .cap
-                        .min(cap)
-                        .min(max_body);
+                    let lane_cap = self.slot(lane).as_ref().unwrap().cap.min(cap).min(max_body);
                     self.slot_mut(lane).as_mut().unwrap().cap = lane_cap;
                     ensure!(end <= lane_cap, "partial packet exceeds read limit");
                     let pos = start + self.filled;
@@ -1160,8 +1154,9 @@ mod tests {
             stamp: Stamp { epoch: 2, frame: 9 },
             body: vec![3; WIRE_CHUNK_SIZE * 2],
         };
-        let urgent = xb_protocol::window::Receipt::new(Stamp { epoch: 2, frame: 8 }, 42, true, true)
-            .encode()?;
+        let urgent =
+            xb_protocol::window::Receipt::new(Stamp { epoch: 2, frame: 8 }, 42, true, true)
+                .encode()?;
         let mut bulk = Box::pin(wr.send(&frame));
         assert!(step(bulk.as_mut()).await.is_pending());
         let mut high = Box::pin(wr.send(&urgent));
@@ -1371,12 +1366,7 @@ mod tests {
             stamp_b,
         ));
         raw.extend(vec![1u8; WIRE_CHUNK_SIZE]);
-        raw.extend_from_slice(&Packet::encode_full_header(
-            34,
-            high_len as u32,
-            0,
-            stamp_h,
-        ));
+        raw.extend_from_slice(&Packet::encode_full_header(34, high_len as u32, 0, stamp_h));
         raw.extend(vec![2u8; high_len]);
         raw.extend_from_slice(&Packet::encode_full_header(
             1,
