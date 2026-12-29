@@ -12,7 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 use xb_protocol::{
-    HEADER, MAX_BODY, Op, ROOT, Stamp, applied,
+    HEADER, Handle, LayerPlacement, MAX_BODY, MICRO_HEADER, Op, Packet, ROOT, Rect, Size, Stamp,
+    applied,
     control::{
         Control, Denial, DlpPolicy, FEAT_MFA_DLP, Id, Info, MAX_CONTROL, ShadowAccess, Ticket,
     },
@@ -22,8 +23,18 @@ use xb_protocol::{
     },
     window::{Receipt, Window},
 };
-use xb_raster::Desktop;
-use xb_transport::Wire;
+use xb_raster::{Desktop, LayerInfo};
+use xb_transport::{WIRE_CHUNK_SIZE, Wire, is_bulk_tag};
+
+fn packet_wire_bytes(p: &Packet) -> usize {
+    if !is_bulk_tag(p.tag) && p.can_use_micro_header() {
+        MICRO_HEADER + p.body.len()
+    } else if p.body.is_empty() {
+        HEADER
+    } else {
+        p.body.len().div_ceil(WIRE_CHUNK_SIZE) * HEADER + p.body.len()
+    }
+}
 
 /// Maximum silence permitted on an active live desktop stream before treating
 /// the peer or network path as stalled (`Window` sends ~128 ms idle heartbeats).
@@ -184,6 +195,51 @@ impl View {
     pub fn completed(&self) -> bool {
         self.completed
     }
+
+    pub fn layers(&self) -> Vec<LayerInfo> {
+        self.desktop.read().unwrap().layers().collect()
+    }
+
+    pub fn scene(&self) -> Vec<LayerPlacement> {
+        self.desktop.read().unwrap().scene().to_vec()
+    }
+
+    pub fn layer_data(&self, handle: Handle) -> Option<Vec<u8>> {
+        self.desktop
+            .read()
+            .unwrap()
+            .layer_data(handle)
+            .map(<[u8]>::to_vec)
+    }
+
+    /// Pending `ROOT`-only dirty rectangles since the last damage drain.
+    /// `None` means a full `ROOT` upload is needed or no damage tracker is attached.
+    pub fn root_dirty(&self) -> Option<Vec<Rect>> {
+        let damage = self.damage.as_ref()?.lock().unwrap();
+        damage
+            .root_source_rects(self.session.size)
+            .map(<[Rect]>::to_vec)
+    }
+
+    /// Pending per-layer dirty rectangles since the last damage drain.
+    /// `None` means no damage tracker is attached.
+    pub fn layer_updates(&self) -> Option<Vec<crate::damage::LayerDirty>> {
+        let damage = self.damage.as_ref()?.lock().unwrap();
+        Some(damage.layer_dirty())
+    }
+
+    /// Returns composited desktop pixels (layers over `ROOT`). When `scene` is
+    /// empty, reads `ROOT` without taking a write lock or populating the
+    /// compositor cache.
+    pub fn composited_bgra(&self) -> Option<(Size, Vec<u8>)> {
+        let guard = self.desktop.read().unwrap();
+        if guard.scene().is_empty() {
+            return guard.image().map(|(s, p)| (s, p.to_vec()));
+        }
+        drop(guard);
+        let mut guard = self.desktop.write().unwrap();
+        guard.composited_bgra().map(|(s, p)| (s, p.to_vec()))
+    }
     /// A policy refusal leaves the connection and the confirmed access intact.
     pub async fn set_shadow_access(
         &mut self,
@@ -335,11 +391,11 @@ impl View {
                         self.cursor = Some(cursor);
                     }
                     self.cursor_changes += 1;
-                    self.cursor_bytes += HEADER + p.body.len();
+                    self.cursor_bytes += packet_wire_bytes(&p);
                 }
                 ASSIST => {
                     self.assist = AssistNotice::parse(&p, previous)?;
-                    self.bytes += HEADER + p.body.len();
+                    self.bytes += packet_wire_bytes(&p);
                 }
                 _ => break p,
             }
@@ -351,7 +407,7 @@ impl View {
             self.draining = false;
             return Ok(false);
         }
-        let wire_bytes = HEADER + p.body.len();
+        let wire_bytes = packet_wire_bytes(&p);
         self.bytes += wire_bytes;
         self.rate
             .observe(wire_bytes, read_started.elapsed().as_micros() as u64);
@@ -438,7 +494,7 @@ impl View {
         {
             self.timing = Some(FrameTiming {
                 frame: self.base.frame,
-                bytes: HEADER + p.body.len(),
+                bytes: wire_bytes,
                 start,
                 received,
                 decoded,
@@ -831,5 +887,197 @@ fn access_name(access: ShadowAccess) -> &'static str {
     match access {
         ShadowAccess::ViewOnly => "view",
         ShadowAccess::SharedInput => "input",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_wire_bytes_matches_micro_full_and_chunked_headers() {
+        let micro = Packet {
+            tag: xb_protocol::live::IDLE,
+            flags: 0,
+            stamp: Stamp { epoch: 1, frame: 2 },
+            body: vec![0; 16],
+        };
+        assert_eq!(packet_wire_bytes(&micro), MICRO_HEADER + 16);
+
+        let bulk_small = Packet {
+            tag: xb_protocol::FRAME,
+            flags: 0,
+            stamp: Stamp { epoch: 1, frame: 2 },
+            body: vec![0; 16],
+        };
+        assert_eq!(packet_wire_bytes(&bulk_small), HEADER + 16);
+
+        let bulk_empty = Packet {
+            tag: xb_protocol::FRAME,
+            flags: 0,
+            stamp: Stamp { epoch: 1, frame: 2 },
+            body: Vec::new(),
+        };
+        assert_eq!(packet_wire_bytes(&bulk_empty), HEADER);
+
+        let bulk_chunked = Packet {
+            tag: xb_protocol::FRAME,
+            flags: 0,
+            stamp: Stamp { epoch: 1, frame: 2 },
+            body: vec![0; WIRE_CHUNK_SIZE + 1],
+        };
+        assert_eq!(
+            packet_wire_bytes(&bulk_chunked),
+            2 * HEADER + WIRE_CHUNK_SIZE + 1
+        );
+    }
+
+    #[test]
+    fn view_exposes_layers_scene_dirty_and_zero_copy_composited() {
+        let size = Size { w: 16, h: 16 };
+        let mut desktop = Desktop::new(1).unwrap();
+        let root_px = [10, 20, 30, 255].repeat(size.pixels().unwrap());
+        desktop
+            .apply(&xb_protocol::Frame {
+                stamp: Stamp { epoch: 1, frame: 1 },
+                base: 0,
+                size,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: root_px.clone(),
+                }],
+            })
+            .unwrap();
+        let damage = Arc::new(std::sync::Mutex::new(crate::damage::Damage::default()));
+        damage.lock().unwrap().committed(&xb_protocol::Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![],
+        });
+        let view = View {
+            damage: Some(Arc::clone(&damage)),
+            session: Info {
+                id: Id([0; 16]),
+                name: "test".to_owned(),
+                epoch: 1,
+                busy: false,
+                live: true,
+                size,
+            },
+            desktop: Arc::new(RwLock::new(desktop)),
+            base: Stamp { epoch: 1, frame: 1 },
+            tail: Stamp { epoch: 1, frame: 1 },
+            pending: 0,
+            receipt_serial: 0,
+            draining: false,
+            frames: 1,
+            bytes: 0,
+            copies: 0,
+            copied_pixels: 0,
+            patched_pixels: 0,
+            restored_pixels: 0,
+            resets: 1,
+            compressed: 0,
+            lz4_frames: 0,
+            zstd_frames: 0,
+            delta_frames: 0,
+            last_flags: 0,
+            rate: RateEstimator::default(),
+            codec_scratch: LiveCodecScratch::new(),
+            cursor: None,
+            assist: AssistNotice::default(),
+            shadow_access: None,
+            dlp: DlpPolicy::default(),
+            cursor_changes: 0,
+            cursor_bytes: 0,
+            measure: false,
+            timing: None,
+            completed: false,
+        };
+        assert!(view.layers().is_empty());
+        assert!(view.scene().is_empty());
+        assert!(view.root_dirty().is_none());
+        assert_eq!(view.composited_bgra(), Some((size, root_px)));
+
+        let _ = damage.lock().unwrap().take_pending();
+        let layer = Handle {
+            id: 2,
+            generation: 2,
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            size: Size { w: 4, h: 4 },
+        };
+        let layer_px = [100, 50, 25, 128].repeat(16);
+        let f2 = xb_protocol::Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size,
+            ops: vec![
+                Op::CreateLayer {
+                    layer,
+                    size: Size { w: 4, h: 4 },
+                    opaque: false,
+                },
+                Op::UpdateLayer {
+                    layer,
+                    rect,
+                    data: layer_px.clone(),
+                },
+                Op::SetScene(vec![LayerPlacement {
+                    layer,
+                    x: 2,
+                    y: 3,
+                    clip: vec![],
+                    opacity: 255,
+                }]),
+            ],
+        };
+        view.desktop.write().unwrap().apply(&f2).unwrap();
+        damage.lock().unwrap().committed(&f2);
+        assert_eq!(view.layers().len(), 1);
+        assert_eq!(view.scene().len(), 1);
+        assert_eq!(view.layer_data(layer), Some(layer_px));
+        assert_eq!(view.root_dirty(), Some(vec![]));
+        assert_eq!(
+            view.layer_updates(),
+            Some(vec![crate::damage::LayerDirty {
+                handle: layer,
+                rects: None,
+            }])
+        );
+        let (_, comp) = view.composited_bgra().unwrap();
+        let off = (3 * 16 + 2) * 4;
+        assert_ne!(&comp[off..off + 4], &[10, 20, 30, 255]);
+
+        let _ = damage.lock().unwrap().take_pending();
+        let sub = Rect {
+            x: 1,
+            y: 1,
+            size: Size { w: 2, h: 2 },
+        };
+        let f3 = xb_protocol::Frame {
+            stamp: Stamp { epoch: 1, frame: 3 },
+            base: 2,
+            size,
+            ops: vec![Op::UpdateLayer {
+                layer,
+                rect: sub,
+                data: [10, 200, 10, 255].repeat(4),
+            }],
+        };
+        view.desktop.write().unwrap().apply(&f3).unwrap();
+        damage.lock().unwrap().committed(&f3);
+        assert_eq!(view.root_dirty(), Some(vec![]));
+        assert_eq!(
+            view.layer_updates(),
+            Some(vec![crate::damage::LayerDirty {
+                handle: layer,
+                rects: Some(vec![sub]),
+            }])
+        );
     }
 }

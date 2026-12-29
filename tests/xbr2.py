@@ -43,6 +43,131 @@ BASE_FEATURES = 0x1FFF
 NEGOTIATE = 0x7FFFFF
 MIN_COMPAT_FEATURES = NEGOTIATE
 
+ROOT_HANDLE = (0, 1)
+OP_ALPHA_GLYPH_DEF = 12
+OP_GLYPH_RUN = 13
+OP_CREATE_LAYER = 14
+OP_UPDATE_LAYER = 15
+OP_DROP_LAYER = 16
+OP_SET_SCENE = 17
+
+_OP_HDR = struct.Struct('<III')
+_GLYPH_DEF = struct.Struct('<HBB')
+_GLYPH_RUN_TAIL = struct.Struct('<IH')
+_GLYPH_ITEM = struct.Struct('<Hhh')
+_CREATE_LAYER = struct.Struct('<HHB')
+_SCENE_COUNT = struct.Struct('<H')
+_SCENE_ENTRY = struct.Struct('<IIhhBH')
+_U32 = struct.Struct('<I')
+
+
+def pack_op_alpha_glyph_def(index: int, width: int, height: int, alpha: bytes) -> bytes:
+    if len(alpha) != width * height:
+        raise ValueError(('alpha length mismatch', len(alpha), width, height))
+    return _OP_HDR.pack(OP_ALPHA_GLYPH_DEF, *ROOT_HANDLE) + _GLYPH_DEF.pack(index, width, height) + alpha
+
+
+def pack_op_glyph_run(
+    dst: tuple[int, int],
+    clip: tuple[int, int, int, int],
+    fg: int,
+    glyphs: list[tuple[int, int, int]],
+) -> bytes:
+    parts = [_OP_HDR.pack(OP_GLYPH_RUN, *dst), pack_rect(*clip), _GLYPH_RUN_TAIL.pack(fg, len(glyphs))]
+    parts.extend(_GLYPH_ITEM.pack(idx, x, y) for idx, x, y in glyphs)
+    return b''.join(parts)
+
+
+def pack_op_create_layer(layer: tuple[int, int], w: int, h: int, opaque: bool) -> bytes:
+    return _OP_HDR.pack(OP_CREATE_LAYER, *layer) + _CREATE_LAYER.pack(w, h, int(bool(opaque)))
+
+
+def pack_op_update_layer(
+    layer: tuple[int, int],
+    rect: tuple[int, int, int, int],
+    data: bytes,
+    compressed: bool = False,
+) -> bytes:
+    enc_len = len(data) if compressed else 0
+    return _OP_HDR.pack(OP_UPDATE_LAYER, *layer) + pack_rect(*rect) + _U32.pack(enc_len) + data
+
+
+def pack_op_drop_layer(layer: tuple[int, int]) -> bytes:
+    return _OP_HDR.pack(OP_DROP_LAYER, *layer)
+
+
+def pack_op_set_scene(
+    placements: list[tuple[tuple[int, int], int, int, int, list[tuple[int, int, int, int]]]],
+) -> bytes:
+    parts = [_OP_HDR.pack(OP_SET_SCENE, *ROOT_HANDLE), _SCENE_COUNT.pack(len(placements))]
+    for layer, x, y, opacity, clips in placements:
+        parts.append(_SCENE_ENTRY.pack(layer[0], layer[1], x, y, opacity, len(clips)))
+        parts.extend(pack_rect(*c) for c in clips)
+    return b''.join(parts)
+
+
+def decode_phase2_op(buf: bytes | bytearray | memoryview, offset: int = 0) -> tuple[dict, int]:
+    """Decode one Phase 2 op (12..=17) starting at `offset`, returning `(op_dict, next_offset)`."""
+    tag, dst_id, dst_gen = _OP_HDR.unpack_from(buf, offset)
+    pos = offset + _OP_HDR.size
+    dst = (dst_id, dst_gen)
+    mv = memoryview(buf)
+    if tag == OP_ALPHA_GLYPH_DEF:
+        if dst != ROOT_HANDLE:
+            raise ValueError(('bad alpha glyph target', dst))
+        index, width, height = _GLYPH_DEF.unpack_from(mv, pos)
+        pos += _GLYPH_DEF.size
+        n = width * height
+        alpha = bytes(mv[pos:pos + n])
+        if len(alpha) != n:
+            raise ValueError('truncated alpha glyph')
+        return {'op': 'alpha_glyph_def', 'index': index, 'width': width, 'height': height, 'alpha': alpha}, pos + n
+    if tag == OP_GLYPH_RUN:
+        clip = unpack_rect(mv, pos)
+        pos += RECT.size
+        fg, count = _GLYPH_RUN_TAIL.unpack_from(mv, pos)
+        pos += _GLYPH_RUN_TAIL.size
+        glyphs = []
+        for _ in range(count):
+            glyphs.append(_GLYPH_ITEM.unpack_from(mv, pos))
+            pos += _GLYPH_ITEM.size
+        return {'op': 'glyph_run', 'dst': dst, 'clip': clip, 'fg': fg, 'glyphs': glyphs}, pos
+    if tag == OP_CREATE_LAYER:
+        w, h, opaque = _CREATE_LAYER.unpack_from(mv, pos)
+        pos += _CREATE_LAYER.size
+        if opaque not in (0, 1):
+            raise ValueError(('invalid layer opaque flag', opaque))
+        return {'op': 'create_layer', 'layer': dst, 'w': w, 'h': h, 'opaque': bool(opaque)}, pos
+    if tag == OP_UPDATE_LAYER:
+        rect = unpack_rect(mv, pos)
+        pos += RECT.size
+        (enc_len,) = _U32.unpack_from(mv, pos)
+        pos += _U32.size
+        raw_len = rect[2] * rect[3] * 4
+        n = enc_len if enc_len else raw_len
+        data = bytes(mv[pos:pos + n])
+        if len(data) != n:
+            raise ValueError('truncated update_layer payload')
+        return {'op': 'update_layer', 'layer': dst, 'rect': rect, 'compressed': enc_len != 0, 'data': data}, pos + n
+    if tag == OP_DROP_LAYER:
+        return {'op': 'drop_layer', 'layer': dst}, pos
+    if tag == OP_SET_SCENE:
+        if dst != ROOT_HANDLE:
+            raise ValueError(('bad set_scene target', dst))
+        (count,) = _SCENE_COUNT.unpack_from(mv, pos)
+        pos += _SCENE_COUNT.size
+        placements = []
+        for _ in range(count):
+            lid, lgen, x, y, opacity, clip_count = _SCENE_ENTRY.unpack_from(mv, pos)
+            pos += _SCENE_ENTRY.size
+            clips = []
+            for _ in range(clip_count):
+                clips.append(unpack_rect(mv, pos))
+                pos += RECT.size
+            placements.append({'layer': (lid, lgen), 'x': x, 'y': y, 'opacity': opacity, 'clip': clips})
+        return {'op': 'set_scene', 'placements': placements}, pos
+    raise ValueError(('unsupported phase2 opcode', tag))
+
 
 def is_bulk_tag(tag: int) -> bool:
     return tag == TAG_FRAME or (48 <= tag <= 63) or (66 <= tag <= 74)

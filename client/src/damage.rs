@@ -1,16 +1,38 @@
 //! Damage in committed desktop coordinates. Coalescing a wake-up must not
 //! lose earlier writes. Resource-only packets do not change the root image.
 use crate::interaction::Viewport;
-use xb_protocol::{Frame, Op, ROOT, Rect, Segment, Size};
+use std::collections::BTreeMap;
+use xb_protocol::{Frame, Handle, LayerPlacement, Op, ROOT, Rect, Segment, Size};
+use xb_raster::placement_bounds;
 
 const MAX_REGIONS: usize = 16;
 const CLUSTER_WASTE_LIMIT: u64 = 4096;
+
+/// Dirty rectangles recorded against a single live compositing layer since
+/// the last drain. `rects: None` requires a full layer texture upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerDirty {
+    pub handle: Handle,
+    pub rects: Option<Vec<Rect>>,
+}
+
+#[derive(Clone, Default)]
+struct RectSet {
+    full: bool,
+    rects: Vec<Rect>,
+}
 
 #[derive(Default)]
 pub struct Damage {
     size: Option<Size>,
     full: bool,
     rects: Vec<Rect>,
+    root_full: bool,
+    root_rects: Vec<Rect>,
+    layer_dirty: BTreeMap<u32, (u32, RectSet)>,
+    surfaces: BTreeMap<u32, u32>,
+    layers: BTreeMap<u32, (u32, Size)>,
+    scene: Vec<LayerPlacement>,
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -51,63 +73,184 @@ fn line_bounds(s: Segment, size: Size) -> Option<Rect> {
     })
 }
 
+fn clip_rect_i64(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = i64::from(a.x).max(i64::from(b.x));
+    let y0 = i64::from(a.y).max(i64::from(b.y));
+    let x1 = (i64::from(a.x) + i64::from(a.size.w)).min(i64::from(b.x) + i64::from(b.size.w));
+    let y1 = (i64::from(a.y) + i64::from(a.size.h)).min(i64::from(b.y) + i64::from(b.size.h));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    Some(Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        size: Size {
+            w: (x1 - x0) as u32,
+            h: (y1 - y0) as u32,
+        },
+    })
+}
+
+fn mark_in(full: &mut bool, rects: &mut Vec<Rect>, mut rect: Rect, size: Size) {
+    if *full {
+        return;
+    }
+    if rect.checked(size).is_err() || rect.size == size {
+        *full = true;
+        rects.clear();
+        return;
+    }
+    let mut i = 0;
+    while i < rects.len() {
+        let other = rects[i];
+        let joined = union(rect, other);
+        // Merge adjacent spans without paying for distant empty corners.
+        if area(joined) <= area(rect) + area(other) {
+            rect = joined;
+            rects.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    rects.push(rect);
+    if rects.len() > MAX_REGIONS {
+        // Merge the closest pair by dead-area growth instead of collapsing
+        // unrelated screen corners into a full-screen bounding box. Keep
+        // folding tight clusters (<= 64x64 dead pixels) such as fragments
+        // of a single moving window, while stopping at MAX_REGIONS when
+        // remaining regions are widely separated.
+        while rects.len() > 1 {
+            let mut best_pair = (0usize, 1usize);
+            let mut best_joined = union(rects[0], rects[1]);
+            let mut best_area = u64::from(area(best_joined));
+            let mut best_waste =
+                best_area.saturating_sub(u64::from(area(rects[0])) + u64::from(area(rects[1])));
+            for i in 0..rects.len() {
+                let a = rects[i];
+                let area_a = u64::from(area(a));
+                for (j, &b) in rects.iter().enumerate().skip(i + 1) {
+                    let joined = union(a, b);
+                    let joined_area = u64::from(area(joined));
+                    let waste = joined_area.saturating_sub(area_a + u64::from(area(b)));
+                    if (waste, joined_area) < (best_waste, best_area) {
+                        best_pair = (i, j);
+                        best_joined = joined;
+                        best_waste = waste;
+                        best_area = joined_area;
+                    }
+                }
+            }
+            if rects.len() <= MAX_REGIONS && best_waste > CLUSTER_WASTE_LIMIT {
+                break;
+            }
+            rects[best_pair.0] = best_joined;
+            rects.swap_remove(best_pair.1);
+        }
+    }
+}
+
 impl Damage {
-    fn mark(&mut self, mut rect: Rect, size: Size) {
+    fn mark(&mut self, rect: Rect, size: Size) {
+        mark_in(&mut self.full, &mut self.rects, rect, size);
+    }
+
+    fn mark_root(&mut self, rect: Rect, size: Size) {
+        self.mark(rect, size);
+        mark_in(&mut self.root_full, &mut self.root_rects, rect, size);
+    }
+
+    fn mark_layer_rect(&mut self, layer: Handle, rect: Rect, layer_size: Size, canvas: Size) {
+        let entry = self
+            .layer_dirty
+            .entry(layer.id)
+            .or_insert_with(|| (layer.generation, RectSet::default()));
+        if entry.0 != layer.generation {
+            *entry = (layer.generation, RectSet::default());
+        }
+        mark_in(&mut entry.1.full, &mut entry.1.rects, rect, layer_size);
         if self.full {
             return;
         }
-        if rect.checked(size).is_err() || rect.size == size {
-            self.full = true;
-            return;
-        }
-        let mut i = 0;
-        while i < self.rects.len() {
-            let other = self.rects[i];
-            let joined = union(rect, other);
-            // Merge adjacent spans without paying for distant empty corners.
-            if area(joined) <= area(rect) + area(other) {
-                rect = joined;
-                self.rects.swap_remove(i);
-            } else {
-                i += 1;
+        let mut hits = Vec::new();
+        for p in &self.scene {
+            if p.layer == layer
+                && let Some(pb) = placement_bounds(canvas, layer_size, p)
+            {
+                let shifted = Rect {
+                    x: i32::from(p.x).saturating_add(rect.x),
+                    y: i32::from(p.y).saturating_add(rect.y),
+                    size: rect.size,
+                };
+                if let Some(hit) = clip_rect_i64(pb, shifted) {
+                    hits.push(hit);
+                }
             }
         }
-        self.rects.push(rect);
-        if self.rects.len() > MAX_REGIONS {
-            // Merge the closest pair by dead-area growth instead of collapsing
-            // unrelated screen corners into a full-screen bounding box. Keep
-            // folding tight clusters (<= 64x64 dead pixels) such as fragments
-            // of a single moving window, while stopping at MAX_REGIONS when
-            // remaining regions are widely separated.
-            while self.rects.len() > 1 {
-                let mut best_pair = (0usize, 1usize);
-                let mut best_joined = union(self.rects[0], self.rects[1]);
-                let mut best_area = u64::from(area(best_joined));
-                let mut best_waste = best_area.saturating_sub(
-                    u64::from(area(self.rects[0])) + u64::from(area(self.rects[1])),
-                );
-                for i in 0..self.rects.len() {
-                    let a = self.rects[i];
-                    let area_a = u64::from(area(a));
-                    for (j, &b) in self.rects.iter().enumerate().skip(i + 1) {
-                        let joined = union(a, b);
-                        let joined_area = u64::from(area(joined));
-                        let waste = joined_area.saturating_sub(area_a + u64::from(area(b)));
-                        if (waste, joined_area) < (best_waste, best_area) {
-                            best_pair = (i, j);
-                            best_joined = joined;
-                            best_waste = waste;
-                            best_area = joined_area;
-                        }
+        for hit in hits {
+            self.mark(hit, canvas);
+        }
+    }
+
+    fn mark_scene_diff(&mut self, canvas: Size, next: &[LayerPlacement]) {
+        if !self.full {
+            let mut prefix = 0usize;
+            while prefix < self.scene.len()
+                && prefix < next.len()
+                && self.scene[prefix] == next[prefix]
+            {
+                prefix += 1;
+            }
+            let mut suffix = 0usize;
+            while prefix + suffix < self.scene.len()
+                && prefix + suffix < next.len()
+                && self.scene[self.scene.len() - 1 - suffix] == next[next.len() - 1 - suffix]
+            {
+                suffix += 1;
+            }
+            let old_mid_end = self.scene.len() - suffix;
+            let new_mid_end = next.len() - suffix;
+            let mut to_mark = Vec::new();
+            let mut missing_meta = false;
+            for p in &self.scene[prefix..old_mid_end] {
+                if let Some(&(generation, layer_size)) = self.layers.get(&p.layer.id)
+                    && generation == p.layer.generation
+                {
+                    if let Some(bounds) = placement_bounds(canvas, layer_size, p) {
+                        to_mark.push(bounds);
                     }
-                }
-                if self.rects.len() <= MAX_REGIONS && best_waste > CLUSTER_WASTE_LIMIT {
+                } else {
+                    missing_meta = true;
                     break;
                 }
-                self.rects[best_pair.0] = best_joined;
-                self.rects.swap_remove(best_pair.1);
+            }
+            if !missing_meta {
+                for p in &next[prefix..new_mid_end] {
+                    if let Some(&(generation, layer_size)) = self.layers.get(&p.layer.id)
+                        && generation == p.layer.generation
+                    {
+                        if let Some(bounds) = placement_bounds(canvas, layer_size, p) {
+                            to_mark.push(bounds);
+                        }
+                    } else {
+                        missing_meta = true;
+                        break;
+                    }
+                }
+            }
+            if missing_meta {
+                self.full = true;
+                self.rects.clear();
+            } else {
+                for r in to_mark {
+                    self.mark(r, canvas);
+                    if self.full {
+                        break;
+                    }
+                }
             }
         }
+        self.scene.clear();
+        self.scene.extend_from_slice(next);
     }
 
     /// Call only after the transactional rasterizer has accepted this frame.
@@ -115,12 +258,25 @@ impl Damage {
         let size = frame.size;
         if frame.base == 0 || self.size.replace(size).is_some_and(|s| s != size) {
             self.full = true;
+            self.rects.clear();
+            self.root_full = true;
+            self.root_rects.clear();
+            self.layer_dirty.clear();
+            self.surfaces.clear();
+            self.layers.clear();
+            self.scene.clear();
+            if frame.base == 0 {
+                return;
+            }
         }
         for op in &frame.ops {
-            if self.full {
-                break;
-            }
             match op {
+                Op::Create { dst, .. } => {
+                    self.surfaces.insert(dst.id, dst.generation);
+                }
+                Op::Drop(h) => {
+                    self.surfaces.remove(&h.id);
+                }
                 Op::Fill {
                     dst: ROOT, rect, ..
                 }
@@ -132,14 +288,14 @@ impl Damage {
                 }
                 | Op::Patch {
                     dst: ROOT, rect, ..
-                } => self.mark(*rect, size),
-                Op::Scroll(patch) => self.mark(patch.rect(), size),
+                } => self.mark_root(*rect, size),
+                Op::Scroll(patch) => self.mark_root(patch.rect(), size),
                 Op::Copy {
                     dst: ROOT, rects, ..
                 } => {
                     for b in rects {
-                        self.mark(b.to, size);
-                        if self.full {
+                        self.mark_root(b.to, size);
+                        if self.full && self.root_full {
                             break;
                         }
                     }
@@ -148,19 +304,66 @@ impl Damage {
                     dst: ROOT, segment, ..
                 } => {
                     if let Some(rect) = line_bounds(*segment, size) {
-                        self.mark(rect, size);
+                        self.mark_root(rect, size);
                     }
                 }
-                Op::GlyphRun {
-                    dst: ROOT, clip, ..
-                } => self.mark(*clip, size),
-                Op::UpdateLayer { .. } | Op::DropLayer(_) | Op::SetScene(_) => self.full = true,
-                Op::Create { .. }
-                | Op::Drop(_)
-                | Op::DefineMask(_)
+                Op::GlyphRun { dst, clip, .. } => {
+                    if *dst == ROOT {
+                        self.mark_root(*clip, size);
+                    } else if self.surfaces.get(&dst.id) == Some(&dst.generation) {
+                        // Offscreen cached surface; no visible root or layer change.
+                    } else if let Some(&(generation, layer_size)) = self.layers.get(&dst.id)
+                        && generation == dst.generation
+                    {
+                        self.mark_layer_rect(*dst, *clip, layer_size, size);
+                    } else {
+                        self.full = true;
+                        self.rects.clear();
+                    }
+                }
+                Op::CreateLayer {
+                    layer,
+                    size: layer_size,
+                    ..
+                } => {
+                    self.layers
+                        .insert(layer.id, (layer.generation, *layer_size));
+                }
+                Op::UpdateLayer { layer, rect, .. } => {
+                    if let Some(&(generation, layer_size)) = self.layers.get(&layer.id)
+                        && generation == layer.generation
+                    {
+                        self.mark_layer_rect(*layer, *rect, layer_size, size);
+                    } else {
+                        self.full = true;
+                        self.rects.clear();
+                    }
+                }
+                Op::DropLayer(layer) => {
+                    self.layer_dirty.remove(&layer.id);
+                    if let Some((generation, layer_size)) = self.layers.remove(&layer.id)
+                        && generation == layer.generation
+                    {
+                        let mut prior = Vec::new();
+                        for p in &self.scene {
+                            if p.layer == *layer
+                                && let Some(r) = placement_bounds(size, layer_size, p)
+                            {
+                                prior.push(r);
+                            }
+                        }
+                        for r in prior {
+                            self.mark(r, size);
+                        }
+                    } else if self.scene.iter().any(|p| p.layer == *layer) {
+                        self.full = true;
+                        self.rects.clear();
+                    }
+                    self.scene.retain(|p| p.layer != *layer);
+                }
+                Op::SetScene(placements) => self.mark_scene_diff(size, placements),
+                Op::DefineMask(_)
                 | Op::DefineAlphaGlyph(_)
-                | Op::CreateLayer { .. }
-                | Op::GlyphRun { .. }
                 | Op::Fill { .. }
                 | Op::Logic { .. }
                 | Op::Mask { .. }
@@ -171,13 +374,75 @@ impl Damage {
         }
     }
 
-    /// Raw desktop-space dirty rectangles, or `None` when a full upload is required.
+    /// Raw desktop-space composited dirty rectangles, or `None` when a full
+    /// redraw is required.
     pub fn source_rects(&self, expected: Size) -> Option<&[Rect]> {
         if self.full || self.size.is_some_and(|s| s != expected) {
             None
         } else {
             Some(&self.rects)
         }
+    }
+
+    /// Raw desktop-space `ROOT`-only dirty rectangles, or `None` when a full
+    /// `ROOT` texture upload is required. Unchanged (`Some(&[])`) on pure
+    /// `SetScene` moves or layer-only updates.
+    pub fn root_source_rects(&self, expected: Size) -> Option<&[Rect]> {
+        if self.root_full || self.size.is_some_and(|s| s != expected) {
+            None
+        } else {
+            Some(&self.root_rects)
+        }
+    }
+
+    /// Snapshot pending per-layer local dirty rectangles without draining.
+    pub fn layer_dirty(&self) -> Vec<LayerDirty> {
+        self.layer_dirty
+            .iter()
+            .map(|(&id, (generation, rs))| LayerDirty {
+                handle: Handle {
+                    id,
+                    generation: *generation,
+                },
+                rects: (!rs.full).then(|| rs.rects.clone()),
+            })
+            .collect()
+    }
+
+    /// Drain pending per-layer local dirty rectangles.
+    pub fn take_layer_dirty(&mut self) -> Vec<LayerDirty> {
+        std::mem::take(&mut self.layer_dirty)
+            .into_iter()
+            .map(|(id, (generation, rs))| LayerDirty {
+                handle: Handle { id, generation },
+                rects: (!rs.full).then_some(rs.rects),
+            })
+            .collect()
+    }
+
+    /// Drain pending dirty state into a standalone batch while keeping tracked
+    /// surface, layer, and scene metadata intact for subsequent frames.
+    pub fn take_pending(&mut self) -> Self {
+        Self {
+            size: self.size,
+            full: std::mem::take(&mut self.full),
+            rects: std::mem::take(&mut self.rects),
+            root_full: std::mem::take(&mut self.root_full),
+            root_rects: std::mem::take(&mut self.root_rects),
+            layer_dirty: std::mem::take(&mut self.layer_dirty),
+            surfaces: BTreeMap::new(),
+            layers: BTreeMap::new(),
+            scene: Vec::new(),
+        }
+    }
+
+    /// Discard pending dirty rectangles while preserving tracked metadata.
+    pub fn clear_pending(&mut self) {
+        self.full = false;
+        self.rects.clear();
+        self.root_full = false;
+        self.root_rects.clear();
+        self.layer_dirty.clear();
     }
 
     /// None means a full invalidate. Some(empty) means no visible writes.
@@ -534,5 +799,285 @@ mod tests {
         d.committed(&frame(ops));
         let src = d.source_rects(SIZE).expect("expected partial source rects");
         assert_eq!(src.len(), MAX_REGIONS);
+    }
+
+    #[test]
+    fn phase2_ops_track_tight_composited_root_and_layer_damage() {
+        use xb_protocol::{AlphaGlyph, GlyphPlacement};
+        let l1 = Handle {
+            id: 7,
+            generation: 2,
+        };
+        let l2 = Handle {
+            id: 8,
+            generation: 3,
+        };
+        let offscreen = Handle {
+            id: 9,
+            generation: 4,
+        };
+        let mut d = Damage::default();
+        // Reset frame initializes size and marks full root + composited.
+        d.committed(&Frame {
+            size: SIZE,
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            ops: vec![],
+        });
+        assert!(d.source_rects(SIZE).is_none());
+        assert!(d.root_source_rects(SIZE).is_none());
+        let _ = d.take_pending();
+        assert_eq!(d.source_rects(SIZE), Some(&[][..]));
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+
+        // DefineAlphaGlyph + CreateLayer + Create(offscreen) produce zero pixel damage.
+        d.committed(&frame(vec![
+            Op::DefineAlphaGlyph(AlphaGlyph {
+                index: 1,
+                width: 4,
+                height: 4,
+                alpha: vec![128; 16],
+            }),
+            Op::CreateLayer {
+                layer: l1,
+                size: Size { w: 100, h: 80 },
+                opaque: false,
+            },
+            Op::CreateLayer {
+                layer: l2,
+                size: Size { w: 50, h: 50 },
+                opaque: true,
+            },
+            Op::Create {
+                dst: offscreen,
+                size: Size { w: 32, h: 32 },
+            },
+            Op::GlyphRun {
+                dst: offscreen,
+                clip: r(0, 0),
+                fg: 0xffffff,
+                glyphs: vec![GlyphPlacement {
+                    index: 1,
+                    x: 0,
+                    y: 0,
+                }],
+            },
+        ]));
+        assert_eq!(d.source_rects(SIZE), Some(&[][..]));
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        assert!(d.layer_dirty().is_empty());
+
+        // Unplaced UpdateLayer records layer_dirty but skips composited damage.
+        let l1_patch = Rect {
+            x: 10,
+            y: 12,
+            size: Size { w: 20, h: 15 },
+        };
+        d.committed(&frame(vec![Op::UpdateLayer {
+            layer: l1,
+            rect: l1_patch,
+            data: vec![],
+        }]));
+        assert_eq!(d.source_rects(SIZE), Some(&[][..]));
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        assert_eq!(
+            d.take_layer_dirty(),
+            vec![LayerDirty {
+                handle: l1,
+                rects: Some(vec![l1_patch]),
+            }]
+        );
+
+        // SetScene placement marks only placement_bounds, zero root damage.
+        d.committed(&frame(vec![Op::SetScene(vec![LayerPlacement {
+            layer: l1,
+            x: 100,
+            y: 200,
+            clip: vec![],
+            opacity: 200,
+        }])]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 100,
+                    y: 200,
+                    size: Size { w: 100, h: 80 },
+                }][..]
+            )
+        );
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        let _ = d.take_pending();
+
+        // UpdateLayer + layer GlyphRun intersect active scene placement; zero root damage.
+        let g_clip = Rect {
+            x: 5,
+            y: 6,
+            size: Size { w: 8, h: 9 },
+        };
+        d.committed(&frame(vec![Op::GlyphRun {
+            dst: l1,
+            clip: g_clip,
+            fg: 0x112233,
+            glyphs: vec![GlyphPlacement {
+                index: 1,
+                x: 5,
+                y: 6,
+            }],
+        }]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 105,
+                    y: 206,
+                    size: Size { w: 8, h: 9 },
+                }][..]
+            )
+        );
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        assert_eq!(
+            d.layer_dirty(),
+            vec![LayerDirty {
+                handle: l1,
+                rects: Some(vec![g_clip]),
+            }]
+        );
+        let _ = d.take_pending();
+
+        // SetScene clip change within same outer bounds still marks placement bounds; zero root damage.
+        d.committed(&frame(vec![Op::SetScene(vec![LayerPlacement {
+            layer: l1,
+            x: 100,
+            y: 200,
+            clip: vec![
+                Rect {
+                    x: 100,
+                    y: 200,
+                    size: Size { w: 20, h: 20 },
+                },
+                Rect {
+                    x: 160,
+                    y: 240,
+                    size: Size { w: 20, h: 20 },
+                },
+            ],
+            opacity: 200,
+        }])]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 100,
+                    y: 200,
+                    size: Size { w: 100, h: 80 },
+                }][..]
+            )
+        );
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        let _ = d.take_pending();
+
+        // SetScene move marks previous union new bounds with zero root upload.
+        d.committed(&frame(vec![Op::SetScene(vec![LayerPlacement {
+            layer: l1,
+            x: 100,
+            y: 200,
+            clip: vec![
+                Rect {
+                    x: 100,
+                    y: 200,
+                    size: Size { w: 20, h: 20 },
+                },
+                Rect {
+                    x: 160,
+                    y: 240,
+                    size: Size { w: 20, h: 20 },
+                },
+            ],
+            opacity: 128,
+        }])]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 100,
+                    y: 200,
+                    size: Size { w: 80, h: 60 },
+                }][..]
+            )
+        );
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        let _ = d.take_pending();
+
+        // SetScene jump keeps two disjoint rects rather than full screen.
+        d.committed(&frame(vec![Op::SetScene(vec![LayerPlacement {
+            layer: l1,
+            x: 1000,
+            y: 600,
+            clip: vec![],
+            opacity: 255,
+        }])]));
+        let moved = d.source_rects(SIZE).unwrap();
+        assert_eq!(moved.len(), 2);
+        assert!(moved.contains(&Rect {
+            x: 100,
+            y: 200,
+            size: Size { w: 80, h: 60 },
+        }));
+        assert!(moved.contains(&Rect {
+            x: 1000,
+            y: 600,
+            size: Size { w: 100, h: 80 },
+        }));
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        let _ = d.take_pending();
+
+        // Root GlyphRun marks both composited and root_dirty.
+        d.committed(&frame(vec![Op::GlyphRun {
+            dst: ROOT,
+            clip: r(20, 30),
+            fg: 0,
+            glyphs: vec![GlyphPlacement {
+                index: 1,
+                x: 20,
+                y: 30,
+            }],
+        }]));
+        assert_eq!(d.source_rects(SIZE), Some(&[r(20, 30)][..]));
+        assert_eq!(d.root_source_rects(SIZE), Some(&[r(20, 30)][..]));
+        let _ = d.take_pending();
+
+        // DropLayer on unplaced l2 causes zero damage; DropLayer on placed l1 marks prior bounds.
+        d.committed(&frame(vec![Op::DropLayer(l2)]));
+        assert_eq!(d.source_rects(SIZE), Some(&[][..]));
+        d.committed(&frame(vec![Op::DropLayer(l1)]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 1000,
+                    y: 600,
+                    size: Size { w: 100, h: 80 },
+                }][..]
+            )
+        );
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        assert!(d.layer_dirty().is_empty());
+    }
+
+    #[test]
+    fn phase2_unknown_layer_falls_back_to_full() {
+        let mut d = Damage::default();
+        let unknown = Handle {
+            id: 42,
+            generation: 5,
+        };
+        d.committed(&frame(vec![Op::UpdateLayer {
+            layer: unknown,
+            rect: r(0, 0),
+            data: vec![],
+        }]));
+        assert!(d.source_rects(SIZE).is_none());
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
     }
 }
