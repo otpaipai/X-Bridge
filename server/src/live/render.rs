@@ -566,107 +566,112 @@ pub(super) mod progressive {
                 .min()
         }
 
-        /// Capture exact lossless pre-frame repair patches for any prior-frame
-        /// `pending` region read by `Copy { src: ROOT, dst != ROOT }` in `ops`
-        /// (covering `Underlay` and `XB_SAVE` before `shadow.compact` mutates
-        /// `shadow`). Skips sub-rects already overwritten by an earlier lossless
-        /// `Patch` or `Fill` in the same frame.
+        /// Capture exact lossless pre-frame repair patches for ALL prior-frame
+        /// `pending` regions whenever `ops` contains any `Copy { src: ROOT,
+        /// dst != ROOT }` (covering direct and transitive `ROOT -> ROOT ->
+        /// offscreen` readbacks before `shadow.compact` mutates `shadow`).
+        /// Intentionally does not subtract same-frame `Patch`/`Fill` ops, as
+        /// `delta` may omit or rewrite them.
         pub(super) fn capture_readback_repairs(&self, shadow: &Desktop, ops: &[Op]) -> Vec<Op> {
             if self.pending.is_empty() {
+                return Vec::new();
+            }
+            let has_readback = ops
+                .iter()
+                .any(|op| matches!(op, Op::Copy { src: ROOT, dst, .. } if *dst != ROOT));
+            if !has_readback {
                 return Vec::new();
             }
             let Some((canvas, root_bgra)) = shadow.image() else {
                 return Vec::new();
             };
-            let mut uncovered: Vec<Rect> = self.pending.iter().map(|p| p.rect).collect();
-            let mut repair_rects: Vec<Rect> = Vec::new();
-            let mut scratch = Vec::with_capacity(4);
-            for op in ops {
-                match op {
-                    Op::Patch {
-                        dst: ROOT, rect, ..
-                    }
-                    | Op::Fill {
-                        dst: ROOT, rect, ..
-                    } => {
-                        let mut next = Vec::with_capacity(uncovered.len());
-                        for u in uncovered.drain(..) {
-                            scratch.clear();
-                            subtract_into(u, *rect, &mut scratch);
-                            next.append(&mut scratch);
-                        }
-                        uncovered = next;
-                    }
-                    Op::Copy {
-                        src: ROOT,
-                        dst,
-                        rects,
-                    } if *dst != ROOT => {
-                        for b in rects {
-                            let sb = rect_bounds(Rect {
-                                x: b.sx,
-                                y: b.sy,
-                                size: b.to.size,
-                            });
-                            for &u in &uncovered {
-                                if let Some((x0, y0, x1, y1)) = intersect_bounds(sb, rect_bounds(u))
-                                    && let Some(r) = to_rect(x0, y0, x1, y1)
-                                    && !repair_rects.contains(&r)
-                                {
-                                    repair_rects.push(r);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            repair_rects
-                .into_iter()
-                .filter_map(|r| extract_patch_from_root(canvas, root_bgra, r))
+            self.pending
+                .iter()
+                .filter_map(|p| extract_patch_from_root(canvas, root_bgra, p.rect))
                 .collect()
         }
 
         /// Downgrade eligible large `ROOT` `Op::Patch` ops to half-res
         /// `Op::PreviewPatch` while maintaining exact pending-lossless tracking
-        /// and enforcing a lossless barrier for any `Copy { src: ROOT, dst != ROOT }`.
+        /// and enforcing a conservative lossless barrier before any
+        /// `Copy { src: ROOT, dst != ROOT }`.
+        ///
+        /// Returns `false` (leaving `frame.ops` and `self.pending` untouched)
+        /// when `pre_repairs` cannot ALL fit within `MAX_OPS` and
+        /// `max_body.min(MAX_BODY)`, signaling the caller to emit a lossless
+        /// baseline reset instead of accepting partial repairs.
+        #[must_use]
         pub(super) fn apply_to_frame(
             &mut self,
             frame: &mut Frame,
             signal: PreviewSignal,
             now: Instant,
             allow_preview: bool,
-            pre_repairs: Vec<Op>,
+            mut pre_repairs: Vec<Op>,
             max_body: usize,
-        ) {
+        ) -> bool {
             if frame.base == 0 {
                 self.clear();
-                return;
+                return true;
             }
-            // Collect source bounds of every `ROOT -> non-ROOT` readback along
-            // with the last op index at which it executes so earlier `Patch` ops
-            // overlapping it stay strictly lossless.
-            let mut barriers: Vec<(usize, (i64, i64, i64, i64))> = Vec::new();
-            for (idx, op) in frame.ops.iter().enumerate() {
-                if let Op::Copy {
-                    src: ROOT,
-                    dst,
-                    rects,
-                } = op
-                    && *dst != ROOT
-                {
-                    for b in rects {
-                        barriers.push((
-                            idx,
-                            rect_bounds(Rect {
-                                x: b.sx,
-                                y: b.sy,
-                                size: b.to.size,
-                            }),
-                        ));
+            // Never accept partial pre-frame repairs: verify every required
+            // repair fits alongside `frame.ops` before mutating any state.
+            if !pre_repairs.is_empty() {
+                let body_limit = max_body.min(MAX_BODY);
+                let cur_ops: usize = frame
+                    .ops
+                    .iter()
+                    .map(|op| match op {
+                        Op::Copy { rects, .. } => rects.len().max(1),
+                        _ => 1,
+                    })
+                    .sum();
+                let Ok(cur_ops_bytes) = frame.ops.iter().try_fold(20usize, |acc, op| {
+                    estimate_op_body_bytes(op).map(|c| acc.saturating_add(c))
+                }) else {
+                    return false;
+                };
+                let mut rem_ops = match MAX_OPS.checked_sub(cur_ops) {
+                    Some(n) => n,
+                    None => return false,
+                };
+                let mut rem_bytes = match body_limit.checked_sub(cur_ops_bytes) {
+                    Some(n) => n,
+                    None => return false,
+                };
+                for rep in &pre_repairs {
+                    if rem_ops == 0 {
+                        return false;
+                    }
+                    let Ok(cost) = estimate_op_body_bytes(rep) else {
+                        return false;
+                    };
+                    if cost > rem_bytes {
+                        return false;
+                    }
+                    rem_ops -= 1;
+                    rem_bytes -= cost;
+                }
+                // Subtract all prepended repairs from `pending` BEFORE
+                // processing this frame's own updates so a same-frame
+                // re-preview on the same region isn't accidentally cleared.
+                for rep in &pre_repairs {
+                    if let Op::Patch {
+                        dst: ROOT, rect, ..
+                    } = rep
+                    {
+                        self.subtract_pending(*rect);
                     }
                 }
             }
+            // Whenever a frame contains ANY `Copy { src: ROOT, dst != ROOT }`,
+            // conservatively disable all `PreviewPatch` emission before that
+            // offscreen save to prevent transitive `A -> B -> offscreen`
+            // contamination.
+            let last_readback_idx = frame
+                .ops
+                .iter()
+                .rposition(|op| matches!(op, Op::Copy { src: ROOT, dst, .. } if *dst != ROOT));
             for (i, op) in frame.ops.iter_mut().enumerate() {
                 match op {
                     Op::Patch {
@@ -675,10 +680,7 @@ pub(super) mod progressive {
                         bgra,
                     } => {
                         let r = *rect;
-                        let rb = rect_bounds(r);
-                        let hits_barrier = barriers
-                            .iter()
-                            .any(|&(j, bb)| j > i && bounds_intersect(rb, bb));
+                        let hits_barrier = last_readback_idx.is_some_and(|j| i < j);
                         if allow_preview
                             && !hits_barrier
                             && (signal.congested || signal.high_churn)
@@ -775,52 +777,11 @@ pub(super) mod progressive {
                     _ => {}
                 }
             }
-            // Prepend exact pre-frame repairs for any prior-frame pending region
-            // read by `Copy { src: ROOT, dst != ROOT }`, keeping within MAX_OPS and max_body.
             if !pre_repairs.is_empty() {
-                let body_limit = max_body.min(MAX_BODY);
-                let cur_ops: usize = frame
-                    .ops
-                    .iter()
-                    .map(|op| match op {
-                        Op::Copy { rects, .. } => rects.len().max(1),
-                        _ => 1,
-                    })
-                    .sum();
-                let cur_bytes: usize = 20usize
-                    + frame
-                        .ops
-                        .iter()
-                        .filter_map(|op| estimate_op_body_bytes(op).ok())
-                        .sum::<usize>();
-                let mut accepted = Vec::new();
-                let mut rem_ops = MAX_OPS.saturating_sub(cur_ops);
-                let mut rem_bytes = body_limit.saturating_sub(cur_bytes);
-                for rep in pre_repairs {
-                    if rem_ops == 0 {
-                        break;
-                    }
-                    let Ok(cost) = estimate_op_body_bytes(&rep) else {
-                        break;
-                    };
-                    if cost > rem_bytes {
-                        break;
-                    }
-                    if let Op::Patch {
-                        dst: ROOT, rect, ..
-                    } = &rep
-                    {
-                        self.subtract_pending(*rect);
-                    }
-                    rem_ops -= 1;
-                    rem_bytes -= cost;
-                    accepted.push(rep);
-                }
-                if !accepted.is_empty() {
-                    accepted.append(&mut frame.ops);
-                    frame.ops = accepted;
-                }
+                pre_repairs.append(&mut frame.ops);
+                frame.ops = pre_repairs;
             }
+            true
         }
 
         /// Append exact lossless `Op::Patch` ops from `shadow` for pending
@@ -1220,6 +1181,7 @@ struct RenderCore {
     layers_enabled: bool,
     in_layer_fallback: bool,
     server_layer_fallback: bool,
+    force_next_capture_reset: bool,
     last_emitted_scene: Vec<xb_protocol::LayerPlacement>,
     max_body: usize,
     sequence: u64,
@@ -1246,10 +1208,11 @@ pub(super) struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(epoch: u64, options: &RenderOptions) -> Result<Self> {
+    pub fn new(epoch: u64, options: &RenderOptions, max_body: usize) -> Result<Self> {
         let rate = Some(Arc::new(Mutex::new(RateEstimator::default())));
         let has_stats = options.stats.is_some();
-        let core = RenderCore::new(epoch, options, rate.clone())?;
+        let mut core = RenderCore::new(epoch, options, rate.clone())?;
+        core.max_body = max_body.min(MAX_BODY);
         let worker = RenderWorker::spawn(format!("xb-render-{epoch}"), core)?;
         Ok(Self {
             wake: None,
@@ -1345,6 +1308,7 @@ impl RenderCore {
             layers_enabled: true,
             in_layer_fallback: false,
             server_layer_fallback: false,
+            force_next_capture_reset: false,
             last_emitted_scene: Vec::new(),
             max_body: MAX_BODY,
             sequence: 0,
@@ -1407,6 +1371,7 @@ impl RenderCore {
                 self.layers_enabled = device.layers_enabled();
                 self.in_layer_fallback = false;
                 self.server_layer_fallback = false;
+                self.force_next_capture_reset = false;
                 self.last_emitted_scene.clear();
                 self.alpha_dict.clear();
                 self.preview.clear();
@@ -1415,7 +1380,7 @@ impl RenderCore {
             let sampled = lease_for_sample.sample(
                 &mut device,
                 previous,
-                resized,
+                resized || self.force_next_capture_reset,
                 &events,
                 arm,
                 self.last_mirror_gen,
@@ -1431,9 +1396,11 @@ impl RenderCore {
             (sampled.capture, sampled.reference, sampled.cursor, assist)
         };
         ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
-        // After a server-side layer overflow reset, never let incremental
-        // deltas referencing dropped layers pass through to plan_converted.
-        if needs_server_fallback_baseline(self.server_layer_fallback, &capture) {
+        // After a server-side layer overflow reset or oversized repair fallback,
+        // never let incremental deltas pass through to plan_converted.
+        if (self.force_next_capture_reset && capture.frame.base != 0)
+            || needs_server_fallback_baseline(self.server_layer_fallback, &capture)
+        {
             let (fresh_cap, fresh_ref) = {
                 let mut device = display.lock().unwrap();
                 ensure!(*active.borrow(), "retired capture");
@@ -1448,6 +1415,7 @@ impl RenderCore {
             self.alpha_dict.clear();
             self.last_emitted_scene.clear();
             self.preview.clear();
+            self.force_next_capture_reset = false;
             if resized || previous.frame == 0 {
                 self.server_layer_fallback = false;
             }
@@ -1836,11 +1804,14 @@ impl RenderCore {
             self.alpha_dict.clear();
             self.last_emitted_scene.clear();
             self.preview.clear();
+            self.force_next_capture_reset = false;
             if resized || previous.frame == 0 {
                 self.server_layer_fallback = false;
             }
         }
-        if needs_server_fallback_baseline(self.server_layer_fallback, &capture) {
+        if (self.force_next_capture_reset && capture.frame.base != 0)
+            || needs_server_fallback_baseline(self.server_layer_fallback, &capture)
+        {
             bail!(Error::Reset);
         }
         let redirected_subtrees = capture.redirected_subtrees;
@@ -2067,14 +2038,45 @@ impl RenderCore {
         );
         if changed {
             let signal = self.preview.observe_frame(now, base_signal);
-            self.preview.apply_to_frame(
+            if !self.preview.apply_to_frame(
                 &mut frame,
                 signal,
                 now,
                 self.shadow.is_some(),
                 pre_readback_repairs,
                 self.max_body,
-            );
+            ) {
+                let Some((size, bgra)) = self.shadow.as_mut().and_then(Desktop::composited_bgra)
+                else {
+                    bail!(Error::Reset);
+                };
+                let mut baseline = Frame {
+                    stamp: frame.stamp,
+                    base: 0,
+                    size,
+                    ops: vec![Op::Patch {
+                        dst: ROOT,
+                        rect: size.full(),
+                        bgra: bgra.to_vec(),
+                    }],
+                };
+                check_frame_body_limit(&baseline, self.max_body)?;
+                if let Some(cache) = &mut self.image_cache {
+                    cache.plan(&mut baseline)?;
+                }
+                if let Some(history) = &mut self.masks {
+                    *history = MaskHistory::default();
+                }
+                self.alpha_dict.clear();
+                self.layer = None;
+                self.last_emitted_scene.clear();
+                self.preview.clear();
+                self.force_next_capture_reset = true;
+                if has_phase2 {
+                    self.server_layer_fallback = true;
+                }
+                return Ok((Some(baseline), delta));
+            }
             // Flush any pending regions that have waited >= 80 ms even while
             // unrelated small updates keep arriving (prevents starvation).
             if frame.base != 0
@@ -4298,7 +4300,7 @@ mod tests {
         };
         assert!(matches!(
             p3.ops.first(),
-            Some(Op::Patch { dst: ROOT, rect, .. }) if *rect == save_rect
+            Some(Op::Patch { dst: ROOT, rect, .. }) if *rect == big
         ));
         c2.apply(&p3)?;
         // Copy saved surface back onto a blank area and prove it is 100% bit-exact lossless!
@@ -4330,18 +4332,17 @@ mod tests {
             panic!("expected restore frame");
         };
         c2.apply(&p4)?;
-        let (Some(conv), _) = s2.plan_at(
+        // Conservative full-repair-before-save already cleared `pending`.
+        assert!(s2.preview.pending().is_empty());
+        let (conv, _) = s2.plan_at(
             w2(4, Vec::new()),
             None,
             p4.stamp,
             false,
             progressive::PreviewSignal::default(),
             t0 + Duration::from_millis(100),
-        )?
-        else {
-            panic!("expected remaining convergence");
-        };
-        c2.apply(&conv)?;
+        )?;
+        assert!(conv.is_none());
         assert_eq!(
             c2.image().unwrap().1,
             s2.shadow.as_ref().unwrap().image().unwrap().1
@@ -4374,7 +4375,7 @@ mod tests {
                 bgra: vec![255u8; preview_rect.size.pixels()? * 4],
             }],
         };
-        st.apply_to_frame(
+        assert!(st.apply_to_frame(
             &mut init,
             progressive::PreviewSignal {
                 congested: true,
@@ -4384,7 +4385,7 @@ mod tests {
             true,
             Vec::new(),
             MAX_BODY,
-        );
+        ));
         assert_eq!(st.pending().len(), 1);
         assert_eq!(st.pending()[0].since, t0);
 
@@ -4410,14 +4411,14 @@ mod tests {
                 vec![255u8; scroll_area.size.pixels()? * 4],
             )?)],
         };
-        st.apply_to_frame(
+        assert!(st.apply_to_frame(
             &mut s_frame,
             progressive::PreviewSignal::default(),
             t0 + Duration::from_millis(50),
             true,
             Vec::new(),
             MAX_BODY,
-        );
+        ));
         assert_eq!(st.pending().len(), 1);
         assert_eq!(
             st.pending()[0].rect,
@@ -4450,14 +4451,14 @@ mod tests {
                 vec![255u8; 200 * 200 * 4],
             )?)],
         };
-        st.apply_to_frame(
+        assert!(st.apply_to_frame(
             &mut big_scroll,
             progressive::PreviewSignal::default(),
             t0 + Duration::from_millis(60),
             true,
             Vec::new(),
             MAX_BODY,
-        );
+        ));
         assert!(st.pending().is_empty());
         Ok(())
     }
@@ -5033,6 +5034,887 @@ mod tests {
                 assert_eq!(diff, 0);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_chain() -> Result<()> {
+        use xb_protocol::{Blit, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+
+        let img = make_pattern(160, 132, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 160, h: 132 },
+        };
+        let shifted = Rect {
+            x: 175,
+            y: 8,
+            size: r.size,
+        };
+        let via = Rect {
+            x: 175,
+            y: 155,
+            size: r.size,
+        };
+        let tmp = xb_protocol::Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        for (tick, ops) in [
+            (
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            (
+                100,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: r,
+                    bgra: img.clone(),
+                }],
+            ),
+            (
+                120,
+                vec![
+                    Op::Create {
+                        dst: tmp,
+                        size: r.size,
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: ROOT,
+                        rects: vec![Blit {
+                            sx: r.x,
+                            sy: r.y,
+                            to: via,
+                        }],
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: tmp,
+                        rects: vec![Blit {
+                            sx: via.x,
+                            sy: via.y,
+                            to: r.size.full(),
+                        }],
+                    },
+                ],
+            ),
+            (210, vec![]),
+            (
+                300,
+                vec![Op::Copy {
+                    src: tmp,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: shifted,
+                    }],
+                }],
+            ),
+            (500, vec![]),
+        ] {
+            let (f, _) = server.plan_at(
+                wrap(stamp.frame, ops),
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal {
+                    congested: tick == 100,
+                    high_churn: false,
+                },
+                t0 + Duration::from_millis(tick),
+            )?;
+            if let Some(f) = f {
+                stamp = client.apply(&f)?;
+            }
+            let diff = client
+                .image()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    server
+                        .shadow
+                        .as_ref()
+                        .unwrap()
+                        .image()
+                        .unwrap()
+                        .1
+                        .as_chunks::<4>()
+                        .0,
+                )
+                .filter(|(a, b)| a != b)
+                .count();
+            if tick == 500 {
+                assert_eq!(diff, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_chain_inline() -> Result<()> {
+        use xb_protocol::{Blit, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+
+        let img = make_pattern(160, 132, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 160, h: 132 },
+        };
+        let shifted = Rect {
+            x: 175,
+            y: 8,
+            size: r.size,
+        };
+        let via = Rect {
+            x: 175,
+            y: 155,
+            size: r.size,
+        };
+        let tmp = xb_protocol::Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        for (tick, ops) in [
+            (
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            (
+                100,
+                vec![
+                    Op::Patch {
+                        dst: ROOT,
+                        rect: r,
+                        bgra: img.clone(),
+                    },
+                    Op::Create {
+                        dst: tmp,
+                        size: r.size,
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: ROOT,
+                        rects: vec![Blit {
+                            sx: r.x,
+                            sy: r.y,
+                            to: via,
+                        }],
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: tmp,
+                        rects: vec![Blit {
+                            sx: via.x,
+                            sy: via.y,
+                            to: r.size.full(),
+                        }],
+                    },
+                ],
+            ),
+            (210, vec![]),
+            (
+                300,
+                vec![Op::Copy {
+                    src: tmp,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: shifted,
+                    }],
+                }],
+            ),
+            (500, vec![]),
+        ] {
+            let (f, _) = server.plan_at(
+                wrap(stamp.frame, ops),
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal {
+                    congested: tick == 100,
+                    high_churn: false,
+                },
+                t0 + Duration::from_millis(tick),
+            )?;
+            if let Some(f) = f {
+                stamp = client.apply(&f)?;
+            }
+            let diff = client
+                .image()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    server
+                        .shadow
+                        .as_ref()
+                        .unwrap()
+                        .image()
+                        .unwrap()
+                        .1
+                        .as_chunks::<4>()
+                        .0,
+                )
+                .filter(|(a, b)| a != b)
+                .count();
+            if tick == 500 {
+                assert_eq!(diff, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_redundant_patch() -> Result<()> {
+        use xb_protocol::{Blit, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+
+        let img = make_pattern(160, 132, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 160, h: 132 },
+        };
+        let shifted = Rect {
+            x: 175,
+            y: 8,
+            size: r.size,
+        };
+        let tmp = xb_protocol::Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        for (tick, ops) in [
+            (
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            (
+                100,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: r,
+                    bgra: img.clone(),
+                }],
+            ),
+            (
+                120,
+                vec![
+                    Op::Patch {
+                        dst: ROOT,
+                        rect: r,
+                        bgra: img.clone(),
+                    },
+                    Op::Create {
+                        dst: tmp,
+                        size: r.size,
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: tmp,
+                        rects: vec![Blit {
+                            sx: r.x,
+                            sy: r.y,
+                            to: r.size.full(),
+                        }],
+                    },
+                ],
+            ),
+            (210, vec![]),
+            (
+                300,
+                vec![Op::Copy {
+                    src: tmp,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: shifted,
+                    }],
+                }],
+            ),
+            (500, vec![]),
+        ] {
+            let (f, _) = server.plan_at(
+                wrap(stamp.frame, ops),
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal {
+                    congested: tick == 100,
+                    high_churn: false,
+                },
+                t0 + Duration::from_millis(tick),
+            )?;
+            if let Some(f) = f {
+                stamp = client.apply(&f)?;
+            }
+            let diff = client
+                .image()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    server
+                        .shadow
+                        .as_ref()
+                        .unwrap()
+                        .image()
+                        .unwrap()
+                        .1
+                        .as_chunks::<4>()
+                        .0,
+                )
+                .filter(|(a, b)| a != b)
+                .count();
+            if tick == 500 {
+                assert_eq!(diff, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_renewed() -> Result<()> {
+        use xb_protocol::{Blit, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+
+        let img = make_pattern(160, 132, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 160, h: 132 },
+        };
+        let shifted = Rect {
+            x: 175,
+            y: 8,
+            size: r.size,
+        };
+        let tmp = xb_protocol::Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        for (tick, ops) in [
+            (
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            (
+                100,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: r,
+                    bgra: img.clone(),
+                }],
+            ),
+            (
+                120,
+                vec![
+                    Op::Create {
+                        dst: tmp,
+                        size: r.size,
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: tmp,
+                        rects: vec![Blit {
+                            sx: r.x,
+                            sy: r.y,
+                            to: r.size.full(),
+                        }],
+                    },
+                    Op::Patch {
+                        dst: ROOT,
+                        rect: r,
+                        bgra: make_pattern(160, 132, 92),
+                    },
+                ],
+            ),
+            (210, vec![]),
+            (
+                300,
+                vec![Op::Copy {
+                    src: tmp,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: shifted,
+                    }],
+                }],
+            ),
+            (500, vec![]),
+        ] {
+            let (f, _) = server.plan_at(
+                wrap(stamp.frame, ops),
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal {
+                    congested: tick < 150,
+                    high_churn: false,
+                },
+                t0 + Duration::from_millis(tick),
+            )?;
+            if let Some(f) = f {
+                stamp = client.apply(&f)?;
+            }
+            let diff = client
+                .image()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    server
+                        .shadow
+                        .as_ref()
+                        .unwrap()
+                        .image()
+                        .unwrap()
+                        .1
+                        .as_chunks::<4>()
+                        .0,
+                )
+                .filter(|(a, b)| a != b)
+                .count();
+            if tick == 500 {
+                assert_eq!(diff, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_progressive_oversized_repair() -> Result<()> {
+        use xb_protocol::{Blit, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 1280, h: 800 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+
+        server.max_body = 4 * 1024 * 1024;
+        let img = make_pattern(200, 160, 55);
+        let r = Rect {
+            x: 5,
+            y: 8,
+            size: Size { w: 200, h: 160 },
+        };
+        let shifted = Rect {
+            x: 255,
+            y: 8,
+            size: r.size,
+        };
+        let tmp = xb_protocol::Handle {
+            id: 1,
+            generation: 3,
+        };
+        let mut stamp = Stamp {
+            epoch: 30,
+            frame: 0,
+        };
+        let (Some(f0), _) = server.plan_at(
+            wrap(
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255; size.pixels()? * 4],
+                }],
+            ),
+            None,
+            stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t0,
+        )?
+        else {
+            panic!("expected initial reset");
+        };
+        stamp = client.apply(&f0)?;
+
+        let (Some(f1), _) = server.plan_at(
+            wrap(
+                stamp.frame,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: r,
+                    bgra: img,
+                }],
+            ),
+            None,
+            stamp,
+            false,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: false,
+            },
+            t0 + Duration::from_millis(100),
+        )?
+        else {
+            panic!("expected preview");
+        };
+        assert!(matches!(f1.ops.as_slice(), [Op::PreviewPatch { .. }]));
+        stamp = client.apply(&f1)?;
+
+        // Repair budget exceeded on 4 MiB max_body: emits synthetic ROOT-only RESET
+        // AND arms `force_next_capture_reset` so X capture must rebuild too.
+        let (Some(f2), _) = server.plan_at(
+            wrap(
+                stamp.frame,
+                vec![
+                    Op::Create {
+                        dst: tmp,
+                        size: r.size,
+                    },
+                    Op::Copy {
+                        src: ROOT,
+                        dst: tmp,
+                        rects: vec![Blit {
+                            sx: r.x,
+                            sy: r.y,
+                            to: r.size.full(),
+                        }],
+                    },
+                    Op::Patch {
+                        dst: ROOT,
+                        rect: size.full(),
+                        bgra: make_pattern(1280, 800, 101),
+                    },
+                ],
+            ),
+            None,
+            stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(120),
+        )?
+        else {
+            panic!("expected synthetic reset");
+        };
+        assert_eq!(f2.base, 0);
+        assert!(server.force_next_capture_reset);
+        stamp = client.apply(&f2)?;
+
+        // Stale incremental delta referencing dropped `tmp` must be rejected with Error::Reset.
+        let stale = wrap(
+            stamp.frame,
+            vec![Op::Copy {
+                src: tmp,
+                dst: ROOT,
+                rects: vec![Blit {
+                    sx: 0,
+                    sy: 0,
+                    to: shifted,
+                }],
+            }],
+        );
+        let err = server
+            .plan_at(
+                stale,
+                None,
+                stamp,
+                false,
+                progressive::PreviewSignal::default(),
+                t0 + Duration::from_millis(300),
+            )
+            .unwrap_err();
+        assert!(matches!(err.downcast_ref::<Error>(), Some(Error::Reset)));
+
+        // Forced base=0 capture clears `force_next_capture_reset` and converges bit-exact.
+        let (Some(f3), _) = server.plan_at(
+            wrap(
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: make_pattern(1280, 800, 101),
+                }],
+            ),
+            None,
+            stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(310),
+        )?
+        else {
+            panic!("expected forced reset baseline");
+        };
+        assert!(!server.force_next_capture_reset);
+        let _ = client.apply(&f3)?;
+        assert_eq!(
+            client.image().unwrap().1,
+            server.shadow.as_ref().unwrap().image().unwrap().1
+        );
         Ok(())
     }
 }
