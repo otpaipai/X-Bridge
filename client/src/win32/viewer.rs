@@ -1592,6 +1592,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     w.resizing.set(false);
                     w.pending.set(None);
                     w.actions.set_reconnect_banner(hwnd, String::new());
+                    *w.scaled_dirty.borrow_mut() = None;
+                    w.reset_d3d_dirty();
                     w.sync_locks();
                     w.update_controls(hwnd);
                     InvalidateRect(hwnd, null(), 0);
