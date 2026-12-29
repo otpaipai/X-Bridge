@@ -214,6 +214,12 @@ impl ResidualCache {
                     total_work += s.rect().size.pixels()?;
                 }
                 Op::DefineMask(_) => {}
+                Op::DefineAlphaGlyph(_)
+                | Op::GlyphRun { .. }
+                | Op::CreateLayer { .. }
+                | Op::UpdateLayer { .. }
+                | Op::DropLayer(_)
+                | Op::SetScene(_) => return Err(Error::Unsupported),
             }
         }
         if self.wire_gen.checked_add(remaining_creates).is_none() {
@@ -307,6 +313,12 @@ impl ResidualCache {
                     });
                 }
                 Op::DefineMask(_) | Op::Scroll(_) => out.push(op),
+                Op::DefineAlphaGlyph(_)
+                | Op::GlyphRun { .. }
+                | Op::CreateLayer { .. }
+                | Op::UpdateLayer { .. }
+                | Op::DropLayer(_)
+                | Op::SetScene(_) => return Err(Error::Unsupported),
                 Op::Patch {
                     dst: ROOT,
                     rect,

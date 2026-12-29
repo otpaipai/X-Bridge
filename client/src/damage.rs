@@ -151,9 +151,16 @@ impl Damage {
                         self.mark(rect, size);
                     }
                 }
+                Op::GlyphRun {
+                    dst: ROOT, clip, ..
+                } => self.mark(*clip, size),
+                Op::UpdateLayer { .. } | Op::DropLayer(_) | Op::SetScene(_) => self.full = true,
                 Op::Create { .. }
                 | Op::Drop(_)
                 | Op::DefineMask(_)
+                | Op::DefineAlphaGlyph(_)
+                | Op::CreateLayer { .. }
+                | Op::GlyphRun { .. }
                 | Op::Fill { .. }
                 | Op::Logic { .. }
                 | Op::Mask { .. }

@@ -136,6 +136,82 @@ fn push_dirty(list: &mut Vec<Rect>, canvas: Size, rect: Rect) {
     list.push(clipped);
 }
 
+fn push_layer_dirty(
+    list: &mut Vec<Rect>,
+    canvas: Size,
+    scene: &[LayerPlacement],
+    layer: Handle,
+    layer_size: Size,
+    local_rect: Rect,
+) {
+    for p in scene {
+        if p.layer == layer
+            && let Some(pb) = placement_bounds(canvas, layer_size, p)
+        {
+            let dst_rect = Rect {
+                x: i32::from(p.x) + local_rect.x,
+                y: i32::from(p.y) + local_rect.y,
+                size: local_rect.size,
+            };
+            if let Some(hit) = intersect_bounds(rect_to_bounds(pb), rect_to_bounds(dst_rect))
+                .and_then(bounds_to_rect)
+            {
+                push_dirty(list, canvas, hit);
+            }
+        }
+    }
+}
+
+fn apply_glyph_run<'a>(
+    data: &mut [u8],
+    stride: usize,
+    clip: Rect,
+    fg: u32,
+    placements: &[GlyphPlacement],
+    resolve: impl Fn(u16) -> &'a AlphaGlyph,
+) {
+    let fg_b = fg as u8;
+    let fg_g = (fg >> 8) as u8;
+    let fg_r = (fg >> 16) as u8;
+    let clip_box = rect_to_bounds(clip);
+    for g in placements {
+        let glyph = resolve(g.index);
+        let gx = i64::from(g.x);
+        let gy = i64::from(g.y);
+        let glyph_box = (
+            gx,
+            gy,
+            gx + i64::from(glyph.width),
+            gy + i64::from(glyph.height),
+        );
+        let Some((x0, y0, x1, y1)) = intersect_bounds(clip_box, glyph_box) else {
+            continue;
+        };
+        let gw = usize::from(glyph.width);
+        let src_x0 = (x0 - gx) as usize;
+        let span = (x1 - x0) as usize;
+        for y in y0..y1 {
+            let src_row = (y - gy) as usize * gw + src_x0;
+            let dst_row = y as usize * stride + x0 as usize * 4;
+            let dst_px = data[dst_row..dst_row + span * 4].as_chunks_mut::<4>().0;
+            for (p, &cov) in dst_px.iter_mut().zip(&glyph.alpha[src_row..src_row + span]) {
+                if cov == 0 {
+                    continue;
+                }
+                if cov == 255 {
+                    *p = [fg_b, fg_g, fg_r, 255];
+                } else {
+                    let inv = 255 - cov;
+                    p[0] = over_channel(mul_un8(fg_b, cov), p[0], inv);
+                    p[1] = over_channel(mul_un8(fg_g, cov), p[1], inv);
+                    p[2] = over_channel(mul_un8(fg_r, cov), p[2], inv);
+                    p[3] = over_channel(cov, p[3], inv);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerInfo {
     pub handle: Handle,
@@ -179,6 +255,17 @@ impl Layer {
             let offset = first + i * stride;
             self.data[offset..offset + width].copy_from_slice(line);
         }
+    }
+
+    fn glyph_run<'a>(
+        &mut self,
+        clip: Rect,
+        fg: u32,
+        placements: &[GlyphPlacement],
+        resolve: impl Fn(u16) -> &'a AlphaGlyph,
+    ) {
+        let stride = self.stride();
+        apply_glyph_run(&mut self.data, stride, clip, fg, placements, resolve);
     }
 }
 
@@ -485,49 +572,8 @@ impl Surface {
         placements: &[GlyphPlacement],
         resolve: impl Fn(u16) -> &'a AlphaGlyph,
     ) {
-        let fg_b = fg as u8;
-        let fg_g = (fg >> 8) as u8;
-        let fg_r = (fg >> 16) as u8;
-        let clip_box = rect_to_bounds(clip);
         let stride = self.stride();
-        for g in placements {
-            let glyph = resolve(g.index);
-            let gx = i64::from(g.x);
-            let gy = i64::from(g.y);
-            let glyph_box = (
-                gx,
-                gy,
-                gx + i64::from(glyph.width),
-                gy + i64::from(glyph.height),
-            );
-            let Some((x0, y0, x1, y1)) = intersect_bounds(clip_box, glyph_box) else {
-                continue;
-            };
-            let gw = usize::from(glyph.width);
-            let src_x0 = (x0 - gx) as usize;
-            let span = (x1 - x0) as usize;
-            for y in y0..y1 {
-                let src_row = (y - gy) as usize * gw + src_x0;
-                let dst_row = y as usize * stride + x0 as usize * 4;
-                let dst_px = self.data[dst_row..dst_row + span * 4]
-                    .as_chunks_mut::<4>()
-                    .0;
-                for (p, &cov) in dst_px.iter_mut().zip(&glyph.alpha[src_row..src_row + span]) {
-                    if cov == 0 {
-                        continue;
-                    }
-                    if cov == 255 {
-                        *p = [fg_b, fg_g, fg_r, 255];
-                    } else {
-                        let inv = 255 - cov;
-                        p[0] = over_channel(mul_un8(fg_b, cov), p[0], inv);
-                        p[1] = over_channel(mul_un8(fg_g, cov), p[1], inv);
-                        p[2] = over_channel(mul_un8(fg_r, cov), p[2], inv);
-                        p[3] = over_channel(cov, p[3], inv);
-                    }
-                }
-            }
-        }
+        apply_glyph_run(&mut self.data, stride, clip, fg, placements, resolve);
     }
 
     // Horizontal overlap is handled by memmove. Vertical overlap determines
@@ -1102,7 +1148,13 @@ impl Desktop {
                     if glyphs.len() > MAX_GLYPH_RUN {
                         return Err(Error::Limit);
                     }
-                    clip.checked(tx.lookup(*dst)?)?;
+                    let target_size = if *dst == ROOT || tx.catalog.contains_key(&dst.id) {
+                        tx.lookup(*dst)?
+                    } else {
+                        tx.touches_scene = true;
+                        tx.lookup_layer(*dst)?.size
+                    };
+                    clip.checked(target_size)?;
                     for g in glyphs {
                         if usize::from(g.index) >= MAX_ALPHA_GLYPHS {
                             return Err(Error::Bounds);
@@ -1399,14 +1451,25 @@ impl Desktop {
                         glyphs,
                     } => {
                         let table = &self.alpha_glyphs;
-                        self.surfaces.get_mut(&dst.id).unwrap().glyph_run(
-                            *clip,
-                            *fg,
-                            glyphs,
-                            |idx| table[usize::from(idx)].as_ref().expect("validated glyph"),
-                        );
-                        if *dst == ROOT {
-                            push_dirty(&mut frame_dirty, canvas, *clip);
+                        let resolve =
+                            |idx| table[usize::from(idx)].as_ref().expect("validated glyph");
+                        if let Some(surface) = self.surfaces.get_mut(&dst.id) {
+                            surface.glyph_run(*clip, *fg, glyphs, resolve);
+                            if *dst == ROOT {
+                                push_dirty(&mut frame_dirty, canvas, *clip);
+                            }
+                        } else {
+                            let target = self.layers.get_mut(&dst.id).unwrap();
+                            target.glyph_run(*clip, *fg, glyphs, resolve);
+                            let layer_size = target.info.size;
+                            push_layer_dirty(
+                                &mut frame_dirty,
+                                canvas,
+                                &self.scene,
+                                *dst,
+                                layer_size,
+                                *clip,
+                            );
                         }
                     }
                     Op::CreateLayer { layer, .. } => {
@@ -1416,23 +1479,14 @@ impl Desktop {
                         let target = self.layers.get_mut(&layer.id).unwrap();
                         target.put(*rect, data);
                         let layer_size = target.info.size;
-                        for p in &self.scene {
-                            if p.layer == *layer
-                                && let Some(pb) = placement_bounds(canvas, layer_size, p)
-                            {
-                                let dst_rect = Rect {
-                                    x: i32::from(p.x) + rect.x,
-                                    y: i32::from(p.y) + rect.y,
-                                    size: rect.size,
-                                };
-                                if let Some(hit) =
-                                    intersect_bounds(rect_to_bounds(pb), rect_to_bounds(dst_rect))
-                                        .and_then(bounds_to_rect)
-                                {
-                                    push_dirty(&mut frame_dirty, canvas, hit);
-                                }
-                            }
-                        }
+                        push_layer_dirty(
+                            &mut frame_dirty,
+                            canvas,
+                            &self.scene,
+                            *layer,
+                            layer_size,
+                            *rect,
+                        );
                     }
                     Op::DropLayer(layer) => {
                         if let Some(removed) = self.layers.remove(&layer.id) {

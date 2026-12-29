@@ -623,6 +623,10 @@ impl MirrorHub {
                 scene: None,
                 redirected_subtrees: 0,
                 stopped_after: 0,
+                alpha_glyphs: Vec::new(),
+                alpha_runs: Vec::new(),
+                layers: None,
+                layer_flags: 0,
             };
             return Ok(SampledCapture {
                 capture: empty,
@@ -672,6 +676,10 @@ impl MirrorHub {
             scene: None,
             redirected_subtrees: 0,
             stopped_after: 0,
+            alpha_glyphs: Vec::new(),
+            alpha_runs: Vec::new(),
+            layers: None,
+            layer_flags: 0,
         };
         Ok(SampledCapture {
             capture: synth,

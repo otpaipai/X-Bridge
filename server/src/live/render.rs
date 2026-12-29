@@ -748,6 +748,10 @@ mod tests {
                 scene: None,
                 redirected_subtrees: 0,
                 stopped_after: 0,
+                alpha_glyphs: Vec::new(),
+                alpha_runs: Vec::new(),
+                layers: None,
+                layer_flags: 0,
             };
             cap.validate_live(true, false, false)?;
             Ok(cap)

@@ -43,6 +43,9 @@ impl Capture {
     /// to hidden resources. A replica can only be populated by local copies
     /// of data already available to the client. Raw XIDs stay on the host.
     pub fn validate_live(&self, pixmaps: bool, raster: bool, masks: bool) -> Result<()> {
+        if !self.alpha_glyphs.is_empty() || !self.alpha_runs.is_empty() || self.layers.is_some() {
+            return Err(Error::Unsupported);
+        }
         let layers = self.scene.is_some() || self.stopped_after != 0;
         let replica = |h: Handle| pixmaps && layers::replica(h, layers);
         let valid = |h| h == ROOT || replica(h);
@@ -55,10 +58,334 @@ impl Capture {
             Op::Mask { dst, .. } => masks && dst == ROOT,
             Op::Copy { dst, src, .. } => valid(src) && valid(dst),
             Op::Create { dst, .. } | Op::Drop(dst) => replica(dst),
+            Op::DefineAlphaGlyph(_)
+            | Op::GlyphRun { .. }
+            | Op::CreateLayer { .. }
+            | Op::UpdateLayer { .. }
+            | Op::DropLayer(_)
+            | Op::SetScene(_) => false,
         }) {
             return Err(Error::Unsupported);
         }
         Ok(())
+    }
+
+    /// Validate Phase-2 `XBA1` alpha glyphs/runs and `XBL1` Composite layers
+    /// against `xb_protocol` limits before translating into ops `12..=17`.
+    pub fn validate_phase2(&self, alpha: bool, layers: bool) -> Result<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let has_alpha = !self.alpha_glyphs.is_empty() || !self.alpha_runs.is_empty();
+        let has_layers = self.layers.is_some();
+        if (!alpha && has_alpha) || (!layers && has_layers) {
+            return Err(Error::Unsupported);
+        }
+        if (self.layer_flags & !(composite::LAYER_FLAG_FALLBACK | composite::LAYER_FLAG_ACTIVE))
+            != 0
+            || self.layer_flags == (composite::LAYER_FLAG_FALLBACK | composite::LAYER_FLAG_ACTIVE)
+        {
+            return Err(Error::Unsupported);
+        }
+        if self.flags & (RESET | PIXELS) != 0 && (has_alpha || has_layers) {
+            return Err(Error::Unsupported);
+        }
+        if (self.layer_flags == composite::LAYER_FLAG_ACTIVE) != has_layers {
+            return Err(Error::Unsupported);
+        }
+        let root_size = self.frame.size;
+        root_size.pixels()?;
+
+        if let Some(lf) = &self.layers {
+            if lf.drops.len() > composite::MAX_LAYER_DROPS
+                || lf.defs.len() > MAX_LAYERS
+                || lf.scene.len() > MAX_LAYERS
+                || lf.patches.len() > MAX_OPS
+            {
+                return Err(Error::Limit);
+            }
+            let mut dropped = BTreeSet::new();
+            for d in &lf.drops {
+                composite::check_layer_handle(d.layer)?;
+                if !dropped.insert((d.layer.id, d.layer.generation)) {
+                    return Err(Error::Generation);
+                }
+            }
+            let mut def_map: BTreeMap<u32, composite::LayerDef> = BTreeMap::new();
+            let mut def_bytes = 0usize;
+            for def in &lf.defs {
+                composite::check_layer_handle(def.layer)?;
+                if dropped.contains(&(def.layer.id, def.layer.generation)) {
+                    return Err(Error::Generation);
+                }
+                let pixels = def.size.pixels()?;
+                if pixels > MAX_PIXELS {
+                    return Err(Error::Limit);
+                }
+                let alloc = pixels.checked_mul(4).ok_or(Error::Limit)?;
+                def_bytes = def_bytes.checked_add(alloc).ok_or(Error::Limit)?;
+                if def_bytes > MAX_CAPTURE_RESOURCES {
+                    return Err(Error::Limit);
+                }
+                if def_map.insert(def.layer.id, *def).is_some() {
+                    return Err(Error::Generation);
+                }
+            }
+            let mut scene_map: BTreeMap<u32, (Handle, Size, bool)> = BTreeMap::new();
+            let mut scene_bytes = 0usize;
+            let mut total_clips = 0usize;
+            for p in &lf.scene {
+                composite::check_layer_handle(p.layer)?;
+                if dropped.contains(&(p.layer.id, p.layer.generation)) {
+                    return Err(Error::Generation);
+                }
+                let pixels = p.size.pixels()?;
+                if pixels > MAX_PIXELS {
+                    return Err(Error::Limit);
+                }
+                if let Some(def) = def_map.get(&p.layer.id)
+                    && (def.layer != p.layer || def.size != p.size || def.opaque != p.opaque)
+                {
+                    return Err(Error::Sequence);
+                }
+                let alloc = pixels.checked_mul(4).ok_or(Error::Limit)?;
+                scene_bytes = scene_bytes.checked_add(alloc).ok_or(Error::Limit)?;
+                if scene_bytes > MAX_CAPTURE_RESOURCES {
+                    return Err(Error::Limit);
+                }
+                if p.clip.len() > MAX_SCENE_CLIPS {
+                    return Err(Error::Limit);
+                }
+                total_clips = total_clips.checked_add(p.clip.len()).ok_or(Error::Limit)?;
+                if total_clips > composite::MAX_TOTAL_LAYER_CLIPS {
+                    return Err(Error::Limit);
+                }
+                for clip in &p.clip {
+                    clip.checked(root_size)?;
+                }
+                if scene_map
+                    .insert(p.layer.id, (p.layer, p.size, p.opaque))
+                    .is_some()
+                {
+                    return Err(Error::Generation);
+                }
+            }
+            for def in &lf.defs {
+                if !scene_map.contains_key(&def.layer.id) {
+                    return Err(Error::Sequence);
+                }
+            }
+            for patch in &lf.patches {
+                composite::check_layer_handle(patch.layer)?;
+                let Some(&(live_handle, layer_size, opaque)) = scene_map.get(&patch.layer.id)
+                else {
+                    return Err(Error::Missing);
+                };
+                if live_handle != patch.layer {
+                    return Err(Error::Generation);
+                }
+                let pixels = patch.rect.checked(layer_size)?;
+                let expected = pixels.checked_mul(4).ok_or(Error::Limit)?;
+                if patch.bgra.len() != expected {
+                    return Err(Error::Length);
+                }
+                if opaque && !is_opaque(patch.bgra.as_chunks::<4>().0) {
+                    return Err(Error::Pixels);
+                }
+            }
+        }
+
+        if has_alpha {
+            if self.alpha_glyphs.len() > MAX_ALPHA_GLYPHS || self.alpha_runs.len() > MAX_OPS {
+                return Err(Error::Limit);
+            }
+            if !self.alpha_glyphs.is_empty() && self.alpha_runs.is_empty() {
+                return Err(Error::Sequence);
+            }
+            for (i, def) in self.alpha_glyphs.iter().enumerate() {
+                if usize::from(def.index) != i {
+                    return Err(Error::Bounds);
+                }
+                def.check()?;
+            }
+            let mut prev_after = 0usize;
+            for run in &self.alpha_runs {
+                if run.after_op < prev_after || run.after_op > self.frame.ops.len() {
+                    return Err(Error::Sequence);
+                }
+                prev_after = run.after_op;
+                if run.fg > 0xffffff {
+                    return Err(Error::Pixels);
+                }
+                if run.glyphs.is_empty() {
+                    return Err(Error::Length);
+                }
+                if run.glyphs.len() > MAX_GLYPH_RUN {
+                    return Err(Error::Limit);
+                }
+                let target_size = if run.dst == ROOT {
+                    root_size
+                } else if let Some((lsize, _)) =
+                    self.layers.as_ref().and_then(|lf| lf.find(run.dst))
+                {
+                    lsize
+                } else {
+                    return Err(Error::Missing);
+                };
+                run.clip.checked(target_size)?;
+                for g in &run.glyphs {
+                    if usize::from(g.index) >= self.alpha_glyphs.len() {
+                        return Err(Error::Missing);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Translate captured `frame.ops`, `XBA1` alpha glyphs/runs, and `XBL1`
+    /// Composite layers into validated `xb_protocol::Op` (`12..=17`).
+    ///
+    /// Ordering:
+    /// 1. `DropLayer` and `CreateLayer` (ensures layer-targeted `GlyphRun`s see live layers).
+    /// 2. Newly inserted `DefineAlphaGlyph` entries mapped into `alpha_dict`.
+    /// 3. `frame.ops` interleaved with `GlyphRun` at each run's non-decreasing `after_op`.
+    /// 4. `UpdateLayer` patches (post-glyph `GetImage` truth if a rect overlapped).
+    /// 5. `SetScene` with validated `MAX_SCENE_CLIPS` clip bounds and `i16` coordinates.
+    pub fn into_protocol_ops(self, alpha_dict: &mut alpha::AlphaGlyphDict) -> Result<Vec<Op>> {
+        self.into_protocol_frame(alpha_dict).map(|f| f.ops)
+    }
+
+    /// Consume this `Capture` and return a protocol [`Frame`] containing ops `12..=17`
+    /// for any parsed `XBA1` / `XBL1` sections. Leaves `alpha_dict` unchanged on error.
+    pub fn into_protocol_frame(self, alpha_dict: &mut alpha::AlphaGlyphDict) -> Result<Frame> {
+        if self.alpha_glyphs.is_empty() && self.alpha_runs.is_empty() && self.layers.is_none() {
+            return Ok(self.frame);
+        }
+        self.validate_phase2(true, true)?;
+        let Self {
+            frame,
+            alpha_glyphs,
+            alpha_runs,
+            layers,
+            ..
+        } = self;
+        let Frame {
+            stamp,
+            base,
+            size,
+            ops: base_ops,
+        } = frame;
+
+        let mut op_cost = 0usize;
+        for op in &base_ops {
+            let c = match op {
+                Op::Copy { rects, .. } => rects.len().max(1),
+                _ => 1,
+            };
+            op_cost = op_cost.checked_add(c).ok_or(Error::Limit)?;
+        }
+        let layer_fixed = layers.as_ref().map_or(0usize, |lf| {
+            lf.drops.len() + lf.defs.len() + lf.patches.len() + 1
+        });
+        let fixed_ops = op_cost
+            .checked_add(alpha_runs.len())
+            .and_then(|n| n.checked_add(layer_fixed))
+            .ok_or(Error::Limit)?;
+        let max_new_defs = MAX_OPS.checked_sub(fixed_ops).ok_or(Error::Limit)?;
+        let (remap, new_defs) = if alpha_glyphs.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            alpha_dict.insert_frame(&alpha_glyphs, max_new_defs)?
+        };
+
+        let mut out =
+            Vec::with_capacity(base_ops.len() + alpha_runs.len() + new_defs.len() + layer_fixed);
+        let mut layer_tail = None;
+        if let Some(lf) = layers {
+            for d in lf.drops {
+                out.push(Op::DropLayer(d.layer));
+            }
+            for def in lf.defs {
+                out.push(Op::CreateLayer {
+                    layer: def.layer,
+                    size: def.size,
+                    opaque: def.opaque,
+                });
+            }
+            layer_tail = Some((lf.patches, lf.scene));
+        }
+        for def in new_defs {
+            out.push(Op::DefineAlphaGlyph(AlphaGlyph {
+                index: def.index,
+                width: def.width,
+                height: def.height,
+                alpha: def.alpha,
+            }));
+        }
+        let mut runs = alpha_runs.into_iter().peekable();
+        for (idx, op) in base_ops.into_iter().enumerate() {
+            while let Some(run) = runs.next_if(|r| r.after_op == idx) {
+                let glyphs = run
+                    .glyphs
+                    .into_iter()
+                    .map(|g| GlyphPlacement {
+                        index: remap[usize::from(g.index)],
+                        x: g.x,
+                        y: g.y,
+                    })
+                    .collect();
+                out.push(Op::GlyphRun {
+                    dst: run.dst,
+                    clip: run.clip,
+                    fg: run.fg,
+                    glyphs,
+                });
+            }
+            out.push(op);
+        }
+        for run in runs {
+            let glyphs = run
+                .glyphs
+                .into_iter()
+                .map(|g| GlyphPlacement {
+                    index: remap[usize::from(g.index)],
+                    x: g.x,
+                    y: g.y,
+                })
+                .collect();
+            out.push(Op::GlyphRun {
+                dst: run.dst,
+                clip: run.clip,
+                fg: run.fg,
+                glyphs,
+            });
+        }
+        if let Some((patches, scene)) = layer_tail {
+            for patch in patches {
+                out.push(Op::UpdateLayer {
+                    layer: patch.layer,
+                    rect: patch.rect,
+                    data: patch.bgra,
+                });
+            }
+            let placements = scene
+                .into_iter()
+                .map(|p| LayerPlacement {
+                    layer: p.layer,
+                    x: p.x,
+                    y: p.y,
+                    clip: p.clip,
+                    opacity: p.opacity,
+                })
+                .collect();
+            out.push(Op::SetScene(placements));
+        }
+        Ok(Frame {
+            stamp,
+            base,
+            size,
+            ops: out,
+        })
     }
 }
 

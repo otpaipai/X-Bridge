@@ -2,9 +2,7 @@
 //! Maps 1:1 onto `DropLayer` / `CreateLayer` / `UpdateLayer` / `SetScene`
 //! without modifying `xb_protocol::Op`.
 use std::collections::{BTreeMap, BTreeSet};
-use xb_protocol::{
-    Error, Handle, MAX_CAPTURE_RESOURCES, MAX_OPS, Reader, Rect, Result, Size,
-};
+use xb_protocol::{Error, Handle, MAX_CAPTURE_RESOURCES, MAX_OPS, Reader, Rect, Result, Size};
 
 pub const TAG: u32 = u32::from_le_bytes(*b"XBL1");
 pub const MAX_COMPOSITE_LAYERS: usize = 16;
@@ -64,7 +62,7 @@ impl LayerFrame {
     }
 }
 
-fn check_layer_handle(h: Handle) -> Result<()> {
+pub(crate) fn check_layer_handle(h: Handle) -> Result<()> {
     if h.id == 0 || h.id as usize > MAX_COMPOSITE_LAYERS || h.generation < 2 {
         return Err(Error::Generation);
     }

@@ -85,6 +85,110 @@ impl AlphaGlyphDict {
         self.slots.get(usize::from(index)).and_then(Option::as_ref)
     }
 
+    pub fn lookup(&self, width: u8, height: u8, alpha: &[u8]) -> Option<u16> {
+        let key = GlyphKey {
+            width,
+            height,
+            alpha: alpha.to_vec(),
+        };
+        self.by_key.get(&key).copied()
+    }
+
+    /// Map a frame-local glyph table onto persistent dictionary slots `0..4096`.
+    /// Returns `(remap, newly_defined)` where `remap[i]` is the dictionary slot
+    /// for `defs[i]`. Hits in `defs` are pinned so misses within the same frame
+    /// never evict another glyph used by the same frame. Leaves `self` unchanged
+    /// if `max_new_defs` would be exceeded or any definition is invalid.
+    pub(crate) fn insert_frame(
+        &mut self,
+        defs: &[AlphaGlyphDef],
+        max_new_defs: usize,
+    ) -> Result<(Vec<u16>, Vec<AlphaGlyphDef>)> {
+        if defs.len() > MAX_ALPHA_GLYPHS {
+            return Err(Error::Limit);
+        }
+        let mut keys = Vec::with_capacity(defs.len());
+        let mut remap = vec![0u16; defs.len()];
+        let mut hits = vec![false; defs.len()];
+        let mut keep = vec![false; MAX_ALPHA_GLYPHS];
+        let mut pending_keys: BTreeMap<GlyphKey, usize> = BTreeMap::new();
+        let mut new_count = 0usize;
+        for (i, def) in defs.iter().enumerate() {
+            if usize::from(def.index) != i {
+                return Err(Error::Bounds);
+            }
+            def.check()?;
+            let key = GlyphKey {
+                width: def.width,
+                height: def.height,
+                alpha: def.alpha.clone(),
+            };
+            if let Some(&slot) = self.by_key.get(&key) {
+                remap[i] = slot;
+                hits[i] = true;
+                keep[usize::from(slot)] = true;
+            } else if !pending_keys.contains_key(&key) {
+                pending_keys.insert(key.clone(), i);
+                new_count += 1;
+            }
+            keys.push(key);
+        }
+        if new_count > max_new_defs {
+            return Err(Error::Limit);
+        }
+        let mut inserted_by_key: BTreeMap<GlyphKey, u16> = BTreeMap::new();
+        let mut emitted = Vec::with_capacity(new_count);
+        for (i, key) in keys.into_iter().enumerate() {
+            if hits[i] {
+                continue;
+            }
+            if let Some(&slot) = inserted_by_key.get(&key) {
+                remap[i] = slot;
+                continue;
+            }
+            let idx = if self.slots.len() < MAX_ALPHA_GLYPHS {
+                let next = self.slots.len() as u16;
+                self.slots.push(None);
+                next
+            } else {
+                let mut chosen = None;
+                for _ in 0..self.order.len() {
+                    let candidate = self.order.pop_front().ok_or(Error::Limit)?;
+                    if keep[usize::from(candidate)] {
+                        self.order.push_back(candidate);
+                    } else {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                }
+                let victim = chosen.ok_or(Error::Limit)?;
+                if let Some(old) = self.slots[usize::from(victim)].take() {
+                    let old_key = GlyphKey {
+                        width: old.width,
+                        height: old.height,
+                        alpha: old.alpha,
+                    };
+                    self.by_key.remove(&old_key);
+                }
+                victim
+            };
+            let def = AlphaGlyphDef {
+                index: idx,
+                width: key.width,
+                height: key.height,
+                alpha: key.alpha.clone(),
+            };
+            self.by_key.insert(key.clone(), idx);
+            self.slots[usize::from(idx)] = Some(def.clone());
+            self.order.push_back(idx);
+            keep[usize::from(idx)] = true;
+            inserted_by_key.insert(key, idx);
+            remap[i] = idx;
+            emitted.push(def);
+        }
+        Ok((remap, emitted))
+    }
+
     /// Returns `(slot_index, inserted_or_replaced)`.
     pub fn insert(&mut self, width: u8, height: u8, alpha: &[u8]) -> Result<(u16, bool)> {
         if !(1..=64).contains(&width) || !(1..=64).contains(&height) {
