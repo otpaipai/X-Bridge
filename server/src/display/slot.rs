@@ -89,7 +89,8 @@ fn validate_live_ops(cap: &Capture, pixmaps: bool, raster: bool, masks: bool) ->
             | Op::CreateLayer { .. }
             | Op::UpdateLayer { .. }
             | Op::DropLayer(_)
-            | Op::SetScene(_) => false,
+            | Op::SetScene(_)
+            | Op::PreviewPatch { .. } => false,
         }),
         "unexpected live resource"
     );

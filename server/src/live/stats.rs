@@ -30,6 +30,7 @@ pub(super) struct Flow {
     pub deferred: u8,
     pub wait_us: u64,
     pub phase_us: u64,
+    pub congested: bool,
 }
 
 pub struct Log {

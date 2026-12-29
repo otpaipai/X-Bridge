@@ -8,6 +8,90 @@ pub use delta::DeltaStats;
 
 const MAX_DIRTY_RECTS: usize = 64;
 
+/// Exact 2x2 box-filter downsample of a tightly packed BGRA patch of size
+/// `src_size`. Odd right/bottom edge pixels average only the in-bounds
+/// samples (2 pixels on an edge, 1 pixel at the bottom-right corner).
+/// Preserves the opaque invariant (`a == 255`) when all input samples are
+/// opaque. Returns `(sample_size, data)` where
+/// `sample_size == (src_size.w.div_ceil(2), src_size.h.div_ceil(2))`.
+pub fn downsample_2x2_box(src_size: Size, src: &[u8]) -> Result<(Size, Vec<u8>)> {
+    let pixels = src_size.pixels()?;
+    let expected_len = pixels.checked_mul(4).ok_or(Error::Limit)?;
+    if src.len() != expected_len {
+        return Err(Error::Length);
+    }
+    let w = src_size.w as usize;
+    let h = src_size.h as usize;
+    let sw = src_size.w.div_ceil(2);
+    let sh = src_size.h.div_ceil(2);
+    let sample_size = Size { w: sw, h: sh };
+    let out_len = sample_size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+    let mut out = vec![0u8; out_len];
+    let stride = w * 4;
+    let sw_usize = sw as usize;
+    for sy in 0..sh as usize {
+        let y0 = sy * 2;
+        let y1 = (y0 + 2).min(h);
+        for sx in 0..sw_usize {
+            let x0 = sx * 2;
+            let x1 = (x0 + 2).min(w);
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for yy in y0..y1 {
+                let row = &src[yy * stride..yy * stride + stride];
+                for xx in x0..x1 {
+                    let off = xx * 4;
+                    sum[0] += u32::from(row[off]);
+                    sum[1] += u32::from(row[off + 1]);
+                    sum[2] += u32::from(row[off + 2]);
+                    sum[3] += u32::from(row[off + 3]);
+                    count += 1;
+                }
+            }
+            let half = count / 2;
+            let dst_off = (sy * sw_usize + sx) * 4;
+            out[dst_off] = ((sum[0] + half) / count) as u8;
+            out[dst_off + 1] = ((sum[1] + half) / count) as u8;
+            out[dst_off + 2] = ((sum[2] + half) / count) as u8;
+            out[dst_off + 3] = ((sum[3] + half) / count) as u8;
+        }
+    }
+    Ok((sample_size, out))
+}
+
+fn upsample_2x2_nearest(
+    dst: &mut [u8],
+    dst_stride: usize,
+    rect: Rect,
+    sample_size: Size,
+    data: &[u8],
+) {
+    let sw = sample_size.w as usize;
+    let sh = sample_size.h as usize;
+    let rw = rect.size.w as usize;
+    let rh = rect.size.h as usize;
+    let dst_x0 = rect.x as usize * 4;
+    let dst_y0 = rect.y as usize;
+    let row_bytes = rw * 4;
+    for sy in 0..sh {
+        let srow = &data[sy * sw * 4..(sy + 1) * sw * 4];
+        let row0_off = (dst_y0 + sy * 2) * dst_stride + dst_x0;
+        let dst_row0 = &mut dst[row0_off..row0_off + row_bytes];
+        for sx in 0..sw {
+            let px = &srow[sx * 4..sx * 4 + 4];
+            let x0 = sx * 2;
+            dst_row0[x0 * 4..x0 * 4 + 4].copy_from_slice(px);
+            if x0 + 1 < rw {
+                dst_row0[(x0 + 1) * 4..(x0 + 1) * 4 + 4].copy_from_slice(px);
+            }
+        }
+        if sy * 2 + 1 < rh {
+            let row1_off = (dst_y0 + sy * 2 + 1) * dst_stride + dst_x0;
+            dst.copy_within(row0_off..row0_off + row_bytes, row1_off);
+        }
+    }
+}
+
 /// Exact XRender/Pixman `UN8` rounded multiply (`round(a * b / 255)`).
 #[inline]
 pub fn mul_un8(a: u8, b: u8) -> u8 {
@@ -255,6 +339,11 @@ impl Layer {
             let offset = first + i * stride;
             self.data[offset..offset + width].copy_from_slice(line);
         }
+    }
+
+    fn put_preview(&mut self, rect: Rect, sample_size: Size, data: &[u8]) {
+        let stride = self.stride();
+        upsample_2x2_nearest(&mut self.data, stride, rect, sample_size, data);
     }
 
     fn glyph_run<'a>(
@@ -512,6 +601,11 @@ impl Surface {
             let offset = first + i * stride;
             self.data[offset..offset + width].copy_from_slice(line);
         }
+    }
+
+    fn put_preview(&mut self, rect: Rect, sample_size: Size, data: &[u8]) {
+        let stride = self.stride();
+        upsample_2x2_nearest(&mut self.data, stride, rect, sample_size, data);
     }
 
     fn fill(&mut self, rect: Rect, rgb: u32) {
@@ -1269,6 +1363,39 @@ impl Desktop {
                     }
                     tx.touches_scene = true;
                 }
+                Op::PreviewPatch {
+                    dst,
+                    rect,
+                    sample_size,
+                    data,
+                } => {
+                    if *dst != ROOT && (dst.id == 0 || dst.generation == 0) {
+                        return Err(Error::Generation);
+                    }
+                    let (target_size, must_opaque) = if *dst == ROOT {
+                        (tx.lookup(ROOT)?, true)
+                    } else {
+                        tx.touches_scene = true;
+                        let info = tx.lookup_layer(*dst)?;
+                        (info.size, info.opaque)
+                    };
+                    let n = rect.checked(target_size)?;
+                    work += n;
+                    let expected = Size {
+                        w: rect.size.w.div_ceil(2),
+                        h: rect.size.h.div_ceil(2),
+                    };
+                    if *sample_size != expected {
+                        return Err(Error::Bounds);
+                    }
+                    let sample_px = sample_size.pixels()?;
+                    if data.len() != sample_px * 4 {
+                        return Err(Error::Length);
+                    }
+                    if must_opaque && !is_opaque(data.as_chunks::<4>().0) {
+                        return Err(Error::Pixels);
+                    }
+                }
             }
             if work > MAX_WORK {
                 return Err(Error::Limit);
@@ -1538,6 +1665,33 @@ impl Desktop {
                     }
                     Op::SetScene(placements) => {
                         self.scene.clone_from(placements);
+                    }
+                    Op::PreviewPatch {
+                        dst,
+                        rect,
+                        sample_size,
+                        data,
+                    } => {
+                        if *dst == ROOT {
+                            self.surfaces.get_mut(&ROOT.id).unwrap().put_preview(
+                                *rect,
+                                *sample_size,
+                                data,
+                            );
+                            push_dirty(&mut frame_dirty, canvas, *rect);
+                        } else {
+                            let target = self.layers.get_mut(&dst.id).unwrap();
+                            target.put_preview(*rect, *sample_size, data);
+                            let layer_size = target.info.size;
+                            push_layer_dirty(
+                                &mut frame_dirty,
+                                canvas,
+                                &self.scene,
+                                *dst,
+                                layer_size,
+                                *rect,
+                            );
+                        }
                     }
                 }
             }

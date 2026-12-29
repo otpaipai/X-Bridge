@@ -537,6 +537,9 @@ impl View {
                 }
                 Op::Patch {
                     dst: ROOT, rect, ..
+                }
+                | Op::PreviewPatch {
+                    dst: ROOT, rect, ..
                 } => self.patched_pixels += rect.size.pixels()? as u64,
                 _ => {}
             }
@@ -1093,5 +1096,73 @@ mod tests {
                 rects: Some(vec![sub]),
             }])
         );
+    }
+
+    #[test]
+    fn preview_patch_applies_marks_damage_and_recycles_buffer() {
+        use xb_protocol::live::{Compression, decode_live_with_scratch, encode_live_with_scratch};
+        let size = Size { w: 200, h: 200 };
+        let rect = Rect {
+            x: 10,
+            y: 12,
+            size: Size { w: 129, h: 131 },
+        };
+        let sample_size = Size { w: 65, h: 66 };
+        let mut data = Vec::with_capacity(sample_size.pixels().unwrap() * 4);
+        for y in 0..sample_size.h {
+            for x in 0..sample_size.w {
+                data.extend([
+                    (x & 0xff) as u8,
+                    (y & 0xff) as u8,
+                    ((x + y) & 0xff) as u8,
+                    255,
+                ]);
+            }
+        }
+        let mut desktop = Desktop::new(1).unwrap();
+        let mut damage = crate::damage::Damage::default();
+        let reset = xb_protocol::Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: [0, 0, 0, 255].repeat(size.pixels().unwrap()),
+            }],
+        };
+        desktop.apply(&reset).unwrap();
+        damage.committed(&reset);
+        let _ = damage.take_pending();
+
+        let preview = xb_protocol::Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size,
+            ops: vec![Op::PreviewPatch {
+                dst: ROOT,
+                rect,
+                sample_size,
+                data,
+            }],
+        };
+        let mut scratch = LiveCodecScratch::new();
+        let pkt = encode_live_with_scratch(&preview, true, Compression::Lz4, &mut scratch).unwrap();
+        let f1 = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+        desktop.apply(&f1).unwrap();
+        damage.committed(&f1);
+        assert_eq!(damage.source_rects(size), Some(&[rect][..]));
+        assert_eq!(damage.root_source_rects(size), Some(&[rect][..]));
+        let p1 = match &f1.ops[0] {
+            Op::PreviewPatch { data, .. } => data.as_ptr(),
+            _ => panic!("expected PreviewPatch"),
+        };
+        scratch.recycle(f1);
+        let f2 = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+        let p2 = match &f2.ops[0] {
+            Op::PreviewPatch { data, .. } => data.as_ptr(),
+            _ => panic!("expected PreviewPatch"),
+        };
+        assert_eq!(p1, p2, "expected PreviewPatch buffer recycling");
     }
 }

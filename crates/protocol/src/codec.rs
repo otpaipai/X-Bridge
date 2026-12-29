@@ -10,8 +10,7 @@ pub const FRAME: u16 = 1;
 pub const APPLIED: u16 = 2;
 pub const INVALIDATE: u16 = 3;
 
-/// XBR2 Phase 2 opcode IDs (12..=17) and reserved Wave 3 opcode ID (18).
-/// Decoders reject `OP_PREVIEW_PATCH` with `Error::Unsupported`.
+/// XBR2 Phase 2 opcode IDs (12..=17) and Phase 3 progressive preview opcode (18).
 pub const OP_ALPHA_GLYPH_DEF: u32 = 12;
 pub const OP_GLYPH_RUN: u32 = 13;
 pub const OP_CREATE_LAYER: u32 = 14;
@@ -318,6 +317,27 @@ pub fn estimate_op_body_bytes(op: &Op) -> Result<usize> {
                 total = total.checked_add(entry).ok_or(Error::Limit)?;
             }
             total
+        }
+        Op::PreviewPatch {
+            dst,
+            rect,
+            sample_size,
+            data,
+        } => {
+            if *dst != ROOT && (dst.id == 0 || dst.generation == 0) {
+                return Err(Error::Generation);
+            }
+            rect.size.pixels()?;
+            if sample_size.w != rect.size.w.div_ceil(2) || sample_size.h != rect.size.h.div_ceil(2)
+            {
+                return Err(Error::Bounds);
+            }
+            let bytes = sample_size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+            if data.len() != bytes {
+                return Err(Error::Length);
+            }
+            // op_header (12) + rect (8) + sample_size (4) + xeda_len (4) = 28
+            28usize.checked_add(bytes).ok_or(Error::Limit)?
         }
     };
     Ok(body)
@@ -679,6 +699,56 @@ pub(crate) fn encode_frame_options_into(
                     for c in &p.clip {
                         rect(v, *c)?;
                     }
+                }
+            }
+            Op::PreviewPatch {
+                dst,
+                rect: r,
+                sample_size,
+                data,
+            } => {
+                if *dst != ROOT && (dst.id == 0 || dst.generation == 0) {
+                    return Err(Error::Generation);
+                }
+                r.size.pixels()?;
+                if sample_size.w != r.size.w.div_ceil(2) || sample_size.h != r.size.h.div_ceil(2) {
+                    return Err(Error::Bounds);
+                }
+                let bytes = sample_size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+                if data.len() != bytes {
+                    return Err(Error::Length);
+                }
+                let sw = u16::try_from(sample_size.w).map_err(|_| Error::Bounds)?;
+                let sh = u16::try_from(sample_size.h).map_err(|_| Error::Bounds)?;
+                expanded = expanded.checked_sub(bytes).ok_or(Error::Limit)?;
+                op_header(v, OP_PREVIEW_PATCH, *dst);
+                rect(v, *r)?;
+                v.extend(sw.to_le_bytes());
+                v.extend(sh.to_le_bytes());
+                if xeda
+                    && match xb_image_codec::encode_into(
+                        sample_size.w,
+                        sample_size.h,
+                        data,
+                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
+                        tile_buf,
+                    ) {
+                        Ok(written) => written,
+                        Err(xb_image_codec::Error::Geometry) => false,
+                        Err(_) => return Err(Error::Pixels),
+                    }
+                {
+                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
+                        return Err(Error::Limit);
+                    }
+                    words(v, &[tile_buf.len() as u32]);
+                    v.extend_from_slice(tile_buf);
+                } else {
+                    words(v, &[0]);
+                    if data.len() > MAX_BODY.saturating_sub(v.len()) {
+                        return Err(Error::Limit);
+                    }
+                    v.extend_from_slice(data);
                 }
             }
         }
@@ -1060,6 +1130,59 @@ pub(crate) fn decode_frame_body(
                     });
                 }
                 Op::SetScene(placements)
+            }
+            OP_PREVIEW_PATCH => {
+                if dst != ROOT && (dst.id == 0 || dst.generation == 0) {
+                    return Err(Error::Generation);
+                }
+                let rect = r.rect()?;
+                if dst == ROOT {
+                    rect.checked(size)?;
+                }
+                let sample_size = Size {
+                    w: u32::from(r.u16()?),
+                    h: u32::from(r.u16()?),
+                };
+                if sample_size.w != rect.size.w.div_ceil(2)
+                    || sample_size.h != rect.size.h.div_ceil(2)
+                {
+                    return Err(Error::Bounds);
+                }
+                let bytes = sample_size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+                expanded = expanded.checked_sub(bytes).ok_or(Error::Limit)?;
+                let len = r.u32()? as usize;
+                let data = if len == 0 {
+                    let raw = r.take(bytes)?;
+                    let mut out = take_reusable_buf(image_pool, bytes);
+                    out.copy_from_slice(raw);
+                    out
+                } else {
+                    if len >= bytes {
+                        return Err(Error::Length);
+                    }
+                    let payload = r.take(len)?;
+                    let dec = image_dec.get_or_insert_with(xb_image_codec::DecoderScratch::new);
+                    let mut out = take_reusable_buf(image_pool, bytes);
+                    if xb_image_codec::decode_into_with_scratch(
+                        sample_size.w,
+                        sample_size.h,
+                        payload,
+                        &mut out,
+                        dec,
+                    )
+                    .is_err()
+                    {
+                        return_reusable_buf(image_pool, out);
+                        return Err(Error::Pixels);
+                    }
+                    out
+                };
+                Op::PreviewPatch {
+                    dst,
+                    rect,
+                    sample_size,
+                    data,
+                }
             }
             _ => return Err(Error::Unsupported),
         });

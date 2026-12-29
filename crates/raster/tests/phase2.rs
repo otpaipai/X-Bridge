@@ -694,3 +694,173 @@ fn pixmap_one_and_layer_one_coexist_reorder_and_reuse_slot_same_frame() {
     let (_, comp) = d.composited_bgra().unwrap();
     assert_eq!(px(comp, 2, 2), [240, 0, 0, 255]);
 }
+
+#[test]
+fn preview_patch_downsample_and_upsample_match_dims_alpha_and_reject_bad_ops() {
+    use xb_raster::downsample_2x2_box;
+
+    // Exact 2x2 box averaging with odd right/bottom edge rounding.
+    let odd_size = Size { w: 3, h: 3 };
+    let odd_src: Vec<u8> = [
+        [0, 0, 0, 255],
+        [2, 4, 6, 255],
+        [10, 20, 30, 255],
+        [4, 8, 12, 255],
+        [6, 12, 18, 255],
+        [30, 40, 50, 255],
+        [100, 100, 100, 255],
+        [102, 104, 106, 255],
+        [200, 201, 202, 255],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let (sample_size, down) = downsample_2x2_box(odd_size, &odd_src).unwrap();
+    assert_eq!(sample_size, Size { w: 2, h: 2 });
+    assert_eq!(&down[0..4], &[3, 6, 9, 255]); // avg(0,2,4,6)=3, avg(0,4,8,12)=6, avg(0,6,12,18)=9
+    assert_eq!(&down[4..8], &[20, 30, 40, 255]); // avg(10,30)=20, avg(20,40)=30, avg(30,50)=40
+    assert_eq!(&down[8..12], &[101, 102, 103, 255]); // avg(100,102)=101
+    assert_eq!(&down[12..16], &[200, 201, 202, 255]); // single corner pixel
+
+    // 1x1 edge case.
+    let (s1, d1) = downsample_2x2_box(Size { w: 1, h: 1 }, &[11, 22, 33, 128]).unwrap();
+    assert_eq!(s1, Size { w: 1, h: 1 });
+    assert_eq!(d1, vec![11, 22, 33, 128]);
+
+    // Apply PreviewPatch onto ROOT with odd rect inside 12x10 desktop.
+    let (mut d, _) = baseline([10, 10, 10, 255]);
+    let _ = d.take_dirty_rects();
+    let rect = Rect {
+        x: 3,
+        y: 2,
+        size: odd_size,
+    };
+    d.apply(&frame(
+        2,
+        vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect,
+            sample_size,
+            data: down.clone(),
+        }],
+    ))
+    .unwrap();
+    assert_eq!(d.take_dirty_rects(), vec![rect]);
+    let (_, img) = d.image().unwrap();
+    // 2x2 nearest fills (3..5, 2..4) with [3,6,9,255], edge (5,2..4) with [20,30,40,255],
+    // edge (3..5,4) with [101,102,103,255], corner (5,4) with [200,201,202,255].
+    assert_eq!(px(img, 3, 2), [3, 6, 9, 255]);
+    assert_eq!(px(img, 4, 3), [3, 6, 9, 255]);
+    assert_eq!(px(img, 5, 2), [20, 30, 40, 255]);
+    assert_eq!(px(img, 5, 3), [20, 30, 40, 255]);
+    assert_eq!(px(img, 3, 4), [101, 102, 103, 255]);
+    assert_eq!(px(img, 4, 4), [101, 102, 103, 255]);
+    assert_eq!(px(img, 5, 4), [200, 201, 202, 255]);
+    // Neighbor outside rect untouched.
+    assert_eq!(px(img, 2, 2), [10, 10, 10, 255]);
+    assert_eq!(px(img, 6, 4), [10, 10, 10, 255]);
+
+    // Translucent layer accepts non-opaque PreviewPatch and tracks intersected dirty rect.
+    let layer = Handle {
+        id: LAYER_ID_BASE,
+        generation: 2,
+    };
+    let lrect = Rect {
+        x: 0,
+        y: 0,
+        size: Size { w: 5, h: 3 },
+    };
+    let (ls, ldata) = downsample_2x2_box(lrect.size, &[64, 32, 16, 128].repeat(15)).unwrap();
+    d.apply(&frame(
+        3,
+        vec![
+            Op::CreateLayer {
+                layer,
+                size: lrect.size,
+                opaque: false,
+            },
+            Op::SetScene(vec![LayerPlacement {
+                layer,
+                x: 1,
+                y: 1,
+                clip: Vec::new(),
+                opacity: 255,
+            }]),
+            Op::PreviewPatch {
+                dst: layer,
+                rect: lrect,
+                sample_size: ls,
+                data: ldata,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        d.take_dirty_rects(),
+        vec![Rect {
+            x: 1,
+            y: 1,
+            size: lrect.size,
+        }]
+    );
+    let lpx = d.layer_data(layer).unwrap();
+    assert_eq!(&lpx[0..4], &[64, 32, 16, 128]);
+    assert_eq!(
+        &lpx[(2 * 5 + 4) * 4..(2 * 5 + 4) * 4 + 4],
+        &[64, 32, 16, 128]
+    );
+
+    // Reject bad sample_size, non-opaque ROOT pixels, and non-layer surface handle.
+    let mut bad = d.clone();
+    assert_eq!(
+        bad.apply(&frame(
+            4,
+            vec![Op::PreviewPatch {
+                dst: ROOT,
+                rect,
+                sample_size: Size { w: 1, h: 1 },
+                data: vec![0, 0, 0, 255],
+            }],
+        )),
+        Err(Error::Bounds)
+    );
+    let mut bad_alpha = d.clone();
+    assert_eq!(
+        bad_alpha.apply(&frame(
+            4,
+            vec![Op::PreviewPatch {
+                dst: ROOT,
+                rect,
+                sample_size,
+                data: [10, 20, 30, 128].repeat(4),
+            }],
+        )),
+        Err(Error::Pixels)
+    );
+    let offscreen = Handle {
+        id: 1,
+        generation: 5,
+    };
+    let mut bad_surface = d.clone();
+    bad_surface
+        .apply(&frame(
+            4,
+            vec![Op::Create {
+                dst: offscreen,
+                size: Size { w: 4, h: 4 },
+            }],
+        ))
+        .unwrap();
+    assert_eq!(
+        bad_surface.apply(&frame(
+            5,
+            vec![Op::PreviewPatch {
+                dst: offscreen,
+                rect: Size { w: 4, h: 4 }.full(),
+                sample_size: Size { w: 2, h: 2 },
+                data: [0, 0, 0, 255].repeat(4),
+            }],
+        )),
+        Err(Error::Missing)
+    );
+}

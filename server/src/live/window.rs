@@ -80,6 +80,7 @@ fn input_deadline(now: Instant, due: Instant, heartbeat: Instant) -> Instant {
     (now + Duration::from_millis(2)).clamp(due, heartbeat)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn await_sample(
     due: Instant,
     period: Duration,
@@ -88,25 +89,39 @@ async fn await_sample(
     activity: &Notify,
     assist_watch: &mut tokio::sync::watch::Receiver<Vec<(u64, xb_protocol::live::AssistEntry)>>,
     queue: &Mutex<Queue>,
+    convergence_deadline: Option<std::time::Instant>,
 ) -> Result<Instant> {
     let draining = || queue.lock().unwrap().draining;
+    let conv_at = convergence_deadline.map(Instant::from_std);
     let Some(signal) = signal.filter(|_| !draining()) else {
-        if due > Instant::now() {
+        let wait = conv_at.map_or(due, |c| due.min(c));
+        if wait > Instant::now() {
             tokio::select! {
-                _ = sleep_until(due) => {}
+                _ = sleep_until(wait) => {}
                 _ = assist_watch.changed() => return Ok(Instant::now()),
             }
         }
-        return Ok(due);
+        return Ok(if conv_at.is_some_and(|c| c <= due) {
+            Instant::now()
+        } else {
+            due
+        });
     };
     let resting = quiet >= QUIET;
     if !resting && due > Instant::now() {
-        sleep_until(due).await;
+        let wait = conv_at.map_or(due, |c| due.min(c));
+        sleep_until(wait).await;
     }
     if draining() {
         return Ok(due);
     }
-    let latest = due + grace(quiet, period);
+    let mut latest = due + grace(quiet, period);
+    if let Some(c) = conv_at {
+        latest = latest.min(c);
+    }
+    if latest <= Instant::now() {
+        return Ok(Instant::now());
+    }
     tokio::select! {
         biased;
         result = signal.changed() => result?,
@@ -125,7 +140,11 @@ async fn await_sample(
         },
         _ = sleep_until(latest) => {},
     }
-    Ok(if resting { Instant::now() } else { due })
+    Ok(if resting || conv_at.is_some_and(|c| c <= Instant::now()) {
+        Instant::now()
+    } else {
+        due
+    })
 }
 
 fn wall_us() -> u64 {
@@ -228,11 +247,18 @@ impl Queue {
         mask
     }
 
+    fn is_congested(&self) -> bool {
+        self.limit() < self.credits
+            || self.inflight.len() >= self.limit()
+            || self.bytes.saturating_mul(2) >= self.soft_high_water()
+    }
+
     fn status(&self, flow: &mut Flow) {
         flow.credits = self.credits;
         flow.limit = self.limit();
         flow.pending = self.inflight.len();
         flow.bytes = self.bytes;
+        flow.congested = self.is_congested();
         if let Some(policy) = &self.feedback {
             (flow.last_us, flow.min_us) = policy.times();
         }
@@ -412,6 +438,7 @@ impl Stream {
                         }
                         let ready = q.available();
                         if ready && (paced || q.invalid) {
+                            flow.congested = q.is_congested();
                             if stats {
                                 q.status(&mut flow);
                             }
@@ -442,6 +469,7 @@ impl Stream {
                             &activity.ready,
                             &mut assist_watch,
                             &queue,
+                            renderer.convergence_deadline(),
                         )
                         .await?;
                         // A receipt can lower the target during the timer.

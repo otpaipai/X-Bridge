@@ -379,6 +379,28 @@ impl ResidualCache {
                         total_work = total_work.saturating_add(root_pixels);
                     }
                 }
+                Op::PreviewPatch {
+                    dst,
+                    rect,
+                    sample_size,
+                    data,
+                } => {
+                    if *dst == ROOT {
+                        rect.checked(frame.size)?;
+                    } else {
+                        check_existing_layer(*dst, &sim_layers)?;
+                    }
+                    if sample_size.w != rect.size.w.div_ceil(2)
+                        || sample_size.h != rect.size.h.div_ceil(2)
+                    {
+                        return Err(Error::Bounds);
+                    }
+                    let bytes = sample_size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
+                    if data.len() != bytes {
+                        return Err(Error::Length);
+                    }
+                    total_work = total_work.saturating_add(rect.size.pixels()?);
+                }
             }
         }
         if self.wire_gen.checked_add(remaining_creates).is_none() {
@@ -546,6 +568,24 @@ impl ResidualCache {
                         p.layer = self.remap_existing_layer(p.layer)?;
                     }
                     out.push(Op::SetScene(placements));
+                }
+                Op::PreviewPatch {
+                    dst,
+                    rect,
+                    sample_size,
+                    data,
+                } => {
+                    let mapped = if dst == ROOT {
+                        ROOT
+                    } else {
+                        self.remap_existing_layer(dst)?
+                    };
+                    out.push(Op::PreviewPatch {
+                        dst: mapped,
+                        rect,
+                        sample_size,
+                        data,
+                    });
                 }
                 Op::Patch {
                     dst: ROOT,
