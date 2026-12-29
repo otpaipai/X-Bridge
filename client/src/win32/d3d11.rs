@@ -349,6 +349,72 @@ fn merge_rects(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
     rects
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PresentPlan {
+    /// Nothing changed in the viewport or expose rect; keep the current
+    /// frontbuffer on screen without calling `Present`.
+    Skip,
+    /// Draw and pass the exact same `dirty_rects` to `Present1` so every
+    /// modified pixel lies inside `pDirtyRects`.
+    Dirty {
+        dirty_rects: Vec<PixelRect>,
+        next_prev_dirty: Vec<PixelRect>,
+    },
+    /// Clear, redraw the full viewport, and call `Present(0, 0)`.
+    Full,
+}
+
+fn plan_dirty_present(
+    swap_effect: DXGI_SWAP_EFFECT,
+    present1_supported: bool,
+    client_bounds: PixelRect,
+    prev_dirty: Option<&[PixelRect]>,
+    src_bb: &[PixelRect],
+    expose_rect: Option<PixelRect>,
+) -> PresentPlan {
+    if !present1_supported
+        || !matches!(
+            swap_effect,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL | DXGI_SWAP_EFFECT_SEQUENTIAL
+        )
+    {
+        return PresentPlan::Full;
+    }
+    let is_flip = swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    if is_flip && prev_dirty.is_none() {
+        return PresentPlan::Full;
+    }
+    let mut present_list = src_bb.to_vec();
+    if let Some(exp) = expose_rect {
+        present_list.push(exp);
+    }
+    let present_rects = merge_rects(present_list);
+    if present_rects.is_empty() {
+        return PresentPlan::Skip;
+    }
+    let dirty_rects = if is_flip {
+        let prev = prev_dirty.unwrap();
+        let mut all = Vec::with_capacity(prev.len() + present_rects.len());
+        all.extend_from_slice(prev);
+        all.extend_from_slice(&present_rects);
+        merge_rects(all)
+    } else {
+        present_rects
+    };
+    if dirty_rects.is_empty() {
+        return PresentPlan::Skip;
+    }
+    if dirty_rects.len() > MAX_DIRTY_RECTS || dirty_rects.iter().any(|r| r.contains(client_bounds))
+    {
+        return PresentPlan::Full;
+    }
+    let next_prev_dirty = if is_flip { src_bb.to_vec() } else { Vec::new() };
+    PresentPlan::Dirty {
+        dirty_rects,
+        next_prev_dirty,
+    }
+}
+
 fn sinc(x: f64) -> f64 {
     let ax = x.abs();
     if ax < 1e-8 {
@@ -470,7 +536,7 @@ fn lut_src_range(starts: &[i32], ends: &[i32], d0: i32, d1: i32) -> Option<(i32,
     let n = starts.len() as i32;
     let a = d0.clamp(0, n) as usize;
     let b = d1.clamp(0, n) as usize;
-    (a < b).then_some((starts[a], ends[b - 1]))
+    (a < b).then(|| (starts[a], ends[b - 1]))
 }
 
 struct FilterLut {
@@ -1571,57 +1637,52 @@ impl DeviceState {
         let expose_rect =
             paint_rect.and_then(|r| rect_within(r, client_bounds.x1, client_bounds.y1));
         let expose_hits_margin = expose_rect.is_some_and(|r| !vp_bounds.contains(r));
-        let flip_ready = self.swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL
-            || (self.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && self.prev_dirty.is_some());
 
-        if self.present1_supported
-            && self.swapchain1.is_some()
+        if self.swapchain1.is_some()
             && self.swap_baseline_valid
-            && flip_ready
             && has_vp
             && !expose_hits_margin
-            && let Some(src_bb) = cur_src_bb_dirty.clone()
+            && let Some(src_bb) = cur_src_bb_dirty.as_deref()
         {
-            let mut present_list = src_bb.clone();
-            if let Some(exp) = expose_rect {
-                present_list.push(exp);
-            }
-            let present_rects = merge_rects(present_list);
-            if present_rects.is_empty() {
-                return Ok(());
-            }
-            if !present_rects.iter().any(|r| r.contains(client_bounds)) {
-                let draw_rects = if self.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
-                    let mut all = self.prev_dirty.clone().unwrap_or_default();
-                    all.extend_from_slice(&present_rects);
-                    merge_rects(all)
-                } else {
-                    present_rects.clone()
-                };
-                self.draw_backbuffer_rects(v, mode, &draw_rects);
-                let mut dxgi_rects: Vec<WinRect> =
-                    present_rects.iter().map(|r| r.to_win_rect()).collect();
-                let params = DXGI_PRESENT_PARAMETERS {
-                    DirtyRectsCount: dxgi_rects.len() as u32,
-                    pDirtyRects: dxgi_rects.as_mut_ptr(),
-                    pScrollRect: null_mut(),
-                    pScrollOffset: null_mut(),
-                };
-                let sc1 = self.swapchain1.as_ref().unwrap();
-                let hr = unsafe { sc1.Present1(0, DXGI_PRESENT(0), &params) };
-                if hr == DXGI_STATUS_OCCLUDED {
-                    self.invalidate_swap_baseline();
-                    return Ok(());
-                }
-                if hr.is_ok() {
-                    if self.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
-                        self.prev_dirty = Some(src_bb);
+            match plan_dirty_present(
+                self.swap_effect,
+                self.present1_supported,
+                client_bounds,
+                self.prev_dirty.as_deref(),
+                src_bb,
+                expose_rect,
+            ) {
+                PresentPlan::Skip => return Ok(()),
+                PresentPlan::Dirty {
+                    dirty_rects,
+                    next_prev_dirty,
+                } => {
+                    self.draw_backbuffer_rects(v, mode, &dirty_rects);
+                    let mut dxgi_rects: Vec<WinRect> =
+                        dirty_rects.iter().map(|r| r.to_win_rect()).collect();
+                    let params = DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: dxgi_rects.len() as u32,
+                        pDirtyRects: dxgi_rects.as_mut_ptr(),
+                        pScrollRect: null_mut(),
+                        pScrollOffset: null_mut(),
+                    };
+                    let sc1 = self.swapchain1.as_ref().unwrap();
+                    let hr = unsafe { sc1.Present1(0, DXGI_PRESENT(0), &params) };
+                    if hr == DXGI_STATUS_OCCLUDED {
+                        self.invalidate_swap_baseline();
+                        return Ok(());
                     }
-                    return Ok(());
+                    if hr.is_ok() {
+                        if self.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
+                            self.prev_dirty = Some(next_prev_dirty);
+                        }
+                        return Ok(());
+                    }
+                    // Fall back to full Present(0, 0) if Present1 fails.
+                    self.present1_supported = false;
+                    self.invalidate_swap_baseline();
                 }
-                // Fall back to full Present(0, 0) if Present1 fails.
-                self.present1_supported = false;
-                self.invalidate_swap_baseline();
+                PresentPlan::Full => {}
             }
         }
 
@@ -1881,5 +1942,234 @@ mod tests {
             x1: 60,
             y1: 60
         }));
+    }
+
+    #[test]
+    fn lut_src_range_handles_empty_and_out_of_bounds_ranges() {
+        assert_eq!(lut_src_range(&[], &[], 0, 0), None);
+        assert_eq!(lut_src_range(&[], &[], 0, 4), None);
+        assert_eq!(lut_src_range(&[], &[], -2, 2), None);
+
+        let starts = [0, 2, 4, 6];
+        let ends = [2, 4, 6, 8];
+        let n = starts.len() as i32;
+        assert_eq!(lut_src_range(&starts, &ends, -5, -1), None);
+        assert_eq!(lut_src_range(&starts, &ends, -5, 0), None);
+        assert_eq!(lut_src_range(&starts, &ends, 0, 0), None);
+        assert_eq!(lut_src_range(&starts, &ends, n, n), None);
+        assert_eq!(lut_src_range(&starts, &ends, n, n + 5), None);
+        assert_eq!(lut_src_range(&starts, &ends, n + 2, n + 5), None);
+        assert_eq!(lut_src_range(&starts, &ends, 3, 1), None);
+        assert_eq!(lut_src_range(&starts, &ends, 2, 2), None);
+        assert_eq!(lut_src_range(&starts, &ends, 1, 3), Some((2, 6)));
+        assert_eq!(lut_src_range(&starts, &ends, -2, 2), Some((0, 4)));
+        assert_eq!(lut_src_range(&starts, &ends, 2, n + 5), Some((4, 8)));
+    }
+
+    #[test]
+    fn plan_dirty_present_double_buffer_disjoint_updates() {
+        let client = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 100,
+            y1: 100,
+        };
+        let a = PixelRect {
+            x0: 10,
+            y0: 10,
+            x1: 20,
+            y1: 20,
+        };
+        let b = PixelRect {
+            x0: 60,
+            y0: 60,
+            x1: 75,
+            y1: 75,
+        };
+        let c = PixelRect {
+            x0: 30,
+            y0: 80,
+            x1: 45,
+            y1: 90,
+        };
+        let expose = PixelRect {
+            x0: 80,
+            y0: 10,
+            x1: 90,
+            y1: 20,
+        };
+
+        let PresentPlan::Dirty {
+            dirty_rects,
+            next_prev_dirty,
+        } = plan_dirty_present(
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            true,
+            client,
+            Some(&[a]),
+            &[b],
+            Some(expose),
+        )
+        else {
+            panic!("expected dirty present");
+        };
+        assert_eq!(dirty_rects.len(), 3);
+        assert!(dirty_rects.contains(&a));
+        assert!(dirty_rects.contains(&b));
+        assert!(dirty_rects.contains(&expose));
+        // Only this frame's source change is carried to the next frame.
+        assert_eq!(next_prev_dirty, vec![b]);
+
+        let PresentPlan::Dirty {
+            dirty_rects: dirty_rects_2,
+            next_prev_dirty: next_prev_dirty_2,
+        } = plan_dirty_present(
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            true,
+            client,
+            Some(&next_prev_dirty),
+            &[c],
+            None,
+        )
+        else {
+            panic!("expected dirty present on subsequent frame");
+        };
+        assert_eq!(dirty_rects_2.len(), 2);
+        assert!(dirty_rects_2.contains(&b));
+        assert!(dirty_rects_2.contains(&c));
+        assert!(!dirty_rects_2.contains(&a));
+        assert_eq!(next_prev_dirty_2, vec![c]);
+    }
+
+    #[test]
+    fn plan_dirty_present_merges_adjacent_boxes() {
+        let client = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 100,
+            y1: 100,
+        };
+        let a = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 40,
+            y1: 40,
+        };
+        let b = PixelRect {
+            x0: 40,
+            y0: 0,
+            x1: 80,
+            y1: 40,
+        };
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                true,
+                client,
+                Some(&[a]),
+                &[b],
+                None,
+            ),
+            PresentPlan::Dirty {
+                dirty_rects: vec![PixelRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 80,
+                    y1: 40,
+                }],
+                next_prev_dirty: vec![b],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_dirty_present_falls_back_on_merged_full_window_and_unavailable_present1() {
+        let client = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 100,
+            y1: 100,
+        };
+        let left = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: 50,
+            y1: 100,
+        };
+        let right = PixelRect {
+            x0: 50,
+            y0: 0,
+            x1: 100,
+            y1: 100,
+        };
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                true,
+                client,
+                Some(&[left]),
+                &[right],
+                None,
+            ),
+            PresentPlan::Full
+        );
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                false,
+                client,
+                Some(&[left]),
+                &[right],
+                None,
+            ),
+            PresentPlan::Full
+        );
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                true,
+                client,
+                None,
+                &[right],
+                None,
+            ),
+            PresentPlan::Full
+        );
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_DISCARD,
+                true,
+                client,
+                Some(&[left]),
+                &[right],
+                None,
+            ),
+            PresentPlan::Full
+        );
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                true,
+                client,
+                Some(&[left]),
+                &[],
+                None,
+            ),
+            PresentPlan::Skip
+        );
+        assert_eq!(
+            plan_dirty_present(
+                DXGI_SWAP_EFFECT_SEQUENTIAL,
+                true,
+                client,
+                Some(&[left]),
+                &[right],
+                None,
+            ),
+            PresentPlan::Dirty {
+                dirty_rects: vec![right],
+                next_prev_dirty: Vec::new(),
+            }
+        );
     }
 }
