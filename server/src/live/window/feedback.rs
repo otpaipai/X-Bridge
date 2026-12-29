@@ -15,7 +15,10 @@ pub(super) struct Feedback {
     ceiling: usize,
     pub(super) limit: usize,
     minimum: Duration,
+    smoothed: Duration,
     latest: Duration,
+    last_delivery_bps: u64,
+    max_delivery_bps: u64,
     changed_at: Option<Instant>,
     state: State,
     clear_run: u8,
@@ -117,13 +120,40 @@ impl Feedback {
             ceiling: config.depth.into(),
             limit: config.depth.into(),
             minimum: MAX_SAMPLE,
+            smoothed: Duration::ZERO,
             latest: Duration::ZERO,
+            last_delivery_bps: 0,
+            max_delivery_bps: 0,
             changed_at: None,
             state: State::Monitoring,
             clear_run: 0,
             group: None,
             train: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn baseline_rtt(&self) -> Option<Duration> {
+        (!self.latest.is_zero()).then_some(self.minimum)
+    }
+
+    #[cfg(test)]
+    pub(super) fn smoothed_rtt(&self) -> Option<Duration> {
+        (!self.smoothed.is_zero()).then_some(self.smoothed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rtt_inflation(&self) -> f64 {
+        if self.latest.is_zero() || self.minimum.is_zero() {
+            1.0
+        } else {
+            self.smoothed.as_secs_f64() / self.minimum.as_secs_f64()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn delivery_rate_bps(&self) -> (u64, u64) {
+        (self.last_delivery_bps, self.max_delivery_bps)
     }
 
     pub(super) fn paced_until(&self, previous: Option<Instant>) -> Option<Instant> {
@@ -221,6 +251,7 @@ impl Feedback {
                     *left -= 1;
                     if *left == 0 {
                         self.minimum = *low;
+                        self.smoothed = *low;
                         self.adjust(now, self.ceiling, State::Opening);
                     }
                 }
@@ -229,7 +260,19 @@ impl Feedback {
         }
     }
 
+    // Retained for examples/window_model.rs and unit tests.
+    #[allow(dead_code)]
     pub(super) fn observe(&mut self, start: Instant, now: Instant, changed: bool) {
+        self.observe_bytes(start, now, 0, changed);
+    }
+
+    pub(super) fn observe_bytes(
+        &mut self,
+        start: Instant,
+        now: Instant,
+        bytes: usize,
+        changed: bool,
+    ) {
         // Ignore outstanding responses issued before the last adjustment.
         if self.changed_at.is_some_and(|t| start < t) {
             return;
@@ -249,11 +292,24 @@ impl Feedback {
         }
         // Never use slow samples from an earlier path with a suddenly
         // shorter lower bound to justify reducing a healthy window.
-        if !self.latest.is_zero() && age + self.period < self.minimum {
+        let path_shortened = !self.latest.is_zero() && age + self.period < self.minimum;
+        if path_shortened {
             self.reopen(now);
         }
+        let first = self.latest.is_zero();
         self.minimum = self.minimum.min(age);
         self.latest = age;
+        if first || path_shortened {
+            self.smoothed = age;
+        } else {
+            self.smoothed = (self.smoothed * 3 + age) / 4;
+        }
+        if bytes > 0 && age >= Duration::from_micros(250) {
+            let bps = (bytes as u128 * 1_000_000_000 / age.as_nanos().max(1))
+                .min(u128::from(u64::MAX)) as u64;
+            self.last_delivery_bps = bps;
+            self.max_delivery_bps = self.max_delivery_bps.max(bps);
+        }
         // When capacity returns, outstanding replies can arrive in bursts.
         // An Idle between them breaks the cadence estimator. Use consecutive
         // short receipt ages (including Idle) to reopen without waiting for
@@ -310,6 +366,7 @@ impl Feedback {
         {
             if group.age_sum / CHECK >= target_age || group.mean_gap() > max_gap {
                 self.minimum = group.low;
+                self.smoothed = group.low;
                 self.reopen(now);
                 return;
             }
@@ -377,14 +434,24 @@ impl Feedback {
             .div_ceil(gap.as_nanos());
         let needed = (1 + covered as usize).clamp(2, self.ceiling);
         let old = self.limit;
+        let steep_queue = mean > self.minimum + gap + gap / 2;
+        let bbr_inflated = !self.minimum.is_zero()
+            && mean * 4 >= self.minimum * 5
+            && mean > self.minimum + self.period / 2;
         if mean <= self.minimum + self.period {
             if old < self.ceiling {
                 self.reopen(now);
             }
         } else if needed > old {
             self.adjust(now, old + 1, State::Monitoring);
-        } else if needed < old && sustained && mean > self.minimum + gap + gap / 2 {
-            let removable = (gap * (old - needed) as u32).min(mean - self.minimum);
+        } else if needed < old && sustained && (steep_queue || bbr_inflated) {
+            let next_limit = if steep_queue {
+                needed
+            } else {
+                // Moderate RTT inflation contracts smoothly by one slot at a time.
+                old.saturating_sub(1).max(needed)
+            };
+            let removable = (gap * (old - next_limit) as u32).min(mean - self.minimum);
             // On a second capacity drop the early receipts can still be
             // fast. Raise the reference only when the last four ages
             // and delivery intervals both support it. Still require an
@@ -396,7 +463,7 @@ impl Feedback {
             };
             self.adjust(
                 now,
-                needed,
+                next_limit,
                 State::Checking {
                     target_age: (before - removable / 3).min(mean),
                     max_gap: gap + gap / 4,
@@ -1097,5 +1164,53 @@ mod tests {
             changed(&mut f, &mut at, 189);
         }
         assert_eq!(f.limit, 8);
+    }
+
+    #[test]
+    fn bbr_baseline_inflation_contracts_smoothly_and_recovers() {
+        let (mut f, mut now) = sample(8, 60);
+        assert_eq!(f.baseline_rtt(), Some(Duration::from_millis(60)));
+        assert_eq!(f.smoothed_rtt(), Some(Duration::from_millis(60)));
+        assert!((f.rtt_inflation() - 1.0).abs() < 1e-6);
+
+        // Delivery rate tracking captures peak throughput across sized replies.
+        now += Duration::from_millis(60);
+        f.observe_bytes(now - Duration::from_millis(60), now, 60_000, false);
+        let (last_bps, max_bps) = f.delivery_rate_bps();
+        assert_eq!(last_bps, 1_000_000);
+        assert_eq!(max_bps, 1_000_000);
+
+        // Moderate sustained queuing delay (90 ms = 1.5x baseline, 30 ms queue)
+        // at 25 ms gaps is below the old steep-queue rule (60 + 25 + 12.5 = 97.5 ms),
+        // so BBR inflation steps down smoothly from 8 -> 7.
+        let end = series(&mut f, now, 90, 25);
+        assert_eq!(f.limit, 7);
+        assert!(f.rtt_inflation() > 1.4);
+        assert_eq!(f.baseline_rtt(), Some(Duration::from_millis(60)));
+
+        // Removing one slot lowers queueing delay (78 ms beats target ~81.7 ms
+        // while still above min + period = 76 ms); because 78 ms is still >= 1.25x
+        // baseline (75 ms), the next completed group steps smoothly to 6.
+        let end = series(&mut f, end, 78, 25);
+        assert_eq!(f.limit, 6);
+        // Recovery back to baseline RTT reopens cleanly to target depth 8.
+        series(&mut f, end, 60, 16);
+        assert_eq!(f.limit, 8);
+        assert!((f.rtt_inflation() - 1.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn bbr_tracks_lower_baseline_and_ignores_minor_jitter() {
+        let (mut f, mut now) = sample(6, 50);
+        assert_eq!(f.baseline_rtt(), Some(Duration::from_millis(50)));
+        // A 1.16x RTT bump (58 ms vs 50 ms) is within tolerance and must not contract.
+        now = series(&mut f, now, 58, 24);
+        assert_eq!(f.limit, 6);
+        // A genuinely lower path RTT updates baseline and resets smoothed RTT.
+        now += Duration::from_millis(20);
+        f.observe(now - Duration::from_millis(20), now, false);
+        assert_eq!(f.baseline_rtt(), Some(Duration::from_millis(20)));
+        assert_eq!(f.smoothed_rtt(), Some(Duration::from_millis(20)));
+        assert!((f.rtt_inflation() - 1.0).abs() < 1e-6);
     }
 }

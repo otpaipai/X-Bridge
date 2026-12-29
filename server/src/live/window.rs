@@ -299,7 +299,7 @@ impl Queue {
             && next.bytes < HIGH_WATER
             && let (Some(f), Some(start)) = (&mut self.feedback, next.issued)
         {
-            f.observe(start, now, next.changed);
+            f.observe_bytes(start, now, next.bytes, next.changed);
         }
         self.serial = ack.serial;
         self.bytes -= next.bytes;
@@ -326,6 +326,12 @@ pub(super) enum WindowOutcome {
     Completed(Stamp),
 }
 
+/// Adaptive windowing is enabled by default whenever the negotiated pipeline
+/// depth is 3 or more, keeping legacy `--adaptive-window` callers compatible.
+pub(super) fn adaptive_enabled(_flag: bool, config: Window) -> bool {
+    config.depth >= 3
+}
+
 pub(super) struct Stream {
     pub config: Window,
     pub adaptive: bool,
@@ -348,7 +354,7 @@ impl Stream {
         }
         let mut queue = Queue::new(self.config, self.base, self.serial);
         queue.rate = renderer.rate_tracker();
-        if self.adaptive && self.config.depth > 2 {
+        if adaptive_enabled(self.adaptive, self.config) {
             queue.feedback = Some(Feedback::new(self.config));
         }
         let queue = Mutex::new(queue);
@@ -836,5 +842,25 @@ mod tests {
         // Very slow link clamps to MIN_SOFT_WATER.
         q.rate = Some(rate_with(100_000, 20_000));
         assert_eq!(q.soft_high_water(), MIN_SOFT_WATER);
+    }
+
+    #[test]
+    fn adaptive_window_defaults_on_for_depth_three_and_off_below() {
+        for depth in 0..3 {
+            let cfg = Window {
+                depth,
+                period_ms: 16,
+            };
+            assert!(!adaptive_enabled(false, cfg));
+            assert!(!adaptive_enabled(true, cfg));
+        }
+        for depth in 3..=8 {
+            let cfg = Window {
+                depth,
+                period_ms: 16,
+            };
+            assert!(adaptive_enabled(false, cfg));
+            assert!(adaptive_enabled(true, cfg));
+        }
     }
 }

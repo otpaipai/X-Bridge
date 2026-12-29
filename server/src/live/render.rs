@@ -8,11 +8,17 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    any::Any,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use xb_capture::{Capture, layers::Underlay, masks};
 use xb_protocol::{
     Frame, HEADER, MaskHistory, Packet, Stamp,
@@ -163,9 +169,112 @@ impl RenderOptions {
     }
 }
 
-pub(super) struct Renderer {
+const WORKER_QUEUE_CAP: usize = 1;
+
+enum JobStatus {
+    Continue,
+    StopAfterPanic,
+}
+
+type WorkerJob<S> = Box<dyn FnOnce(&mut S, &AtomicBool) -> JobStatus + Send + 'static>;
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Dedicated persistent OS thread owning per-attachment state.
+/// Requests are serialized through a bounded channel, panics are caught and
+/// returned as errors before stopping the thread, and dropping the handle
+/// always signals stop, closes the channel, and joins cleanly.
+pub(super) struct RenderWorker<S> {
+    tx: Option<mpsc::Sender<WorkerJob<S>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl<S: Send + 'static> RenderWorker<S> {
+    pub(super) fn spawn(name: String, mut state: S) -> Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<WorkerJob<S>>(WORKER_QUEUE_CAP);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                while let Some(job) = rx.blocking_recv() {
+                    if stop_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if matches!(job(&mut state, &stop_thread), JobStatus::StopAfterPanic) {
+                        break;
+                    }
+                }
+            })
+            .context("spawn render worker")?;
+        Ok(Self {
+            tx: Some(tx),
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub(super) async fn execute<R, F>(&self, f: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut S, &AtomicBool) -> Result<R> + Send + 'static,
+    {
+        let tx = self.tx.as_ref().context("render worker stopped")?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job: WorkerJob<S> = Box::new(move |state, stop| {
+            if stop.load(Ordering::Acquire) || reply_tx.is_closed() {
+                return JobStatus::Continue;
+            }
+            match catch_unwind(AssertUnwindSafe(|| f(state, stop))) {
+                Ok(result) => {
+                    let _ = reply_tx.send(result);
+                    JobStatus::Continue
+                }
+                Err(payload) => {
+                    let _ = reply_tx.send(Err(anyhow::anyhow!(
+                        "render worker panicked: {}",
+                        panic_message(&*payload)
+                    )));
+                    JobStatus::StopAfterPanic
+                }
+            }
+        });
+        tx.send(job)
+            .await
+            .map_err(|_| anyhow::anyhow!("render worker exited"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("render worker exited"))?
+    }
+}
+
+impl<S> Drop for RenderWorker<S> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.tx.take());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct RenderReply {
+    update: Update,
+    wake_update: Option<Option<Wake>>,
+    last_size: Option<xb_protocol::Size>,
+}
+
+struct RenderCore {
     stats: Option<stats::Observer>,
-    pub wake: Option<Wake>,
     last_cursor: Option<CursorShape>,
     last_assist: AssistNotice,
     last_mirror_gen: u64,
@@ -183,28 +292,26 @@ pub(super) struct Renderer {
     rate: Option<Arc<Mutex<RateEstimator>>>,
 }
 
+pub(super) struct Renderer {
+    pub wake: Option<Wake>,
+    has_stats: bool,
+    last_size: Option<xb_protocol::Size>,
+    rate: Option<Arc<Mutex<RateEstimator>>>,
+    worker: RenderWorker<RenderCore>,
+}
+
 impl Renderer {
     pub fn new(epoch: u64, options: &RenderOptions) -> Result<Self> {
-        let rate = (options.compression == CompressionMode::Auto || options.adaptive_window)
-            .then(|| Arc::new(Mutex::new(RateEstimator::default())));
+        let rate = Some(Arc::new(Mutex::new(RateEstimator::default())));
+        let has_stats = options.stats.is_some();
+        let core = RenderCore::new(epoch, options, rate.clone())?;
+        let worker = RenderWorker::spawn(format!("xb-render-{epoch}"), core)?;
         Ok(Self {
-            stats: options.stats.as_ref().map(stats::Log::attach),
             wake: None,
-            last_cursor: None,
-            last_assist: AssistNotice::default(),
-            last_mirror_gen: 0,
+            has_stats,
             last_size: None,
-            masks: None,
-            sequence: 0,
-            audit: Desktop::new(epoch)?,
-            shadow: options.delta.then(|| Desktop::new(epoch)).transpose()?,
-            layer: None,
-            image_cache: options.image_cache.then(ResidualCache::new),
-            merge_moves: options.merge_moves,
-            scroll: options.scroll,
-            xeda: options.xeda,
-            compression: options.compression,
             rate,
+            worker,
         })
     }
 
@@ -223,21 +330,8 @@ impl Renderer {
         }
     }
 
-    fn active_compression(&self) -> Compression {
-        match self.compression {
-            CompressionMode::Lz4 => Compression::Lz4,
-            CompressionMode::Zstd1 => Compression::Zstd1,
-            CompressionMode::Zstd4 => Compression::Zstd4,
-            CompressionMode::Auto => self
-                .rate
-                .as_ref()
-                .and_then(|t| t.lock().ok().map(|r| r.select()))
-                .unwrap_or(Compression::Lz4),
-        }
-    }
-
     pub(super) fn has_stats(&self) -> bool {
-        self.stats.is_some()
+        self.has_stats
     }
 
     pub(super) fn last_size(&self) -> Option<xb_protocol::Size> {
@@ -254,111 +348,186 @@ impl Renderer {
     ) -> Result<(Self, Update)> {
         let display = lease.display.clone().context("no live display")?;
         let active = lease.active.clone();
-        let hub = lease.hub.clone();
-        let shadow_id = lease.shadow_id();
         let lease_for_sample = LeaseRef {
             allows_input: lease.allows_input(),
-            hub,
-            shadow_id,
+            hub: lease.hub.clone(),
+            shadow_id: lease.shadow_id(),
         };
-        tokio::task::spawn_blocking(move || {
-            let started = self.stats.as_ref().map(|_| Instant::now());
-            let need_shadow_init =
-                lease_for_sample.hub.total_viewers() > 1 && self.shadow.is_none();
-            if need_shadow_init {
-                self.shadow = Some(Desktop::new(previous.epoch)?);
-            }
-            let (mut capture, reference, cursor, current_assist) = {
-                let mut device = display.lock().unwrap();
-                // A disconnected reader can cancel this future while the
-                // worker is still waiting for the display lock.
-                ensure!(*active.borrow(), "retired capture");
-                let reset = previous.frame == 0;
-                if reset {
-                    self.wake = device.wake();
-                    self.masks = device.masks_enabled().then(MaskHistory::default);
-                }
-                let arm = matches!(sample, Sample::Window { arm: true, .. });
-                let sampled = lease_for_sample.sample(
-                    &mut device,
+        let reply = self
+            .worker
+            .execute(move |core, stop| {
+                core.prepare_frame(
+                    display,
+                    active,
+                    lease_for_sample,
                     previous,
                     resized,
-                    &events,
-                    arm,
-                    self.last_mirror_gen,
-                    self.last_size,
-                    need_shadow_init,
-                )?;
-                if sampled.from_mirror {
-                    self.last_mirror_gen = sampled.mirror_gen;
-                } else {
-                    self.last_mirror_gen = 0;
-                }
-                let assist = lease_for_sample.hub.assist_for(lease_for_sample.shadow_id);
-                (sampled.capture, sampled.reference, sampled.cursor, assist)
-            };
-            let size_changed = self.last_size.is_some_and(|prev_sz| {
-                !capture.frame.ops.is_empty() && prev_sz != capture.frame.size
-            });
-            if !capture.frame.ops.is_empty() {
-                self.last_size = Some(capture.frame.size);
-            }
-            let move_groups = capture.move_groups;
-            let cursor = self.cursor_packet(cursor, previous)?;
-            let assist = self.assist_packet(current_assist, previous)?;
-            let mut measurement = self
-                .stats
-                .as_ref()
-                .zip(started)
-                .map(|(log, start)| {
-                    let flow = match sample {
-                        Sample::Window { flow, .. } => flow,
-                        Sample::Poll(_) => stats::Flow::default(),
-                    };
-                    log.sampled(&capture, start, flow)
-                })
-                .transpose()?;
-            let moves = if self.merge_moves && move_groups >= 2 && capture.frame.base != 0 {
-                moves::compact(&mut capture.frame)
-            } else {
-                moves::Stats::default()
-            };
-            let (planned, delta) =
-                self.plan(capture, reference, previous, resized || size_changed)?;
-            if let Some(s) = &mut measurement {
-                s.planned(delta, moves)?;
-            }
-            let reset = planned.as_ref().is_some_and(|frame| frame.base == 0);
-            let image = if let Some(frame) = &planned {
-                // The ordinary Poll path must read input while encoding,
-                // including when the downstream packet is not ready yet.
-                if let Sample::Poll(ack) = sample {
-                    let _ = ack.send(());
-                }
-                let tier = self.active_compression();
-                encode_live_with_compression(frame, self.xeda, tier)?
-            } else {
-                idle(previous)
-            };
-            let update = Update {
-                image,
-                cursor,
-                assist,
-                reset,
-                move_groups,
-                motion: move_groups != 0 || delta.translated >= 96 * 96,
-            };
-            if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
-                log.finish(
-                    s,
-                    planned.as_ref(),
-                    update.image.stamp.frame,
-                    update.bytes(),
-                )?;
-            }
-            Ok((self, update))
+                    events,
+                    sample,
+                    stop,
+                )
+            })
+            .await?;
+        if let Some(wake) = reply.wake_update {
+            self.wake = wake;
+        }
+        self.last_size = reply.last_size;
+        Ok((self, reply.update))
+    }
+}
+
+impl RenderCore {
+    fn new(
+        epoch: u64,
+        options: &RenderOptions,
+        rate: Option<Arc<Mutex<RateEstimator>>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            stats: options.stats.as_ref().map(stats::Log::attach),
+            last_cursor: None,
+            last_assist: AssistNotice::default(),
+            last_mirror_gen: 0,
+            last_size: None,
+            masks: None,
+            sequence: 0,
+            audit: Desktop::new(epoch)?,
+            shadow: options.delta.then(|| Desktop::new(epoch)).transpose()?,
+            layer: None,
+            image_cache: options.image_cache.then(ResidualCache::new),
+            merge_moves: options.merge_moves,
+            scroll: options.scroll,
+            xeda: options.xeda,
+            compression: options.compression,
+            rate,
         })
-        .await?
+    }
+
+    fn active_compression(&self) -> Compression {
+        match self.compression {
+            CompressionMode::Lz4 => Compression::Lz4,
+            CompressionMode::Zstd1 => Compression::Zstd1,
+            CompressionMode::Zstd4 => Compression::Zstd4,
+            CompressionMode::Auto => self
+                .rate
+                .as_ref()
+                .and_then(|t| t.lock().ok().map(|r| r.select()))
+                .unwrap_or(Compression::Lz4),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_frame(
+        &mut self,
+        display: crate::sessions::SharedDisplay,
+        active: tokio::sync::watch::Receiver<bool>,
+        lease_for_sample: LeaseRef,
+        previous: Stamp,
+        resized: bool,
+        events: Vec<Input>,
+        sample: Sample,
+        stop: &AtomicBool,
+    ) -> Result<RenderReply> {
+        let started = self.stats.as_ref().map(|_| Instant::now());
+        let need_shadow_init = lease_for_sample.hub.total_viewers() > 1 && self.shadow.is_none();
+        if need_shadow_init {
+            self.shadow = Some(Desktop::new(previous.epoch)?);
+        }
+        let mut wake_update = None;
+        let (mut capture, reference, cursor, current_assist) = {
+            let mut device = display.lock().unwrap();
+            // A disconnected reader can cancel this request while the
+            // worker is still waiting for the display lock.
+            ensure!(*active.borrow(), "retired capture");
+            ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
+            let reset = previous.frame == 0;
+            if reset {
+                wake_update = Some(device.wake());
+                self.masks = device.masks_enabled().then(MaskHistory::default);
+            }
+            let arm = matches!(sample, Sample::Window { arm: true, .. });
+            let sampled = lease_for_sample.sample(
+                &mut device,
+                previous,
+                resized,
+                &events,
+                arm,
+                self.last_mirror_gen,
+                self.last_size,
+                need_shadow_init,
+            )?;
+            if sampled.from_mirror {
+                self.last_mirror_gen = sampled.mirror_gen;
+            } else {
+                self.last_mirror_gen = 0;
+            }
+            let assist = lease_for_sample.hub.assist_for(lease_for_sample.shadow_id);
+            (sampled.capture, sampled.reference, sampled.cursor, assist)
+        };
+        ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
+        let size_changed = self.last_size.is_some_and(|prev_sz| {
+            !capture.frame.ops.is_empty() && prev_sz != capture.frame.size
+        });
+        if !capture.frame.ops.is_empty() {
+            self.last_size = Some(capture.frame.size);
+        }
+        let move_groups = capture.move_groups;
+        let cursor = self.cursor_packet(cursor, previous)?;
+        let assist = self.assist_packet(current_assist, previous)?;
+        let mut measurement = self
+            .stats
+            .as_ref()
+            .zip(started)
+            .map(|(log, start)| {
+                let flow = match sample {
+                    Sample::Window { flow, .. } => flow,
+                    Sample::Poll(_) => stats::Flow::default(),
+                };
+                log.sampled(&capture, start, flow)
+            })
+            .transpose()?;
+        let moves = if self.merge_moves && move_groups >= 2 && capture.frame.base != 0 {
+            moves::compact(&mut capture.frame)
+        } else {
+            moves::Stats::default()
+        };
+        let (planned, delta) = self.plan(capture, reference, previous, resized || size_changed)?;
+        if let Some(s) = &mut measurement {
+            s.planned(delta, moves)?;
+        }
+        ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
+        let reset = planned.as_ref().is_some_and(|frame| frame.base == 0);
+        let image = if let Some(frame) = &planned {
+            // The ordinary Poll path must read input while encoding,
+            // including when the downstream packet is not ready yet.
+            if let Sample::Poll(ack) = sample {
+                let _ = ack.send(());
+            }
+            let tier = self.active_compression();
+            encode_live_with_compression(frame, self.xeda, tier)?
+        } else {
+            idle(previous)
+        };
+        let update = Update {
+            image,
+            cursor,
+            assist,
+            reset,
+            move_groups,
+            motion: move_groups != 0 || delta.translated >= 96 * 96,
+        };
+        if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
+            log.finish(
+                s,
+                planned.as_ref(),
+                update.image.stamp.frame,
+                update.bytes(),
+            )?;
+        }
+        Ok(RenderReply {
+            update,
+            wake_update,
+            last_size: self.last_size,
+        })
     }
 
     fn cursor_packet(
@@ -487,7 +656,7 @@ mod tests {
 
     #[test]
     fn cursor_equality_is_exact_and_resets_are_self_contained() -> Result<()> {
-        let mut renderer = Renderer::new(
+        let mut renderer = RenderCore::new(
             3,
             &RenderOptions::new(
                 false,
@@ -499,6 +668,7 @@ mod tests {
                 false,
                 None,
             )?,
+            None,
         )?;
         let base = Stamp { epoch: 3, frame: 0 };
         let normal = Stamp { epoch: 3, frame: 1 };
@@ -542,7 +712,7 @@ mod tests {
         use xb_capture::{RESET, metrics::Coverage};
         use xb_protocol::{Blit, Handle, Op, ROOT, Rect, Size};
 
-        let mut renderer = Renderer::new(
+        let mut renderer = RenderCore::new(
             7,
             &RenderOptions::new(
                 false,
@@ -554,6 +724,7 @@ mod tests {
                 false,
                 None,
             )?,
+            None,
         )?;
         let size = Size { w: 128, h: 128 };
         let tile = Size { w: 64, h: 64 };
@@ -686,6 +857,108 @@ mod tests {
                 .plan(stale_f4, None, Stamp { epoch: 7, frame: 3 }, false)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn render_worker_sequences_frames_on_single_persistent_thread() -> Result<()> {
+        let worker = RenderWorker::spawn("xb-render-test-seq".into(), 0u64)?;
+        let mut seen_threads = Vec::new();
+        for expected in 1..=5u64 {
+            let (val, tid) = worker
+                .execute(move |seq, _| {
+                    *seq += 1;
+                    Ok((*seq, thread::current().id()))
+                })
+                .await?;
+            assert_eq!(val, expected);
+            seen_threads.push(tid);
+        }
+        assert!(seen_threads.iter().all(|id| *id == seen_threads[0]));
+        assert_ne!(seen_threads[0], thread::current().id());
+        // Normal errors propagate without killing the worker.
+        let err = worker
+            .execute(|_, _| -> Result<()> { bail!("transient frame error") })
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("transient frame error"));
+        let next = worker
+            .execute(|seq, _| {
+                *seq += 1;
+                Ok(*seq)
+            })
+            .await?;
+        assert_eq!(next, 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn render_worker_drop_stops_and_joins_cleanly() -> Result<()> {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let worker = RenderWorker::spawn("xb-render-test-drop".into(), DropFlag(dropped.clone()))?;
+        worker.execute(|_, _| Ok(())).await?;
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(worker);
+        assert!(dropped.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn render_worker_catches_panics_and_reports_subsequent_exit() -> Result<()> {
+        let worker = RenderWorker::spawn("xb-render-test-panic".into(), 0u64)?;
+        let err = worker
+            .execute(|_, _| -> Result<()> { panic!("boom during encode") })
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("render worker panicked"), "got: {msg}");
+        assert!(msg.contains("boom during encode"), "got: {msg}");
+        // Subsequent call after worker exit returns an error promptly instead of hanging.
+        let follow = tokio::time::timeout(
+            Duration::from_secs(2),
+            worker.execute(|seq, _| Ok(*seq)),
+        )
+        .await
+        .expect("must not hang after worker exit");
+        assert!(follow.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn render_worker_cancels_cleanly_when_drop_races_inflight_job() -> Result<()> {
+        let started = Arc::new(AtomicBool::new(false));
+        let saw_stop = Arc::new(AtomicBool::new(false));
+        let started_t = started.clone();
+        let saw_stop_t = saw_stop.clone();
+        let worker = RenderWorker::spawn("xb-render-test-cancel".into(), ())?;
+        {
+            let fut = worker.execute(move |(), stop| {
+                started_t.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                saw_stop_t.store(stop.load(Ordering::Acquire), Ordering::Release);
+                Ok(())
+            });
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("job should stay pending until stopped"),
+                _ = async {
+                    while !started.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => {}
+            }
+        }
+        drop(worker);
+        assert!(saw_stop.load(Ordering::Acquire));
         Ok(())
     }
 }
