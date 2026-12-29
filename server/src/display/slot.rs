@@ -11,8 +11,90 @@ use std::{
     os::unix::{fs::FileExt, net::UnixStream},
     process::{Command, Stdio},
 };
-use xb_capture::{Capture, FORCED, HEADER_SIZE, IMAGE_OFFSET, OP_SIZE, PIXELS, scene::MAX_TREE};
-use xb_protocol::{MAX_OPS, Size};
+use xb_capture::{
+    Capture, FORCED, HEADER_SIZE, IMAGE_OFFSET, OP_SIZE, PIXELS,
+    alpha::MAX_ALPHA_GLYPH_BYTES,
+    composite::{LAYER_FLAG_ACTIVE, LAYER_FLAG_FALLBACK, MAX_LAYER_SECTION_BYTES},
+    scene::MAX_TREE,
+};
+use xb_protocol::{Handle, MAX_CAPTURE_SURFACES, MAX_OPS, Op, ROOT, Size};
+
+const ALPHA_BYTES_OFFSET: usize = 25 * 4;
+const LAYERS_BYTES_OFFSET: usize = 28 * 4;
+
+fn env_flag_enabled(name: &str, default_on: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => true,
+            "0" | "false" | "off" | "no" => false,
+            _ => default_on,
+        },
+        Err(_) => default_on,
+    }
+}
+
+pub(super) fn slot_capacities(alpha: bool, layers: bool) -> (usize, usize) {
+    (
+        if alpha { MAX_ALPHA_GLYPH_BYTES } else { 0 },
+        if layers { MAX_LAYER_SECTION_BYTES } else { 0 },
+    )
+}
+
+pub(super) fn slot_file_len(
+    capacity: Size,
+    tree_capacity: usize,
+    mask_capacity: usize,
+    stats_bytes: usize,
+    alpha_capacity: usize,
+    layer_capacity: usize,
+) -> Result<u64> {
+    let pixels = capacity
+        .pixels()?
+        .checked_mul(4)
+        .context("slot pixel capacity overflow")?;
+    let extensions = tree_capacity
+        .checked_add(mask_capacity)
+        .and_then(|n| n.checked_add(stats_bytes))
+        .and_then(|n| n.checked_add(alpha_capacity))
+        .and_then(|n| n.checked_add(layer_capacity))
+        .context("slot extension capacity overflow")?;
+    let total = IMAGE_OFFSET
+        .checked_add(pixels)
+        .and_then(|n| n.checked_add(extensions))
+        .context("slot size overflow")?;
+    Ok(total as u64)
+}
+
+fn validate_live_ops(cap: &Capture, pixmaps: bool, raster: bool, masks: bool) -> Result<()> {
+    let has_tree = cap.scene.is_some() || cap.stopped_after != 0;
+    let replica = |h: Handle| {
+        pixmaps
+            && h.id > 0
+            && (h.id as usize) < MAX_CAPTURE_SURFACES
+            && h.generation > ROOT.generation
+            && (!has_tree || ((h.id as usize) != MAX_CAPTURE_SURFACES - 1 && h.generation > 2))
+    };
+    let valid = |h| h == ROOT || replica(h);
+    ensure!(
+        cap.frame.ops.iter().all(|op| match *op {
+            Op::Fill { dst, .. } | Op::Patch { dst, .. } => dst == ROOT,
+            Op::Logic { dst, .. } | Op::Line { dst, .. } => raster && dst == ROOT,
+            Op::Scroll(_) => false,
+            Op::DefineMask(_) => masks,
+            Op::Mask { dst, .. } => masks && dst == ROOT,
+            Op::Copy { dst, src, .. } => valid(src) && valid(dst),
+            Op::Create { dst, .. } | Op::Drop(dst) => replica(dst),
+            Op::DefineAlphaGlyph(_)
+            | Op::GlyphRun { .. }
+            | Op::CreateLayer { .. }
+            | Op::UpdateLayer { .. }
+            | Op::DropLayer(_)
+            | Op::SetScene(_) => false,
+        }),
+        "unexpected live resource"
+    );
+    Ok(())
+}
 
 pub(super) struct Slot {
     pub(super) wake: Option<Wake>,
@@ -23,6 +105,8 @@ pub(super) struct Slot {
     tree_capacity: usize,
     pub(super) mask_capacity: usize,
     stats_bytes: usize,
+    pub(super) alpha_capacity: usize,
+    pub(super) layer_capacity: usize,
     pixmaps: bool,
     raster: bool,
 }
@@ -57,8 +141,25 @@ impl Slot {
         } else {
             0
         };
-        let extensions = tree_capacity + mask_capacity + stats_bytes;
-        file.set_len((IMAGE_OFFSET + config.capacity.pixels()? * 4 + extensions) as u64)?;
+        // Xvfb checks `getenv("XB_ALPHA_GLYPHS") != NULL` / `getenv("XB_LAYERS") != NULL`,
+        // so omit the env var completely when disabled via config or opt-out env.
+        let alpha_on = !config.pixels && env_flag_enabled("XB_ALPHA_GLYPHS", true);
+        let layers_on = !config.pixels && config.composite && env_flag_enabled("XB_LAYERS", true);
+        let (alpha_capacity, layer_capacity) = slot_capacities(alpha_on, layers_on);
+        if alpha_on {
+            cmd.env("XB_ALPHA_GLYPHS", "1");
+        }
+        if layers_on {
+            cmd.env("XB_LAYERS", "1");
+        }
+        file.set_len(slot_file_len(
+            config.capacity,
+            tree_capacity,
+            mask_capacity,
+            stats_bytes,
+            alpha_capacity,
+            layer_capacity,
+        )?)?;
         fcntl_add_seals(&file, SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL)?;
         let (ours, theirs) = socketpair(
             AddressFamily::UNIX,
@@ -87,6 +188,8 @@ impl Slot {
             tree_capacity,
             mask_capacity,
             stats_bytes,
+            alpha_capacity,
+            layer_capacity,
             pixmaps: config.pixmaps,
             raster: config.raster,
         })
@@ -143,11 +246,19 @@ impl Slot {
         let bytes = u32::from_le_bytes(data[36..40].try_into()?) as usize;
         let tree = u32::from_le_bytes(data[68..72].try_into()?) as usize;
         let masks = u32::from_le_bytes(data[84..88].try_into()?) as usize;
+        let alpha_bytes =
+            u32::from_le_bytes(data[ALPHA_BYTES_OFFSET..ALPHA_BYTES_OFFSET + 4].try_into()?)
+                as usize;
+        let layers_bytes =
+            u32::from_le_bytes(data[LAYERS_BYTES_OFFSET..LAYERS_BYTES_OFFSET + 4].try_into()?)
+                as usize;
         ensure!(
             count <= MAX_OPS
                 && bytes <= self.size.pixels()? * 4
                 && tree <= self.tree_capacity
-                && masks <= self.mask_capacity,
+                && masks <= self.mask_capacity
+                && alpha_bytes <= self.alpha_capacity
+                && layers_bytes <= self.layer_capacity,
             "slot overrun"
         );
         ensure!(
@@ -155,7 +266,10 @@ impl Slot {
             "unexpected capture metrics size"
         );
         let records = HEADER_SIZE + count * OP_SIZE;
-        data.resize(records + bytes + tree + masks + self.stats_bytes, 0);
+        data.resize(
+            records + bytes + tree + masks + self.stats_bytes + alpha_bytes + layers_bytes,
+            0,
+        );
         self.file
             .read_exact_at(&mut data[HEADER_SIZE..records], HEADER_SIZE as u64)?;
         self.file
@@ -163,9 +277,28 @@ impl Slot {
         self.file.write_all_at(&[0; 4], 0)?;
         self.sequence = id;
         let mut cap = xb_capture::parse(&data, epoch)?;
-        cap.validate_live(self.pixmaps, self.raster, self.mask_capacity != 0)
-            .context("unexpected live resource")?;
-        if self.mask_capacity != 0 {
+        if self.alpha_capacity == 0 && self.layer_capacity == 0 {
+            cap.validate_live(self.pixmaps, self.raster, self.mask_capacity != 0)
+                .context("unexpected live resource")?;
+        } else {
+            validate_live_ops(&cap, self.pixmaps, self.raster, self.mask_capacity != 0)?;
+            ensure!(
+                self.alpha_capacity != 0
+                    || (cap.alpha_glyphs.is_empty() && cap.alpha_runs.is_empty()),
+                "unexpected alpha glyph section"
+            );
+            ensure!(
+                self.layer_capacity != 0 || cap.layers.is_none(),
+                "unexpected layer section"
+            );
+            ensure!(
+                (cap.layer_flags & !(LAYER_FLAG_FALLBACK | LAYER_FLAG_ACTIVE)) == 0
+                    && cap.layer_flags != (LAYER_FLAG_FALLBACK | LAYER_FLAG_ACTIVE),
+                "invalid layer flags"
+            );
+        }
+        // Only run 1-bit pattern folding when no `alpha_runs` reference `frame.ops` indices.
+        if self.mask_capacity != 0 && cap.alpha_runs.is_empty() {
             xb_capture::masks::patterns(&mut cap.frame)?;
         }
         ensure!(
@@ -173,5 +306,121 @@ impl Slot {
             "invalid capture reset"
         );
         Ok(cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xb_capture::alpha::TAG as XBA1;
+    use xb_capture::composite::TAG as XBL1;
+    use xb_protocol::MAX_CAPTURE_RESOURCES;
+
+    fn write_word(buf: &mut [u8], word: usize, value: u32) {
+        buf[word * 4..word * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn slot_sizing_matches_alpha_and_layer_capacities() -> Result<()> {
+        let cap = Size { w: 1280, h: 720 };
+        let base = slot_file_len(cap, 0, 0, 0, 0, 0)?;
+        assert_eq!(base, (IMAGE_OFFSET + cap.pixels()? * 4) as u64);
+
+        let (a0, l0) = slot_capacities(false, false);
+        assert_eq!((a0, l0), (0, 0));
+
+        let (a1, l0) = slot_capacities(true, false);
+        assert_eq!((a1, l0), (1024 * 1024, 0));
+        assert_eq!(slot_file_len(cap, 0, 0, 0, a1, l0)?, base + 1024 * 1024);
+
+        let (a0, l1) = slot_capacities(false, true);
+        assert_eq!((a0, l1), (0, MAX_CAPTURE_RESOURCES + 256 * 1024));
+        assert_eq!(
+            slot_file_len(cap, 0, 0, 0, a0, l1)?,
+            base + (MAX_CAPTURE_RESOURCES + 256 * 1024) as u64
+        );
+
+        let (a1, l1) = slot_capacities(true, true);
+        assert_eq!(
+            slot_file_len(cap, MAX_TREE, 64, 128, a1, l1)?,
+            base + (MAX_TREE + 64 + 128 + 1024 * 1024 + MAX_CAPTURE_RESOURCES + 256 * 1024) as u64
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn header_words_25_and_28_slice_xba1_and_xbl1_after_xbd1() -> Result<()> {
+        let size = Size { w: 64, h: 64 };
+        let metrics = vec![0u8; xb_capture::metrics::BYTES];
+        let mut xba1 = Vec::new();
+        xba1.extend(1u32.to_le_bytes()); // def_count
+        xba1.extend(1u32.to_le_bytes()); // run_count
+        xba1.extend(0u16.to_le_bytes()); // index
+        xba1.extend([1u8, 1u8, 128u8]); // w, h, alpha
+        xba1.extend(1u32.to_le_bytes()); // n
+        xba1.extend(0u16.to_le_bytes()); // glyph idx
+        xba1.extend(2i16.to_le_bytes()); // x
+        xba1.extend(3i16.to_le_bytes()); // y
+
+        let mut xbl1 = Vec::new();
+        for v in [0u32, 1, 0, 1] {
+            xbl1.extend(v.to_le_bytes());
+        }
+        for v in [1u32, 2, 16, 16, 0] {
+            xbl1.extend(v.to_le_bytes());
+        }
+        for v in [1u32, 2, 4u32, 5u32, 16, 16, 255, 0, 0] {
+            xbl1.extend(v.to_le_bytes());
+        }
+
+        let mut header = vec![0u8; HEADER_SIZE];
+        write_word(&mut header, 0, 2);
+        write_word(&mut header, 4, u32::from_le_bytes(*b"XBC1"));
+        write_word(&mut header, 6, size.w);
+        write_word(&mut header, 7, size.h);
+        write_word(&mut header, 8, 1); // count
+        write_word(&mut header, 9, 0); // bytes
+        write_word(&mut header, 22, u32::from_le_bytes(*b"XBD1"));
+        write_word(&mut header, 23, metrics.len() as u32);
+        write_word(&mut header, 24, XBA1);
+        write_word(&mut header, 25, xba1.len() as u32);
+        write_word(&mut header, 26, 1);
+        write_word(&mut header, 27, XBL1);
+        write_word(&mut header, 28, xbl1.len() as u32);
+        write_word(&mut header, 29, 1);
+        write_word(&mut header, 30, LAYER_FLAG_ACTIVE);
+
+        let alpha_len =
+            u32::from_le_bytes(header[ALPHA_BYTES_OFFSET..ALPHA_BYTES_OFFSET + 4].try_into()?)
+                as usize;
+        let layers_len =
+            u32::from_le_bytes(header[LAYERS_BYTES_OFFSET..LAYERS_BYTES_OFFSET + 4].try_into()?)
+                as usize;
+        assert_eq!(alpha_len, xba1.len());
+        assert_eq!(layers_len, xbl1.len());
+
+        let mut slot = header;
+        // XB_ALPHA_GLYPH = 11 targeting layer (1, 2)
+        for v in [11u32, 1, 2, 0, 1, 0, 0, 16, 16, 0, 0, 0x112233] {
+            slot.extend(v.to_le_bytes());
+        }
+        slot.extend_from_slice(&metrics);
+        slot.extend_from_slice(&xba1);
+        slot.extend_from_slice(&xbl1);
+
+        let cap = xb_capture::parse(&slot, 9)?;
+        validate_live_ops(&cap, false, false, false)?;
+        assert_eq!(cap.alpha_glyphs.len(), 1);
+        assert_eq!(cap.alpha_runs.len(), 1);
+        assert_eq!(
+            cap.alpha_runs[0].dst,
+            Handle {
+                id: 1,
+                generation: 2
+            }
+        );
+        assert!(cap.layers.is_some());
+        assert_eq!(cap.layer_flags, LAYER_FLAG_ACTIVE);
+        Ok(())
     }
 }

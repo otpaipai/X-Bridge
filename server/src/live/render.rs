@@ -19,9 +19,15 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
-use xb_capture::{Capture, layers::Underlay, masks};
+use xb_capture::{
+    Capture,
+    alpha::AlphaGlyphDict,
+    composite::{LAYER_FLAG_FALLBACK, LayerFrame},
+    layers::Underlay,
+    masks, scene,
+};
 use xb_protocol::{
-    Frame, HEADER, MaskHistory, Packet, Stamp,
+    Error, Frame, HEADER, MAX_SCENE_CLIPS, MICRO_HEADER, MaskHistory, Packet, Rect, Stamp,
     live::{
         AssistNotice, Compression, CursorShape, Input, LiveCodecScratch, RateEstimator,
         encode_live_with_scratch, idle,
@@ -84,11 +90,19 @@ impl Update {
         }
     }
 
+    fn packet_wire_bytes(p: &Packet) -> usize {
+        let hdr = if p.can_use_micro_header() {
+            MICRO_HEADER
+        } else {
+            HEADER
+        };
+        hdr + p.body.len()
+    }
+
     pub fn bytes(&self) -> usize {
-        HEADER
-            + self.image.body.len()
-            + self.cursor.as_ref().map_or(0, |p| HEADER + p.body.len())
-            + self.assist.as_ref().map_or(0, |p| HEADER + p.body.len())
+        Self::packet_wire_bytes(&self.image)
+            + self.cursor.as_ref().map_or(0, Self::packet_wire_bytes)
+            + self.assist.as_ref().map_or(0, Self::packet_wire_bytes)
     }
 
     pub async fn send(&self, writer: &Writer) -> Result<()> {
@@ -273,6 +287,147 @@ struct RenderReply {
     last_size: Option<xb_protocol::Size>,
 }
 
+pub(crate) enum Phase2Convert {
+    Ready {
+        frame: Frame,
+        has_phase2: bool,
+        scene_meta: Option<scene::Scene>,
+    },
+    Fallback,
+}
+
+/// Exact lossless rectangle coalescing: removes duplicates/contained rects and
+/// merges horizontally or vertically aligned touching/overlapping rects until a
+/// fixed point. Never widens the union into uncovered pixels.
+fn coalesce_exact_rects(clips: &mut Vec<Rect>) {
+    clips.retain(|r| r.size.w > 0 && r.size.h > 0);
+    if clips.len() <= 1 {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        clips.sort_unstable_by_key(|r| (r.y, r.x, r.size.h, r.size.w));
+        let mut horiz: Vec<Rect> = Vec::with_capacity(clips.len());
+        for r in clips.drain(..) {
+            if let Some(last) = horiz.last_mut() {
+                if *last == r {
+                    changed = true;
+                    continue;
+                }
+                let lx1 = i64::from(last.x) + i64::from(last.size.w);
+                let rx1 = i64::from(r.x) + i64::from(r.size.w);
+                if last.y == r.y && last.size.h == r.size.h && i64::from(r.x) <= lx1 {
+                    last.size.w = (lx1.max(rx1) - i64::from(last.x)) as u32;
+                    changed = true;
+                    continue;
+                }
+            }
+            horiz.push(r);
+        }
+        horiz.sort_unstable_by_key(|r| (r.x, r.y, r.size.w, r.size.h));
+        for r in horiz {
+            if let Some(last) = clips.last_mut() {
+                let ly1 = i64::from(last.y) + i64::from(last.size.h);
+                let ry1 = i64::from(r.y) + i64::from(r.size.h);
+                if last.x == r.x && last.size.w == r.size.w && i64::from(r.y) <= ly1 {
+                    last.size.h = (ly1.max(ry1) - i64::from(last.y)) as u32;
+                    changed = true;
+                    continue;
+                }
+            }
+            clips.push(r);
+        }
+        if clips.len() > 1 {
+            let mut keep = vec![true; clips.len()];
+            for i in 0..clips.len() {
+                if !keep[i] {
+                    continue;
+                }
+                let a = clips[i];
+                let ax1 = i64::from(a.x) + i64::from(a.size.w);
+                let ay1 = i64::from(a.y) + i64::from(a.size.h);
+                for j in 0..clips.len() {
+                    if i == j || !keep[j] {
+                        continue;
+                    }
+                    let b = clips[j];
+                    let bx1 = i64::from(b.x) + i64::from(b.size.w);
+                    let by1 = i64::from(b.y) + i64::from(b.size.h);
+                    if b.x <= a.x && b.y <= a.y && bx1 >= ax1 && by1 >= ay1 {
+                        keep[i] = false;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            let mut idx = 0;
+            clips.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+        }
+        if !changed || clips.len() <= 1 {
+            break;
+        }
+    }
+}
+
+fn coalesce_layer_frame_clips(layers: &mut LayerFrame) -> bool {
+    for placement in &mut layers.scene {
+        if placement.clip.len() > MAX_SCENE_CLIPS {
+            coalesce_exact_rects(&mut placement.clip);
+            if placement.clip.len() > MAX_SCENE_CLIPS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validate and translate Phase-2 `XBA1`/`XBL1` capture payloads into protocol
+/// ops `12..=17`, preserving `alpha_dict` untouched on `Fallback` or `Err`.
+pub(crate) fn convert_phase2_capture(
+    mut capture: Capture,
+    alpha_dict: &mut AlphaGlyphDict,
+    alpha_enabled: bool,
+    layers_enabled: bool,
+) -> Result<Phase2Convert> {
+    if capture.layer_flags == LAYER_FLAG_FALLBACK && capture.frame.base != 0 {
+        return Ok(Phase2Convert::Fallback);
+    }
+    let has_phase2 = !capture.alpha_glyphs.is_empty()
+        || !capture.alpha_runs.is_empty()
+        || capture.layers.is_some();
+    if !has_phase2 {
+        return Ok(Phase2Convert::Ready {
+            frame: capture.frame,
+            has_phase2: false,
+            scene_meta: capture.scene,
+        });
+    }
+    if let Some(lf) = capture.layers.as_mut()
+        && !coalesce_layer_frame_clips(lf)
+    {
+        return Ok(Phase2Convert::Fallback);
+    }
+    match capture.validate_phase2(alpha_enabled, layers_enabled) {
+        Ok(()) => {}
+        Err(Error::Limit) => return Ok(Phase2Convert::Fallback),
+        Err(e) => return Err(e.into()),
+    }
+    let scene_meta = capture.scene.take();
+    match capture.into_protocol_frame(alpha_dict) {
+        Ok(frame) => Ok(Phase2Convert::Ready {
+            frame,
+            has_phase2: true,
+            scene_meta,
+        }),
+        Err(Error::Limit) => Ok(Phase2Convert::Fallback),
+        Err(e) => Err(e.into()),
+    }
+}
+
 struct RenderCore {
     stats: Option<stats::Observer>,
     last_cursor: Option<CursorShape>,
@@ -280,6 +435,9 @@ struct RenderCore {
     last_mirror_gen: u64,
     last_size: Option<xb_protocol::Size>,
     masks: Option<MaskHistory>,
+    alpha_dict: AlphaGlyphDict,
+    alpha_enabled: bool,
+    layers_enabled: bool,
     sequence: u64,
     audit: Desktop,
     shadow: Option<Desktop>,
@@ -390,6 +548,9 @@ impl RenderCore {
             last_mirror_gen: 0,
             last_size: None,
             masks: None,
+            alpha_dict: AlphaGlyphDict::default(),
+            alpha_enabled: true,
+            layers_enabled: true,
             sequence: 0,
             audit: Desktop::new(epoch)?,
             shadow: options.delta.then(|| Desktop::new(epoch)).transpose()?,
@@ -435,7 +596,7 @@ impl RenderCore {
             self.shadow = Some(Desktop::new(previous.epoch)?);
         }
         let mut wake_update = None;
-        let (mut capture, reference, cursor, current_assist) = {
+        let (capture, mut reference, cursor, current_assist) = {
             let mut device = display.lock().unwrap();
             // A disconnected reader can cancel this request while the
             // worker is still waiting for the display lock.
@@ -445,6 +606,9 @@ impl RenderCore {
             if reset {
                 wake_update = Some(device.wake());
                 self.masks = device.masks_enabled().then(MaskHistory::default);
+                self.alpha_enabled = device.alpha_enabled();
+                self.layers_enabled = device.layers_enabled();
+                self.alpha_dict.clear();
             }
             let arm = matches!(sample, Sample::Window { arm: true, .. });
             let sampled = lease_for_sample.sample(
@@ -466,15 +630,12 @@ impl RenderCore {
             (sampled.capture, sampled.reference, sampled.cursor, assist)
         };
         ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
-        let size_changed = self
-            .last_size
-            .is_some_and(|prev_sz| !capture.frame.ops.is_empty() && prev_sz != capture.frame.size);
-        if !capture.frame.ops.is_empty() {
-            self.last_size = Some(capture.frame.size);
+        if resized || previous.frame == 0 || capture.frame.base == 0 {
+            self.alpha_dict.clear();
         }
         let move_groups = capture.move_groups;
-        let cursor = self.cursor_packet(cursor, previous)?;
-        let assist = self.assist_packet(current_assist, previous)?;
+        let redirected_subtrees = capture.redirected_subtrees;
+        let stopped_after = capture.stopped_after;
         let mut measurement = self
             .stats
             .as_ref()
@@ -487,12 +648,82 @@ impl RenderCore {
                 log.sampled(&capture, start, flow)
             })
             .transpose()?;
-        let moves = if self.merge_moves && move_groups >= 2 && capture.frame.base != 0 {
-            moves::compact(&mut capture.frame)
+        let (mut frame, has_phase2, scene_meta, redirected_subtrees, stopped_after, move_groups) =
+            match convert_phase2_capture(
+                capture,
+                &mut self.alpha_dict,
+                self.alpha_enabled,
+                self.layers_enabled,
+            )? {
+                Phase2Convert::Ready {
+                    frame,
+                    has_phase2,
+                    scene_meta,
+                } => (
+                    frame,
+                    has_phase2,
+                    scene_meta,
+                    redirected_subtrees,
+                    stopped_after,
+                    move_groups,
+                ),
+                Phase2Convert::Fallback => {
+                    // Lossless root RESET fallback without re-injecting input events.
+                    let (fallback_cap, fallback_ref) = {
+                        let mut device = display.lock().unwrap();
+                        ensure!(*active.borrow(), "retired capture");
+                        ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
+                        let arm = matches!(sample, Sample::Window { arm: true, .. });
+                        device.update(previous.epoch, true, &[], arm)?
+                    };
+                    reference = fallback_ref;
+                    self.alpha_dict.clear();
+                    self.layer = None;
+                    measurement = self
+                        .stats
+                        .as_ref()
+                        .zip(started)
+                        .map(|(log, start)| {
+                            let flow = match sample {
+                                Sample::Window { flow, .. } => flow,
+                                Sample::Poll(_) => stats::Flow::default(),
+                            };
+                            log.sampled(&fallback_cap, start, flow)
+                        })
+                        .transpose()?;
+                    (
+                        fallback_cap.frame,
+                        false,
+                        fallback_cap.scene,
+                        fallback_cap.redirected_subtrees,
+                        fallback_cap.stopped_after,
+                        fallback_cap.move_groups,
+                    )
+                }
+            };
+        let size_changed = self
+            .last_size
+            .is_some_and(|prev_sz| !frame.ops.is_empty() && prev_sz != frame.size);
+        if !frame.ops.is_empty() {
+            self.last_size = Some(frame.size);
+        }
+        let cursor = self.cursor_packet(cursor, previous)?;
+        let assist = self.assist_packet(current_assist, previous)?;
+        let moves = if self.merge_moves && move_groups >= 2 && frame.base != 0 {
+            moves::compact(&mut frame)
         } else {
             moves::Stats::default()
         };
-        let (planned, delta) = self.plan(capture, reference, previous, resized || size_changed)?;
+        let (planned, delta) = self.plan_converted(
+            frame,
+            has_phase2,
+            scene_meta,
+            redirected_subtrees,
+            stopped_after,
+            reference,
+            previous,
+            resized || size_changed,
+        )?;
         if let Some(s) = &mut measurement {
             s.planned(delta, moves)?;
         }
@@ -560,6 +791,7 @@ impl RenderCore {
         Ok(Some(pkt))
     }
 
+    #[cfg(test)]
     fn plan(
         &mut self,
         capture: Capture,
@@ -567,8 +799,51 @@ impl RenderCore {
         previous: Stamp,
         resized: bool,
     ) -> Result<(Option<Frame>, DeltaStats)> {
+        if resized || previous.frame == 0 || capture.frame.base == 0 {
+            self.alpha_dict.clear();
+        }
+        let redirected_subtrees = capture.redirected_subtrees;
+        let stopped_after = capture.stopped_after;
+        let Phase2Convert::Ready {
+            frame,
+            has_phase2,
+            scene_meta,
+        } = convert_phase2_capture(
+            capture,
+            &mut self.alpha_dict,
+            self.alpha_enabled,
+            self.layers_enabled,
+        )?
+        else {
+            self.alpha_dict.clear();
+            self.layer = None;
+            bail!(Error::Limit);
+        };
+        self.plan_converted(
+            frame,
+            has_phase2,
+            scene_meta,
+            redirected_subtrees,
+            stopped_after,
+            reference,
+            previous,
+            resized,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_converted(
+        &mut self,
+        mut frame: Frame,
+        has_phase2: bool,
+        scene_meta: Option<scene::Scene>,
+        redirected_subtrees: u32,
+        stopped_after: u32,
+        reference: Option<Vec<u8>>,
+        previous: Stamp,
+        resized: bool,
+    ) -> Result<(Option<Frame>, DeltaStats)> {
         let mut delta = DeltaStats::default();
-        let mut frame = capture.frame;
         let mut changed = !frame.ops.is_empty();
         if changed {
             let n = self
@@ -586,18 +861,23 @@ impl RenderCore {
                 );
                 frame.base = previous.frame;
             } else {
-                if reference.is_some() && (capture.scene.is_some() || capture.stopped_after > 0) {
+                if reference.is_some() && (scene_meta.is_some() || stopped_after > 0) {
                     eprintln!(
                         "window audit: {} nodes, {} redirected subtrees skipped, {} visits before capacity fallback",
-                        capture.scene.as_ref().map_or(0, |s| s.nodes.len()),
-                        capture.redirected_subtrees,
-                        capture.stopped_after
+                        scene_meta.as_ref().map_or(0, |s| s.nodes.len()),
+                        redirected_subtrees,
+                        stopped_after
                     );
                 }
-                self.layer = capture.scene.is_some().then(Underlay::default);
+                self.alpha_dict.clear();
+                self.layer = (!has_phase2 && scene_meta.is_some()).then(Underlay::default);
+            }
+            if has_phase2 {
+                // Underlay only understands root-only ops; drop it so later frames stay aligned.
+                self.layer = None;
             }
             let movement = if let Some(cache) = &mut self.layer {
-                cache.plan(&mut frame, capture.scene)?.movement
+                cache.plan(&mut frame, scene_meta)?.movement
             } else {
                 None
             };
@@ -631,7 +911,10 @@ impl RenderCore {
             if changed {
                 self.audit.apply(&frame)?;
             }
-            let (size, actual) = self.audit.image().context("audit baseline missing")?;
+            let (size, actual) = self
+                .audit
+                .composited_bgra()
+                .context("audit baseline missing")?;
             ensure!(image.len() == actual.len(), "audit geometry mismatch");
             if let Some(offset) = image.iter().zip(actual).position(|(a, b)| a != b) {
                 let i = offset / 4;
@@ -963,6 +1246,580 @@ mod tests {
         }
         drop(worker);
         assert!(saw_stop.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn phase2_capture(
+        epoch: u64,
+        frame_no: u64,
+        base: u64,
+        size: xb_protocol::Size,
+        ops: Vec<xb_protocol::Op>,
+        alpha_glyphs: Vec<xb_capture::alpha::AlphaGlyphDef>,
+        alpha_runs: Vec<xb_capture::alpha::AlphaGlyphRun>,
+        layers: Option<LayerFrame>,
+        layer_flags: u32,
+    ) -> Capture {
+        use xb_capture::{RESET, metrics::Coverage};
+        Capture {
+            coverage: Coverage::default(),
+            metrics: None,
+            flags: if base == 0 { RESET } else { 0 },
+            dirty: 0,
+            read: 0,
+            moved: 0,
+            move_groups: 0,
+            frame: Frame {
+                stamp: Stamp {
+                    epoch,
+                    frame: frame_no,
+                },
+                base,
+                size,
+                ops,
+            },
+            scene: None,
+            redirected_subtrees: 0,
+            stopped_after: 0,
+            alpha_glyphs,
+            alpha_runs,
+            layers,
+            layer_flags,
+        }
+    }
+
+    #[test]
+    fn update_bytes_accounts_for_micro_and_full_headers() {
+        let idle_u = Update::idle(Stamp { epoch: 1, frame: 5 });
+        assert!(idle_u.image.can_use_micro_header());
+        assert_eq!(idle_u.bytes(), MICRO_HEADER);
+
+        let big_u = Update {
+            image: Packet {
+                tag: xb_protocol::FRAME,
+                flags: 1,
+                stamp: Stamp { epoch: 1, frame: 6 },
+                body: vec![0u8; 40],
+            },
+            cursor: Some(Packet {
+                tag: xb_protocol::live::CURSOR,
+                flags: 0,
+                stamp: Stamp { epoch: 1, frame: 5 },
+                body: vec![0u8; 8],
+            }),
+            assist: None,
+            reset: false,
+            move_groups: 0,
+            motion: false,
+        };
+        assert_eq!(big_u.bytes(), HEADER + 40 + MICRO_HEADER + 8);
+    }
+
+    #[test]
+    fn alpha_glyph_dict_persists_across_frames_and_clears_on_reset() -> Result<()> {
+        use xb_capture::alpha::{AlphaGlyphDef, AlphaGlyphPlacement, AlphaGlyphRun};
+        use xb_protocol::{Op, ROOT, Size};
+
+        let size = Size { w: 64, h: 64 };
+        let mut renderer = RenderCore::new(
+            11,
+            &RenderOptions::new(
+                false,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let reset = phase2_capture(
+            11,
+            1,
+            0,
+            size,
+            vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: vec![255u8; size.pixels()? * 4],
+            }],
+            Vec::new(),
+            Vec::new(),
+            None,
+            0,
+        );
+        renderer.plan(
+            reset,
+            None,
+            Stamp {
+                epoch: 11,
+                frame: 0,
+            },
+            false,
+        )?;
+
+        let glyph = AlphaGlyphDef {
+            index: 0,
+            width: 2,
+            height: 2,
+            alpha: vec![0, 64, 192, 255],
+        };
+        let run = AlphaGlyphRun {
+            after_op: 0,
+            dst: ROOT,
+            clip: Rect {
+                x: 4,
+                y: 4,
+                size: Size { w: 8, h: 8 },
+            },
+            fg: 0x112233,
+            glyphs: vec![AlphaGlyphPlacement {
+                index: 0,
+                x: 4,
+                y: 4,
+            }],
+        };
+        let f2 = phase2_capture(
+            11,
+            2,
+            1,
+            size,
+            Vec::new(),
+            vec![glyph.clone()],
+            vec![run.clone()],
+            None,
+            0,
+        );
+        let (out2, _) = renderer.plan(
+            f2,
+            None,
+            Stamp {
+                epoch: 11,
+                frame: 1,
+            },
+            false,
+        )?;
+        let out2 = out2.expect("glyph frame emitted");
+        assert!(
+            out2.ops
+                .iter()
+                .any(|op| matches!(op, Op::DefineAlphaGlyph(_)))
+        );
+        assert_eq!(renderer.alpha_dict.len(), 1);
+
+        // Repeating the same glyph reuses slot 0 without re-emitting DefineAlphaGlyph.
+        let f3 = phase2_capture(
+            11,
+            3,
+            2,
+            size,
+            Vec::new(),
+            vec![glyph.clone()],
+            vec![run.clone()],
+            None,
+            0,
+        );
+        let (out3, _) = renderer.plan(
+            f3,
+            None,
+            Stamp {
+                epoch: 11,
+                frame: 2,
+            },
+            false,
+        )?;
+        let out3 = out3.expect("glyph run emitted");
+        assert!(
+            !out3
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::DefineAlphaGlyph(_)))
+        );
+        assert!(out3.ops.iter().any(|op| matches!(op, Op::GlyphRun { .. })));
+
+        // Reset clears AlphaGlyphDict so the next glyph frame defines it again.
+        let f4_reset = phase2_capture(
+            11,
+            4,
+            0,
+            size,
+            vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: vec![255u8; size.pixels()? * 4],
+            }],
+            Vec::new(),
+            Vec::new(),
+            None,
+            0,
+        );
+        renderer.plan(
+            f4_reset,
+            None,
+            Stamp {
+                epoch: 11,
+                frame: 3,
+            },
+            false,
+        )?;
+        assert!(renderer.alpha_dict.is_empty());
+
+        let f5 = phase2_capture(11, 5, 4, size, Vec::new(), vec![glyph], vec![run], None, 0);
+        let (out5, _) = renderer.plan(
+            f5,
+            None,
+            Stamp {
+                epoch: 11,
+                frame: 4,
+            },
+            false,
+        )?;
+        let out5 = out5.expect("redefined glyph frame emitted");
+        assert!(
+            out5.ops
+                .iter()
+                .any(|op| matches!(op, Op::DefineAlphaGlyph(_)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn set_scene_only_move_is_emitted_with_delta_and_image_cache() -> Result<()> {
+        use xb_capture::composite::{LAYER_FLAG_ACTIVE, LayerDef, LayerPlacement};
+        use xb_protocol::{Handle, Op, ROOT, Size};
+
+        let size = Size { w: 128, h: 128 };
+        let layer_h = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let mut renderer = RenderCore::new(
+            12,
+            &RenderOptions::new(
+                true,
+                true,
+                true,
+                true,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(12)?;
+
+        let f1 = phase2_capture(
+            12,
+            1,
+            0,
+            size,
+            vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: vec![255u8; size.pixels()? * 4],
+            }],
+            Vec::new(),
+            Vec::new(),
+            None,
+            0,
+        );
+        let out1 = renderer
+            .plan(
+                f1,
+                None,
+                Stamp {
+                    epoch: 12,
+                    frame: 0,
+                },
+                false,
+            )?
+            .0
+            .unwrap();
+        client.apply(&out1)?;
+
+        // Create layer with zero root ops.
+        let lf2 = LayerFrame {
+            drops: Vec::new(),
+            defs: vec![LayerDef {
+                layer: layer_h,
+                size: Size { w: 32, h: 32 },
+                opaque: false,
+            }],
+            patches: Vec::new(),
+            scene: vec![LayerPlacement {
+                layer: layer_h,
+                x: 10,
+                y: 12,
+                size: Size { w: 32, h: 32 },
+                opacity: 200,
+                opaque: false,
+                clip: Vec::new(),
+            }],
+        };
+        let f2 = phase2_capture(
+            12,
+            2,
+            1,
+            size,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(lf2),
+            LAYER_FLAG_ACTIVE,
+        );
+        let out2 = renderer
+            .plan(
+                f2,
+                None,
+                Stamp {
+                    epoch: 12,
+                    frame: 1,
+                },
+                false,
+            )?
+            .0
+            .expect("layer create emitted");
+        client.apply(&out2)?;
+
+        // Move-only SetScene: count == 0, root_read == 0, patches == 0.
+        let lf3 = LayerFrame {
+            drops: Vec::new(),
+            defs: Vec::new(),
+            patches: Vec::new(),
+            scene: vec![LayerPlacement {
+                layer: layer_h,
+                x: 60,
+                y: 44,
+                size: Size { w: 32, h: 32 },
+                opacity: 200,
+                opaque: false,
+                clip: Vec::new(),
+            }],
+        };
+        let f3 = phase2_capture(
+            12,
+            3,
+            2,
+            size,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(lf3),
+            LAYER_FLAG_ACTIVE,
+        );
+        let out3 = renderer
+            .plan(
+                f3,
+                None,
+                Stamp {
+                    epoch: 12,
+                    frame: 2,
+                },
+                false,
+            )?
+            .0
+            .expect("SetScene-only move must not be skipped as no-op");
+        assert!(matches!(out3.ops.as_slice(), [Op::SetScene(_)]));
+        client.apply(&out3)?;
+        assert_eq!(client.scene()[0].x, 60);
+        assert_eq!(client.scene()[0].y, 44);
+        Ok(())
+    }
+
+    #[test]
+    fn clip_coalescing_reduces_adjacent_rects_and_falls_back_when_uncoalesceable() -> Result<()> {
+        use xb_capture::composite::{LAYER_FLAG_ACTIVE, LayerDef, LayerPlacement};
+        use xb_protocol::{Handle, Size};
+
+        let size = Size { w: 512, h: 512 };
+        let layer_h = Handle {
+            id: 1,
+            generation: 2,
+        };
+        // 80 touching 4x8 horizontal strips across y=0..8 coalesce to 1 rect!
+        let touching: Vec<Rect> = (0..80)
+            .map(|i| Rect {
+                x: i * 4,
+                y: 0,
+                size: Size { w: 4, h: 8 },
+            })
+            .collect();
+        let cap_ok = phase2_capture(
+            13,
+            2,
+            1,
+            size,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(LayerFrame {
+                drops: Vec::new(),
+                defs: vec![LayerDef {
+                    layer: layer_h,
+                    size: Size { w: 320, h: 8 },
+                    opaque: true,
+                }],
+                patches: Vec::new(),
+                scene: vec![LayerPlacement {
+                    layer: layer_h,
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 320, h: 8 },
+                    opacity: 255,
+                    opaque: true,
+                    clip: touching,
+                }],
+            }),
+            LAYER_FLAG_ACTIVE,
+        );
+        let mut dict = AlphaGlyphDict::default();
+        let Phase2Convert::Ready { frame, .. } =
+            convert_phase2_capture(cap_ok, &mut dict, true, true)?
+        else {
+            panic!("expected coalesced Ready frame");
+        };
+        let Some(xb_protocol::Op::SetScene(placements)) = frame.ops.last() else {
+            panic!("missing SetScene");
+        };
+        assert_eq!(
+            placements[0].clip,
+            vec![Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 320, h: 8 },
+            }]
+        );
+
+        // 80 disjoint checkerboard 2x2 rects cannot coalesce without widening -> Fallback!
+        let disjoint: Vec<Rect> = (0..80)
+            .map(|i| Rect {
+                x: (i % 10) * 8,
+                y: (i / 10) * 8,
+                size: Size { w: 2, h: 2 },
+            })
+            .collect();
+        let cap_fb = phase2_capture(
+            13,
+            3,
+            2,
+            size,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(LayerFrame {
+                drops: Vec::new(),
+                defs: Vec::new(),
+                patches: Vec::new(),
+                scene: vec![LayerPlacement {
+                    layer: layer_h,
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 128, h: 128 },
+                    opacity: 255,
+                    opaque: true,
+                    clip: disjoint,
+                }],
+            }),
+            LAYER_FLAG_ACTIVE,
+        );
+        assert!(matches!(
+            convert_phase2_capture(cap_fb, &mut dict, true, true)?,
+            Phase2Convert::Fallback
+        ));
+
+        // Non-reset capture marked LAYER_FLAG_FALLBACK also returns Fallback.
+        let cap_flag = phase2_capture(
+            13,
+            4,
+            3,
+            size,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            LAYER_FLAG_FALLBACK,
+        );
+        assert!(matches!(
+            convert_phase2_capture(cap_flag, &mut dict, true, true)?,
+            Phase2Convert::Fallback
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn xeda_v3_encodes_translucent_update_layer_losslessly() -> Result<()> {
+        use xb_protocol::{Handle, Op, ROOT, Size, live::decode_live};
+
+        let size = Size { w: 128, h: 128 };
+        let layer_h = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let mut bgra = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let a = if (x + y) % 5 == 0 {
+                    0u8
+                } else if y < 32 {
+                    128u8
+                } else {
+                    255u8
+                };
+                // Premultiplied BGRA (each channel <= a).
+                let b = ((x * 3) as u8).min(a);
+                let g = ((y * 2) as u8).min(a);
+                let r = (((x ^ y) * 5) as u8).min(a);
+                bgra.extend([b, g, r, a]);
+            }
+        }
+        let frame = Frame {
+            stamp: Stamp {
+                epoch: 14,
+                frame: 2,
+            },
+            base: 1,
+            size,
+            ops: vec![
+                Op::CreateLayer {
+                    layer: layer_h,
+                    size: Size { w: 64, h: 64 },
+                    opaque: false,
+                },
+                Op::UpdateLayer {
+                    layer: layer_h,
+                    rect: Size { w: 64, h: 64 }.full(),
+                    data: bgra.clone(),
+                },
+            ],
+        };
+        let mut scratch = LiveCodecScratch::new();
+        let pkt = encode_live_with_scratch(&frame, true, Compression::Lz4, &mut scratch)?;
+        let decoded = decode_live(&pkt)?;
+        let mut oracle = Desktop::new(14)?;
+        let mut actual = Desktop::new(14)?;
+        let reset = Frame {
+            stamp: Stamp {
+                epoch: 14,
+                frame: 1,
+            },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: vec![255u8; size.pixels()? * 4],
+            }],
+        };
+        oracle.apply(&reset)?;
+        actual.apply(&reset)?;
+        oracle.apply(&frame)?;
+        actual.apply(&decoded)?;
+        assert_eq!(actual.layer_data(layer_h), Some(bgra.as_slice()));
+        assert_eq!(actual, oracle);
         Ok(())
     }
 }

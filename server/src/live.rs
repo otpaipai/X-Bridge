@@ -1,6 +1,6 @@
 mod cache;
 mod moves;
-mod render;
+pub(crate) mod render;
 mod stats;
 pub use render::{CompressionMode, RenderOptions};
 mod window;

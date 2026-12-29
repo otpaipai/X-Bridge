@@ -11,7 +11,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use xb_capture::{Capture, RESET, layers::Underlay, metrics::Coverage};
+use xb_capture::{Capture, RESET, alpha::AlphaGlyphDict, layers::Underlay, metrics::Coverage};
 use xb_protocol::{
     Frame, Op, ROOT, Rect, Size, Stamp,
     control::{Channel, Denial, DlpPolicy, Id, Info, MAX_SESSIONS, ShadowAccess, Ticket},
@@ -285,6 +285,7 @@ struct MirrorState {
     force_single_reset: bool,
     desktop: Option<Desktop>,
     layer: Option<Underlay>,
+    alpha_dict: AlphaGlyphDict,
     snapshot: Option<Arc<TileGrid>>,
     dirty_log: VecDeque<(u64, Rect)>,
     sequence: u64,
@@ -301,6 +302,7 @@ impl Default for MirrorState {
             force_single_reset: false,
             desktop: None,
             layer: None,
+            alpha_dict: AlphaGlyphDict::default(),
             snapshot: None,
             dirty_log: VecDeque::new(),
             sequence: 0,
@@ -341,6 +343,9 @@ fn dirty_rects_for_frame(frame: &Frame) -> Vec<Rect> {
                 if *dst == ROOT =>
             {
                 rects.push(*rect);
+            }
+            Op::GlyphRun { dst, clip, .. } if *dst == ROOT => {
+                rects.push(*clip);
             }
             Op::Copy {
                 dst, rects: blits, ..
@@ -405,7 +410,7 @@ impl MirrorState {
         dirty_bounds: Rect,
         full_reset: bool,
     ) {
-        let Some((size, bgra)) = self.desktop.as_ref().and_then(Desktop::image) else {
+        let Some((size, bgra)) = self.desktop.as_mut().and_then(Desktop::composited_bgra) else {
             self.snapshot = None;
             return;
         };
@@ -511,6 +516,7 @@ impl MirrorHub {
                     m.active = false;
                     m.desktop = None;
                     m.layer = None;
+                    m.alpha_dict.clear();
                     m.snapshot = None;
                     m.dirty_log.clear();
                     m.force_single_reset = true;
@@ -539,6 +545,7 @@ impl MirrorHub {
             !m.active || m.desktop.is_none() || resized || m.size != device.current_size();
         if need_full {
             let (mut cap, _) = device.update(1, true, &[], arm)?;
+            m.alpha_dict.clear();
             m.layer = cap.scene.is_some().then(Underlay::default);
             if let Some(u) = &mut m.layer {
                 u.plan(&mut cap.frame, cap.scene)?;
@@ -548,6 +555,7 @@ impl MirrorHub {
             cap.frame.stamp = Stamp { epoch: 1, frame: 1 };
             let mut desk = Desktop::new(1)?;
             desk.apply(&cap.frame)?;
+            let _ = desk.take_dirty_rects();
             if let Some(cur) = device.cursor(true)? {
                 m.cursor = Some(cur);
             }
@@ -561,36 +569,71 @@ impl MirrorHub {
             || m.last_sample
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(4))
         {
-            let (mut cap, _) = device.update(1, false, &[], arm)?;
-            if !cap.frame.ops.is_empty() {
-                let full_reset = cap.frame.base == 0;
+            let (cap, _) = device.update(1, false, &[], arm)?;
+            let alpha_on = device.alpha_enabled();
+            let layers_on = device.layers_enabled();
+            if cap.frame.base == 0 {
+                m.alpha_dict.clear();
+            }
+            let (mut frame, has_phase2, scene_meta) =
+                match crate::live::render::convert_phase2_capture(
+                    cap,
+                    &mut m.alpha_dict,
+                    alpha_on,
+                    layers_on,
+                )? {
+                    crate::live::render::Phase2Convert::Ready {
+                        frame,
+                        has_phase2,
+                        scene_meta,
+                    } => (frame, has_phase2, scene_meta),
+                    crate::live::render::Phase2Convert::Fallback => {
+                        let (fb, _) = device.update(1, true, &[], arm)?;
+                        m.alpha_dict.clear();
+                        m.layer = None;
+                        (fb.frame, false, fb.scene)
+                    }
+                };
+            if !frame.ops.is_empty() {
+                let full_reset = frame.base == 0;
                 if full_reset {
-                    m.layer = cap.scene.is_some().then(Underlay::default);
+                    m.alpha_dict.clear();
+                    m.layer = (!has_phase2 && scene_meta.is_some()).then(Underlay::default);
                 } else {
-                    cap.frame.base = m.sequence;
+                    frame.base = m.sequence;
+                }
+                if has_phase2 {
+                    m.layer = None;
                 }
                 if let Some(u) = &mut m.layer {
-                    u.plan(&mut cap.frame, cap.scene)?;
+                    u.plan(&mut frame, scene_meta)?;
                 }
-                let (dirty_rects, dirty_bounds) = if full_reset {
-                    let full = cap.frame.size.full();
-                    (vec![full], full)
-                } else {
-                    let rects = dirty_rects_for_frame(&cap.frame);
-                    let bounds = rects
-                        .iter()
-                        .copied()
-                        .reduce(union_rect)
-                        .unwrap_or_else(|| cap.frame.size.full());
-                    (rects, bounds)
-                };
                 m.sequence = m.sequence.saturating_add(1);
-                cap.frame.stamp = Stamp {
+                frame.stamp = Stamp {
                     epoch: 1,
                     frame: m.sequence,
                 };
-                m.desktop.as_mut().unwrap().apply(&cap.frame)?;
-                m.record_snapshot_rects(&dirty_rects, dirty_bounds, full_reset);
+                let (dirty_rects, dirty_bounds) = {
+                    let desk = m.desktop.as_mut().unwrap();
+                    desk.apply(&frame)?;
+                    if full_reset {
+                        let _ = desk.take_dirty_rects();
+                        let full = frame.size.full();
+                        (vec![full], full)
+                    } else {
+                        let tracked = desk.take_dirty_rects();
+                        let rects = if tracked.is_empty() && !has_phase2 {
+                            dirty_rects_for_frame(&frame)
+                        } else {
+                            tracked
+                        };
+                        let bounds = rects.iter().copied().reduce(union_rect);
+                        (rects, bounds.unwrap_or_else(|| frame.size.full()))
+                    }
+                };
+                if full_reset || !dirty_rects.is_empty() {
+                    m.record_snapshot_rects(&dirty_rects, dirty_bounds, full_reset);
+                }
             }
             if let Some(cur) = device.cursor(false)? {
                 m.cursor = Some(cur);
@@ -1816,5 +1859,126 @@ mod tests {
         assert_eq!(grid.grid_dims(), (2, 3));
         assert_eq!(grid.extract_subrect(resized.full()), resized_full);
         assert_eq!(snap2.size(), size);
+    }
+
+    #[test]
+    fn mirror_state_snapshots_composited_layers_and_updates_on_move() {
+        use xb_protocol::{Handle, LayerPlacement};
+
+        let size = Size { w: 300, h: 300 };
+        let mut desk = Desktop::new(1).unwrap();
+        let bg = vec![0x20u8; size.pixels().unwrap() * 4];
+        let mut bg_opaque = bg;
+        for px in bg_opaque.as_chunks_mut::<4>().0 {
+            px[3] = 0xff;
+        }
+        desk.apply(&Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: bg_opaque,
+            }],
+        })
+        .unwrap();
+        let _ = desk.take_dirty_rects();
+
+        let mut state = MirrorState {
+            active: true,
+            desktop: Some(desk),
+            sequence: 1,
+            size,
+            ..MirrorState::default()
+        };
+        state.record_snapshot(size.full(), true);
+
+        let layer = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let f2 = Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size,
+            ops: vec![
+                Op::CreateLayer {
+                    layer,
+                    size: Size { w: 16, h: 16 },
+                    opaque: false,
+                },
+                Op::UpdateLayer {
+                    layer,
+                    rect: Size { w: 16, h: 16 }.full(),
+                    // Premultiplied 50% alpha bright blue over rgb(0x20,0x20,0x20):
+                    // b = 0x80 + mul_un8(0x20, 0x7f) = 0x90, g=r=0x10, a=0xff.
+                    data: [0x80u8, 0x00, 0x00, 0x80].repeat(16 * 16),
+                },
+                Op::SetScene(vec![LayerPlacement {
+                    layer,
+                    x: 10,
+                    y: 10,
+                    clip: Vec::new(),
+                    opacity: 255,
+                }]),
+            ],
+        };
+        let dirty2 = {
+            let d = state.desktop.as_mut().unwrap();
+            d.apply(&f2).unwrap();
+            d.take_dirty_rects()
+        };
+        let bounds2 = dirty2.iter().copied().reduce(union_rect).unwrap();
+        state.record_snapshot_rects(&dirty2, bounds2, false);
+        let snap2 = state.snapshot.clone().unwrap();
+        let px_at_12 = snap2.extract_subrect(Rect {
+            x: 12,
+            y: 12,
+            size: Size { w: 1, h: 1 },
+        });
+        assert_eq!(px_at_12, vec![0x90, 0x10, 0x10, 0xff]);
+        // Raw ROOT remains untouched behind the composited layer.
+        let (_, raw_root) = state.desktop.as_ref().unwrap().image().unwrap();
+        let root_off = (12 * size.w as usize + 12) * 4;
+        assert_eq!(&raw_root[root_off..root_off + 4], &[0x20, 0x20, 0x20, 0xff]);
+
+        // Move layer to (260, 10) -> (12, 12) returns to ROOT background, (262, 12) gets blended!
+        let f3 = Frame {
+            stamp: Stamp { epoch: 1, frame: 3 },
+            base: 2,
+            size,
+            ops: vec![Op::SetScene(vec![LayerPlacement {
+                layer,
+                x: 260,
+                y: 10,
+                clip: Vec::new(),
+                opacity: 255,
+            }])],
+        };
+        let dirty3 = {
+            let d = state.desktop.as_mut().unwrap();
+            d.apply(&f3).unwrap();
+            d.take_dirty_rects()
+        };
+        let bounds3 = dirty3.iter().copied().reduce(union_rect).unwrap();
+        state.record_snapshot_rects(&dirty3, bounds3, false);
+        let snap3 = state.snapshot.clone().unwrap();
+        assert_eq!(
+            snap3.extract_subrect(Rect {
+                x: 12,
+                y: 12,
+                size: Size { w: 1, h: 1 },
+            }),
+            vec![0x20, 0x20, 0x20, 0xff]
+        );
+        assert_eq!(
+            snap3.extract_subrect(Rect {
+                x: 262,
+                y: 12,
+                size: Size { w: 1, h: 1 },
+            }),
+            vec![0x90, 0x10, 0x10, 0xff]
+        );
     }
 }

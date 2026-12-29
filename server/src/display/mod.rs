@@ -401,6 +401,14 @@ impl Display {
         self.slot.mask_capacity != 0
     }
 
+    pub fn alpha_enabled(&self) -> bool {
+        self.slot.alpha_capacity != 0
+    }
+
+    pub fn layers_enabled(&self) -> bool {
+        self.slot.layer_capacity != 0
+    }
+
     pub fn wake(&self) -> Option<Wake> {
         self.slot.wake.clone()
     }

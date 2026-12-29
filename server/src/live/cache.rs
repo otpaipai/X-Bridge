@@ -5,8 +5,9 @@
 //! hash matches, requiring zero new wire opcodes and inheriting full frame
 //! transaction / baseline reset recovery.
 use xb_protocol::{
-    Blit, Error, Frame, Handle, MAX_CACHE_RESOURCES, MAX_CAPTURE_SURFACES, MAX_OPS, MAX_RESOURCES,
-    MAX_SURFACES, MAX_WORK, Op, ROOT, Result, Size,
+    Blit, Error, Frame, Handle, MAX_CACHE_RESOURCES, MAX_CAPTURE_SURFACES, MAX_GLYPH_RUN,
+    MAX_LAYERS, MAX_OPS, MAX_PIXELS, MAX_RESOURCES, MAX_SCENE_CLIPS, MAX_SURFACES, MAX_WORK, Op,
+    ROOT, Result, Size,
 };
 
 const CACHE_SLOTS: usize = MAX_SURFACES - MAX_CAPTURE_SURFACES; // 64 slots (129..=192)
@@ -38,6 +39,10 @@ pub struct ResidualCache {
     source_gen: [u32; MAX_CAPTURE_SURFACES],
     external_gen: [u32; MAX_CAPTURE_SURFACES],
     external_bytes: [usize; MAX_CAPTURE_SURFACES],
+    source_layer_gen: [u32; MAX_CAPTURE_SURFACES],
+    external_layer_gen: [u32; MAX_CAPTURE_SURFACES],
+    external_layer_bytes: [usize; MAX_CAPTURE_SURFACES],
+    layer_count: usize,
     external_total: usize,
     slots: Vec<Option<SlotEntry>>,
     cache_total: usize,
@@ -72,6 +77,24 @@ fn check_existing(h: Handle, source_gen: &[u32; MAX_CAPTURE_SURFACES]) -> Result
     Ok(())
 }
 
+fn check_existing_layer(h: Handle, source_layer_gen: &[u32; MAX_CAPTURE_SURFACES]) -> Result<()> {
+    if h.id == ROOT.id || h.generation == 0 {
+        return Err(Error::Generation);
+    }
+    let idx = h.id as usize;
+    if idx >= MAX_CAPTURE_SURFACES {
+        return Err(Error::Bounds);
+    }
+    let expected = source_layer_gen[idx];
+    if expected <= ROOT.generation {
+        return Err(Error::Missing);
+    }
+    if h.generation != expected {
+        return Err(Error::Generation);
+    }
+    Ok(())
+}
+
 impl ResidualCache {
     pub fn new() -> Self {
         Self {
@@ -80,6 +103,10 @@ impl ResidualCache {
             source_gen: [0; MAX_CAPTURE_SURFACES],
             external_gen: [0; MAX_CAPTURE_SURFACES],
             external_bytes: [0; MAX_CAPTURE_SURFACES],
+            source_layer_gen: [0; MAX_CAPTURE_SURFACES],
+            external_layer_gen: [0; MAX_CAPTURE_SURFACES],
+            external_layer_bytes: [0; MAX_CAPTURE_SURFACES],
+            layer_count: 0,
             external_total: 0,
             slots: vec![None; CACHE_SLOTS],
             cache_total: 0,
@@ -93,6 +120,10 @@ impl ResidualCache {
         self.source_gen = [0; MAX_CAPTURE_SURFACES];
         self.external_gen = [0; MAX_CAPTURE_SURFACES];
         self.external_bytes = [0; MAX_CAPTURE_SURFACES];
+        self.source_layer_gen = [0; MAX_CAPTURE_SURFACES];
+        self.external_layer_gen = [0; MAX_CAPTURE_SURFACES];
+        self.external_layer_bytes = [0; MAX_CAPTURE_SURFACES];
+        self.layer_count = 0;
         self.external_total = 0;
         self.slots.fill(None);
         self.cache_total = 0;
@@ -112,6 +143,30 @@ impl ResidualCache {
             id: h.id,
             generation: g,
         })
+    }
+
+    fn remap_existing_layer(&self, h: Handle) -> Result<Handle> {
+        check_existing_layer(h, &self.source_layer_gen)?;
+        let g = self.external_layer_gen[h.id as usize];
+        if g <= ROOT.generation {
+            return Err(Error::Missing);
+        }
+        Ok(Handle {
+            id: h.id,
+            generation: g,
+        })
+    }
+
+    fn remap_glyph_dst(&self, h: Handle) -> Result<Handle> {
+        if h == ROOT {
+            return Ok(ROOT);
+        }
+        let idx = h.id as usize;
+        if idx < MAX_CAPTURE_SURFACES && self.source_gen[idx] != 0 {
+            self.remap_existing(h)
+        } else {
+            self.remap_existing_layer(h)
+        }
     }
 
     /// Rewrite an outgoing frame to virtualize surface generations across
@@ -142,8 +197,11 @@ impl ResidualCache {
         let mut sim_external = self.external_total;
         let mut peak_external = sim_external;
         let mut sim_sizes = self.external_bytes;
+        let mut sim_layer_sizes = self.external_layer_bytes;
+        let mut sim_layer_count = self.layer_count;
         let mut sim_max_gen = self.source_max_gen;
         let mut sim_source_gen = self.source_gen;
+        let mut sim_source_layer_gen = self.source_layer_gen;
         let mut remaining_creates = 0u32;
         for op in &frame.ops {
             total_ops += match op {
@@ -159,7 +217,10 @@ impl ResidualCache {
                     if idx >= MAX_CAPTURE_SURFACES {
                         return Err(Error::Bounds);
                     }
-                    if sim_source_gen[idx] != 0 || dst.generation <= sim_max_gen {
+                    if sim_source_gen[idx] != 0
+                        || sim_source_layer_gen[idx] != 0
+                        || dst.generation <= sim_max_gen
+                    {
                         return Err(Error::Generation);
                     }
                     sim_max_gen = dst.generation;
@@ -214,12 +275,94 @@ impl ResidualCache {
                     total_work += s.rect().size.pixels()?;
                 }
                 Op::DefineMask(_) => {}
-                Op::DefineAlphaGlyph(_)
-                | Op::GlyphRun { .. }
-                | Op::CreateLayer { .. }
-                | Op::UpdateLayer { .. }
-                | Op::DropLayer(_)
-                | Op::SetScene(_) => return Err(Error::Unsupported),
+                Op::DefineAlphaGlyph(glyph) => {
+                    glyph.check()?;
+                    total_work = total_work.saturating_add(glyph.alpha.len());
+                }
+                Op::GlyphRun {
+                    dst, fg, glyphs, ..
+                } => {
+                    if *fg > 0xffffff {
+                        return Err(Error::Pixels);
+                    }
+                    if glyphs.is_empty() {
+                        return Err(Error::Length);
+                    }
+                    if glyphs.len() > MAX_GLYPH_RUN {
+                        return Err(Error::Limit);
+                    }
+                    if *dst == ROOT
+                        || (dst.id as usize) < MAX_CAPTURE_SURFACES
+                            && sim_source_gen[dst.id as usize] != 0
+                    {
+                        check_existing(*dst, &sim_source_gen)?;
+                    } else {
+                        check_existing_layer(*dst, &sim_source_layer_gen)?;
+                    }
+                    // Conservative upper bound (64x64 per glyph) avoids tracking a shadow glyph
+                    // table while guaranteeing optional cache stores never exceed MAX_WORK.
+                    total_work = total_work.saturating_add(glyphs.len().saturating_mul(64 * 64));
+                }
+                Op::CreateLayer { layer, size, .. } => {
+                    if layer.id == ROOT.id || layer.generation == 0 {
+                        return Err(Error::Generation);
+                    }
+                    let idx = layer.id as usize;
+                    if idx >= MAX_CAPTURE_SURFACES {
+                        return Err(Error::Bounds);
+                    }
+                    if sim_source_gen[idx] != 0
+                        || sim_source_layer_gen[idx] != 0
+                        || layer.generation <= sim_max_gen
+                    {
+                        return Err(Error::Generation);
+                    }
+                    let pixels = size.pixels()?;
+                    if pixels > MAX_PIXELS || sim_layer_count >= MAX_LAYERS {
+                        return Err(Error::Limit);
+                    }
+                    sim_max_gen = layer.generation;
+                    sim_source_layer_gen[idx] = layer.generation;
+                    sim_layer_count += 1;
+                    remaining_creates = remaining_creates.checked_add(1).ok_or(Error::Limit)?;
+                    let b = pixels * 4;
+                    total_allocated += b;
+                    sim_layer_sizes[idx] = b;
+                    sim_external += b;
+                    if sim_external > MAX_RESOURCES {
+                        return Err(Error::Limit);
+                    }
+                    peak_external = peak_external.max(sim_external);
+                }
+                Op::UpdateLayer { layer, rect, data } => {
+                    check_existing_layer(*layer, &sim_source_layer_gen)?;
+                    let pixels = rect.size.pixels()?;
+                    if data.len() != pixels * 4 {
+                        return Err(Error::Length);
+                    }
+                    total_work = total_work.saturating_add(pixels);
+                }
+                Op::DropLayer(layer) => {
+                    check_existing_layer(*layer, &sim_source_layer_gen)?;
+                    let idx = layer.id as usize;
+                    sim_source_layer_gen[idx] = 0;
+                    sim_layer_count = sim_layer_count.saturating_sub(1);
+                    sim_external = sim_external.saturating_sub(sim_layer_sizes[idx]);
+                    sim_layer_sizes[idx] = 0;
+                }
+                Op::SetScene(placements) => {
+                    if placements.len() > MAX_LAYERS {
+                        return Err(Error::Limit);
+                    }
+                    let root_pixels = frame.size.pixels()?;
+                    for p in placements {
+                        check_existing_layer(p.layer, &sim_source_layer_gen)?;
+                        if p.clip.len() > MAX_SCENE_CLIPS {
+                            return Err(Error::Limit);
+                        }
+                        total_work = total_work.saturating_add(root_pixels);
+                    }
+                }
             }
         }
         if self.wire_gen.checked_add(remaining_creates).is_none() {
@@ -312,13 +455,76 @@ impl ResidualCache {
                         bg,
                     });
                 }
-                Op::DefineMask(_) | Op::Scroll(_) => out.push(op),
-                Op::DefineAlphaGlyph(_)
-                | Op::GlyphRun { .. }
-                | Op::CreateLayer { .. }
-                | Op::UpdateLayer { .. }
-                | Op::DropLayer(_)
-                | Op::SetScene(_) => return Err(Error::Unsupported),
+                Op::DefineMask(_) | Op::Scroll(_) | Op::DefineAlphaGlyph(_) => out.push(op),
+                Op::GlyphRun {
+                    dst,
+                    clip,
+                    fg,
+                    glyphs,
+                } => out.push(Op::GlyphRun {
+                    dst: self.remap_glyph_dst(dst)?,
+                    clip,
+                    fg,
+                    glyphs,
+                }),
+                Op::CreateLayer {
+                    layer,
+                    size,
+                    opaque,
+                } => {
+                    let idx = layer.id as usize;
+                    if self.external_gen[idx] != 0
+                        || self.source_gen[idx] != 0
+                        || self.external_layer_gen[idx] != 0
+                        || self.source_layer_gen[idx] != 0
+                        || layer.generation <= self.source_max_gen
+                    {
+                        return Err(Error::Generation);
+                    }
+                    remaining_creates -= 1;
+                    self.wire_gen = self.wire_gen.checked_add(1).ok_or(Error::Limit)?;
+                    let g = self.wire_gen;
+                    let b = size.pixels()? * 4;
+                    self.source_max_gen = layer.generation;
+                    self.source_layer_gen[idx] = layer.generation;
+                    self.external_layer_gen[idx] = g;
+                    self.external_layer_bytes[idx] = b;
+                    self.external_total += b;
+                    self.layer_count += 1;
+                    out.push(Op::CreateLayer {
+                        layer: Handle {
+                            id: layer.id,
+                            generation: g,
+                        },
+                        size,
+                        opaque,
+                    });
+                }
+                Op::UpdateLayer { layer, rect, data } => {
+                    out.push(Op::UpdateLayer {
+                        layer: self.remap_existing_layer(layer)?,
+                        rect,
+                        data,
+                    });
+                }
+                Op::DropLayer(layer) => {
+                    let mapped = self.remap_existing_layer(layer)?;
+                    let idx = layer.id as usize;
+                    self.source_layer_gen[idx] = 0;
+                    self.external_layer_gen[idx] = 0;
+                    self.external_total = self
+                        .external_total
+                        .saturating_sub(self.external_layer_bytes[idx]);
+                    self.external_layer_bytes[idx] = 0;
+                    self.layer_count = self.layer_count.saturating_sub(1);
+                    out.push(Op::DropLayer(mapped));
+                }
+                Op::SetScene(mut placements) => {
+                    for p in &mut placements {
+                        p.layer = self.remap_existing_layer(p.layer)?;
+                    }
+                    out.push(Op::SetScene(placements));
+                }
                 Op::Patch {
                     dst: ROOT,
                     rect,
@@ -963,6 +1169,152 @@ mod tests {
         };
         cache.plan(&mut valid_f4)?;
         client.apply(&valid_f4)?;
+        Ok(())
+    }
+
+    #[test]
+    fn phase2_layers_and_alpha_glyphs_virtualize_generations_and_reject_collisions() -> Result<()> {
+        use xb_protocol::{AlphaGlyph, GlyphPlacement, LayerPlacement};
+
+        let canvas = Size { w: 128, h: 128 };
+        let mut cache = ResidualCache::new();
+        let mut client = Desktop::new(9)?;
+
+        let mut f1 = Frame {
+            stamp: Stamp { epoch: 9, frame: 1 },
+            base: 0,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 128, 128, 3)],
+        };
+        cache.plan(&mut f1)?;
+        client.apply(&f1)?;
+
+        // Cache store bumps wire_gen past 2 so raw layer gen=2 would collide without remapping.
+        let mut f2 = Frame {
+            stamp: Stamp { epoch: 9, frame: 2 },
+            base: 1,
+            size: canvas,
+            ops: vec![textured_patch(0, 0, 64, 64, 9)],
+        };
+        assert_eq!(cache.plan(&mut f2)?.stores, 1);
+        client.apply(&f2)?;
+
+        let l1_g2 = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let mut f3 = Frame {
+            stamp: Stamp { epoch: 9, frame: 3 },
+            base: 2,
+            size: canvas,
+            ops: vec![
+                Op::CreateLayer {
+                    layer: l1_g2,
+                    size: Size { w: 32, h: 32 },
+                    opaque: false,
+                },
+                Op::DefineAlphaGlyph(AlphaGlyph {
+                    index: 0,
+                    width: 2,
+                    height: 2,
+                    alpha: vec![0, 128, 192, 255],
+                }),
+                Op::GlyphRun {
+                    dst: l1_g2,
+                    clip: Size { w: 32, h: 32 }.full(),
+                    fg: 0x112233,
+                    glyphs: vec![GlyphPlacement {
+                        index: 0,
+                        x: 2,
+                        y: 2,
+                    }],
+                },
+                Op::UpdateLayer {
+                    layer: l1_g2,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        size: Size { w: 4, h: 4 },
+                    },
+                    data: vec![64u8; 4 * 4 * 4],
+                },
+                Op::SetScene(vec![LayerPlacement {
+                    layer: l1_g2,
+                    x: 10,
+                    y: 20,
+                    clip: Vec::new(),
+                    opacity: 200,
+                }]),
+            ],
+        };
+        cache.plan(&mut f3)?;
+        let Op::CreateLayer { layer: mapped, .. } = f3.ops[0] else {
+            panic!("expected CreateLayer");
+        };
+        assert!(mapped.generation > 2);
+        client.apply(&f3)?;
+        assert_eq!(client.scene()[0].layer, mapped);
+
+        // Colliding surface Create with live layer id=1 fails atomically.
+        let mut collide = Frame {
+            stamp: Stamp { epoch: 9, frame: 4 },
+            base: 3,
+            size: canvas,
+            ops: vec![Op::Create {
+                dst: Handle {
+                    id: 1,
+                    generation: 5,
+                },
+                size: Size { w: 16, h: 16 },
+            }],
+        };
+        assert_eq!(cache.plan(&mut collide), Err(Error::Generation));
+
+        // Stale layer handle in SetScene fails atomically.
+        let mut stale = Frame {
+            stamp: Stamp { epoch: 9, frame: 4 },
+            base: 3,
+            size: canvas,
+            ops: vec![Op::SetScene(vec![LayerPlacement {
+                layer: Handle {
+                    id: 1,
+                    generation: 99,
+                },
+                x: 0,
+                y: 0,
+                clip: Vec::new(),
+                opacity: 255,
+            }])],
+        };
+        assert_eq!(cache.plan(&mut stale), Err(Error::Generation));
+
+        // Valid SetScene-only move still forwards cleanly with remapped handle.
+        let mut move_only = Frame {
+            stamp: Stamp { epoch: 9, frame: 4 },
+            base: 3,
+            size: canvas,
+            ops: vec![Op::SetScene(vec![LayerPlacement {
+                layer: l1_g2,
+                x: 40,
+                y: 50,
+                clip: Vec::new(),
+                opacity: 200,
+            }])],
+        };
+        cache.plan(&mut move_only)?;
+        client.apply(&move_only)?;
+        assert_eq!(client.scene()[0].x, 40);
+        assert_eq!(client.scene()[0].y, 50);
+
+        let mut drop_l = Frame {
+            stamp: Stamp { epoch: 9, frame: 5 },
+            base: 4,
+            size: canvas,
+            ops: vec![Op::DropLayer(l1_g2)],
+        };
+        cache.plan(&mut drop_l)?;
+        client.apply(&drop_l)?;
+        assert!(client.scene().is_empty());
         Ok(())
     }
 }
