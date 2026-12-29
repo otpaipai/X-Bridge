@@ -218,6 +218,23 @@ fn try_setup_waitable<T>(
     Ok(handle)
 }
 
+/// Result of acquiring DXGI's frame-latency waitable object before `Present`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Proceed,
+    Retry,
+    FallbackNonWaitable,
+}
+
+/// Result of `Renderer::present`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentStatus {
+    /// `Present` / `Present1` ran (`true` if the swapchain baseline is valid).
+    Presented(bool),
+    /// Waitable object timed out: no `Present` was issued and dirty rects remain pending.
+    WaitTimeout,
+}
+
 /// Waitable-object state machine keeping `WaitForSingleObject` balanced 1:1
 /// with actual `Present` / `Present1` calls.
 #[derive(Debug, Default)]
@@ -245,18 +262,23 @@ impl WaitableState {
     }
 
     /// Wait once (bounded) before an actual `Present` / `Present1` call.
-    /// No-op when no waitable handle is attached or when a wait token is
-    /// already held (e.g. after `DXGI_STATUS_OCCLUDED` or a `Present1` error
-    /// falling back to `Present(0, 0)`).
-    fn wait_before_present(&mut self, mut wait_fn: impl FnMut(HANDLE, u32) -> u32) {
+    /// ONLY `WAIT_OBJECT_0` acquires DXGI's waitable semaphore token.
+    /// Returns `Retry` on `WAIT_TIMEOUT` (caller must NOT call `Present` and
+    /// must keep dirty rects pending), and `FallbackNonWaitable` on wait error.
+    fn wait_before_present(&mut self, mut wait_fn: impl FnMut(HANDLE, u32) -> u32) -> WaitOutcome {
         let Some(handle) = self.handle else {
-            return;
+            return WaitOutcome::Proceed;
         };
         if self.pending {
-            return;
+            return WaitOutcome::Proceed;
         }
-        if wait_fn(handle, FRAME_LATENCY_WAIT_MS) == WAIT_OBJECT_0.0 {
-            self.pending = true;
+        match wait_fn(handle, FRAME_LATENCY_WAIT_MS) {
+            r if r == WAIT_OBJECT_0.0 => {
+                self.pending = true;
+                WaitOutcome::Proceed
+            }
+            258 => WaitOutcome::Retry,
+            _ => WaitOutcome::FallbackNonWaitable,
         }
     }
 
@@ -283,6 +305,30 @@ impl WaitableState {
         self.close_with(|handle| unsafe {
             let _ = CloseHandle(handle);
         });
+    }
+}
+
+/// Gate a `Present` / `Present1` call on `waitable`: ONLY `WAIT_OBJECT_0`
+/// invokes `present_fn`. On `WAIT_TIMEOUT` or wait failure, `dirty` is restored
+/// into `pending_dirty` so no dirty rectangles are lost.
+#[cfg(test)]
+fn attempt_waitable_present<T>(
+    waitable: &mut WaitableState,
+    pending_dirty: &mut Option<Vec<T>>,
+    dirty: Option<Vec<T>>,
+    wait_fn: impl FnMut(HANDLE, u32) -> u32,
+    present_fn: impl FnOnce() -> HRESULT,
+) -> WaitOutcome {
+    match waitable.wait_before_present(wait_fn) {
+        WaitOutcome::Proceed => {
+            let hr = present_fn();
+            waitable.finish_present(hr);
+            WaitOutcome::Proceed
+        }
+        other => {
+            *pending_dirty = dirty;
+            other
+        }
     }
 }
 
@@ -974,6 +1020,7 @@ struct DeviceState {
     swapchain1: Option<IDXGISwapChain1>,
     swap_effect: DXGI_SWAP_EFFECT,
     waitable: WaitableState,
+    disable_waitable: bool,
     present1_supported: bool,
     swap_baseline_valid: bool,
     /// For `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` (`BufferCount = 2`), tracks the
@@ -1256,6 +1303,7 @@ fn create_device(pref: RenderPreference) -> Result<DeviceState, String> {
         swapchain1: None,
         swap_effect: DXGI_SWAP_EFFECT_DISCARD,
         waitable: WaitableState::default(),
+        disable_waitable: false,
         present1_supported: false,
         swap_baseline_valid: false,
         prev_dirty: None,
@@ -1379,6 +1427,11 @@ impl DeviceState {
             let mut created = None;
             let mut last_err = None;
             for (effect, count, flags) in SWAPCHAIN_CANDIDATES {
+                if self.disable_waitable
+                    && flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                {
+                    continue;
+                }
                 let attempt = (|| -> Result<(IDXGISwapChain, WaitableState), String> {
                     let sc1 = unsafe {
                         factory.CreateSwapChainForHwnd(
@@ -2192,10 +2245,14 @@ impl DeviceState {
         mode: u32,
         cur_src_bb_dirty: Option<Vec<PixelRect>>,
         already_waited: bool,
-    ) -> Result<(), String> {
+    ) -> Result<WaitOutcome, String> {
         if !already_waited {
-            self.waitable
+            let outcome = self
+                .waitable
                 .wait_before_present(|h, ms| unsafe { WaitForSingleObject(h.0, ms) });
+            if outcome != WaitOutcome::Proceed {
+                return Ok(outcome);
+            }
         }
         let rtv = self.rtv.as_ref().unwrap();
         let black = [0.0f32, 0.0, 0.0, 1.0];
@@ -2210,7 +2267,7 @@ impl DeviceState {
         self.waitable.finish_present(hr);
         if hr == DXGI_STATUS_OCCLUDED {
             self.invalidate_swap_baseline();
-            return Ok(());
+            return Ok(WaitOutcome::Proceed);
         }
         if hr.is_err() {
             self.invalidate_swap_baseline();
@@ -2226,7 +2283,7 @@ impl DeviceState {
         } else if self.swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL {
             self.prev_dirty = Some(Vec::new());
         }
-        Ok(())
+        Ok(WaitOutcome::Proceed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2241,202 +2298,236 @@ impl DeviceState {
         vp_w: i32,
         vp_h: i32,
         paint_rect: Option<Rect>,
-    ) -> Result<(), String> {
+    ) -> Result<PresentStatus, String> {
         if client_w == 0 || client_h == 0 {
-            return Ok(());
+            return Ok(PresentStatus::Presented(self.swap_baseline_valid));
         }
-        self.ensure_swapchain(hwnd, client_w, client_h)?;
-        let pending_src = self.pending_scene_dirty.replace(Vec::new());
-        let unscaled = v.width == v.source.w as i32 && v.height == v.source.h as i32;
-        let mode: u32 = if unscaled { 0 } else { 1 };
-        let has_vp = vp_w > 0 && vp_h > 0 && self.src_srv.is_some();
-        let scene_active = !self.active_scene.is_empty();
+        let mut retried_non_waitable = false;
+        loop {
+            self.ensure_swapchain(hwnd, client_w, client_h)?;
+            let pending_src = self.pending_scene_dirty.replace(Vec::new());
+            let unscaled = v.width == v.source.w as i32 && v.height == v.source.h as i32;
+            let mode: u32 = if unscaled { 0 } else { 1 };
+            let has_vp = vp_w > 0 && vp_h > 0 && self.src_srv.is_some();
+            let scene_active = !self.active_scene.is_empty();
 
-        let view_key: ViewKey = (
-            v.left,
-            v.top,
-            v.width,
-            v.height,
-            vp_x,
-            vp_y,
-            vp_w,
-            vp_h,
-            self.src_size,
-            mode,
-        );
-        if self.last_view != Some(view_key) {
-            self.invalidate_swap_baseline();
-            self.last_view = Some(view_key);
-        }
-        if scene_active != self.scene_was_active {
-            self.mid_valid = false;
-            self.mid_valid_vp = None;
-            self.scene_valid = false;
-            self.scene_was_active = scene_active;
-            if !scene_active {
-                self.scene_target = None;
-            }
-        }
-        if pending_src.is_none() {
-            self.invalidate_swap_baseline();
-        }
-        if mode == 0 {
-            if self.mid.is_some() {
-                self.clear_mid_resources();
-            }
-            if self.scene_target.is_some() {
-                self.scene_target = None;
-                self.scene_valid = false;
-            }
-        }
-
-        let client_bounds = PixelRect {
-            x0: 0,
-            y0: 0,
-            x1: client_w as i32,
-            y1: client_h as i32,
-        };
-        let vp_bounds = PixelRect {
-            x0: v.left + vp_x,
-            y0: v.top + vp_y,
-            x1: v.left + vp_x + vp_w,
-            y1: v.top + vp_y + vp_h,
-        }
-        .intersect(client_bounds);
-
-        let cur_src_bb_dirty = if has_vp && mode == 1 {
-            let dst_w = v.width.max(1) as u32;
-            let dst_h = v.height.max(1) as u32;
-            self.ensure_scaled_resources(self.src_size.w, self.src_size.h, dst_w, dst_h)?;
-            if scene_active {
-                self.update_scene_pass(pending_src.as_deref())?;
-            }
-            let (my_vp0, my_vp1) = self
-                .v_lut
-                .as_ref()
-                .unwrap()
-                .src_range(vp_y, vp_y + vp_h)
-                .unwrap_or((0, self.src_size.h as i32));
-            self.update_horiz_pass(
+            let view_key: ViewKey = (
+                v.left,
+                v.top,
+                v.width,
+                v.height,
                 vp_x,
+                vp_y,
                 vp_w,
-                my_vp0,
-                my_vp1,
-                pending_src.as_deref(),
-                scene_active,
+                vp_h,
+                self.src_size,
+                mode,
             );
-            pending_src.as_ref().map(|src_rects| {
-                let h_lut = self.h_lut.as_ref().unwrap();
-                let v_lut = self.v_lut.as_ref().unwrap();
-                let mut rects = Vec::with_capacity(src_rects.len());
-                for sr in src_rects {
-                    let s_x1 = sr.x.saturating_add(sr.size.w as i32);
-                    let s_y1 = sr.y.saturating_add(sr.size.h as i32);
-                    let (Some((dx0, dx1)), Some((dy0, dy1))) =
-                        (h_lut.dst_range(sr.x, s_x1), v_lut.dst_range(sr.y, s_y1))
-                    else {
-                        continue;
-                    };
-                    let pr = PixelRect {
-                        x0: v.left + dx0.max(vp_x),
-                        y0: v.top + dy0.max(vp_y),
-                        x1: v.left + dx1.min(vp_x + vp_w),
-                        y1: v.top + dy1.min(vp_y + vp_h),
-                    }
-                    .intersect(vp_bounds);
-                    if !pr.is_empty() {
-                        rects.push(pr);
-                    }
+            if self.last_view != Some(view_key) {
+                self.invalidate_swap_baseline();
+                self.last_view = Some(view_key);
+            }
+            if scene_active != self.scene_was_active {
+                self.mid_valid = false;
+                self.mid_valid_vp = None;
+                self.scene_valid = false;
+                self.scene_was_active = scene_active;
+                if !scene_active {
+                    self.scene_target = None;
                 }
-                merge_rects(rects)
-            })
-        } else if has_vp {
-            pending_src.as_ref().map(|src_rects| {
-                let mut rects = Vec::with_capacity(src_rects.len());
-                for sr in src_rects {
-                    let pr = PixelRect {
-                        x0: v.left + sr.x,
-                        y0: v.top + sr.y,
-                        x1: v.left + sr.x.saturating_add(sr.size.w as i32),
-                        y1: v.top + sr.y.saturating_add(sr.size.h as i32),
-                    }
-                    .intersect(vp_bounds);
-                    if !pr.is_empty() {
-                        rects.push(pr);
-                    }
+            }
+            if pending_src.is_none() {
+                self.invalidate_swap_baseline();
+            }
+            if mode == 0 {
+                if self.mid.is_some() {
+                    self.clear_mid_resources();
                 }
-                merge_rects(rects)
-            })
-        } else {
-            None
-        };
+                if self.scene_target.is_some() {
+                    self.scene_target = None;
+                    self.scene_valid = false;
+                }
+            }
 
-        let expose_rect =
-            paint_rect.and_then(|r| rect_within(r, client_bounds.x1, client_bounds.y1));
-        let expose_hits_margin = expose_rect.is_some_and(|r| !vp_bounds.contains(r));
+            let client_bounds = PixelRect {
+                x0: 0,
+                y0: 0,
+                x1: client_w as i32,
+                y1: client_h as i32,
+            };
+            let vp_bounds = PixelRect {
+                x0: v.left + vp_x,
+                y0: v.top + vp_y,
+                x1: v.left + vp_x + vp_w,
+                y1: v.top + vp_y + vp_h,
+            }
+            .intersect(client_bounds);
 
-        let mut already_waited = false;
-        if self.swapchain1.is_some()
-            && self.swap_baseline_valid
-            && has_vp
-            && !expose_hits_margin
-            && let Some(src_bb) = cur_src_bb_dirty.as_deref()
-        {
-            match plan_dirty_present(
-                self.swap_effect,
-                self.present1_supported,
-                client_bounds,
-                self.prev_dirty.as_deref(),
-                src_bb,
-                expose_rect,
-            ) {
-                PresentPlan::Skip => return Ok(()),
-                PresentPlan::Dirty {
-                    dirty_rects,
-                    next_prev_dirty,
-                } => {
-                    if self.waitable.handle.is_some() {
-                        self.waitable
-                            .wait_before_present(|h, ms| unsafe { WaitForSingleObject(h.0, ms) });
-                        already_waited = true;
-                    }
-                    self.draw_backbuffer_rects(v, mode, &dirty_rects);
-                    let mut dxgi_rects: Vec<WinRect> =
-                        dirty_rects.iter().map(|r| r.to_win_rect()).collect();
-                    let params = DXGI_PRESENT_PARAMETERS {
-                        DirtyRectsCount: dxgi_rects.len() as u32,
-                        pDirtyRects: dxgi_rects.as_mut_ptr(),
-                        pScrollRect: null_mut(),
-                        pScrollOffset: null_mut(),
-                    };
-                    let sc1 = self.swapchain1.as_ref().unwrap();
-                    let hr = unsafe { sc1.Present1(0, DXGI_PRESENT(0), &params) };
-                    self.waitable.finish_present(hr);
-                    if hr == DXGI_STATUS_OCCLUDED {
-                        self.invalidate_swap_baseline();
-                        return Ok(());
-                    }
-                    if hr.is_ok() {
-                        if self.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
-                            self.prev_dirty = Some(next_prev_dirty);
+            let cur_src_bb_dirty = if has_vp && mode == 1 {
+                let dst_w = v.width.max(1) as u32;
+                let dst_h = v.height.max(1) as u32;
+                self.ensure_scaled_resources(self.src_size.w, self.src_size.h, dst_w, dst_h)?;
+                if scene_active {
+                    self.update_scene_pass(pending_src.as_deref())?;
+                }
+                let (my_vp0, my_vp1) = self
+                    .v_lut
+                    .as_ref()
+                    .unwrap()
+                    .src_range(vp_y, vp_y + vp_h)
+                    .unwrap_or((0, self.src_size.h as i32));
+                self.update_horiz_pass(
+                    vp_x,
+                    vp_w,
+                    my_vp0,
+                    my_vp1,
+                    pending_src.as_deref(),
+                    scene_active,
+                );
+                pending_src.as_ref().map(|src_rects| {
+                    let h_lut = self.h_lut.as_ref().unwrap();
+                    let v_lut = self.v_lut.as_ref().unwrap();
+                    let mut rects = Vec::with_capacity(src_rects.len());
+                    for sr in src_rects {
+                        let s_x1 = sr.x.saturating_add(sr.size.w as i32);
+                        let s_y1 = sr.y.saturating_add(sr.size.h as i32);
+                        let (Some((dx0, dx1)), Some((dy0, dy1))) =
+                            (h_lut.dst_range(sr.x, s_x1), v_lut.dst_range(sr.y, s_y1))
+                        else {
+                            continue;
+                        };
+                        let pr = PixelRect {
+                            x0: v.left + dx0.max(vp_x),
+                            y0: v.top + dy0.max(vp_y),
+                            x1: v.left + dx1.min(vp_x + vp_w),
+                            y1: v.top + dy1.min(vp_y + vp_h),
                         }
-                        return Ok(());
+                        .intersect(vp_bounds);
+                        if !pr.is_empty() {
+                            rects.push(pr);
+                        }
                     }
-                    // Fall back to full Present(0, 0) if Present1 fails.
-                    self.present1_supported = false;
-                    self.invalidate_swap_baseline();
+                    merge_rects(rects)
+                })
+            } else if has_vp {
+                pending_src.as_ref().map(|src_rects| {
+                    let mut rects = Vec::with_capacity(src_rects.len());
+                    for sr in src_rects {
+                        let pr = PixelRect {
+                            x0: v.left + sr.x,
+                            y0: v.top + sr.y,
+                            x1: v.left + sr.x.saturating_add(sr.size.w as i32),
+                            y1: v.top + sr.y.saturating_add(sr.size.h as i32),
+                        }
+                        .intersect(vp_bounds);
+                        if !pr.is_empty() {
+                            rects.push(pr);
+                        }
+                    }
+                    merge_rects(rects)
+                })
+            } else {
+                None
+            };
+
+            let expose_rect =
+                paint_rect.and_then(|r| rect_within(r, client_bounds.x1, client_bounds.y1));
+            let expose_hits_margin = expose_rect.is_some_and(|r| !vp_bounds.contains(r));
+
+            let mut already_waited = false;
+            let mut dirty_wait_outcome = WaitOutcome::Proceed;
+            if self.swapchain1.is_some()
+                && self.swap_baseline_valid
+                && has_vp
+                && !expose_hits_margin
+                && let Some(src_bb) = cur_src_bb_dirty.as_deref()
+            {
+                match plan_dirty_present(
+                    self.swap_effect,
+                    self.present1_supported,
+                    client_bounds,
+                    self.prev_dirty.as_deref(),
+                    src_bb,
+                    expose_rect,
+                ) {
+                    PresentPlan::Skip => {
+                        return Ok(PresentStatus::Presented(self.swap_baseline_valid));
+                    }
+                    PresentPlan::Dirty {
+                        dirty_rects,
+                        next_prev_dirty,
+                    } => {
+                        if self.waitable.handle.is_some() {
+                            dirty_wait_outcome =
+                                self.waitable.wait_before_present(|h, ms| unsafe {
+                                    WaitForSingleObject(h.0, ms)
+                                });
+                            if dirty_wait_outcome == WaitOutcome::Proceed {
+                                already_waited = true;
+                            }
+                        }
+                        if dirty_wait_outcome == WaitOutcome::Proceed {
+                            self.draw_backbuffer_rects(v, mode, &dirty_rects);
+                            let mut dxgi_rects: Vec<WinRect> =
+                                dirty_rects.iter().map(|r| r.to_win_rect()).collect();
+                            let params = DXGI_PRESENT_PARAMETERS {
+                                DirtyRectsCount: dxgi_rects.len() as u32,
+                                pDirtyRects: dxgi_rects.as_mut_ptr(),
+                                pScrollRect: null_mut(),
+                                pScrollOffset: null_mut(),
+                            };
+                            let sc1 = self.swapchain1.as_ref().unwrap();
+                            let hr = unsafe { sc1.Present1(0, DXGI_PRESENT(0), &params) };
+                            self.waitable.finish_present(hr);
+                            if hr == DXGI_STATUS_OCCLUDED {
+                                self.invalidate_swap_baseline();
+                                return Ok(PresentStatus::Presented(self.swap_baseline_valid));
+                            }
+                            if hr.is_ok() {
+                                if self.swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
+                                    self.prev_dirty = Some(next_prev_dirty);
+                                }
+                                return Ok(PresentStatus::Presented(self.swap_baseline_valid));
+                            }
+                            // Fall back to full Present(0, 0) if Present1 fails.
+                            self.present1_supported = false;
+                            self.invalidate_swap_baseline();
+                        }
+                    }
+                    PresentPlan::Full => {}
                 }
-                PresentPlan::Full => {}
+            }
+
+            let outcome = if dirty_wait_outcome != WaitOutcome::Proceed {
+                dirty_wait_outcome
+            } else {
+                let full_vp = has_vp.then_some(PixelRect {
+                    x0: v.left + vp_x,
+                    y0: v.top + vp_y,
+                    x1: v.left + vp_x + vp_w,
+                    y1: v.top + vp_y + vp_h,
+                });
+                self.present_full(v, full_vp, mode, cur_src_bb_dirty, already_waited)?
+            };
+            match outcome {
+                WaitOutcome::Proceed => {
+                    return Ok(PresentStatus::Presented(self.swap_baseline_valid));
+                }
+                WaitOutcome::Retry => {
+                    self.pending_scene_dirty = pending_src;
+                    return Ok(PresentStatus::WaitTimeout);
+                }
+                WaitOutcome::FallbackNonWaitable => {
+                    self.pending_scene_dirty = pending_src;
+                    self.disable_waitable = true;
+                    self.detach_swapchain();
+                    if retried_non_waitable {
+                        return Err("waitable swapchain wait failed after fallback".to_owned());
+                    }
+                    retried_non_waitable = true;
+                }
             }
         }
-
-        let full_vp = has_vp.then_some(PixelRect {
-            x0: v.left + vp_x,
-            y0: v.top + vp_y,
-            x1: v.left + vp_x + vp_w,
-            y1: v.top + vp_y + vp_h,
-        });
-        self.present_full(v, full_vp, mode, cur_src_bb_dirty, already_waited)
     }
 }
 
@@ -2579,6 +2670,23 @@ impl Renderer {
         true
     }
 
+    pub fn invalidate_full_stamp(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.full_stamp = None;
+        }
+    }
+
+    pub fn clear_active_scene(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.active_scene.clear();
+            state.scene_valid = false;
+            state.scene_was_active = false;
+            state.scene_target = None;
+            state.mid_valid = false;
+            state.mid_valid_vp = None;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
@@ -2591,15 +2699,13 @@ impl Renderer {
         vp_w: i32,
         vp_h: i32,
         paint_rect: Option<Rect>,
-    ) -> Result<bool, String> {
+    ) -> Result<PresentStatus, String> {
         let Some(state) = &mut self.state else {
             return Err("D3D11 device unavailable".to_owned());
         };
         state.present(
             hwnd, client_w, client_h, v, vp_x, vp_y, vp_w, vp_h, paint_rect,
-        )?;
-        // Present and Present1 both invalidate the baseline on OCCLUDED.
-        Ok(state.swap_baseline_valid)
+        )
     }
 
     pub fn summary(&self) -> String {
@@ -3567,48 +3673,77 @@ mod tests {
         assert!(waits.is_empty());
 
         // Dirty present: waits once with 16ms timeout, then clears pending on S_OK.
-        ws.wait_before_present(|h, ms| {
-            waits.push((h.0, ms));
-            WAIT_OBJECT_0.0
-        });
+        assert_eq!(
+            ws.wait_before_present(|h, ms| {
+                waits.push((h.0, ms));
+                WAIT_OBJECT_0.0
+            }),
+            WaitOutcome::Proceed
+        );
         assert!(ws.pending);
         assert_eq!(waits, vec![(fake.0, 16)]);
         // Duplicate wait while pending is a no-op (e.g. Present1 error -> Present(0, 0) fallback).
-        ws.wait_before_present(|h, ms| {
-            waits.push((h.0, ms));
-            WAIT_OBJECT_0.0
-        });
+        assert_eq!(
+            ws.wait_before_present(|h, ms| {
+                waits.push((h.0, ms));
+                WAIT_OBJECT_0.0
+            }),
+            WaitOutcome::Proceed
+        );
         assert_eq!(waits.len(), 1);
         ws.finish_present(HRESULT(0));
         assert!(!ws.pending);
 
         // DXGI_STATUS_OCCLUDED keeps the held wait token so the next frame does not stall.
-        ws.wait_before_present(|h, ms| {
-            waits.push((h.0, ms));
-            WAIT_OBJECT_0.0
-        });
+        assert_eq!(
+            ws.wait_before_present(|h, ms| {
+                waits.push((h.0, ms));
+                WAIT_OBJECT_0.0
+            }),
+            WaitOutcome::Proceed
+        );
         assert_eq!(waits.len(), 2);
         ws.finish_present(DXGI_STATUS_OCCLUDED);
         assert!(ws.pending);
-        ws.wait_before_present(|h, ms| {
-            waits.push((h.0, ms));
-            WAIT_OBJECT_0.0
-        });
+        assert_eq!(
+            ws.wait_before_present(|h, ms| {
+                waits.push((h.0, ms));
+                WAIT_OBJECT_0.0
+            }),
+            WaitOutcome::Proceed
+        );
         assert_eq!(waits.len(), 2);
         ws.finish_present(HRESULT(0));
         assert!(!ws.pending);
 
-        // WAIT_TIMEOUT (258) leaves pending=false so the next present retries cleanly.
-        ws.wait_before_present(|h, ms| {
-            waits.push((h.0, ms));
-            258
-        });
+        // WAIT_TIMEOUT (258) leaves pending=false and returns Retry (no Present issued).
+        assert_eq!(
+            ws.wait_before_present(|h, ms| {
+                waits.push((h.0, ms));
+                258
+            }),
+            WaitOutcome::Retry
+        );
         assert!(!ws.pending);
         assert_eq!(waits.len(), 3);
 
+        // Any other wait result (e.g. WAIT_FAILED) requests non-waitable fallback.
+        assert_eq!(
+            ws.wait_before_present(|h, ms| {
+                waits.push((h.0, ms));
+                u32::MAX
+            }),
+            WaitOutcome::FallbackNonWaitable
+        );
+        assert!(!ws.pending);
+        assert_eq!(waits.len(), 4);
+
         // Non-waitable state never waits.
         let mut non_waitable = WaitableState::with_flags(DXGI_SWAP_CHAIN_FLAG(0));
-        non_waitable.wait_before_present(|_, _| panic!("must not wait without handle"));
+        assert_eq!(
+            non_waitable.wait_before_present(|_, _| panic!("must not wait without handle")),
+            WaitOutcome::Proceed
+        );
 
         // close_with closes the valid handle exactly once and resets all fields.
         ws.pending = true;
@@ -3671,5 +3806,53 @@ mod tests {
         assert!(state.waitable.handle.is_none());
         assert_eq!(state.waitable.swap_flags, DXGI_SWAP_CHAIN_FLAG(0));
         assert!(!state.waitable.pending);
+    }
+
+    #[test]
+    fn wait_timeout_skips_present_retains_dirty_then_presents_on_object_0() {
+        let fake = HANDLE(0x4000usize as *mut c_void);
+        let mut ws =
+            WaitableState::active(fake, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        let dirty_rect = Rect {
+            x: 10,
+            y: 20,
+            size: Size { w: 30, h: 40 },
+        };
+        let mut pending_dirty: Option<Vec<Rect>> = Some(Vec::new());
+        let mut presents = 0u32;
+
+        // First attempt hits WAIT_TIMEOUT (258): 0 Presents, dirty retained.
+        let outcome = attempt_waitable_present(
+            &mut ws,
+            &mut pending_dirty,
+            Some(vec![dirty_rect]),
+            |_, _| 258,
+            || {
+                presents += 1;
+                HRESULT(0)
+            },
+        );
+        assert_eq!(outcome, WaitOutcome::Retry);
+        assert_eq!(presents, 0);
+        assert!(!ws.pending);
+        assert_eq!(pending_dirty, Some(vec![dirty_rect]));
+
+        // Retry gets WAIT_OBJECT_0: 1 Present, token returned on S_OK, visible.
+        let retry_dirty = pending_dirty.replace(Vec::new());
+        assert_eq!(retry_dirty, Some(vec![dirty_rect]));
+        let outcome = attempt_waitable_present(
+            &mut ws,
+            &mut pending_dirty,
+            retry_dirty,
+            |_, _| WAIT_OBJECT_0.0,
+            || {
+                presents += 1;
+                HRESULT(0)
+            },
+        );
+        assert_eq!(outcome, WaitOutcome::Proceed);
+        assert_eq!(presents, 1);
+        assert!(!ws.pending);
+        assert_eq!(pending_dirty, Some(Vec::new()));
     }
 }

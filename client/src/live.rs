@@ -436,8 +436,14 @@ impl View {
                 }
                 xb_protocol::PREVIEW_FRAME => {
                     self.bytes += packet_wire_bytes(&p);
-                    if !invalid && self.base.frame != 0 && self.session.epoch != 0 {
-                        self.apply_ephemeral_preview_packet(&p)?;
+                    if !invalid
+                        && self.base.frame != 0
+                        && self.session.epoch != 0
+                        && self.apply_ephemeral_preview_packet(&p)?
+                    {
+                        // Wake the UI immediately to display the preview overlay
+                        // without sending an ack or advancing reliable state.
+                        return Ok(true);
                     }
                 }
                 _ => break p,
@@ -1336,5 +1342,165 @@ mod tests {
         assert_eq!(&comp[off..off + 4], &[20, 40, 220, 255]);
         // Duplicate/stale preview_seq in the same epoch is ignored without error.
         assert!(!view.apply_ephemeral_preview_packet(&ok_pkt).unwrap());
+    }
+
+    #[tokio::test]
+    async fn receive_returns_immediately_on_preview_then_reliable_frame_restores_exact_pixels() {
+        use xb_protocol::live::{
+            Compression, encode_live_with_scratch, encode_preview_live_with_scratch,
+        };
+
+        let size = Size { w: 200, h: 160 };
+        let rect = Rect {
+            x: 16,
+            y: 16,
+            size: Size { w: 128, h: 128 },
+        };
+        let mut desktop = Desktop::new(7).unwrap();
+        let reset = xb_protocol::Frame {
+            stamp: Stamp { epoch: 7, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: [0, 0, 0, 255].repeat(size.pixels().unwrap()),
+            }],
+        };
+        desktop.apply(&reset).unwrap();
+        let damage = Arc::new(std::sync::Mutex::new(crate::damage::Damage::default()));
+        damage.lock().unwrap().committed(&reset);
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut client_wire = Wire::new(client_io);
+        let mut server_wire = Wire::new(server_io);
+        let mut view = View {
+            session: Info {
+                id: Id([1; 16]),
+                name: "preview".into(),
+                epoch: 7,
+                busy: false,
+                live: true,
+                size,
+            },
+            desktop: Arc::new(RwLock::new(desktop)),
+            damage: Some(damage.clone()),
+            base: Stamp { epoch: 7, frame: 1 },
+            tail: Stamp { epoch: 7, frame: 1 },
+            pending: 2,
+            draining: false,
+            receipt_serial: 0,
+            frames: 1,
+            resets: 1,
+            bytes: 0,
+            compressed: 0,
+            lz4_frames: 0,
+            zstd_frames: 0,
+            delta_frames: 0,
+            copies: 0,
+            copied_pixels: 0,
+            patched_pixels: 0,
+            restored_pixels: 0,
+            last_flags: 0,
+            last_preview_frame: 0,
+            rate: RateEstimator::default(),
+            codec_scratch: LiveCodecScratch::new(),
+            cursor: None,
+            assist: AssistNotice::default(),
+            shadow_access: None,
+            dlp: DlpPolicy::default(),
+            cursor_changes: 0,
+            cursor_bytes: 0,
+            measure: false,
+            timing: None,
+            completed: false,
+        };
+
+        let sample_size = Size { w: 64, h: 64 };
+        let preview_px = [10, 200, 30, 255].repeat(sample_size.pixels().unwrap());
+        let mut enc_scratch = LiveCodecScratch::new();
+        let preview_pkt = encode_preview_live_with_scratch(
+            &xb_protocol::Frame {
+                stamp: Stamp { epoch: 7, frame: 2 },
+                base: 1,
+                size,
+                ops: vec![Op::PreviewPatch {
+                    dst: ROOT,
+                    rect,
+                    sample_size,
+                    data: preview_px,
+                }],
+            },
+            true,
+            Compression::Lz4,
+            &mut enc_scratch,
+        )
+        .unwrap();
+
+        // Send ONLY the ephemeral PREVIEW_FRAME (withhold the reliable frame!).
+        server_wire
+            .writer()
+            .send_ephemeral_preview(&preview_pkt)
+            .await
+            .unwrap();
+        let changed = tokio::time::timeout(
+            Duration::from_secs(2),
+            view.receive(&mut client_wire, None, false),
+        )
+        .await
+        .expect("receive must return immediately on PREVIEW_FRAME")
+        .unwrap();
+        assert!(changed);
+        // Zero Receipt/Applied ack sent; reliable state untouched; overlay active.
+        assert_eq!(view.base, Stamp { epoch: 7, frame: 1 });
+        assert_eq!(view.tail, Stamp { epoch: 7, frame: 1 });
+        assert_eq!(view.pending, 2);
+        assert_eq!(view.receipt_serial, 0);
+        assert_eq!(view.frames, 1);
+        tokio::select! {
+            biased;
+            r = server_wire.read(MAX_BODY) => panic!("unexpected ack on PREVIEW_FRAME: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        assert!(view.desktop.read().unwrap().has_preview_overlay());
+        {
+            let guard = view.desktop.read().unwrap();
+            let (_, raw) = guard.image().unwrap();
+            assert_eq!(&raw[..4], &[0, 0, 0, 255]);
+        }
+        let off = (20 * 200 + 20) * 4;
+        {
+            let (_, comp) = view.composited_bgra().unwrap();
+            assert_eq!(&comp[off..off + 4], &[10, 200, 30, 255]);
+        }
+
+        // Now send the reliable lossless frame with exact canonical pixels.
+        let mut canonical_bgra = [50, 60, 240, 255].repeat(rect.size.pixels().unwrap());
+        canonical_bgra[0..4].copy_from_slice(&[7, 8, 9, 255]);
+        let reliable_pkt = encode_live_with_scratch(
+            &xb_protocol::Frame {
+                stamp: Stamp { epoch: 7, frame: 2 },
+                base: 1,
+                size,
+                ops: vec![Op::Patch {
+                    dst: ROOT,
+                    rect,
+                    bgra: canonical_bgra.clone(),
+                }],
+            },
+            true,
+            Compression::Lz4,
+            &mut enc_scratch,
+        )
+        .unwrap();
+        server_wire.send(&reliable_pkt).await.unwrap();
+        let changed = view.receive(&mut client_wire, None, false).await.unwrap();
+        assert!(changed);
+        assert!(!view.desktop.read().unwrap().has_preview_overlay());
+        assert_eq!(view.base, Stamp { epoch: 7, frame: 2 });
+        assert_eq!(view.frames, 2);
+        let (_, comp) = view.composited_bgra().unwrap();
+        let corner = (16 * 200 + 16) * 4;
+        assert_eq!(&comp[corner..corner + 4], &[7, 8, 9, 255]);
+        assert_eq!(&comp[off..off + 4], &[50, 60, 240, 255]);
     }
 }

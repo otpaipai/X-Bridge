@@ -38,7 +38,7 @@ pub const WIRE_LANE_BULK: u32 = 1 << 31;
 const WIRE_LEN_MASK: u32 = !(WIRE_CHUNK_MORE | WIRE_LANE_BULK);
 
 /// Unreliable overlay. Never advances the reliable frame base or earns credit.
-pub const PREVIEW_FRAME_TAG: u16 = 4;
+pub const PREVIEW_FRAME_TAG: u16 = xb_protocol::PREVIEW_FRAME;
 
 /// Bulk includes frames, file messages and single-stream preview overlays.
 /// Keeping all messages of a single channel on one lane preserves strict FIFO order.

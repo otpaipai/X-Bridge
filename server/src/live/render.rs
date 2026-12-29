@@ -71,6 +71,7 @@ impl LeaseRef {
 }
 
 pub(super) struct Update {
+    pub preview: Option<Packet>,
     pub image: Packet,
     pub cursor: Option<Packet>,
     pub assist: Option<Packet>,
@@ -82,6 +83,7 @@ pub(super) struct Update {
 impl Update {
     pub fn idle(previous: Stamp) -> Self {
         Self {
+            preview: None,
             image: idle(previous),
             cursor: None,
             assist: None,
@@ -113,6 +115,10 @@ impl Update {
         }
         if let Some(cursor) = &self.cursor {
             writer.send(cursor).await?;
+        }
+        if let Some(preview) = &self.preview {
+            // Best-effort ephemeral overlay: skip cleanly on busy TCP or legacy single-stream.
+            let _ = writer.send_ephemeral_preview(preview).await?;
         }
         writer.send(&self.image).await
     }
@@ -1357,7 +1363,6 @@ impl RenderCore {
         res.map_err(Into::into)
     }
 
-    #[allow(dead_code)]
     pub(super) fn encode_ephemeral_preview(&mut self, frame: &Frame) -> Result<Packet> {
         let tier = self.active_compression();
         encode_preview_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)
@@ -1683,6 +1688,7 @@ impl RenderCore {
                 idle(previous)
             };
             let update = Update {
+                preview: None,
                 image,
                 cursor: self.cursor_packet(cursor, previous)?,
                 assist: self.assist_packet(current_assist, previous)?,
@@ -1735,6 +1741,31 @@ impl RenderCore {
         }
         ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
         let reset = planned.as_ref().is_some_and(|frame| frame.base == 0);
+        let is_window_sample = matches!(sample, Sample::Window { .. });
+        let preview = if is_window_sample
+            && let Some(frame) = &planned
+            && frame.base != 0
+        {
+            let ops: Vec<Op> = frame
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::PreviewPatch { .. }))
+                .cloned()
+                .collect();
+            if ops.is_empty() {
+                None
+            } else {
+                let preview_frame = Frame {
+                    stamp: frame.stamp,
+                    base: frame.base,
+                    size: frame.size,
+                    ops,
+                };
+                self.encode_ephemeral_preview(&preview_frame).ok()
+            }
+        } else {
+            None
+        };
         let image = if let Some(frame) = &planned {
             // The ordinary Poll path must read input while encoding,
             // including when the downstream packet is not ready yet.
@@ -1746,6 +1777,7 @@ impl RenderCore {
             idle(previous)
         };
         let update = Update {
+            preview,
             image,
             cursor,
             assist,
@@ -2507,6 +2539,7 @@ mod tests {
         assert_eq!(idle_u.bytes(), MICRO_HEADER);
 
         let big_u = Update {
+            preview: None,
             image: Packet {
                 tag: xb_protocol::FRAME,
                 flags: 1,
@@ -2528,6 +2561,7 @@ mod tests {
 
         let chunked_len = WIRE_CHUNK_SIZE + 123;
         let chunked_u = Update {
+            preview: None,
             image: Packet {
                 tag: xb_protocol::FRAME,
                 flags: 0,
@@ -2543,6 +2577,7 @@ mod tests {
         assert_eq!(chunked_u.bytes(), 2 * HEADER + chunked_len);
 
         let bulk_small = Update {
+            preview: None,
             image: Packet {
                 tag: xb_protocol::FRAME,
                 flags: 0,

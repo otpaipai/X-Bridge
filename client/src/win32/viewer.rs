@@ -253,6 +253,8 @@ struct Window {
     d3d_dirty: RefCell<Option<Vec<Rect>>>,
     d3d_root_dirty: RefCell<Option<Vec<Rect>>>,
     d3d_layer_dirty: RefCell<Option<LayerDirtyMap>>,
+    d3d_preview_active: Cell<bool>,
+    d3d_wait_retry: Cell<bool>,
     renderer: RefCell<d3d11::Renderer>,
     paint_state: Cell<PaintState>,
     gdi_status: Cell<gdi::Status>,
@@ -1194,7 +1196,74 @@ impl Window {
                     {
                         let mut d3d_err = None;
                         let mut d3d_uploaded = 0u32;
-                        if let Ok(guard) = active_desktop.read() {
+                        let has_preview = active_desktop
+                            .read()
+                            .ok()
+                            .is_some_and(|g| g.has_preview_overlay());
+                        let preview_transition = has_preview != self.d3d_preview_active.get();
+                        let (scene_dirty, root_dirty, layer_dirty) = if self.dirty.get() {
+                            let scene_dirty = self.d3d_dirty.borrow_mut().replace(Vec::new());
+                            let root_dirty = self.d3d_root_dirty.borrow_mut().replace(Vec::new());
+                            let layer_map =
+                                self.d3d_layer_dirty.borrow_mut().replace(BTreeMap::new());
+                            let layer_dirty = layer_map.map(|map| {
+                                map.into_iter()
+                                    .map(|(id, (generation, rects))| LayerDirty {
+                                        handle: Handle { id, generation },
+                                        rects,
+                                    })
+                                    .collect::<Vec<_>>()
+                            });
+                            (scene_dirty, root_dirty, layer_dirty)
+                        } else {
+                            self.reset_d3d_dirty();
+                            (None, None, None)
+                        };
+                        if has_preview {
+                            if let Ok(mut guard) = active_desktop.write() {
+                                let stamp = guard.stamp();
+                                if let Some((size, pixels)) = guard.composited_bgra()
+                                    && size == v.source
+                                {
+                                    have_frame = true;
+                                    frame_no = stamp.frame;
+                                    {
+                                        let mut pb = self.paint_buf.borrow_mut();
+                                        pb.clear();
+                                        pb.shrink_to_fit();
+                                    }
+                                    self.scaled.borrow_mut().clear();
+                                    *self.scaled_dirty.borrow_mut() = None;
+                                    let mut renderer = self.renderer.borrow_mut();
+                                    renderer.clear_active_scene();
+                                    if preview_transition {
+                                        renderer.invalidate_full_stamp();
+                                        self.d3d_preview_active.set(true);
+                                    }
+                                    let up_root = if preview_transition {
+                                        None
+                                    } else {
+                                        scene_dirty.as_deref()
+                                    };
+                                    let up_scene = if preview_transition {
+                                        None
+                                    } else {
+                                        scene_dirty.as_deref()
+                                    };
+                                    match renderer.upload_desktop(
+                                        size,
+                                        pixels,
+                                        (stamp.epoch, stamp.frame),
+                                        up_root,
+                                        up_scene,
+                                    ) {
+                                        Ok(n) => d3d_uploaded = n,
+                                        Err(err) => d3d_err = Some(err),
+                                    }
+                                }
+                                drop(guard);
+                            }
+                        } else if let Ok(guard) = active_desktop.read() {
                             if let Some((size, pixels)) = guard.image()
                                 && size == v.source
                             {
@@ -1208,41 +1277,36 @@ impl Window {
                                 self.scaled.borrow_mut().clear();
                                 *self.scaled_dirty.borrow_mut() = None;
                                 let stamp = guard.stamp();
-                                let (scene_dirty, root_dirty, layer_dirty) = if self.dirty.get() {
-                                    let scene_dirty =
-                                        self.d3d_dirty.borrow_mut().replace(Vec::new());
-                                    let root_dirty =
-                                        self.d3d_root_dirty.borrow_mut().replace(Vec::new());
-                                    let layer_map =
-                                        self.d3d_layer_dirty.borrow_mut().replace(BTreeMap::new());
-                                    let layer_dirty = layer_map.map(|map| {
-                                        map.into_iter()
-                                            .map(|(id, (generation, rects))| LayerDirty {
-                                                handle: Handle { id, generation },
-                                                rects,
-                                            })
-                                            .collect::<Vec<_>>()
-                                    });
-                                    (scene_dirty, root_dirty, layer_dirty)
-                                } else {
-                                    self.reset_d3d_dirty();
-                                    (None, None, None)
-                                };
                                 let mut renderer = self.renderer.borrow_mut();
+                                if preview_transition {
+                                    renderer.invalidate_full_stamp();
+                                    self.d3d_preview_active.set(false);
+                                }
+                                let up_root = if preview_transition {
+                                    None
+                                } else {
+                                    root_dirty.as_deref()
+                                };
+                                let up_scene = if preview_transition {
+                                    None
+                                } else {
+                                    scene_dirty.as_deref()
+                                };
+                                let up_layers = if preview_transition {
+                                    None
+                                } else {
+                                    layer_dirty.as_deref()
+                                };
                                 match renderer.upload_desktop(
                                     size,
                                     pixels,
                                     (stamp.epoch, stamp.frame),
-                                    root_dirty.as_deref(),
-                                    scene_dirty.as_deref(),
+                                    up_root,
+                                    up_scene,
                                 ) {
                                     Ok(n) => {
                                         d3d_uploaded = n;
-                                        match renderer.sync_layers(
-                                            stamp.epoch,
-                                            &guard,
-                                            layer_dirty.as_deref(),
-                                        ) {
+                                        match renderer.sync_layers(stamp.epoch, &guard, up_layers) {
                                             Ok(ln) => {
                                                 d3d_uploaded = d3d_uploaded.saturating_add(ln);
                                             }
@@ -1276,7 +1340,16 @@ impl Window {
                                 paint_rect,
                             ) {
                                 Err(err) => d3d_err = Some(err),
-                                Ok(visible) => {
+                                Ok(d3d11::PresentStatus::WaitTimeout) => {
+                                    self.d3d_wait_retry.set(true);
+                                    SetTimer(hwnd, RETRY_PAINT, 16, None);
+                                    d3d_drawn =
+                                        Some((frame_no, false, 0, timing::Presenter::D3d11));
+                                }
+                                Ok(d3d11::PresentStatus::Presented(visible)) => {
+                                    if self.d3d_wait_retry.replace(false) {
+                                        KillTimer(hwnd, RETRY_PAINT);
+                                    }
                                     presented = Some(visible);
                                     let sampled = if !self.dirty.get() {
                                         v.source.w.saturating_mul(v.source.h)
@@ -1296,6 +1369,8 @@ impl Window {
                             }
                         }
                         if let Some(err) = d3d_err {
+                            self.d3d_wait_retry.set(false);
+                            self.d3d_preview_active.set(false);
                             self.renderer.borrow_mut().handle_runtime_error(err);
                             self.reset_d3d_dirty();
                             *self.scaled_dirty.borrow_mut() = None;
@@ -1634,6 +1709,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 BASELINE_READY => {
                     KillTimer(hwnd, RETRY_PAINT);
+                    w.d3d_wait_retry.set(false);
+                    w.d3d_preview_active.set(false);
                     w.paint_state.set(PaintState::First);
                     w.gdi_status.set(gdi::Status::default());
                     if let Some(dlp) = ffi::lock_unpoison(&w.shared.reconnected_dlp).take() {
@@ -1697,6 +1774,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     0
                 }
                 WM_TIMER if wp == RETRY_PAINT => {
+                    if w.d3d_wait_retry.replace(false) {
+                        KillTimer(hwnd, RETRY_PAINT);
+                        InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
                     let state = w.paint_state.get();
                     if state == PaintState::Occluded
                         && !w.shared.minimized.load(Ordering::Acquire)
@@ -2657,6 +2739,8 @@ pub fn open(
         d3d_dirty: RefCell::new(None),
         d3d_root_dirty: RefCell::new(None),
         d3d_layer_dirty: RefCell::new(None),
+        d3d_preview_active: Cell::new(false),
+        d3d_wait_retry: Cell::new(false),
         renderer: RefCell::new(d3d11::Renderer::default()),
         paint_state: Cell::new(PaintState::First),
         gdi_status: Cell::default(),

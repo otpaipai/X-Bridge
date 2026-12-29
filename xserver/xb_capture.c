@@ -817,8 +817,7 @@ xb_shm_put_image_fast(DrawablePtr pDraw, GCPtr pGC, int depth,
     Layer *L = is_root ? NULL : find_layer_by_pix(dst_pix);
     if (!is_root && !L)
         return FALSE;
-    Bool opaque = is_root ? TRUE : L->opaque;
-    Bool mask_alpha = (depth == 24 || dst_pix->drawable.depth == 24 || opaque);
+    Bool mask_alpha = (depth == 24 || dst_pix->drawable.depth == 24);
     uint32_t req_pm = mask_alpha ? RGB : 0xffffffffU;
     if ((pGC->planemask & req_pm) != req_pm)
         return FALSE;
@@ -2569,6 +2568,7 @@ prepare_auto_redirects(WindowPtr root)
         if (!win->viewable || win->drawable.class == InputOnly)
             continue;
         size_t sz = 0;
+        Bool push_redir = FALSE;
         if (win->redirectDraw == RedirectDrawNone) {
             if (!eligible_auto_redir_win(win))
                 continue;
@@ -2576,7 +2576,7 @@ prepare_auto_redirects(WindowPtr root)
             unsigned pw = (unsigned)win->drawable.width + (bw << 1);
             unsigned ph = (unsigned)win->drawable.height + (bw << 1);
             sz = (size_t)pw * (size_t)ph * 4U;
-            to_redir[n_to_redir++] = win;
+            push_redir = TRUE;
         } else {
             PixmapPtr pix = screen->GetWindowPixmap(win);
             if (!layer_pixmap_ok(win, pix)) {
@@ -2586,7 +2586,8 @@ prepare_auto_redirects(WindowPtr root)
             if (!find_layer_by_pix(pix))
                 sz = (size_t)pix->drawable.width * (size_t)pix->drawable.height * 4U;
         }
-        if (++eligible_count > MAX_COMPOSITE_LAYERS) {
+        if (eligible_count >= MAX_COMPOSITE_LAYERS ||
+            (push_redir && n_to_redir >= MAX_COMPOSITE_LAYERS)) {
             layers_need_fallback = TRUE;
             return FALSE;
         }
@@ -2597,6 +2598,9 @@ prepare_auto_redirects(WindowPtr root)
             }
             budget += sz;
         }
+        ++eligible_count;
+        if (push_redir)
+            to_redir[n_to_redir++] = win;
     }
 
     for (unsigned i = 0; i < n_to_redir; ++i) {
