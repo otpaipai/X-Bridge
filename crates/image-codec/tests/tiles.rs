@@ -196,10 +196,11 @@ fn planar_rct_opaque_const_alpha_and_noisy() {
     assert_eq!(enc_const.len(), 14 + 1 + 1 + 16 + 64 * 64 * 3);
     assert_eq!(decode(64, 64, &enc_const).unwrap(), grad_const);
 
-    // Opaque pure noise still saves ~25% by dropping constant 0xFF alpha.
+    // Opaque pure noise skips PLANAR_RCT (emits alpha-stripped RAW | ALPHA_NONE),
+    // still saving ~25% by dropping constant 0xFF alpha without row-filter churn.
     let noise = noisy(128, 128, 0x1234_5678, |_, _, _| 255);
     let enc_noise = encode(128, 128, &noise).unwrap().unwrap();
-    assert_eq!(enc_noise[14], 7);
+    assert_eq!(enc_noise[14], 4);
     assert!(enc_noise.len() < noise.len() * 76 / 100);
     assert_eq!(decode(128, 128, &enc_noise).unwrap(), noise);
 
@@ -453,15 +454,16 @@ fn reject_truncation_corrupt_headers_alpha_flags_palette_overrun_and_padding() {
     assert_eq!(decode_into(64, 64, &bad_rct, &mut dst), Err(Error::Format));
     assert_eq!(dst, sentinel);
 
-    // Non-zero filter padding bits on partial height tile (h=65 -> last tile h=1).
-    let g65 = gradient(64, 65, |_, _| 255);
-    let enc65 = encode(64, 65, &g65).unwrap().unwrap();
-    assert_eq!(decode(64, 65, &enc65).unwrap(), g65);
+    // Non-zero filter padding bits on partial height PLANAR_RCT tile (h=69 -> last tile h=5, filter_bytes=2).
+    let g69 = gradient(64, 69, |_, _| 255);
+    let enc69 = encode(64, 69, &g69).unwrap().unwrap();
+    assert_eq!(decode(64, 69, &enc69).unwrap(), g69);
     // Find tile 1 header right after tile 0 (1 + 16 + 64*64*3 = 12305 bytes).
     let tile1 = 14 + 1 + 16 + 64 * 64 * 3;
-    let mut bad_pad = enc65.clone();
-    bad_pad[tile1 + 1] |= 0b0100;
-    assert_eq!(decode(64, 65, &bad_pad), Err(Error::Format));
+    assert_eq!(enc69[tile1], 7);
+    let mut bad_pad = enc69.clone();
+    bad_pad[tile1 + 2] |= 0b0100;
+    assert_eq!(decode(64, 69, &bad_pad), Err(Error::Format));
 }
 
 #[test]

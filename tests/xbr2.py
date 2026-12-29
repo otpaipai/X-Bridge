@@ -66,8 +66,9 @@ def pack_receipt(
     server_send_us: int = 0,
     client_recv_us: int = 0,
     client_apply_us: int = 0,
+    validate: bool = True,
 ) -> bytes:
-    if serial <= 0 or (not applied and renew):
+    if validate and (serial <= 0 or (not applied and renew)):
         raise ValueError(('invalid receipt', serial, applied, renew))
     return RECEIPT.pack(
         serial,

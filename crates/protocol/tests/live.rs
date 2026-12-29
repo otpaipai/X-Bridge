@@ -431,10 +431,24 @@ fn live_codec_scratch_matches_stateless_wrappers_across_modes() {
             let with_scratch = encode_live_with_scratch(&frame, xeda, mode, &mut scratch).unwrap();
             let stateless = encode_live_with_compression(&frame, xeda, mode).unwrap();
             assert_eq!(with_scratch, stateless);
+            let decoded = decode_live_with_scratch(&with_scratch, &mut scratch).unwrap();
+            assert_eq!(decoded, frame);
+            let first_ptr = match &decoded.ops[0] {
+                Op::Patch { bgra, .. } => bgra.as_ptr(),
+                _ => panic!("expected patch"),
+            };
+            scratch.recycle(decoded);
+            let reused = decode_live_with_scratch(&with_scratch, &mut scratch).unwrap();
+            assert_eq!(reused, frame);
+            let second_ptr = match &reused.ops[0] {
+                Op::Patch { bgra, .. } => bgra.as_ptr(),
+                _ => panic!("expected patch"),
+            };
             assert_eq!(
-                decode_live_with_scratch(&with_scratch, &mut scratch).unwrap(),
-                frame
+                first_ptr, second_ptr,
+                "expected recycled pixel buffer reuse"
             );
+            scratch.recycle(reused);
         }
     }
     scratch.clear();

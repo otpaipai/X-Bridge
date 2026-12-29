@@ -360,6 +360,7 @@ pub struct LiveCodecScratch {
     compress_buf: Vec<u8>,
     decode_buf: Vec<u8>,
     tile_buf: Vec<u8>,
+    image_pool: Vec<Vec<u8>>,
     image_enc: Option<xb_image_codec::EncoderScratch>,
     image_dec: Option<xb_image_codec::DecoderScratch>,
     zstd_enc_l1: Option<zstd_native::Compressor>,
@@ -377,6 +378,26 @@ impl LiveCodecScratch {
         self.compress_buf.clear();
         self.decode_buf.clear();
         self.tile_buf.clear();
+        self.image_pool.clear();
+    }
+
+    /// Return decoded patch/scroll pixel buffers from a consumed `Frame` back
+    /// into this scratch arena so subsequent frames reuse allocated pages
+    /// without per-frame kernel zero-page faults.
+    pub fn recycle(&mut self, frame: Frame) {
+        for op in frame.ops {
+            if self.image_pool.len() >= 4 {
+                break;
+            }
+            let buf = match op {
+                Op::Patch { bgra, .. } => bgra,
+                Op::Scroll(scroll) => scroll.into_data(),
+                _ => continue,
+            };
+            if buf.len() >= 4096 {
+                self.image_pool.push(buf);
+            }
+        }
     }
 }
 
@@ -502,7 +523,13 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
         if p.tag != super::codec::FRAME {
             return Err(Error::Unsupported);
         }
-        return super::codec::decode_frame_body(p.stamp, &p.body, false, &mut scratch.image_dec);
+        return super::codec::decode_frame_body(
+            p.stamp,
+            &p.body,
+            false,
+            &mut scratch.image_dec,
+            &mut scratch.image_pool,
+        );
     }
     if p.tag != super::codec::FRAME || p.flags & !(CODEC_MASK | ROW_DELTA) != 0 {
         return Err(Error::Unsupported);
@@ -518,11 +545,16 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
         return Err(Error::Limit);
     }
     let payload = &p.body[4..];
-    scratch.decode_buf.resize(len, 0);
+    // Preserve high-water initialized length so repeated frames skip memset(0)
+    // before the decompressor overwrites `&mut decode_buf[..len]`.
+    if scratch.decode_buf.len() < len {
+        scratch.decode_buf.resize(len, 0);
+    }
+    let out = &mut scratch.decode_buf[..len];
     match codec {
         LZ4 => {
-            let expanded = lz4_flex::block::decompress_into(payload, &mut scratch.decode_buf)
-                .map_err(|_| Error::Length)?;
+            let expanded =
+                lz4_flex::block::decompress_into(payload, out).map_err(|_| Error::Length)?;
             if expanded != len {
                 return Err(Error::Length);
             }
@@ -540,7 +572,7 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
                 .zstd_dec
                 .get_or_insert_with(zstd_native::Decompressor::new);
             let expanded = dec
-                .decompress_to_slice(payload, &mut scratch.decode_buf)
+                .decompress_to_slice(payload, out)
                 .map_err(|_| Error::Length)?;
             if expanded != len {
                 return Err(Error::Length);
@@ -550,9 +582,10 @@ pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> R
     }
     super::codec::decode_frame_body(
         p.stamp,
-        &scratch.decode_buf,
+        out,
         row_delta,
         &mut scratch.image_dec,
+        &mut scratch.image_pool,
     )
 }
 

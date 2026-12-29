@@ -448,7 +448,22 @@ pub fn decode_frame(p: &Packet) -> Result<Frame> {
         return Err(Error::Unsupported);
     }
     let mut image_dec = None;
-    decode_frame_body(p.stamp, &p.body, false, &mut image_dec)
+    let mut image_pool = Vec::new();
+    decode_frame_body(p.stamp, &p.body, false, &mut image_dec, &mut image_pool)
+}
+
+fn take_reusable_buf(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
+    if let Some(pos) = pool.iter().position(|b| b.len() == len) {
+        pool.swap_remove(pos)
+    } else {
+        vec![0; len]
+    }
+}
+
+fn return_reusable_buf(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
+    if pool.len() < 4 && buf.len() >= 4096 {
+        pool.push(buf);
+    }
 }
 
 pub(crate) fn decode_frame_body(
@@ -456,6 +471,7 @@ pub(crate) fn decode_frame_body(
     body: &[u8],
     row_delta: bool,
     image_dec: &mut Option<xb_image_codec::DecoderScratch>,
+    image_pool: &mut Vec<Vec<u8>>,
 ) -> Result<Frame> {
     if body.len() > MAX_BODY {
         return Err(Error::Limit);
@@ -540,14 +556,28 @@ pub(crate) fn decode_frame_body(
                 let key = r.u32()?;
                 let len = r.u32()? as usize;
                 let data = if len == 0 {
-                    r.take(bytes)?.to_vec()
+                    let mut out = take_reusable_buf(image_pool, bytes);
+                    out.copy_from_slice(r.take(bytes)?);
+                    out
                 } else {
                     if len >= bytes {
                         return Err(Error::Length);
                     }
                     let dec = image_dec.get_or_insert_with(xb_image_codec::DecoderScratch::new);
-                    xb_image_codec::decode_with_scratch(area.size.w, area.size.h, r.take(len)?, dec)
-                        .map_err(|_| Error::Pixels)?
+                    let mut out = take_reusable_buf(image_pool, bytes);
+                    if xb_image_codec::decode_into_with_scratch(
+                        area.size.w,
+                        area.size.h,
+                        r.take(len)?,
+                        &mut out,
+                        dec,
+                    )
+                    .is_err()
+                    {
+                        return_reusable_buf(image_pool, out);
+                        return Err(Error::Pixels);
+                    }
+                    out
                 };
                 Op::Scroll(Scroll::new(area, dx, dy, key, data)?)
             }
@@ -562,25 +592,39 @@ pub(crate) fn decode_frame_body(
                     rect.checked(size)?;
                     let len = r.u32()? as usize;
                     let dec = image_dec.get_or_insert_with(xb_image_codec::DecoderScratch::new);
-                    xb_image_codec::decode_with_scratch(rect.size.w, rect.size.h, r.take(len)?, dec)
-                        .map_err(|_| Error::Pixels)?
+                    let mut out = take_reusable_buf(image_pool, bytes);
+                    if xb_image_codec::decode_into_with_scratch(
+                        rect.size.w,
+                        rect.size.h,
+                        r.take(len)?,
+                        &mut out,
+                        dec,
+                    )
+                    .is_err()
+                    {
+                        return_reusable_buf(image_pool, out);
+                        return Err(Error::Pixels);
+                    }
+                    out
                 } else {
                     let raw = r.take(bytes)?;
                     if row_delta && rect.size.w >= 4 && bytes >= 1024 {
                         restored_delta = true;
                         let stride = rect.size.w as usize * 4;
-                        let mut out = Vec::with_capacity(bytes);
-                        for row in raw.chunks_exact(stride) {
-                            let start = out.len();
-                            out.extend_from_slice(&row[..4]);
+                        let mut out = take_reusable_buf(image_pool, bytes);
+                        for (src_row, dst_row) in
+                            raw.chunks_exact(stride).zip(out.chunks_exact_mut(stride))
+                        {
+                            dst_row[..4].copy_from_slice(&src_row[..4]);
                             for i in 4..stride {
-                                let prev = out[start + i - 4];
-                                out.push(row[i].wrapping_add(prev));
+                                dst_row[i] = src_row[i].wrapping_add(dst_row[i - 4]);
                             }
                         }
                         out
                     } else {
-                        raw.to_vec()
+                        let mut out = take_reusable_buf(image_pool, bytes);
+                        out.copy_from_slice(raw);
+                        out
                     }
                 };
                 Op::Patch { dst, rect, bgra }

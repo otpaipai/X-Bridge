@@ -377,14 +377,19 @@ fn decode_tile(tile: Tile, span: TileSpan, data: &[u8], dst: &mut [Color]) -> Re
 impl Tile {
     fn unpack_1bpp(self, dst: &mut [Color], table: &[Color; 2], packed: &[u8]) {
         if self.w == TILE {
-            for (row, bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 8 }>().0) {
-                let word = u64::from_le_bytes(*bytes);
+            let c0 = table[0];
+            let c1 = table[1];
+            for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 8 }>().0) {
                 let out = &mut dst[row];
-                for (bi, group) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                    let b = (word >> (bi * 8)) as u8;
-                    for (bit, p) in group.iter_mut().enumerate() {
-                        *p = table[((b >> bit) & 1) as usize];
-                    }
+                for (&b, group) in row_bytes.iter().zip(out.as_chunks_mut::<8>().0) {
+                    group[0] = if b & 1 != 0 { c1 } else { c0 };
+                    group[1] = if b & 2 != 0 { c1 } else { c0 };
+                    group[2] = if b & 4 != 0 { c1 } else { c0 };
+                    group[3] = if b & 8 != 0 { c1 } else { c0 };
+                    group[4] = if b & 16 != 0 { c1 } else { c0 };
+                    group[5] = if b & 32 != 0 { c1 } else { c0 };
+                    group[6] = if b & 64 != 0 { c1 } else { c0 };
+                    group[7] = if b & 128 != 0 { c1 } else { c0 };
                 }
             }
             return;
@@ -407,24 +412,31 @@ impl Tile {
         packed: &[u8],
     ) -> Result<()> {
         if self.w == TILE {
-            let mut largest = 0usize;
-            for (row, bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 4 }>().0) {
-                let out = &mut dst[row];
-                for (pair, group) in bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(out.as_chunks_mut::<8>().0)
-                {
-                    let w = u16::from_le_bytes(*pair);
-                    for (i, p) in group.iter_mut().enumerate() {
-                        let ix = usize::from((w >> (i * 2)) & 3);
-                        largest = largest.max(ix);
-                        *p = table[ix];
+            let t = *table;
+            if n == 4 {
+                for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 4 }>().0) {
+                    let out = &mut dst[row];
+                    for (&b, quad) in row_bytes.iter().zip(out.as_chunks_mut::<4>().0) {
+                        quad[0] = t[usize::from(b & 3)];
+                        quad[1] = t[usize::from((b >> 2) & 3)];
+                        quad[2] = t[usize::from((b >> 4) & 3)];
+                        quad[3] = t[usize::from(b >> 6)];
                     }
                 }
+                return Ok(());
             }
-            return if largest < n {
+            let mut bad = 0u8;
+            for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 4 }>().0) {
+                let out = &mut dst[row];
+                for (&b, quad) in row_bytes.iter().zip(out.as_chunks_mut::<4>().0) {
+                    bad |= b & (b >> 1) & 0x55;
+                    quad[0] = t[usize::from(b & 3)];
+                    quad[1] = t[usize::from((b >> 2) & 3)];
+                    quad[2] = t[usize::from((b >> 4) & 3)];
+                    quad[3] = t[usize::from(b >> 6)];
+                }
+            }
+            return if bad == 0 {
                 Ok(())
             } else {
                 Err(Error::Palette)
@@ -452,21 +464,26 @@ impl Tile {
         packed: &[u8],
     ) -> Result<()> {
         if self.w == TILE {
-            let mut largest = 0usize;
-            for (row, bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 2 }>().0) {
-                let out = &mut dst[row];
-                for (quad, group) in bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(out.as_chunks_mut::<8>().0)
-                {
-                    let w = u32::from_le_bytes(*quad);
-                    for (i, p) in group.iter_mut().enumerate() {
-                        let ix = ((w >> (i * 4)) & 15) as usize;
-                        largest = largest.max(ix);
-                        *p = table[ix];
+            let t = *table;
+            if n == 16 {
+                for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 2 }>().0) {
+                    let out = &mut dst[row];
+                    for (&b, pair) in row_bytes.iter().zip(out.as_chunks_mut::<2>().0) {
+                        pair[0] = t[usize::from(b & 15)];
+                        pair[1] = t[usize::from(b >> 4)];
                     }
+                }
+                return Ok(());
+            }
+            let mut largest = 0usize;
+            for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 2 }>().0) {
+                let out = &mut dst[row];
+                for (&b, pair) in row_bytes.iter().zip(out.as_chunks_mut::<2>().0) {
+                    let i0 = usize::from(b & 15);
+                    let i1 = usize::from(b >> 4);
+                    largest = largest.max(i0).max(i1);
+                    pair[0] = t[i0];
+                    pair[1] = t[i1];
                 }
             }
             return if largest < n {

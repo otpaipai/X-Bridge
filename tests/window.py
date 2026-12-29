@@ -24,8 +24,8 @@ def grant(conn,epoch,base,depth=4,tick=16):
     send(conn,64,epoch,base,bytes([depth,tick]))
 
 
-def ack(conn,epoch,frame,serial,ok=True,renew=False,server_send_us=0,client_recv_us=0,client_apply_us=0):
-    return send(conn,65,epoch,frame,pack_receipt(serial,ok,renew,server_send_us,client_recv_us,client_apply_us))
+def ack(conn,epoch,frame,serial,ok=True,renew=False,server_send_us=0,client_recv_us=0,client_apply_us=0,validate=True):
+    return send(conn,65,epoch,frame,pack_receipt(serial,ok,renew,server_send_us,client_recv_us,client_apply_us,validate=validate))
 
 
 def consume(conn,epoch,previous,stats=None,cursors=None):
@@ -152,7 +152,7 @@ def rejected(conn,epoch,case):
                 ack(conn,epoch,a,1)
                 ack(conn,epoch,b,2,True,True)
             elif case=='renew-reject':
-                ack(conn,epoch,a,1,False,True)
+                ack(conn,epoch,a,1,False,True,validate=False)
             elif case=='detach':
                 send(conn,25,epoch,base)
             elif case=='resize':

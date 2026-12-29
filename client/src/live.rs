@@ -387,17 +387,12 @@ impl View {
             // The previously displayed desktop stays untouched until a new
             // complete baseline. Never apply a queued successor to it.
             ensure!(frame.stamp.frame > previous.frame, "stale dependent frame");
+            let stamp = frame.stamp;
             let client_apply_us =
                 client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
-            self.confirm(
-                wire,
-                frame.stamp,
-                false,
-                false,
-                client_recv_us,
-                client_apply_us,
-            )
-            .await?;
+            self.codec_scratch.recycle(frame);
+            self.confirm(wire, stamp, false, false, client_recv_us, client_apply_us)
+                .await?;
             return Ok(false);
         }
         let result = {
@@ -411,18 +406,14 @@ impl View {
             res
         };
         if let Err(e) = result {
+            let stamp = frame.stamp;
+            let base = frame.base;
+            self.codec_scratch.recycle(frame);
             let client_apply_us =
                 client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
-            self.confirm(
-                wire,
-                frame.stamp,
-                false,
-                false,
-                client_recv_us,
-                client_apply_us,
-            )
-            .await?;
-            if frame.base == 0 {
+            self.confirm(wire, stamp, false, false, client_recv_us, client_apply_us)
+                .await?;
+            if base == 0 {
                 return Err(e.into());
             }
             self.base.frame = 0;
@@ -494,6 +485,7 @@ impl View {
                 _ => {}
             }
         }
+        self.codec_scratch.recycle(frame);
         Ok(true)
     }
     pub async fn detach(self, wire: &mut Wire) -> Result<()> {

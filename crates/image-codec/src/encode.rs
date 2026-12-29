@@ -76,6 +76,7 @@ struct TileScratch {
     plane_u: [u8; TILE * TILE],
     plane_v: [u8; TILE * TILE],
     filtered: [u8; TILE * TILE],
+    raw_bgr: [u8; TILE * TILE * 3],
     filters: [u8; TILE / 4],
 }
 
@@ -88,6 +89,7 @@ impl TileScratch {
             plane_u: [0; TILE * TILE],
             plane_v: [0; TILE * TILE],
             filtered: [0; TILE * TILE],
+            raw_bgr: [0; TILE * TILE * 3],
             filters: [0; TILE / 4],
         }
     }
@@ -373,11 +375,11 @@ impl Tile {
         }
 
         if !palette_ok {
-            // Check remaining opacity and fill Y/U/V planes in tight loops.
+            // Finish scanning opacity only; skip RCT conversion and row-filter
+            // scoring unless the tile passes the fast continuous-tone heuristic.
             let mut c = cursor;
             for dy in start_dy..self.h {
                 let row_start = self.first + dy * self.stride;
-                let row_end = row_start + self.w;
                 let row_len = self.w;
                 let row_base = dy * row_len;
                 let end_c = row_base + row_len;
@@ -385,23 +387,16 @@ impl Tile {
                     continue;
                 }
                 let dx_start = c - row_base;
-                for &p in &input[row_start + dx_start..row_end] {
+                for &p in &input[row_start + dx_start..row_start + row_len] {
                     alpha_diff |= p[3] ^ first_a;
-                    let g = p[1];
-                    scratch.plane_y[c] = g;
-                    scratch.plane_u[c] = p[0].wrapping_sub(g);
-                    scratch.plane_v[c] = p[2].wrapping_sub(g);
                     c += 1;
+                    if alpha_diff != 0 {
+                        break;
+                    }
                 }
-            }
-            if alpha_diff == 0 {
-                self.fill_rct_prefix(
-                    input,
-                    cursor,
-                    &mut scratch.plane_y,
-                    &mut scratch.plane_u,
-                    &mut scratch.plane_v,
-                );
+                if alpha_diff != 0 {
+                    break;
+                }
             }
         }
 
@@ -456,21 +451,20 @@ impl Tile {
             }
         }
 
-        // For opaque and constant-alpha tiles, PLANAR_RCT drops alpha and uses
-        // None/Left/Up prediction so downstream LZ4/Zstd compresses gradients and
-        // anti-aliased text cleanly while saving ~25% raw over BGRA.
-        if alpha_mode != ALPHA_PLANE && planar_size < raw_bgra_bytes {
-            if palette_ok {
-                // Rare small tile (e.g. edge strip) where palette fit <= 256 colors
-                // but exceeded planar size, so planes were skipped during the scan.
-                self.fill_rct_prefix(
-                    input,
-                    count,
-                    &mut scratch.plane_y,
-                    &mut scratch.plane_u,
-                    &mut scratch.plane_v,
-                );
-            }
+        // Only pick PLANAR_RCT on opaque/const-alpha tiles that pass the fast
+        // continuous-tone heuristic. High-contrast anti-aliased text and noisy
+        // tiles keep packed BGR (RAW) so LZ4/Zstd preserve 3-byte match locality
+        // without paying RCT conversion or row-filter scoring cost.
+        if alpha_mode != ALPHA_PLANE
+            && planar_size < raw_bgra_bytes
+            && self.is_smooth_for_rct(input)
+        {
+            self.fill_rct_all(
+                input,
+                &mut scratch.plane_y,
+                &mut scratch.plane_u,
+                &mut scratch.plane_v,
+            );
             let py = &scratch.plane_y[..count];
             let pu = &scratch.plane_u[..count];
             let pv = &scratch.plane_v[..count];
@@ -524,36 +518,82 @@ impl Tile {
                 out.extend_from_slice(input[row].as_flattened());
             }
         } else {
+            let mut dst = 0usize;
+            let raw_bgr = &mut scratch.raw_bgr[..count * 3];
             for row in self.rows() {
                 for p in &input[row] {
-                    out.extend_from_slice(&p[..3]);
+                    raw_bgr[dst] = p[0];
+                    raw_bgr[dst + 1] = p[1];
+                    raw_bgr[dst + 2] = p[2];
+                    dst += 3;
                 }
             }
+            out.extend_from_slice(raw_bgr);
         }
     }
 
-    fn fill_rct_prefix(
+    /// Fast single-pass heuristic checking whether a >256-color tile is
+    /// continuous-tone/smooth enough for PLANAR_RCT + Left/Up row filtering to
+    /// beat alpha-stripped packed BGR under LZ4/Zstd.
+    #[inline]
+    fn is_smooth_for_rct(self, input: &[Color]) -> bool {
+        if self.w < 4 || self.h < 4 {
+            return false;
+        }
+        let mut total = 0u32;
+        let mut smooth_nz = 0u32;
+        let mut cliff = 0u32;
+        let y_step = if self.h >= 16 { 4 } else { 2 };
+        let x_step = if self.w >= 16 { 2 } else { 1 };
+        for dy in (1..self.h).step_by(y_step) {
+            let row_start = self.first + dy * self.stride;
+            let prev_start = row_start - self.stride;
+            for dx in (1..self.w).step_by(x_step) {
+                let p = input[row_start + dx];
+                let left = input[row_start + dx - 1];
+                let up = input[prev_start + dx];
+                let dl = u32::from(p[0].abs_diff(left[0]))
+                    + u32::from(p[1].abs_diff(left[1]))
+                    + u32::from(p[2].abs_diff(left[2]));
+                let du = u32::from(p[0].abs_diff(up[0]))
+                    + u32::from(p[1].abs_diff(up[1]))
+                    + u32::from(p[2].abs_diff(up[2]));
+                let dmin = dl.min(du);
+                total += 1;
+                if dmin <= 36 && ((dl > 0 && dl <= 36) || (du > 0 && du <= 36)) {
+                    smooth_nz += 1;
+                } else if dmin > 48 {
+                    cliff += 1;
+                }
+            }
+        }
+        total > 0 && smooth_nz * 5 >= total * 2 && cliff * 12 <= total
+    }
+
+    #[inline]
+    fn fill_rct_all(
         self,
         input: &[Color],
-        limit: usize,
         py: &mut [u8; TILE * TILE],
         pu: &mut [u8; TILE * TILE],
         pv: &mut [u8; TILE * TILE],
     ) {
         let mut cursor = 0usize;
-        for row in self.rows() {
-            let remaining = limit - cursor;
-            if remaining == 0 {
-                break;
-            }
-            let take = remaining.min(self.w);
-            for &p in &input[row.start..row.start + take] {
+        let w = self.w;
+        for dy in 0..self.h {
+            let row_start = self.first + dy * self.stride;
+            let src = &input[row_start..row_start + w];
+            let ys = &mut py[cursor..cursor + w];
+            let us = &mut pu[cursor..cursor + w];
+            let vs = &mut pv[cursor..cursor + w];
+            for i in 0..w {
+                let p = src[i];
                 let g = p[1];
-                py[cursor] = g;
-                pu[cursor] = p[0].wrapping_sub(g);
-                pv[cursor] = p[2].wrapping_sub(g);
-                cursor += 1;
+                ys[i] = g;
+                us[i] = p[0].wrapping_sub(g);
+                vs[i] = p[2].wrapping_sub(g);
             }
+            cursor += w;
         }
     }
 }

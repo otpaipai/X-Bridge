@@ -30,6 +30,19 @@ const PATCH: [u32; 12] = [6, 0, 1, 0, 0, 0, 0, 2, 1, 0, 0, 0];
 const COPY: [u32; 12] = [5, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 1];
 
 #[test]
+fn drop_record_with_zero_rect_parses_cleanly() {
+    let drop_rec = [2, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let cap = parse(&slot(0, &[drop_rec], &[]), 3).unwrap();
+    assert_eq!(
+        cap.frame.ops,
+        vec![Op::Drop(Handle {
+            id: 2,
+            generation: 8,
+        })]
+    );
+}
+
+#[test]
 fn exact_slot_size_and_normalized_pixels() {
     let mut full = slot(RESET | FORCED, &[PATCH], &[1, 2, 3, 0, 4, 5, 6, 17]);
     for n in 0..full.len() {

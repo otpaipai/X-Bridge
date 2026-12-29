@@ -57,15 +57,15 @@ impl Capture {
 }
 
 /// Host-only XBC1/XBG1 slots always store four 32-bit rectangle fields,
-/// independent of XBR2's compact 8-byte wire rectangles.
+/// independent of XBR2's compact 8-byte wire rectangles. Fixed-size records
+/// such as `Op::Drop` (kind 2) carry zeroed rectangle fields, so bounds checks
+/// stay on the record kinds and scene fields that actually use geometry.
 pub(crate) fn read_rect(r: &mut Reader<'_>) -> Result<Rect> {
-    let x = r.u32()? as i32;
-    let y = r.u32()? as i32;
-    let size = r.size()?;
-    if size.pixels()? > MAX_PIXELS {
-        return Err(Error::Bounds);
-    }
-    Ok(Rect { x, y, size })
+    Ok(Rect {
+        x: r.u32()? as i32,
+        y: r.u32()? as i32,
+        size: r.size()?,
+    })
 }
 
 /// A compact slot has no padding between the last record and first pixel.
