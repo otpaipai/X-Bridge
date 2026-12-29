@@ -2,6 +2,7 @@
 """Inspect AD remote logon rights for the packaged PAM services (Python 3.6+)."""
 import argparse
 import configparser
+from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -22,31 +23,73 @@ class PolicyError(Exception):
     pass
 
 
-def check_owner(path, directory=False):
-    st = path.lstat()
+def local_sssd_account():
+    """Only the local service account, never a same-named AD/NIS identity."""
+    with open('/etc/passwd', 'rb') as passwd:
+        accounts = [line.split(b':', 4) for line in passwd if line.startswith(b'sssd:')]
+    if len(accounts) != 1:
+        return None
+    entry = accounts[0]
+    if len(entry) != 5 or not entry[2].isdigit() or not entry[3].isdigit():
+        return None
+    return int(entry[2]), int(entry[3])
+
+
+def check_owner(path, st, directory=False, service=None):
+    # EL8 packages can ship sssd:sssd 0700 and 0711 directories. This
+    # exception applies only to directories, never to configuration files.
+    owner_ok = st.st_uid == os.geteuid() or (directory and (st.st_uid, st.st_gid) == service)
     expected = stat.S_ISDIR if directory else stat.S_ISREG
-    if (not expected(st.st_mode) or st.st_uid != os.geteuid() or
-            st.st_mode & (0o022 if directory else 0o077)):
-        raise PolicyError('Check ownership, permissions or symlink at {}'.format(path))
+    if not expected(st.st_mode) or not owner_ok or st.st_mode & (0o022 if directory else 0o077):
+        raise PolicyError('Check ownership, permissions or symlink at {} (uid={}, gid={}, mode={:04o})'
+                          .format(path, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)))
 
 
-def read_domains(root):
+@contextmanager
+def checked_dir(path, service, parent=None, optional=False):
+    # Pin both directory levels. Keep all config access relative to checked
+    # file descriptors even when the service account owns the parent.
+    name = str(path) if parent is None else path.name
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except FileNotFoundError:
+        if not optional:
+            raise
+        yield None
+        return
+    try:
+        check_owner(path, os.fstat(fd), directory=True, service=service)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def checked_file(parent, path):
+    # Refuse non-regular entries before opening, and check the actual open
+    # file again, so a concurrent replacement cannot change what we read.
+    check_owner(path, os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+    fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, 'rb') as stream:
+        check_owner(path, os.fstat(fd))
+        yield stream
+
+
+def read_domains(root, root_fd, snippets_fd):
     """Read only the relevant, unambiguous subset. Never print SSSD file contents."""
-    check_owner(root, directory=True)
-    snippets = root / 'conf.d'
-    paths = [root / 'sssd.conf'] if os.path.lexists(str(root / 'sssd.conf')) else []
-    if os.path.lexists(str(snippets)):
-        check_owner(snippets, directory=True)
-        paths += sorted(p for p in snippets.glob('*.conf') if not p.name.startswith('.'))
+    paths = [(root_fd, root / 'sssd.conf')] if 'sssd.conf' in os.listdir(root_fd) else []
+    if snippets_fd is not None:
+        paths += [(snippets_fd, root / 'conf.d' / name)
+                  for name in sorted(os.listdir(snippets_fd))
+                  if name.endswith('.conf') and not name.startswith('.')]
     settings = {}
-    for path in paths:
-        check_owner(path)
+    for parent, path in paths:
         ini = configparser.RawConfigParser(delimiters=('=',), empty_lines_in_values=False)
         try:
-            with path.open(encoding='utf-8') as f:
+            with checked_file(parent, path) as f:
                 # SSSD accepts indented keys. Do not let ConfigParser interpret
                 # one as a continuation of the previous (possibly unrelated) key.
-                ini.read_file((line.lstrip() for line in f), source=str(path))
+                ini.read_file((line.decode('utf-8').lstrip() for line in f), source=str(path))
         except (configparser.Error, UnicodeError):
             raise PolicyError('Cannot safely parse {}. Run sssctl config-check.'.format(path))
         if ini.defaults():
@@ -133,28 +176,36 @@ def validate():
         raise PolicyError('SSSD validation failed. Run sudo sssctl config-check for details.')
 
 
-def change(snippets, name, remove):
+def unlink_own_file(parent, name, stream):
+    st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not os.path.samestat(st, os.fstat(stream.fileno())):
+        raise PolicyError('Refusing to remove a replaced file: {}'.format(name))
+    os.unlink(name, dir_fd=parent)
+
+
+def change(snippets, fd, name, remove):
     """Publish a new root-only file without replacing one, or undo exactly our file."""
     path = snippets / ('90-xbridge-' + name + '.conf')
     data = contents(name)
     if remove:
-        check_owner(path)
-        if path.read_bytes() != data:
-            raise PolicyError('Refusing to remove a modified file: {}'.format(path))
-        path.unlink()
+        with checked_file(fd, path) as f:
+            if f.read(len(data) + 1) != data:
+                raise PolicyError('Refusing to remove a modified file: {}'.format(path))
+            unlink_own_file(fd, path.name, f)
         print('Removed', path)
     else:
         validate()
-        with tempfile.NamedTemporaryFile(dir=str(snippets), prefix='.xb-') as f:
+        with tempfile.NamedTemporaryFile(dir='/proc/self/fd/{}'.format(fd), prefix='.xb-') as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-            os.link(f.name, str(path))
+            # Publish the open inode, not a name that the directory owner can swap.
+            os.link('/proc/self/fd/{}'.format(f.fileno()), path.name, dst_dir_fd=fd,
+                    follow_symlinks=True)
             try:
                 validate()
             except BaseException:
-                if os.path.samefile(f.name, str(path)):
-                    path.unlink()
+                unlink_own_file(fd, path.name, f)
                 raise
         print('Installed', path)
     print('SSSD has NOT been restarted. Keep an administrator session open. In a maintenance window run:')
@@ -164,14 +215,24 @@ def change(snippets, name, remove):
 
 
 def run(root, args):
+    service = local_sssd_account()
+    modifying = args.apply or args.remove
+    with checked_dir(root, service) as root_fd:
+        with checked_dir(root / 'conf.d', service, root_fd, optional=not modifying) as snippets_fd:
+            if modifying:
+                fcntl.flock(snippets_fd, fcntl.LOCK_EX)
+            return inspect_domains(root, root_fd, snippets_fd, args)
+
+
+def inspect_domains(root, root_fd, snippets_fd, args):
     # A subsequent site change can disable the domain or introduce a conflicting
     # option. Still allow rollback by explicit name, checking the exact file.
     if args.remove and args.domain is not None:
         if not DOMAIN.fullmatch(args.domain):
             raise PolicyError('Invalid domain name.')
-        change(root / 'conf.d', args.domain, True)
+        change(root / 'conf.d', snippets_fd, args.domain, True)
         return 0
-    domains = read_domains(root)
+    domains = read_domains(root, root_fd, snippets_fd)
     if args.domain is not None:
         if args.domain not in domains:
             raise PolicyError('Select an active domain from: {}'.format(', '.join(sorted(domains))))
@@ -184,7 +245,7 @@ def run(root, args):
     for name, values in sorted(domains.items()):
         print('SSSD [domain/{}]'.format(name))
         if args.remove:
-            change(root / 'conf.d', name, True)
+            change(root / 'conf.d', snippets_fd, name, True)
             return 0
         try:
             needed = plan(name, values)
@@ -196,7 +257,7 @@ def run(root, args):
             continue
         if needed:
             if args.apply:
-                change(root / 'conf.d', name, False)
+                change(root / 'conf.d', snippets_fd, name, False)
             else:
                 print('If confirmed by SSSD logs and approved by the site administrator:')
                 print('  sudo /opt/xbridge/xb-sssd-ad --domain {} --apply'.format(name))
@@ -214,17 +275,7 @@ def main():
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('Run as root to read the SSSD policy.')
-    if not args.apply and not args.remove:
-        return run(ROOT, args)
-    check_owner(ROOT, directory=True)
-    snippets = ROOT / 'conf.d'
-    check_owner(snippets, directory=True)
-    fd = os.open(str(snippets), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return run(ROOT, args)
-    finally:
-        os.close(fd)
+    return run(ROOT, args)
 
 
 if __name__ == '__main__':

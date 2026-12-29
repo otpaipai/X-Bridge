@@ -302,6 +302,55 @@ def test_sssd_ad_policy() -> None:
             assert calls == [existed, True][:len(checks)]
             return output.getvalue()
 
+        # EL8 ships service-owned directories, but private files belong to
+        # root. Never authorize a same-named user returned by remote NSS.
+        service_uid = os.geteuid() + 100
+        service_gid = os.getegid() + 101
+        record = f'sssd:x:{service_uid}:{service_gid}:Service:/:/sbin/nologin\n'.encode()
+        for entries, expected in [(b'', None), (record, (service_uid, service_gid)),
+                                  (record * 2, None), (b'sssd:x:bad:bad::/:/bin/false\n', None)]:
+            with patch('builtins.open', return_value=io.BytesIO(entries)) as accounts:
+                assert ad.local_sssd_account() == expected
+                accounts.assert_called_once_with('/etc/passwd', 'rb')
+
+        fstat = os.fstat
+        def el8_dir(fd):
+            st = fstat(fd)
+            if st.st_ino not in (root.stat().st_ino, snippets.stat().st_ino):
+                return st
+            return SimpleNamespace(st_uid=service_uid, st_gid=service_gid, st_mode=st.st_mode)
+
+        root.chmod(0o700)
+        snippets.chmod(0o711)
+        with patch.object(ad.os, 'fstat', el8_dir):
+            for account in (None, (service_uid + 1, service_gid), (service_uid, service_gid + 1)):
+                with patch.object(ad, 'local_sssd_account', return_value=account):
+                    assert 'mode=0700' in run(fail='ownership')
+                    run('apply', fail='ownership')
+            with patch.object(ad, 'local_sssd_account', return_value=(service_uid, service_gid)):
+                assert 'Unmapped' in run()
+                run('apply', checks=(0, 0))
+                assert 'Both PAM services' in run()
+                run('remove', domain='hpc.test')
+                assert not managed.exists()
+                for folder in (root, snippets):
+                    old = folder.stat().st_mode & 0o777
+                    folder.chmod(0o775)
+                    run('apply', fail='permissions')
+                    folder.chmod(old)
+        try:
+            ad.check_owner(conf, SimpleNamespace(st_uid=service_uid, st_gid=service_gid,
+                                                st_mode=conf.stat().st_mode), service=(service_uid, service_gid))
+        except ad.PolicyError:
+            pass
+        else:
+            raise AssertionError('The EL8 directory exception must not extend to config files')
+        snippets.rename(root / 'actual')
+        snippets.symlink_to(root / 'actual', target_is_directory=True)
+        for action in ('', 'apply', 'remove'):
+            run(action, domain='hpc.test', fail='conf.d')
+        snippets.unlink()
+        (root / 'actual').rename(snippets)
         assert '--domain hpc.test --apply' in run() and not managed.exists()
         run('apply', fail='validation failed', checks=(1,))
         run('apply', fail='validation failed', checks=(0, 1))
