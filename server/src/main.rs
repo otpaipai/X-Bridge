@@ -1417,7 +1417,7 @@ async fn serve(mut args: Serve) -> Result<()> {
                 cert_der: srv_der,
                 port: local_port,
             });
-            Some((tcp, NativeGate::Dynamic(gate)))
+            Some((gate.listen(tcp, args.quic)?, NativeGate::Dynamic(gate)))
         } else {
             let cert_p = args.cert.as_deref().context("server cert")?;
             let der = parse_pem_cert(&fs::read(cert_p)?)?;
@@ -1432,7 +1432,7 @@ async fn serve(mut args: Serve) -> Result<()> {
                 args.key.as_deref().context("key")?,
                 args.allow_client.into_iter().map(|path| (path, ())),
             )?;
-            Some((tcp, NativeGate::Strict(gate)))
+            Some((gate.listen(tcp, args.quic)?, NativeGate::Strict(gate)))
         }
     } else {
         None

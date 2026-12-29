@@ -23,6 +23,9 @@ use xb_transport::{ByteStream, HANDSHAKE, TlsGate, Wire};
 pub struct Options {
     #[arg(long)]
     listen: SocketAddr,
+    /// Also accept QUIC on the same UDP address and port as --listen.
+    #[arg(long, requires = "listen")]
+    quic: bool,
     #[arg(long)]
     ca: PathBuf,
     #[arg(long)]
@@ -115,7 +118,7 @@ async fn relay(stream: impl ByteStream + 'static, target: Backend) -> Result<()>
 
 pub async fn run(args: Options) -> Result<()> {
     let gate = gate(&args)?;
-    let listener = TcpListener::bind(args.listen).await?;
+    let listener = gate.listen(TcpListener::bind(args.listen).await?, args.quic)?;
     println!("ready tls={}", listener.local_addr()?);
     std::io::stdout().flush()?;
     let handshakes = Arc::new(Semaphore::new(16));

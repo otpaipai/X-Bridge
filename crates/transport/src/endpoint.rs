@@ -335,18 +335,17 @@ impl<R: Clone> TlsGate<R> {
         })
     }
 
+    /// Wrap a bound TCP listener, optionally adding QUIC on its UDP port.
+    pub fn listen(&self, tcp: tokio::net::TcpListener, quic: bool) -> Result<NativeListener> {
+        NativeListener::new(tcp, &self.acceptor, quic)
+    }
+
     pub async fn accept(
         &self,
-        stream: TcpStream,
-    ) -> Result<(impl ByteStream + 'static + use<R>, R)> {
-        configure_tcp(&stream)?;
-        let tls = timeout(HANDSHAKE, self.acceptor.accept(stream)).await??;
-        let peer = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .context("missing client certificate")?;
+        stream: impl Into<NativeIncoming>,
+    ) -> Result<(Box<dyn ByteStream>, R)> {
+        let (tls, peer) = stream.into().handshake(&self.acceptor).await?;
+        let peer = peer.context("missing client certificate")?;
         let route = self
             .allowed
             .get(peer.as_ref())
@@ -507,17 +506,16 @@ impl<R: Clone + Send + Sync + 'static> DynamicTlsGate<R> {
         &self.server_fingerprint
     }
 
+    /// Wrap a bound TCP listener, optionally adding QUIC on its UDP port.
+    pub fn listen(&self, tcp: tokio::net::TcpListener, quic: bool) -> Result<NativeListener> {
+        NativeListener::new(tcp, &self.acceptor, quic)
+    }
+
     pub async fn accept(
         &self,
-        stream: TcpStream,
-    ) -> Result<(impl ByteStream + 'static + use<R>, Option<(R, String)>)> {
-        configure_tcp(&stream)?;
-        let tls = timeout(HANDSHAKE, self.acceptor.accept(stream)).await??;
-        let peer_cert = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|chain| chain.first());
+        stream: impl Into<NativeIncoming>,
+    ) -> Result<(Box<dyn ByteStream>, Option<(R, String)>)> {
+        let (tls, peer_cert) = stream.into().handshake(&self.acceptor).await?;
         match peer_cert {
             Some(leaf) => {
                 let route =
@@ -536,23 +534,26 @@ pub struct ClientEndpoint {
     /// Maximum file payload in Mbit/s for both directions (0 = unlimited).
     #[arg(long)]
     pub file_mbps: Option<u16>,
-    /// TLS server host or host:port (defaults to port 14500). IPv6 addresses with a port use [address]:port.
-    #[arg(long, conflicts_with = "ssh", required_unless_present = "ssh")]
+    /// TLS host[:port] (default 14500). Use [IPv6]:port or quic://host[:port].
+    #[arg(long, group = "native", conflicts_with = "ssh", required_unless_present_any = ["ssh", "quic"])]
     pub tls: Option<String>,
-    #[arg(long, requires = "tls")]
+    /// Connect over QUIC (UDP) with the same TLS credentials and no TCP fallback.
+    #[arg(long, group = "native", conflicts_with_all = ["ssh", "tls"], value_name = "HOST[:PORT]")]
+    pub quic: Option<String>,
+    #[arg(long, requires = "native")]
     pub ca: Option<PathBuf>,
     /// Expected server leaf SHA-256 fingerprint (sha256:<64-hex>) when not using --ca.
-    #[arg(long, requires = "tls", conflicts_with = "ca")]
+    #[arg(long, requires = "native", conflicts_with = "ca")]
     pub server_fingerprint: Option<String>,
     /// Trust-on-first-use for server TLS certificate when neither --ca nor --server-fingerprint is set.
-    #[arg(long, requires = "tls", conflicts_with_all = ["ca", "server_fingerprint"])]
+    #[arg(long, requires = "native", conflicts_with_all = ["ca", "server_fingerprint"])]
     pub tofu: bool,
-    #[arg(long, requires_all = ["tls", "key"])]
+    #[arg(long, requires_all = ["native", "key"])]
     pub cert: Option<PathBuf>,
-    #[arg(long, requires_all = ["tls", "cert"])]
+    #[arg(long, requires_all = ["native", "cert"])]
     pub key: Option<PathBuf>,
     /// OpenSSH target or alias with the xbridge subsystem.
-    #[arg(long, conflicts_with = "tls", required_unless_present = "tls")]
+    #[arg(long, conflicts_with = "native")]
     pub ssh: Option<String>,
     #[arg(long, requires = "ssh")]
     pub ssh_config: Option<PathBuf>,
@@ -565,12 +566,34 @@ pub struct ClientEndpoint {
 }
 
 impl ClientEndpoint {
+    /// Unqualified native address for matching saved peers. SSH has no native address.
+    pub fn native_address(&self) -> Option<&str> {
+        let s = self.quic.as_deref().or(self.tls.as_deref())?.trim();
+        Some(s.strip_prefix("quic://").unwrap_or(s))
+    }
+
+    pub fn uses_quic(&self) -> bool {
+        self.quic.is_some()
+            || self
+                .tls
+                .as_deref()
+                .is_some_and(|s| s.trim().starts_with("quic://"))
+    }
+
     pub async fn connect(&self) -> Result<Wire> {
         Ok(self.connect_with_server_info().await?.0)
     }
 
     /// Connect and also return `(Option<(server_fingerprint, server_cert_der)>)` for TLS links.
     pub async fn connect_with_server_info(&self) -> Result<(Wire, Option<(String, Vec<u8>)>)> {
+        if self.quic.is_some() {
+            ensure!(
+                self.tls.is_none() && self.ssh.is_none(),
+                "choose one connection method"
+            );
+            let address = self.native_address().context("missing QUIC address")?;
+            return self.native(&format!("quic://{address}")).await;
+        }
         match (&self.tls, &self.ssh) {
             (Some(endpoint), None) => self.native(endpoint).await,
             #[cfg(feature = "portable-ssh")]
@@ -628,7 +651,9 @@ impl ClientEndpoint {
         trust: ClientServerTrust,
         client_identity: Option<(&Path, &Path)>,
     ) -> Result<(Wire, String, Vec<u8>)> {
-        let (host, port) = parse_tls_endpoint(endpoint)?;
+        let endpoint = endpoint.trim();
+        let quic_host = endpoint.strip_prefix("quic://");
+        let (host, port) = parse_tls_endpoint(quic_host.unwrap_or(endpoint))?;
         let name = ServerName::try_from(host.to_owned())?;
 
         let observed = Arc::new(Mutex::new(None));
@@ -695,33 +720,45 @@ impl ClientEndpoint {
             }
         };
 
-        let socket = TcpStream::connect((host, port)).await?;
-        configure_tcp(&socket)?;
-        let tls = match TlsConnector::from(Arc::new(config))
-            .connect(name, socket)
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(untrusted) = rejected.lock().unwrap().take() {
-                    return Err(anyhow::Error::new(untrusted));
-                }
-                return Err(e).context("TLS handshake or server identity check failed");
+        let result = async {
+            if quic_host.is_some() {
+                let (stream, leaf) = quic::connect(host, port, config).await?;
+                return Ok((Wire::new(stream), leaf));
             }
-        };
-        let (fp, der) = if let Some(pair) = observed.lock().unwrap().take() {
-            pair
-        } else {
+            let socket = TcpStream::connect((host, port)).await?;
+            configure_tcp(&socket)?;
+            let tls = TlsConnector::from(Arc::new(config))
+                .connect(name, socket)
+                .await?;
             let leaf = tls
                 .get_ref()
                 .1
                 .peer_certificates()
                 .and_then(|c| c.first())
-                .map(|c| c.as_ref().to_vec())
-                .unwrap_or_default();
-            (fingerprint_sha256(&leaf), leaf)
+                .context("missing TLS server certificate")?
+                .to_vec();
+            Ok::<_, anyhow::Error>((Wire::new(tls), leaf))
+        }
+        .await;
+        let (wire, leaf) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(untrusted) = rejected.lock().unwrap().take() {
+                    return Err(anyhow::Error::new(untrusted));
+                }
+                return Err(e).context(if quic_host.is_some() {
+                    "QUIC handshake or server identity check failed"
+                } else {
+                    "TLS handshake or server identity check failed"
+                });
+            }
         };
-        Ok((Wire::new(tls), fp, der))
+        let (fp, der) = observed
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| (fingerprint_sha256(&leaf), leaf));
+        Ok((wire, fp, der))
     }
 
     async fn native(&self, endpoint: &str) -> Result<(Wire, Option<(String, Vec<u8>)>)> {

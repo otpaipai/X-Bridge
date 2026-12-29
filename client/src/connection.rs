@@ -113,6 +113,10 @@ pub fn address(host: &str, port: u16) -> String {
     }
 }
 
+pub(crate) fn native_host_port(value: &str) -> Result<(&str, u16)> {
+    host_port(value.strip_prefix("quic://").unwrap_or(value), 14500)
+}
+
 impl From<ClientEndpoint> for Connection {
     fn from(endpoint: ClientEndpoint) -> Self {
         Self {
@@ -185,7 +189,8 @@ impl Connection {
             wire
         } else {
             ensure!(
-                pair.is_none() || (self.password.is_some() && self.endpoint.tls.is_some()),
+                pair.is_none()
+                    || (self.password.is_some() && self.endpoint.native_address().is_some()),
                 "pairing requires TLS login"
             );
             let (mut wire, server) = self.endpoint.connect_with_server_info().await?;
@@ -259,29 +264,34 @@ impl Connection {
         known: Option<&Connection>,
     ) -> Result<(Self, Wire)> {
         let target = (!item.owner.is_empty() && item.owner != user).then(|| item.owner.clone());
-        let destination = host_port(&item.endpoint, 14500)
+        let destination = native_host_port(&item.endpoint)
             .ok()
             .map(|(host, port)| address(host, port));
         let same = destination.as_ref().is_some_and(|addr| {
             self.endpoint
-                .tls
-                .as_ref()
+                .native_address()
                 .is_some_and(|here| here.eq_ignore_ascii_case(addr))
         });
         if !same && let Some(destination) = destination {
             let mut direct = known
                 .filter(|c| {
                     c.endpoint
-                        .tls
-                        .as_ref()
+                        .native_address()
                         .is_some_and(|host| host.eq_ignore_ascii_case(&destination))
                 })
                 .unwrap_or(self)
                 .clone();
-            if direct.endpoint.tls.is_some()
+            if direct.endpoint.native_address().is_some()
                 && (direct.endpoint.ca.is_some() || direct.endpoint.server_fingerprint.is_some())
             {
-                direct.endpoint.tls = Some(destination);
+                // Only a local profile or an explicit CLI selection chooses
+                // the transport. Keep that selection across direct hops.
+                if direct.endpoint.uses_quic() {
+                    direct.endpoint.quic = Some(destination);
+                    direct.endpoint.tls = None;
+                } else {
+                    direct.endpoint.tls = Some(destination);
+                }
                 direct.endpoint.file_mbps = self.endpoint.file_mbps;
                 if target.is_some() {
                     direct.route(String::new(), target.clone());

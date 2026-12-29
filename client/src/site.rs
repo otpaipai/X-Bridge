@@ -1,6 +1,6 @@
 //! Resolve local launcher preferences without storing login secrets in profiles.
 use crate::{
-    connection::{Connection, address, host_port},
+    connection::{Connection, address, host_port, native_host_port},
     profiles::{History, Profile, valid_id},
 };
 use anyhow::{Context, Result, ensure};
@@ -13,6 +13,18 @@ pub enum Login {
     Password,
     Device,
     Certificate,
+}
+
+#[test]
+fn quic_launcher_site_preserves_protocol_and_ipv6() -> Result<()> {
+    let mut site = Profile::blank(false, "");
+    site.host = "quic://[::1]".into();
+    site.user = "test".into();
+    let conn = connection(&site, Login::Password, None, "temporary".into())?;
+    assert!(conn.endpoint.uses_quic());
+    assert_eq!(conn.endpoint.native_address(), Some("[::1]:14500"));
+    assert!(host_port(&site.host, 22).is_err());
+    Ok(())
 }
 
 pub fn certs_ready(dir: &str) -> bool {
@@ -71,8 +83,13 @@ pub fn connection(
         }
         endpoint.jump = (!site.jump.is_empty()).then(|| site.jump.clone());
     } else {
-        let (host, port) = host_port(&site.host, 14500)?;
-        endpoint.tls = Some(address(host, port));
+        let (host, port) = native_host_port(&site.host)?;
+        let target = address(host, port);
+        endpoint.tls = Some(if site.host.starts_with("quic://") {
+            format!("quic://{target}")
+        } else {
+            target
+        });
         let dir = Path::new(&site.config);
         if mode == Login::Certificate {
             endpoint.ca = Some(dir.join("ca.pem"));
@@ -107,12 +124,12 @@ pub fn known_peer(
     user: &str,
     root: Option<&Path>,
 ) -> Option<Connection> {
-    let (remote, port) = host_port(endpoint, 14500).ok()?;
+    let (remote, port) = native_host_port(endpoint).ok()?;
     history.entries().iter().find_map(|site| {
         if site.ssh || site.user != user || user.is_empty() {
             return None;
         }
-        let (host, p) = host_port(&site.host, 14500).ok()?;
+        let (host, p) = native_host_port(&site.host).ok()?;
         if p != port || !host.eq_ignore_ascii_case(remote) {
             return None;
         }

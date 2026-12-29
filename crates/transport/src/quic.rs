@@ -1,0 +1,269 @@
+//! Optional QUIC carrier for XBR2. One client-initiated bidirectional stream
+//! carries the existing ordered Wire, including its two priority lanes.
+use super::{ByteStream, HANDSHAKE, WIRE_CHUNK_SIZE, endpoint::configure_tcp};
+use anyhow::{Context, Result, ensure};
+use quinn::{
+    Connection, Endpoint, RecvStream, SendStream, TransportConfig,
+    crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
+};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll, ready},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream, lookup_host},
+    time::timeout,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{self, pki_types::CertificateDer},
+};
+
+const ALPN: &[u8] = b"xbr2";
+
+fn transport(server: bool) -> Arc<TransportConfig> {
+    let mut config = TransportConfig::default();
+    config
+        .max_concurrent_bidi_streams(u32::from(server).into())
+        .max_concurrent_uni_streams(0u32.into())
+        .datagram_receive_buffer_size(None)
+        .keep_alive_interval(Some(Duration::from_secs(10)))
+        // Limit queued bulk data ahead of a newly ready High packet.
+        .send_window((WIRE_CHUNK_SIZE * 8) as u64);
+    Arc::new(config)
+}
+
+/// TCP is always available. An opted-in UDP socket uses the *bound* TCP
+/// address, even for a request for an ephemeral port.
+pub struct NativeListener {
+    tcp: TcpListener,
+    udp: Option<(Endpoint, Arc<rustls::ServerConfig>)>,
+}
+
+impl NativeListener {
+    pub(crate) fn new(tcp: TcpListener, tls: &TlsAcceptor, quic: bool) -> Result<Self> {
+        let udp = if quic {
+            let addr = tcp.local_addr()?;
+            let mut config = (**tls.config()).clone();
+            config.alpn_protocols = vec![ALPN.to_vec()];
+            config.max_early_data_size = 0;
+            config.send_tls13_tickets = 0;
+            let crypto = QuicServerConfig::try_from(config)?;
+            let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+            server.transport_config(transport(true));
+            server.migration(false);
+            let ep = Endpoint::server(server, addr)
+                .with_context(|| format!("bind QUIC UDP listener at {addr}"))?;
+            Some((ep, tls.config().clone()))
+        } else {
+            None
+        };
+        Ok(Self { tcp, udp })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+
+    /// No handshake is started until the caller has acquired its usual
+    /// admission permit and refreshed the device authorization index.
+    pub async fn accept(&self) -> Result<(NativeIncoming, SocketAddr)> {
+        let tcp = async {
+            let (stream, addr) = self.tcp.accept().await?;
+            Ok((stream.into(), addr))
+        };
+        let Some((endpoint, config)) = &self.udp else {
+            return tcp.await;
+        };
+        tokio::select! {
+            result = tcp => result,
+            incoming = endpoint.accept() => {
+                let incoming = incoming.context("QUIC listener closed")?;
+                let addr = incoming.remote_address();
+                Ok((NativeIncoming(Pending::Quic(Box::new(incoming), config.clone())), addr))
+            }
+        }
+    }
+}
+
+enum Pending {
+    Tcp(TcpStream),
+    Quic(Box<quinn::Incoming>, Arc<rustls::ServerConfig>),
+}
+
+pub struct NativeIncoming(Pending);
+
+impl From<TcpStream> for NativeIncoming {
+    fn from(stream: TcpStream) -> Self {
+        Self(Pending::Tcp(stream))
+    }
+}
+
+impl NativeIncoming {
+    pub(crate) async fn handshake(
+        self,
+        tls: &TlsAcceptor,
+    ) -> Result<(Box<dyn ByteStream>, Option<CertificateDer<'static>>)> {
+        match self.0 {
+            Pending::Tcp(stream) => {
+                configure_tcp(&stream)?;
+                let stream = timeout(HANDSHAKE, tls.accept(stream)).await??;
+                let peer = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .cloned();
+                Ok((Box::new(stream), peer))
+            }
+            Pending::Quic(incoming, config) => {
+                // A listener must not authenticate against a different gate.
+                ensure!(Arc::ptr_eq(tls.config(), &config), "wrong QUIC listener");
+                timeout(HANDSHAKE, async {
+                    let conn = (*incoming).await?;
+                    let peer = peer_leaf(&conn)?;
+                    let (send, recv) = conn.accept_bi().await?;
+                    Ok((
+                        Box::new(stream(conn, send, recv)) as Box<dyn ByteStream>,
+                        peer,
+                    ))
+                })
+                .await
+                .context("QUIC handshake timeout")?
+            }
+        }
+    }
+}
+
+fn peer_leaf(conn: &Connection) -> Result<Option<CertificateDer<'static>>> {
+    let data = conn
+        .handshake_data()
+        .and_then(|d| d.downcast::<HandshakeData>().ok())
+        .context("missing QUIC handshake data")?;
+    ensure!(data.protocol.as_deref() == Some(ALPN), "QUIC ALPN mismatch");
+    let Some(peer) = conn.peer_identity() else {
+        return Ok(None);
+    };
+    let chain = peer
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .ok()
+        .context("invalid QUIC certificate chain")?;
+    Ok(Some(
+        chain
+            .into_iter()
+            .next()
+            .context("empty QUIC certificate chain")?,
+    ))
+}
+
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    mut tls: rustls::ClientConfig,
+) -> Result<(impl ByteStream + use<>, Vec<u8>)> {
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.enable_early_data = false;
+    let crypto = QuicClientConfig::try_from(tls)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport(false));
+    let mut addresses = lookup_host((host, port)).await?.peekable();
+    let mut remote = addresses.next().context("no QUIC addresses")?;
+    let conn = loop {
+        let any = if remote.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let attempt = async {
+            let ep = Endpoint::client(any.parse()?)?;
+            let connecting = ep.connect_with(config.clone(), remote, host)?;
+            Ok::<_, anyhow::Error>(connecting.await?)
+        };
+        // Allow another DNS result a chance within the overall deadline.
+        if addresses.peek().is_none() {
+            break attempt.await?;
+        }
+        match timeout(Duration::from_secs(2), attempt).await {
+            Ok(Ok(conn)) => break conn,
+            Ok(Err(e))
+                if matches!(
+                    e.downcast_ref::<quinn::ConnectionError>(),
+                    Some(quinn::ConnectionError::TransportError(_))
+                ) =>
+            {
+                return Err(e);
+            }
+            _ => remote = addresses.next().unwrap(),
+        }
+    };
+    let leaf = peer_leaf(&conn)?.context("missing QUIC server certificate")?;
+    let (send, recv) = conn.open_bi().await?;
+    Ok((stream(conn, send, recv), leaf.to_vec()))
+}
+
+// An explicit Wire::finish must outlive the final packet even if the client
+// runtime exits immediately afterwards. A server can also drop Wire right
+// after a response, in which case finish draining off the accept path.
+fn stream(conn: Connection, send: SendStream, recv: RecvStream) -> impl ByteStream {
+    let stopped = send.stopped();
+    let drain = Box::pin(async move {
+        // The peer can close normally as soon as it has read the reply.
+        let _ = stopped.await;
+        drop(conn);
+    });
+    tokio::io::join(
+        recv,
+        Sender {
+            send,
+            drain: Some(drain),
+        },
+    )
+}
+
+struct Sender {
+    send: SendStream,
+    drain: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl tokio::io::AsyncWrite for Sender {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let _ = self.send.finish();
+        if let Some(drain) = self.drain.as_mut() {
+            ready!(drain.as_mut().poll(cx));
+            self.drain = None;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        if let Some(drain) = self.drain.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let _ = self.send.finish();
+            rt.spawn(async move {
+                let _ = timeout(HANDSHAKE, drain).await;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
