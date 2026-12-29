@@ -22,3 +22,5 @@ python3 crates/transport/tests/quic_cli.py
 ```
 
 最后一项需要已有的 `build/traces/suite` 夹具。可以用 `XB_QUIC_BIN` 指定另一个包含客户端和服务端二进制的目录。测试仅使用环回端口和临时目录。
+
+已有 Windows 发布构建、Wine 和测试用 Xvfb 时，设置 `XB_QUIC_WINE=1` 可加测 Windows 客户端。部分 Windows 套接字提供程序不支持增强 UDP 选项。若本地初始化返回不支持，客户端会用基础 UDP 套接字承载同一 QUIC 连接流程。证书校验失败不会触发此重试。

@@ -28,7 +28,7 @@ use tokio_rustls::{
 // This provider builds for our deployed GNU Windows toolchain. The
 // selected rustls release flags ring's lack of post-quantum key exchange.
 #[allow(deprecated)]
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(super) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

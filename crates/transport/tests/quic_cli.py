@@ -8,6 +8,7 @@ import pwd
 import secrets
 import select
 import subprocess as sp
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -24,6 +25,21 @@ def run(*args, password=None):
 
 def cli(*args, password=None):
     return json.loads(run(CLIENT, *args, password=password).splitlines()[-1])
+
+
+def wine_replay(work, ep, auth):
+    sys.path.insert(0, str(ROOT / "tests"))
+    from wine import BIN as WINDOWS_BIN, native, wine_display
+
+    exe = WINDOWS_BIN / "xb-client.exe"
+    with wine_display(work, work / "wine-x11.log") as env:
+        direct = [exe, "--quic", ep, *auth]
+        item = native(env, [*direct, "create", "QUIC Wine"], True)
+        result = native(env, [exe, "--tls", "quic://" + ep, *auth, "attach", item["id"],
+                              "--verify", SUITE / "stock", "--invalidate", "4"], True)
+        assert result["verified"] and result["applied"] == 35 and result["resets"] == 2, result
+        native(env, [*direct, "terminate", item["id"], "--epoch", "1"], True)
+        print("Windows QUIC client under Wine", result)
 
 
 @contextmanager
@@ -64,6 +80,8 @@ def check(work):
                      "--verify", SUITE / "stock", "--invalidate", "4")
         assert result["verified"] and result["applied"] == 35 and result["resets"] == 2, result
         print("Static mTLS, TCP co-listener, QUIC attach with invalidation", result)
+        if os.environ.get("XB_QUIC_WINE") == "1":
+            wine_replay(work, ep, auth)
     user = pwd.getpwuid(os.getuid()).pw_name
     secret = secrets.token_urlsafe(24) + "\n"
     password = work / "passwd"
@@ -74,7 +92,8 @@ def check(work):
         identified = cli("--quic", ep, "--tofu", "--user", user, "--password-stdin",
                          "--pair-cert-out", device, "whoami", password=secret)
         assert identified["authenticated"] and identified["user"] == user
-        paired = cli("--quic", ep, "--server-fingerprint", (device / "server.sha256").read_text().strip(), "--cert", device / "client.pem",
+        fingerprint = (device / "server.sha256").read_text().strip()
+        paired = cli("--quic", ep, "--server-fingerprint", fingerprint, "--cert", device / "client.pem",
                      "--key", device / "client.key", "whoami")
         assert paired["authenticated"] and paired["user"] == user and paired["paired_fingerprint"]
         print("Dynamic password, device pairing and mTLS reconnect passed")

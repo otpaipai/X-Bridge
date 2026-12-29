@@ -25,6 +25,22 @@ use tokio_rustls::{
 
 const ALPN: &[u8] = b"xbr2";
 
+#[cfg(any(windows, test))]
+mod basic_udp;
+
+fn client_endpoint(bind: SocketAddr) -> io::Result<Endpoint> {
+    match Endpoint::client(bind) {
+        // Some Windows socket providers (including Wine) lack the optional
+        // control-message socket options used by quinn-udp. Retry only local
+        // initialization, never handshake or certificate failures.
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::Unsupported || e.raw_os_error() == Some(10045) => {
+            basic_udp::client(bind)
+        }
+        result => result,
+    }
+}
+
 fn transport(server: bool) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
@@ -179,7 +195,7 @@ pub(crate) async fn connect(
             "[::]:0"
         };
         let attempt = async {
-            let ep = Endpoint::client(any.parse()?)?;
+            let ep = client_endpoint(any.parse()?)?;
             let connecting = ep.connect_with(config.clone(), remote, host)?;
             Ok::<_, anyhow::Error>(connecting.await?)
         };
