@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -29,6 +29,9 @@ use xb_protocol::{
 };
 
 pub const READY: u32 = WM_APP + 4;
+// Windows has one clipboard, not one per window. Only the last activated
+// viewer may auto-sync, including when the user copies in a local app.
+static CLIPBOARD_WINDOW: AtomicUsize = AtomicUsize::new(0);
 pub const PROGRESS: usize = 61;
 pub const DISCONNECT: usize = 300;
 pub const REMOTE_F4: usize = 301;
@@ -914,8 +917,24 @@ impl Actions {
             );
         }
     }
+    pub fn activate_clipboard(&self, hwnd: HWND) {
+        if CLIPBOARD_WINDOW.swap(hwnd as usize, Ordering::AcqRel) != hwnd as usize {
+            // Ignore queued changes from before the switch.
+            self.last_clipboard_seq.set(clipboard::revision());
+        }
+    }
+    pub fn release_clipboard(&self, hwnd: HWND) {
+        let _ = CLIPBOARD_WINDOW.compare_exchange(
+            hwnd as usize,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
     pub fn on_clipboard_update(&self, hwnd: HWND) {
-        if !self.dlp_gate().clipboard_outbound {
+        if CLIPBOARD_WINDOW.load(Ordering::Acquire) != hwnd as usize
+            || !self.dlp_gate().clipboard_outbound
+        {
             return;
         }
         let Some(ticket) = self.ticket.borrow().clone() else {
@@ -1342,7 +1361,10 @@ impl Actions {
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
                 Reply::RemoteWatchText(subscription, s) => {
-                    if *subscription.borrow() || !self.dlp_gate().clipboard_watch {
+                    if CLIPBOARD_WINDOW.load(Ordering::Acquire) != hwnd as usize
+                        || *subscription.borrow()
+                        || !self.dlp_gate().clipboard_watch
+                    {
                         continue;
                     }
                     let normalized = s.replace("\r\n", "\n");

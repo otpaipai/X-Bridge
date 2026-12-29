@@ -161,6 +161,7 @@ pub fn run() -> Result<()> {
             args.presentation_log,
             args.window,
             false,
+            |_| {},
         )
     }
 }

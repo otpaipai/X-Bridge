@@ -6,10 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     thread,
 };
 use windows_sys::Win32::{
@@ -62,7 +59,6 @@ const SWITCH: i32 = 120;
 const PAIR: i32 = 121;
 const NEW_PROFILE: i32 = 122;
 const FINISHED: u32 = WM_APP + 20;
-const VIEWER_EXITED: u32 = WM_APP + 21;
 const MFA_REQUEST: u32 = WM_APP + 22;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
@@ -151,6 +147,7 @@ fn save(history: &History) -> Result<()> {
 
 enum Action {
     List,
+    AfterClose(Vec<Id>),
     Pair,
     Create {
         name: String,
@@ -162,32 +159,6 @@ enum Action {
     Terminate(ClusterInfo),
 }
 
-struct ViewerCountGuard {
-    count: Arc<AtomicUsize>,
-    launcher_hwnd: usize,
-}
-
-impl ViewerCountGuard {
-    fn enter(count: Arc<AtomicUsize>, launcher_hwnd: usize) -> Self {
-        count.fetch_add(1, Ordering::AcqRel);
-        Self {
-            count,
-            launcher_hwnd,
-        }
-    }
-}
-
-impl Drop for ViewerCountGuard {
-    fn drop(&mut self) {
-        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 && self.launcher_hwnd != 0 {
-            // SAFETY: wake-up signal only; no pointer crosses threads.
-            unsafe {
-                PostMessageW(self.launcher_hwnd as HWND, VIEWER_EXITED, 0, 0);
-            }
-        }
-    }
-}
-
 struct Job {
     connection: Connection,
     peer: Option<Connection>,
@@ -196,49 +167,54 @@ struct Job {
     action: Action,
     depth: u8,
     fresh: bool,
-    active_viewers: Arc<AtomicUsize>,
-    launcher_hwnd: usize,
 }
 
 struct Reply {
     sessions: Vec<ClusterInfo>,
     catalog: LaunchCatalog,
     canvas: Option<xb_protocol::control::CanvasLimits>,
-    selected: Option<Id>,
     paired: Option<Profile>,
-    viewer_error: Option<anyhow::Error>,
 }
 
-type ResultSlot = Arc<Mutex<Option<(Job, Result<Reply>)>>>;
+// The control request is finished when a viewer opens. Its thread keeps
+// pumping its own window until close, independent of subsequent requests.
+enum Event {
+    Finished(Box<(Job, Result<Reply>)>),
+    Opened(ClusterInfo),
+    Closed {
+        generation: u64,
+        primary: Option<Id>,
+        error: Option<anyhow::Error>,
+    },
+}
+type Mailbox = Arc<Mutex<std::collections::VecDeque<Event>>>;
 type MfaSlot = Arc<Mutex<Option<(MfaChallenge, std::sync::mpsc::SyncSender<Option<String>>)>>>;
 
 impl Job {
-    fn work(&mut self) -> Result<Reply> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut selected = None;
-        let mut viewer_error = None;
+    fn view(&self, ready: impl FnOnce(ClusterInfo)) -> Result<()> {
         match &self.action {
-            Action::Open(row) => {
-                selected = Some(row.info.id);
-                let _guard =
-                    ViewerCountGuard::enter(self.active_viewers.clone(), self.launcher_hwnd);
-                viewer_error = viewer::open(
-                    self.connection.clone(),
-                    viewer::Target::Session(row, &self.site.user, self.peer.as_ref()),
-                    None,
-                    Some(self.depth),
-                    self.site.paint_full,
-                )
-                .err();
-            }
+            Action::Open(row) => viewer::open(
+                self.connection.clone(),
+                viewer::Target::Session(row, &self.site.user, self.peer.as_ref()),
+                None,
+                Some(self.depth),
+                self.site.paint_full,
+                |info| {
+                    ready(ClusterInfo {
+                        info,
+                        ..row.clone()
+                    })
+                },
+            ),
             Action::Create {
                 name,
                 size,
                 profile,
                 node,
             } => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
                 let (create_conn, id) = rt.block_on(async {
                     if let Some(target_node) = node {
                         if let Some(mut direct) = self.peer.clone() {
@@ -296,18 +272,33 @@ impl Job {
                         Ok::<_, anyhow::Error>((create_conn, s.id))
                     }
                 })?;
-                selected = Some(id);
-                let _guard =
-                    ViewerCountGuard::enter(self.active_viewers.clone(), self.launcher_hwnd);
-                viewer_error = viewer::open(
+                drop(rt);
+                viewer::open(
                     create_conn,
                     viewer::Target::Direct(id, None),
                     None,
                     Some(self.depth),
                     self.site.paint_full,
+                    |info| {
+                        ready(ClusterInfo {
+                            info,
+                            node: node.clone().unwrap_or_default(),
+                            owner: self.site.user.clone(),
+                            endpoint: String::new(),
+                            viewers: 0,
+                        })
+                    },
                 )
-                .err();
             }
+            _ => unreachable!("expected a viewer action"),
+        }
+    }
+
+    fn work(&mut self) -> Result<Reply> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        match &self.action {
             Action::Terminate(row) => {
                 ensure!(
                     row.owner.is_empty() || row.owner == self.site.user,
@@ -342,7 +333,10 @@ impl Job {
                     wire.finish().await
                 })?;
             }
-            Action::List | Action::Pair => {}
+            Action::List | Action::AfterClose(_) | Action::Pair => {}
+            Action::Open(_) | Action::Create { .. } => {
+                unreachable!("viewer has its own event loop")
+            }
         }
         rt.block_on(async {
             let device = if self.fresh && self.mode == Login::Password && self.site.remember_device
@@ -406,19 +400,12 @@ impl Job {
                 // Closing a large viewer can leave frames in flight. A list that
                 // races the primary lease drop would offer read-only on resume.
                 // Recheck only our own just-closed primary, never override busy.
-                let closed_primary = match &self.action {
-                    Action::Create { .. } => true,
-                    Action::Open(row) => {
-                        !row.info.busy && (row.owner.is_empty() || row.owner == self.site.user)
-                    }
-                    _ => false,
-                };
-                if closed_primary
-                    && viewer_error.is_none()
-                    && let Some(id) = selected
-                {
+                if let Action::AfterClose(ids) = &self.action {
                     for ms in [60, 120, 240, 480] {
-                        if !sessions.iter().any(|r| r.info.id == id && r.info.busy) {
+                        if !sessions
+                            .iter()
+                            .any(|r| r.info.busy && ids.contains(&r.info.id))
+                        {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -443,9 +430,7 @@ impl Job {
                 canvas,
                 sessions,
                 catalog,
-                selected,
                 paired,
-                viewer_error,
             })
         })
     }
@@ -785,10 +770,13 @@ struct Launcher {
     remember: Cell<bool>,
     force_password: Cell<bool>,
     list_proc: Cell<WNDPROC>,
-    active_viewers: Arc<AtomicUsize>,
+    active_viewers: Cell<usize>,
+    generation: Cell<u64>,
+    refresh_after: RefCell<Option<Vec<Id>>>,
     launcher_closed: Cell<bool>,
-    result: ResultSlot,
+    mailbox: Mailbox,
     mfa: MfaSlot,
+    mfa_serial: Arc<Mutex<()>>,
     status: RefCell<String>,
 }
 
@@ -1047,6 +1035,9 @@ impl Launcher {
     }
 
     fn clear(&self, h: HWND) {
+        // A viewer from a previous sign-in must not replace this account's list.
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.refresh_after.take();
         self.linked.set(false);
         self.active.take();
         self.sessions.borrow_mut().clear();
@@ -1800,7 +1791,10 @@ impl Launcher {
                 return Ok(());
             }
             PAIR if self.ssh.get() => Action::Pair,
-            REFRESH => Action::List,
+            REFRESH => self
+                .refresh_after
+                .take()
+                .map_or(Action::List, Action::AfterClose),
             CREATE if self.linked.get() => {
                 let name = text_of(h, NAME);
                 ensure!(
@@ -1949,8 +1943,6 @@ impl Launcher {
                 action,
                 depth,
                 fresh,
-                active_viewers: self.active_viewers.clone(),
-                launcher_hwnd: h as usize,
             },
         );
         Ok(())
@@ -1958,16 +1950,14 @@ impl Launcher {
 
     fn mfa_prompter(&self, h: HWND) -> MfaPrompter {
         let slot = self.mfa.clone();
+        let serial = self.mfa_serial.clone();
         let window = h as usize;
         Arc::new(move |challenge: &MfaChallenge| {
+            // Only worker threads wait on this mutex. A viewer reconnect and
+            // a simultaneous launcher request must not cancel each other's OTP.
+            let _turn = ffi::lock_unpoison(&serial);
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            {
-                let mut guard = ffi::lock_unpoison(&slot);
-                if let Some((_, old_tx)) = guard.take() {
-                    let _ = old_tx.try_send(None);
-                }
-                *guard = Some((challenge.clone(), tx));
-            }
+            *ffi::lock_unpoison(&slot) = Some((challenge.clone(), tx));
             // SAFETY: wake-up signal only; challenge and reply channel stay in `slot`.
             let posted = unsafe { PostMessageW(window as HWND, MFA_REQUEST, 0, 0) };
             if posted == 0 {
@@ -1982,24 +1972,131 @@ impl Launcher {
         self.pending.set(true);
         self.status.replace(tr("Working…", "处理中…").into());
         self.update(h);
-        let mailbox = self.result.clone();
+        let mailbox = self.mailbox.clone();
         let window = h as usize;
+        let viewing = matches!(job.action, Action::Open(_) | Action::Create { .. });
+        if viewing {
+            self.active_viewers.set(self.active_viewers.get() + 1);
+        }
+        let generation = self.generation.get();
         thread::spawn(move || {
-            let result = job.work();
-            if let Ok(mut slot) = mailbox.lock() {
-                *slot = Some((job, result));
-            }
-            // SAFETY: no secret, application data or pointer in the message.
-            unsafe {
-                PostMessageW(window as HWND, FINISHED, 0, 0);
+            let post = |event| {
+                ffi::lock_unpoison(&mailbox).push_back(event);
+                // SAFETY: notification only, the mailbox owns all payloads.
+                unsafe {
+                    PostMessageW(window as HWND, FINISHED, 0, 0);
+                }
+            };
+            if viewing {
+                let mut opened = false;
+                let mut primary = None;
+                let result = job.view(|row| {
+                    opened = true;
+                    let shadow = matches!(&job.action, Action::Open(item) if
+                        item.info.busy || (!item.owner.is_empty() && item.owner != job.site.user));
+                    primary = (!shadow).then_some(row.info.id);
+                    post(Event::Opened(row));
+                });
+                if opened {
+                    post(Event::Closed {
+                        generation,
+                        primary,
+                        error: result.err(),
+                    });
+                } else {
+                    post(Event::Finished(Box::new((
+                        job,
+                        Err(result
+                            .err()
+                            .unwrap_or_else(|| anyhow::anyhow!("viewer did not open"))),
+                    ))));
+                }
+            } else {
+                let result = job.work();
+                post(Event::Finished(Box::new((job, result))));
             }
         });
     }
 
-    fn complete(&self, h: HWND) {
-        let Some((mut job, result)) = self.result.lock().ok().and_then(|mut s| s.take()) else {
-            return;
-        };
+    fn queue_refresh(&self, primary: Option<Id>) {
+        let mut next = self.refresh_after.borrow_mut();
+        let ids = next.get_or_insert_with(Vec::new);
+        if let Some(id) = primary
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+
+    fn handle_event(&self, h: HWND) {
+        let event = ffi::lock_unpoison(&self.mailbox).pop_front();
+        match event {
+            Some(Event::Opened(row)) => {
+                self.pending.set(false);
+                let mut site = self.settings(h);
+                let mut rows = self.sessions.take();
+                site.last = Some(row.info.id);
+                if let Some(entry) = rows.iter_mut().find(|r| r.info.id == row.info.id) {
+                    *entry = row;
+                } else {
+                    rows.push(row);
+                }
+                self.set_rows(h, rows, site.last);
+                self.drafts.borrow_mut()[usize::from(site.ssh)] = site.clone();
+                self.history.borrow_mut().remember(site);
+                self.status.replace(
+                    if save(&self.history.borrow()).is_ok() {
+                        tr("Session connected", "会话已连接")
+                    } else {
+                        tr("Connected · preferences not saved", "已连接 · 未保存偏好")
+                    }
+                    .into(),
+                );
+                self.update(h);
+            }
+            Some(Event::Closed {
+                generation,
+                primary,
+                error,
+            }) => {
+                self.active_viewers.set(self.active_viewers.get() - 1);
+                if !self.launcher_closed.get() && generation == self.generation.get() {
+                    self.queue_refresh(primary);
+                    if let Some(e) = error {
+                        show_anyhow_error(&e);
+                    }
+                }
+            }
+            Some(Event::Finished(done)) => {
+                let (job, result) = *done;
+                if matches!(job.action, Action::Open(_) | Action::Create { .. }) {
+                    self.active_viewers.set(self.active_viewers.get() - 1);
+                    // A desktop may have been created before its attachment failed.
+                    if matches!(job.action, Action::Create { .. }) {
+                        self.queue_refresh(None);
+                    }
+                }
+                self.complete(h, job, result);
+            }
+            None => return,
+        }
+        if self.launcher_closed.get() {
+            if self.active_viewers.get() == 0 {
+                // SAFETY: last viewer exited and this is the owner thread.
+                unsafe {
+                    DestroyWindow(h);
+                }
+            }
+        } else if !self.pending.get()
+            && self.linked.get()
+            && self.refresh_after.borrow().is_some()
+            && let Err(e) = self.start(h, REFRESH)
+        {
+            show_anyhow_error(&e);
+        }
+    }
+
+    fn complete(&self, h: HWND, mut job: Job, result: Result<Reply>) {
         self.pending.set(false);
         match result {
             Err(e) => {
@@ -2064,9 +2161,7 @@ impl Launcher {
                 }
             }
             Ok(reply) => {
-                let viewer_error = reply.viewer_error;
                 set(h, PASSWORD, "");
-                let list = item(h, LIST);
                 let mut site = job.site;
                 if let Some(mut direct) = reply.paired {
                     direct.desktop_profile.clone_from(&site.desktop_profile);
@@ -2098,24 +2193,7 @@ impl Launcher {
                 self.active.replace(Some(job.connection));
                 self.force_password
                     .set(job.mode == Login::Password && !site.remember_device);
-                let selected = reply.selected.or(site.last);
-                let index = reply
-                    .sessions
-                    .iter()
-                    .position(|s| Some(s.info.id) == selected)
-                    .unwrap_or(0);
-                // SAFETY: reset before replacing the backing catalog. LB_ADDSTRING
-                // copies each label; no pointers are retained after the call.
-                unsafe {
-                    SendMessageW(list, LB_RESETCONTENT, 0, 0);
-                }
-                let labels: Vec<_> = reply.sessions.iter().map(|s| wide(&s.info.name)).collect();
-                if text_of(h, NAME) == *self.suggested.borrow() {
-                    let next = suggested_name(tr("My desktop", "我的桌面"), &reply.sessions);
-                    set(h, NAME, &next);
-                    self.suggested.replace(next);
-                }
-                self.sessions.replace(reply.sessions);
+                self.set_rows(h, reply.sessions, site.last);
                 let invalid_profile = !reply.catalog.profiles.is_empty()
                     && !self.new_profile.borrow().is_empty()
                     && !reply
@@ -2137,25 +2215,12 @@ impl Launcher {
                 }
                 self.canvas.set(reply.canvas);
                 self.catalog.replace(reply.catalog);
-                unsafe {
-                    for label in &labels {
-                        SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
-                    }
-                    if !labels.is_empty() {
-                        SendMessageW(list, LB_SETCURSEL, index, 0);
-                    }
-                }
                 self.linked.set(true);
                 site.last = self.selected(h).map(|s| s.info.id);
                 self.drafts.borrow_mut()[usize::from(site.ssh)] = site.clone();
                 self.history.borrow_mut().remember(site);
                 self.status.replace(
-                    if viewer_error.is_some() {
-                        tr(
-                            "Session disconnected · list refreshed",
-                            "会话已断开 · 会话列表已刷新",
-                        )
-                    } else if save(&self.history.borrow()).is_err() {
+                    if save(&self.history.borrow()).is_err() {
                         tr("Loaded · preferences not saved", "已加载 · 未保存偏好")
                     } else {
                         tr("Sessions loaded", "已获取会话")
@@ -2163,23 +2228,48 @@ impl Launcher {
                     .into(),
                 );
                 self.update(h);
-                if self.launcher_closed.get() && self.active_viewers.load(Ordering::Acquire) == 0 {
-                    // SAFETY: all active viewers exited while launcher was hidden.
-                    unsafe {
-                        DestroyWindow(h);
-                    }
-                    return;
-                }
-                if !self.launcher_closed.get() {
-                    // SAFETY: restore the launcher after closing the desktop.
+                if !self.launcher_closed.get() && !matches!(job.action, Action::AfterClose(_)) {
+                    // SAFETY: never steal focus from a viewer during a background refresh.
                     unsafe {
                         SetForegroundWindow(h);
-                        SetFocus(item(h, if labels.is_empty() { NAME } else { LIST }));
-                    }
-                    if let Some(err) = viewer_error {
-                        show_anyhow_error(&err);
+                        SetFocus(item(
+                            h,
+                            if self.sessions.borrow().is_empty() {
+                                NAME
+                            } else {
+                                LIST
+                            },
+                        ));
                     }
                 }
+            }
+        }
+    }
+
+    fn set_rows(&self, h: HWND, sessions: Vec<ClusterInfo>, selected: Option<Id>) {
+        let list = item(h, LIST);
+        let index = sessions
+            .iter()
+            .position(|s| Some(s.info.id) == selected)
+            .unwrap_or(0);
+        // SAFETY: reset before replacing the backing catalog. LB_ADDSTRING
+        // copies each label; no pointers are retained after the call.
+        unsafe {
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        }
+        let labels: Vec<_> = sessions.iter().map(|s| wide(&s.info.name)).collect();
+        if text_of(h, NAME) == *self.suggested.borrow() {
+            let next = suggested_name(tr("My desktop", "我的桌面"), &sessions);
+            set(h, NAME, &next);
+            self.suggested.replace(next);
+        }
+        self.sessions.replace(sessions);
+        unsafe {
+            for label in &labels {
+                SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
+            }
+            if !labels.is_empty() {
+                SendMessageW(list, LB_SETCURSEL, index, 0);
             }
         }
     }
@@ -2951,11 +3041,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     0
                 }
                 FINISHED => {
-                    ui.complete(h);
+                    ui.handle_event(h);
                     0
                 }
                 MFA_REQUEST => {
-                    if let Some((challenge, tx)) = ffi::lock_unpoison(&ui.mfa).take() {
+                    let prompt = ffi::lock_unpoison(&ui.mfa).take();
+                    if let Some((challenge, tx)) = prompt {
                         let owner = if IsWindowVisible(h) != 0 {
                             h
                         } else {
@@ -2963,12 +3054,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         };
                         let answer = dialog::prompt_challenge(owner, &challenge);
                         let _ = tx.try_send(answer);
-                    }
-                    0
-                }
-                VIEWER_EXITED => {
-                    if ui.launcher_closed.get() && ui.active_viewers.load(Ordering::Acquire) == 0 {
-                        DestroyWindow(h);
                     }
                     0
                 }
@@ -2999,7 +3084,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 WM_ERASEBKGND => 1,
                 WM_CLOSE => {
-                    if ui.active_viewers.load(Ordering::Acquire) > 0 {
+                    if ui.active_viewers.get() > 0 {
                         ui.launcher_closed.set(true);
                         ShowWindow(h, SW_HIDE);
                     } else {
@@ -3079,10 +3164,13 @@ pub fn run() -> Result<()> {
         remember: Cell::new(true),
         force_password: Cell::new(false),
         list_proc: Cell::new(None),
-        active_viewers: Arc::new(AtomicUsize::new(0)),
+        active_viewers: Cell::new(0),
+        generation: Cell::new(0),
+        refresh_after: RefCell::new(None),
         launcher_closed: Cell::new(false),
-        result: Arc::new(Mutex::new(None)),
+        mailbox: Arc::default(),
         mfa: Arc::new(Mutex::new(None)),
+        mfa_serial: Arc::default(),
         status: RefCell::new(String::new()),
     });
     // SAFETY: all pointers are valid through creation, and the Box remains

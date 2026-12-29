@@ -41,6 +41,27 @@ const BASELINE_READY: u32 = WM_APP + 8;
 const RECONNECT_STATUS: u32 = WM_APP + 9;
 const HOOK_KEY: u32 = WM_APP + 10;
 const SIZE_SETTLED: usize = 62;
+const RETRY_PAINT: usize = 63;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PaintState {
+    First,
+    Confirm,
+    Occluded,
+    Visible,
+}
+
+impl PaintState {
+    fn after_present(self, visible: bool) -> Self {
+        if !visible {
+            Self::Occluded
+        } else if self == Self::First {
+            Self::Confirm
+        } else {
+            Self::Visible
+        }
+    }
+}
 
 const GRAB_TAB: u8 = 1 << 0;
 const GRAB_ESC: u8 = 1 << 1;
@@ -211,6 +232,7 @@ struct Window {
     d3d_root_dirty: RefCell<Option<Vec<Rect>>>,
     d3d_layer_dirty: RefCell<Option<LayerDirtyMap>>,
     renderer: RefCell<d3d11::Renderer>,
+    paint_state: Cell<PaintState>,
     paint_buf: RefCell<Vec<u8>>,
     key_hook: RefCell<Option<ffi::KeyboardHookGuard>>,
     access: Cell<Option<ShadowAccess>>,
@@ -1098,6 +1120,7 @@ impl Window {
         self.invalidate_updates(hwnd);
         let begin = self.shared.log.as_ref().map(|_| Instant::now());
         let mut drawn = None;
+        let mut presented = None;
         let active_desktop = ffi::lock_unpoison(&self.shared.active_desktop).clone();
         // SAFETY: BeginPaint and EndPaint are paired on WM_PAINT. We hold the
         // Desktop RwLock read guard only long enough to copy/resample the visible
@@ -1217,7 +1240,7 @@ impl Window {
                                         h: (p.bottom - p.top) as u32,
                                     },
                                 });
-                            if let Err(err) = self.renderer.borrow_mut().present(
+                            match self.renderer.borrow_mut().present(
                                 hwnd,
                                 cr.right as u32,
                                 cr.bottom as u32,
@@ -1228,17 +1251,19 @@ impl Window {
                                 vp_h,
                                 paint_rect,
                             ) {
-                                d3d_err = Some(err);
-                            } else {
-                                let sampled = if !self.dirty.get() {
-                                    v.source.w.saturating_mul(v.source.h)
-                                } else if d3d_uploaded > 0 {
-                                    d3d_uploaded
-                                } else {
-                                    source_clip(v, p.left, p.top, p.right, p.bottom)
-                                        .map_or(1, |r| r.size.w.saturating_mul(r.size.h))
-                                };
-                                d3d_drawn = Some((frame_no, true, sampled));
+                                Err(err) => d3d_err = Some(err),
+                                Ok(visible) => {
+                                    presented = Some(visible);
+                                    let sampled = if !self.dirty.get() {
+                                        v.source.w.saturating_mul(v.source.h)
+                                    } else if d3d_uploaded > 0 {
+                                        d3d_uploaded
+                                    } else {
+                                        source_clip(v, p.left, p.top, p.right, p.bottom)
+                                            .map_or(1, |r| r.size.w.saturating_mul(r.size.h))
+                                    };
+                                    d3d_drawn = Some((frame_no, visible, sampled));
+                                }
                             }
                         }
                         if let Some(err) = d3d_err {
@@ -1457,6 +1482,9 @@ impl Window {
                             }
                         }
                         drawn = Some((frame_no, lines > 0, sampled));
+                        if lines > 0 {
+                            presented = Some(true);
+                        }
                     } else {
                         FillRect(dc, &ps.rcPaint, bg);
                     }
@@ -1535,6 +1563,23 @@ impl Window {
             }
             EndPaint(hwnd, &ps);
         }
+        if let Some(visible) = presented {
+            let before = self.paint_state.get();
+            let after = before.after_present(visible);
+            self.paint_state.set(after);
+            // Even a static first frame must survive a window that is still
+            // being mapped by the guest compositor. No permanent idle poll.
+            if after != before {
+                // SAFETY: timer owned and dispatched by this HWND's UI thread.
+                unsafe {
+                    if after == PaintState::Visible {
+                        KillTimer(hwnd, RETRY_PAINT);
+                    } else {
+                        SetTimer(hwnd, RETRY_PAINT, 200, None);
+                    }
+                }
+            }
+        }
         if let (Some(log), Some(begin), Some((frame, success, sampled))) =
             (&self.shared.log, begin, drawn)
         {
@@ -1579,6 +1624,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     0
                 }
                 BASELINE_READY => {
+                    KillTimer(hwnd, RETRY_PAINT);
+                    w.paint_state.set(PaintState::First);
                     if let Some(dlp) = ffi::lock_unpoison(&w.shared.reconnected_dlp).take() {
                         w.dlp.set(dlp);
                         w.actions.set_dlp(hwnd, dlp);
@@ -1636,6 +1683,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     KillTimer(hwnd, SIZE_SETTLED);
                     if w.layout.scale() == Scale::Follow {
                         w.match_window(hwnd);
+                    }
+                    0
+                }
+                WM_TIMER if wp == RETRY_PAINT => {
+                    let state = w.paint_state.get();
+                    if state == PaintState::Occluded
+                        && !w.shared.minimized.load(Ordering::Acquire)
+                        && !w.renderer.borrow_mut().resume_after_occlusion()
+                    {
+                        return 0;
+                    }
+                    KillTimer(hwnd, RETRY_PAINT);
+                    if matches!(state, PaintState::Occluded | PaintState::Confirm) {
+                        w.paint_state.set(PaintState::Visible);
+                        InvalidateRect(hwnd, null(), 0);
                     }
                     0
                 }
@@ -1798,6 +1860,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     0
                 }
                 WM_ACTIVATE => {
+                    if (wp & 0xffff) != WA_INACTIVE as usize {
+                        w.actions.activate_clipboard(hwnd);
+                    }
                     w.sync_keyboard_hook(hwnd);
                     DefWindowProcW(hwnd, msg, wp, lp)
                 }
@@ -1818,6 +1883,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     0
                 }
                 WM_DESTROY => {
+                    KillTimer(hwnd, RETRY_PAINT);
+                    w.actions.release_clipboard(hwnd);
                     w.destroying.set(true);
                     w.renderer.borrow_mut().shutdown();
                     w.sync_keyboard_hook(hwnd);
@@ -2084,6 +2151,9 @@ async fn frames(
             unsafe {
                 if PostMessageW(window as HWND, FRAME_READY, 0, 0) == 0 {
                     shared.wake_pending.store(false, Ordering::Release);
+                    // A quiet desktop might never produce another wake-up.
+                    // WM_PAINT also drains the committed damage.
+                    InvalidateRect(window as HWND, null(), 0);
                 }
             }
         }
@@ -2437,6 +2507,7 @@ pub fn open(
     log_path: Option<std::path::PathBuf>,
     depth: Option<u8>,
     paint_full: bool,
+    opened: impl FnOnce(xb_protocol::control::Info),
 ) -> Result<()> {
     let inline = std::env::var("XBRIDGE_INPUT").as_deref() == Ok("inline");
     let depth = match depth {
@@ -2575,6 +2646,7 @@ pub fn open(
         d3d_root_dirty: RefCell::new(None),
         d3d_layer_dirty: RefCell::new(None),
         renderer: RefCell::new(d3d11::Renderer::default()),
+        paint_state: Cell::new(PaintState::First),
         paint_buf: RefCell::new(Vec::new()),
         key_hook: RefCell::new(None),
         access: Cell::new(access),
@@ -2629,6 +2701,7 @@ pub fn open(
         UpdateWindow(h);
         h
     };
+    opened(view.session.clone());
     let window = hwnd as usize;
     let shared = w.shared.clone();
     let worker = runtime.spawn(async move {
@@ -2661,4 +2734,21 @@ pub fn open(
     }
     result?;
     ui
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PaintState::*;
+
+    #[test]
+    fn first_paint_recovers_without_another_network_frame() {
+        // A quiet first paint gets one confirmation. Regular traffic cancels it.
+        assert_eq!(First.after_present(true), Confirm);
+        assert_eq!(Confirm.after_present(true), Visible);
+        assert_eq!(Visible.after_present(true), Visible);
+        for before in [First, Confirm, Visible, Occluded] {
+            assert_eq!(before.after_present(false), Occluded);
+        }
+        assert_eq!(Occluded.after_present(true), Visible);
+    }
 }

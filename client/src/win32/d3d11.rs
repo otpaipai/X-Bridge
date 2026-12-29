@@ -48,11 +48,11 @@ use windows::{
                     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
-                DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_DISCARD,
-                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_EFFECT_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2,
-                IDXGISwapChain, IDXGISwapChain1,
+                DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT,
+                DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                IDXGIDevice, IDXGIFactory2, IDXGISwapChain, IDXGISwapChain1,
             },
         },
     },
@@ -979,7 +979,29 @@ fn create_pixel_shader(
     ps.ok_or_else(|| format!("missing pixel shader ({label})"))
 }
 
-fn create_device(allow_software: bool) -> Result<DeviceState, String> {
+// Guest display drivers can expose a hardware D3D device even when the
+// host doesn't reliably display its windowed swap chain. Match the adapter,
+// not the VM, so a passed-through GPU still gets accelerated rendering.
+fn guest_display(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "vmware svga",
+        "virtualbox graphics",
+        "virtualbox wddm",
+        "parallels display",
+        "virtio gpu",
+        "virtio-gpu",
+        "red hat qxl",
+        "hyper-v video",
+        "hyper-v display",
+        "microsoft remote display adapter",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+fn create_device(pref: RenderPreference) -> Result<DeviceState, String> {
+    let allow_software = pref == RenderPreference::D3d11Warp;
     let libs = load_libs()?;
     let levels = [
         D3D_FEATURE_LEVEL_11_0,
@@ -1042,6 +1064,9 @@ fn create_device(allow_software: bool) -> Result<DeviceState, String> {
     let adapter1: IDXGIAdapter1 = adapter.cast().map_err(|e| format!("IDXGIAdapter1: {e}"))?;
     let desc = unsafe { adapter1.GetDesc1() }.map_err(|e| format!("GetDesc1: {e}"))?;
     let adapter_name = decode_utf16z(&desc.Description);
+    if pref == RenderPreference::Auto && guest_display(&adapter_name) {
+        return Err(format!("virtual display ({adapter_name})"));
+    }
     if !allow_software
         && is_software_adapter(desc.VendorId, desc.DeviceId, desc.Flags, &adapter_name)
     {
@@ -2349,8 +2374,7 @@ impl Renderer {
             self.fallback_reason = Some("Wine environment".to_owned());
             return false;
         }
-        let allow_software = self.pref == RenderPreference::D3d11Warp;
-        match create_device(allow_software) {
+        match create_device(self.pref) {
             Ok(state) => {
                 self.state = Some(state);
                 self.fallback_reason = None;
@@ -2411,6 +2435,22 @@ impl Renderer {
         state.sync_layers(epoch, desktop, layer_dirty)
     }
 
+    /// Only probe after an actual occluded present. A device loss here
+    /// needs a full GDI repaint even if the remote desktop is now idle.
+    pub fn resume_after_occlusion(&mut self) -> bool {
+        if let Some(sc) = self.state.as_ref().and_then(|s| s.swapchain.as_ref()) {
+            // SAFETY: this is the window thread's live swap chain. TEST does not flip.
+            let hr = unsafe { sc.Present(0, DXGI_PRESENT_TEST) };
+            if hr == DXGI_STATUS_OCCLUDED {
+                return false;
+            }
+            if hr.is_err() {
+                self.handle_runtime_error(format!("Present test failed: 0x{:08x}", hr.0 as u32));
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
@@ -2423,13 +2463,15 @@ impl Renderer {
         vp_w: i32,
         vp_h: i32,
         paint_rect: Option<Rect>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(state) = &mut self.state else {
             return Err("D3D11 device unavailable".to_owned());
         };
         state.present(
             hwnd, client_w, client_h, v, vp_x, vp_y, vp_w, vp_h, paint_rect,
-        )
+        )?;
+        // Present and Present1 both invalidate the baseline on OCCLUDED.
+        Ok(state.swap_baseline_valid)
     }
 
     pub fn summary(&self) -> String {
@@ -2452,6 +2494,25 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_distinguishes_emulated_displays_from_passthrough_gpus() {
+        for name in [
+            "VMware SVGA 3D",
+            "VirtualBox Graphics Adapter (WDDM)",
+            "Red Hat VirtIO GPU DOD controller",
+            "Microsoft Hyper-V Video",
+        ] {
+            assert!(guest_display(name));
+        }
+        for name in [
+            "NVIDIA RTX A5000",
+            "Intel(R) UHD Graphics 770",
+            "AMD Radeon Pro W6600",
+        ] {
+            assert!(!guest_display(name));
+        }
+    }
 
     #[test]
     fn shader_has_no_sin_calls() {
@@ -3052,7 +3113,7 @@ mod tests {
 
     #[test]
     fn first_present_swapchain_detach_and_hwnd_rebuild_preserve_layers() {
-        let mut state = create_device(true).expect("D3D11-WARP device");
+        let mut state = create_device(RenderPreference::D3d11Warp).expect("D3D11-WARP device");
         let (desktop, layer_handle) = build_layered_desktop(1, [255, 0, 0, 255], [0, 0, 255, 255]);
         let (size, root_pixels) = desktop.image().unwrap();
         let hwnd1 = TestWindow::new(64, 64);
