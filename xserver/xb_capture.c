@@ -118,7 +118,7 @@ static uint32_t mask_data[MAX_MASK_ROWS];
 /* Frame-local XBA1 alpha glyph staging buffers. */
 typedef struct {
     uint32_t offset, hash;
-    uint8_t width, height;
+    uint8_t width, height, subpixel;
 } AlphaDefMeta;
 static unsigned char alpha_defs_buf[MAX_ALPHA_GLYPH_BYTES];
 static unsigned char alpha_runs_buf[MAX_ALPHA_GLYPH_BYTES];
@@ -146,6 +146,12 @@ typedef struct {
     Bool opaque;
     uint32_t clip_offset, clip_count;
 } PrevLayerScene;
+typedef struct {
+    WindowPtr win;
+    XID wid;
+    XID ccw_id;
+} AutoRedir;
+static AutoRedir auto_redirs[MAX_COMPOSITE_LAYERS];
 static Layer layers[MAX_COMPOSITE_LAYERS];
 static LayerDrop pending_layer_drops[MAX_LAYER_DROPS];
 static PrevLayerScene prev_scene[MAX_COMPOSITE_LAYERS];
@@ -426,13 +432,78 @@ forget_all_layers(Bool queue_drop)
         pending_layer_drop_count = 0;
 }
 
+static AutoRedir *
+find_auto_redir_by_win(WindowPtr win)
+{
+    if (!win)
+        return NULL;
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i)
+        if (auto_redirs[i].win == win && auto_redirs[i].ccw_id != None)
+            return &auto_redirs[i];
+    return NULL;
+}
+
+static void
+record_auto_redir(WindowPtr win, XID ccw_id)
+{
+    if (!win || ccw_id == None)
+        return;
+    AutoRedir *existing = find_auto_redir_by_win(win);
+    if (existing) {
+        existing->wid = win->drawable.id;
+        existing->ccw_id = ccw_id;
+        return;
+    }
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
+        if (!auto_redirs[i].win) {
+            auto_redirs[i] = (AutoRedir){
+                .win = win,
+                .wid = win->drawable.id,
+                .ccw_id = ccw_id,
+            };
+            return;
+        }
+    }
+}
+
+void
+xb_auto_redir_forget_win(WindowPtr win)
+{
+    if (!win)
+        return;
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
+        if (auto_redirs[i].win == win)
+            auto_redirs[i] = (AutoRedir){0};
+    }
+}
+
+static Bool
+eligible_auto_redir_win(WindowPtr win)
+{
+    if (!win || !win->viewable || !win->parent ||
+        win->parent != win->drawable.pScreen->root ||
+        win->drawable.class == InputOnly ||
+        win->redirectDraw != RedirectDrawNone ||
+        win->drawable.depth != 24 ||
+        win->drawable.bitsPerPixel != 32)
+        return FALSE;
+    unsigned bw = (unsigned)win->borderWidth;
+    unsigned pw = (unsigned)win->drawable.width + (bw << 1);
+    unsigned ph = (unsigned)win->drawable.height + (bw << 1);
+    if (win->drawable.width < 2 || win->drawable.height < 2 ||
+        pw < 2 || ph < 2 || pw > XB_MAX_SIDE || ph > XB_MAX_SIDE ||
+        (size_t)pw * (size_t)ph > MAX_PIXELS)
+        return FALSE;
+    return TRUE;
+}
+
 static Bool
 layer_pixmap_ok(WindowPtr win, PixmapPtr pix)
 {
     if (!win || !pix || !objects[0].pix || pix == objects[0].pix)
         return FALSE;
     if (!win->parent || win->parent != win->drawable.pScreen->root ||
-        win->drawable.class == InputOnly || win->redirectDraw != RedirectDrawManual)
+        win->drawable.class == InputOnly || win->redirectDraw == RedirectDrawNone)
         return FALSE;
     unsigned d = pix->drawable.depth;
     if ((d != 24 && d != 32) || pix->drawable.bitsPerPixel != 32)
@@ -444,15 +515,27 @@ layer_pixmap_ok(WindowPtr win, PixmapPtr pix)
     return TRUE;
 }
 
+static inline Bool
+layer_is_opaque(WindowPtr win, PixmapPtr pix)
+{
+    return (win && win->redirectDraw == RedirectDrawAutomatic) ||
+           (pix && pix->drawable.depth == 24);
+}
+
 static Layer *
 enroll_layer(WindowPtr win, PixmapPtr pix)
 {
     if (!layer_pixmap_ok(win, pix) || generation == UINT32_MAX)
         return NULL;
+    Bool opaque = layer_is_opaque(win, pix);
     Layer *existing = find_layer_by_pix(pix);
     if (existing) {
         existing->win = win;
-        return existing;
+        if (existing->opaque != opaque) {
+            forget_layer(existing, TRUE);
+        } else {
+            return existing;
+        }
     }
     size_t sz = (size_t)pix->drawable.width * (size_t)pix->drawable.height * 4U;
     if (sz > RESOURCE_BUDGET || tracked_bytes > RESOURCE_BUDGET - sz)
@@ -479,7 +562,7 @@ enroll_layer(WindowPtr win, PixmapPtr pix)
         .pix = pix,
         .id = (uint32_t)(free_slot - layers) + 1U,
         .gen = 0,
-        .opaque = (pix->drawable.depth == 24),
+        .opaque = opaque,
         .announced = FALSE,
         .damage = dmg,
     };
@@ -491,7 +574,8 @@ enroll_layer(WindowPtr win, PixmapPtr pix)
 static uint8_t
 layer_opacity(WindowPtr win)
 {
-    if (!win || !win->optional || !win->optional->userProps)
+    if (!win || win->redirectDraw == RedirectDrawAutomatic ||
+        !win->optional || !win->optional->userProps)
         return 255;
     Atom atom = MakeAtom("_NET_WM_WINDOW_OPACITY",
                          sizeof("_NET_WM_WINDOW_OPACITY") - 1, FALSE);
@@ -517,7 +601,7 @@ xb_layer_alloc(WindowPtr win)
         return;
     PixmapPtr pix = win->drawable.pScreen->GetWindowPixmap(win);
     if (!layer_pixmap_ok(win, pix)) {
-        if (win->redirectDraw == RedirectDrawManual && win->drawable.class != InputOnly)
+        if (win->redirectDraw != RedirectDrawNone && win->drawable.class != InputOnly)
             layers_need_fallback = TRUE;
         return;
     }
@@ -537,7 +621,7 @@ xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap)
     if (!win->parent || win->parent != win->drawable.pScreen->root)
         return;
     if (!layer_pixmap_ok(win, new_pixmap)) {
-        if (win->redirectDraw == RedirectDrawManual && win->drawable.class != InputOnly)
+        if (win->redirectDraw != RedirectDrawNone && win->drawable.class != InputOnly)
             layers_need_fallback = TRUE;
         return;
     }
@@ -556,6 +640,287 @@ xb_layer_drop(WindowPtr win)
         forget_layer(L, TRUE);
         signal_change();
     }
+}
+
+Bool
+xb_comp_suppress_auto_update(WindowPtr win)
+{
+    if (!with_layers || !slot || publishing || layers_in_fallback ||
+        layers_need_fallback || noCompositeExtension || !win ||
+        !win->parent || win->parent != win->drawable.pScreen->root ||
+        win->redirectDraw != RedirectDrawAutomatic)
+        return FALSE;
+    if (xb_external_compositor_active(win->parent))
+        return FALSE;
+    return find_layer_by_win(win) != NULL;
+}
+
+void
+xb_overlay_auto_layers_for_getimage(DrawablePtr pDraw, int x, int y,
+                                    int width, int height, int format,
+                                    unsigned long planemask, char *buf,
+                                    long stride)
+{
+    if (!with_layers || !slot || publishing || layers_in_fallback ||
+        layers_need_fallback || noCompositeExtension ||
+        !pDraw || pDraw->type != DRAWABLE_WINDOW || format != ZPixmap ||
+        !buf || width <= 0 || height <= 0 || stride <= 0 ||
+        pDraw->depth != 24 || pDraw->bitsPerPixel != 32)
+        return;
+    ScreenPtr screen = pDraw->pScreen;
+    WindowPtr root = screen ? screen->root : NULL;
+    if (!root || !objects[0].pix ||
+        screen->GetWindowPixmap((WindowPtr)pDraw) != objects[0].pix ||
+        xb_external_compositor_active(root))
+        return;
+    unsigned long pm = planemask & RGB;
+    if (!pm)
+        return;
+    int sx = pDraw->x + x;
+    int sy = pDraw->y + y;
+    BoxRec req = { sx, sy, sx + width, sy + height };
+    RegionRec req_rgn;
+    RegionInit(&req_rgn, &req, 1);
+    uint32_t row_tmp[256];
+
+    for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
+        if (!win->viewable || win->drawable.class == InputOnly ||
+            win->redirectDraw != RedirectDrawAutomatic)
+            continue;
+        Layer *L = find_layer_by_win(win);
+        if (!L || !L->pix)
+            continue;
+        PixmapPtr pix = L->pix;
+        if ((pix->drawable.depth != 24 && pix->drawable.depth != 32) ||
+            pix->drawable.bitsPerPixel != 32)
+            continue;
+        RegionRec vis;
+        if (!compute_layer_vis(root, win, pix, &req_rgn, &vis)) {
+            RegionUninit(&vis);
+            continue;
+        }
+        int nrect = RegionNumRects(&vis);
+        BoxPtr cb = RegionRects(&vis);
+        for (int i = 0; i < nrect; ++i, ++cb) {
+            int cw = cb->x2 - cb->x1;
+            int ch = cb->y2 - cb->y1;
+            int srcx0 = cb->x1 - pix->screen_x;
+            int srcy0 = cb->y1 - pix->screen_y;
+            if (cw <= 0 || ch <= 0 || srcx0 < 0 || srcy0 < 0 ||
+                srcx0 + cw > (int)pix->drawable.width ||
+                srcy0 + ch > (int)pix->drawable.height)
+                continue;
+            for (int ry = 0; ry < ch; ++ry) {
+                unsigned char *dst_row = (unsigned char *)buf +
+                    (long)(cb->y1 - sy + ry) * stride +
+                    (long)(cb->x1 - sx) * 4L;
+                int rx = 0;
+                while (rx < cw) {
+                    int chunk = cw - rx;
+                    if (chunk > 256)
+                        chunk = 256;
+                    screen->GetImage(&pix->drawable, srcx0 + rx, srcy0 + ry,
+                                     chunk, 1, ZPixmap, RGB, (char *)row_tmp);
+                    unsigned char *dp = dst_row + (size_t)rx * 4U;
+                    if (pm == RGB) {
+                        for (int px = 0; px < chunk; ++px) {
+                            uint32_t dv, sv;
+                            memcpy(&dv, dp + (size_t)px * 4U, 4);
+                            sv = row_tmp[px];
+                            dv = (dv & ~RGB) | (sv & RGB);
+                            memcpy(dp + (size_t)px * 4U, &dv, 4);
+                        }
+                    } else {
+                        for (int px = 0; px < chunk; ++px) {
+                            uint32_t dv, sv;
+                            memcpy(&dv, dp + (size_t)px * 4U, 4);
+                            sv = row_tmp[px];
+                            dv = (dv & ~(uint32_t)pm) | (sv & (uint32_t)pm);
+                            memcpy(dp + (size_t)px * 4U, &dv, 4);
+                        }
+                    }
+                    rx += chunk;
+                }
+            }
+        }
+        RegionUninit(&vis);
+    }
+    RegionUninit(&req_rgn);
+}
+
+static inline Bool
+shm_row_differs(const unsigned char *src, const unsigned char *dst,
+                size_t width_px, Bool mask_alpha)
+{
+    if (!mask_alpha)
+        return memcmp(src, dst, width_px * 4U) != 0;
+    size_t i = 0;
+    const uint64_t m64 = 0x00ffffff00ffffffULL;
+    for (; i + 2U <= width_px; i += 2U) {
+        uint64_t sv, dv;
+        memcpy(&sv, src + i * 4U, 8);
+        memcpy(&dv, dst + i * 4U, 8);
+        if ((sv & m64) != (dv & m64))
+            return TRUE;
+    }
+    if (i < width_px) {
+        uint32_t sv, dv;
+        memcpy(&sv, src + i * 4U, 4);
+        memcpy(&dv, dst + i * 4U, 4);
+        if ((sv & RGB) != (dv & RGB))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static inline void
+shm_copy_row(unsigned char *dst, const unsigned char *src,
+             size_t width_px, Bool mask_alpha)
+{
+    if (!mask_alpha) {
+        memcpy(dst, src, width_px * 4U);
+        return;
+    }
+    for (size_t i = 0; i < width_px; ++i) {
+        uint32_t sv, dv;
+        memcpy(&sv, src + i * 4U, 4);
+        memcpy(&dv, dst + i * 4U, 4);
+        dv = (dv & ~RGB) | (sv & RGB);
+        memcpy(dst + i * 4U, &dv, 4);
+    }
+}
+
+Bool
+xb_shm_put_image_fast(DrawablePtr pDraw, GCPtr pGC, int depth,
+                      unsigned int format, int total_w, int total_h,
+                      int src_x, int src_y, int src_w, int src_h,
+                      int dst_x, int dst_y, char *data)
+{
+    if (!slot || publishing || !pDraw || !pGC || !data)
+        return FALSE;
+    if (format != ZPixmap || (depth != 24 && depth != 32) ||
+        BitsPerPixel(depth) != 32 || pGC->alu != GXcopy)
+        return FALSE;
+    if (src_w <= 0 || src_h <= 0 || total_w <= 0 || total_h <= 0 ||
+        src_x < 0 || src_y < 0 ||
+        src_x + src_w > total_w || src_y + src_h > total_h)
+        return FALSE;
+    ScreenPtr screen = pDraw->pScreen;
+    if (!screen)
+        return FALSE;
+    PixmapPtr dst_pix = pDraw->type == DRAWABLE_WINDOW ?
+        screen->GetWindowPixmap((WindowPtr)pDraw) : (PixmapPtr)pDraw;
+    if (!dst_pix || !dst_pix->devPrivate.ptr || dst_pix->devKind <= 0 ||
+        dst_pix->drawable.bitsPerPixel != 32 || (dst_pix->devKind & 3) != 0)
+        return FALSE;
+    Bool is_root = (dst_pix == objects[0].pix);
+    Layer *L = is_root ? NULL : find_layer_by_pix(dst_pix);
+    if (!is_root && !L)
+        return FALSE;
+    Bool opaque = is_root ? TRUE : L->opaque;
+    Bool mask_alpha = (depth == 24 || dst_pix->drawable.depth == 24 || opaque);
+    uint32_t req_pm = mask_alpha ? RGB : 0xffffffffU;
+    if ((pGC->planemask & req_pm) != req_pm)
+        return FALSE;
+    if (!pGC->pCompositeClip || RegionBroken(pGC->pCompositeClip))
+        return FALSE;
+    if (RegionNumRects(pGC->pCompositeClip) == 0) {
+        cur_opcode = 0;
+        return TRUE;
+    }
+    if (RegionNumRects(pGC->pCompositeClip) != 1)
+        return FALSE;
+
+    BoxPtr clip = RegionExtents(pGC->pCompositeClip);
+    int dst_sx1 = pDraw->x + dst_x;
+    int dst_sy1 = pDraw->y + dst_y;
+    int dst_sx2 = dst_sx1 + src_w;
+    int dst_sy2 = dst_sy1 + src_h;
+    int ix1 = max(dst_sx1, (int)clip->x1);
+    int iy1 = max(dst_sy1, (int)clip->y1);
+    int ix2 = min(dst_sx2, (int)clip->x2);
+    int iy2 = min(dst_sy2, (int)clip->y2);
+    if (ix1 >= ix2 || iy1 >= iy2) {
+        cur_opcode = 0;
+        return TRUE;
+    }
+
+    int dx1 = ix1 - dst_pix->screen_x;
+    int dy1 = iy1 - dst_pix->screen_y;
+    int dx2 = ix2 - dst_pix->screen_x;
+    int dy2 = iy2 - dst_pix->screen_y;
+    if (dx1 < 0 || dy1 < 0 ||
+        dx2 > (int)dst_pix->drawable.width ||
+        dy2 > (int)dst_pix->drawable.height)
+        return FALSE;
+
+    int sx1 = src_x + (ix1 - dst_sx1);
+    int sy1 = src_y + (iy1 - dst_sy1);
+    int cw = dx2 - dx1;
+    int ch = dy2 - dy1;
+    if (sx1 < 0 || sy1 < 0 || sx1 + cw > total_w || sy1 + ch > total_h)
+        return FALSE;
+
+    size_t src_stride = (size_t)PixmapBytePad(total_w, depth);
+    size_t dst_stride = (size_t)dst_pix->devKind;
+    if (src_stride == 0 || (src_stride & 3U) != 0)
+        return FALSE;
+
+    uintptr_t src_start = (uintptr_t)data;
+    uintptr_t src_end = src_start + src_stride * (size_t)total_h;
+    uintptr_t dst_start = (uintptr_t)dst_pix->devPrivate.ptr;
+    uintptr_t dst_end = dst_start + dst_stride * (size_t)dst_pix->drawable.height;
+    if (!(src_end <= dst_start || dst_end <= src_start))
+        return FALSE;
+
+    const unsigned char *src_base = (const unsigned char *)data;
+    unsigned char *dst_base = (unsigned char *)dst_pix->devPrivate.ptr;
+    RegionRec changed_rgn;
+    RegionNull(&changed_rgn);
+    Bool any_changed = FALSE;
+
+    for (int ty = dy1 & ~63; ty < dy2; ty += 64) {
+        int ty1 = max(ty, dy1);
+        int ty2 = min(ty + 64, dy2);
+        for (int tx = dx1 & ~63; tx < dx2; tx += 64) {
+            int tx1 = max(tx, dx1);
+            int tx2 = min(tx + 64, dx2);
+            size_t tw = (size_t)(tx2 - tx1);
+            int first_y = -1, last_y = -1;
+            for (int y = ty1; y < ty2; ++y) {
+                int sy = sy1 + (y - dy1);
+                int sx = sx1 + (tx1 - dx1);
+                const unsigned char *sp = src_base + (size_t)sy * src_stride + (size_t)sx * 4U;
+                unsigned char *dp = dst_base + (size_t)y * dst_stride + (size_t)tx1 * 4U;
+                if (shm_row_differs(sp, dp, tw, mask_alpha)) {
+                    shm_copy_row(dp, sp, tw, mask_alpha);
+                    if (first_y < 0)
+                        first_y = y;
+                    last_y = y;
+                }
+            }
+            if (first_y >= 0) {
+                BoxRec tbox = { tx1, first_y, tx2, last_y + 1 };
+                RegionRec trgn;
+                RegionInit(&trgn, &tbox, 1);
+                RegionUnion(&changed_rgn, &changed_rgn, &trgn);
+                RegionUninit(&trgn);
+                any_changed = TRUE;
+            }
+        }
+    }
+
+    if (!any_changed) {
+        RegionUninit(&changed_rgn);
+        cur_opcode = 0;
+        return TRUE;
+    }
+
+    if (pDraw->type == DRAWABLE_WINDOW)
+        RegionTranslate(&changed_rgn, dst_pix->screen_x, dst_pix->screen_y);
+    DamageDamageRegion(pDraw, &changed_rgn);
+    RegionUninit(&changed_rgn);
+    return TRUE;
 }
 
 void
@@ -1415,9 +1780,15 @@ xb_alpha_glyphs(CARD8 op, PicturePtr pSrc, PicturePtr pDst,
         return;
     PictFormatShort mf_code = (PictFormatShort)(maskFormat->format |
                                                 ((CARD32)maskFormat->depth << 24));
-    if (mf_code != PICT_a8 || maskFormat->depth != 8 ||
-        (PICT_FORMAT_A(mf_code) != 0 && PICT_FORMAT_RGB(mf_code) != 0))
+    Bool is_subpixel = FALSE;
+    if (mf_code == PICT_a8 && maskFormat->depth == 8 &&
+        (PICT_FORMAT_A(mf_code) == 0 || PICT_FORMAT_RGB(mf_code) == 0)) {
+        is_subpixel = FALSE;
+    } else if (mf_code == PICT_a8r8g8b8 && maskFormat->depth == 32) {
+        is_subpixel = TRUE;
+    } else {
         return;
+    }
     if (pSrc->pDrawable || !pSrc->pSourcePict ||
         pSrc->pSourcePict->type != SourcePictTypeSolidFill ||
         pSrc->alphaMap || pSrc->transform || pSrc->componentAlpha)
@@ -1427,7 +1798,8 @@ xb_alpha_glyphs(CARD8 op, PicturePtr pSrc, PicturePtr pDst,
         return;
     if (!pDst->pDrawable || pDst->pDrawable->type != DRAWABLE_WINDOW ||
         (pDst->format != PICT_x8r8g8b8 && pDst->format != PICT_a8r8g8b8) ||
-        pDst->alphaMap || pDst->transform || pDst->componentAlpha ||
+        pDst->alphaMap || pDst->transform ||
+        (!is_subpixel && pDst->componentAlpha) ||
         !pDst->pCompositeClip || RegionBroken(pDst->pCompositeClip) ||
         RegionNumRects(pDst->pCompositeClip) != 1)
         return;
@@ -1538,24 +1910,45 @@ xb_alpha_glyphs(CARD8 op, PicturePtr pSrc, PicturePtr pDst,
                     goto reject;
             }
             PicturePtr gpict = GetGlyphPicture(glyph, pScreen);
-            if (!gpict || gpict->format != PICT_a8 ||
-                gpict->componentAlpha || gpict->alphaMap || gpict->transform ||
+            if (!gpict || gpict->alphaMap || gpict->transform ||
                 !gpict->pDrawable || gpict->pDrawable->type != DRAWABLE_PIXMAP ||
-                gpict->pDrawable->depth != 8 || gpict->pDrawable->bitsPerPixel != 8 ||
                 gpict->pDrawable->width != gw || gpict->pDrawable->height != gh ||
                 gpict->pDrawable->pScreen != pScreen)
                 goto reject;
-            int row_stride = PixmapBytePad((int)gw, 8);
-            if (row_stride <= 0 || row_stride > 64)
-                goto reject;
-            unsigned char tmp[64 * 64];
-            pScreen->GetImage(gpict->pDrawable, 0, 0, (int)gw, (int)gh,
-                              ZPixmap, 0xff, (char *)tmp);
-            unsigned char packed[64 * 64];
-            for (unsigned row = 0; row < gh; ++row)
-                memcpy(packed + row * gw, tmp + row * (unsigned)row_stride, gw);
-            size_t alpha_len = (size_t)gw * (size_t)gh;
-            uint32_t hval = fnv1a(packed, alpha_len, (uint8_t)gw, (uint8_t)gh);
+            unsigned char packed[64 * 64 * 4];
+            size_t alpha_len;
+            uint8_t raw_width = (uint8_t)gw;
+            if (!is_subpixel) {
+                if (gpict->format != PICT_a8 || gpict->componentAlpha ||
+                    gpict->pDrawable->depth != 8 || gpict->pDrawable->bitsPerPixel != 8)
+                    goto reject;
+                int row_stride = PixmapBytePad((int)gw, 8);
+                if (row_stride <= 0 || row_stride > 64)
+                    goto reject;
+                unsigned char tmp[64 * 64];
+                pScreen->GetImage(gpict->pDrawable, 0, 0, (int)gw, (int)gh,
+                                  ZPixmap, 0xff, (char *)tmp);
+                for (unsigned row = 0; row < gh; ++row)
+                    memcpy(packed + row * gw, tmp + row * (unsigned)row_stride, gw);
+                alpha_len = (size_t)gw * (size_t)gh;
+            } else {
+                if (gpict->format != PICT_a8r8g8b8 ||
+                    (!gpict->componentAlpha && !pDst->componentAlpha) ||
+                    gpict->pDrawable->depth != 32 || gpict->pDrawable->bitsPerPixel != 32)
+                    goto reject;
+                int row_stride = PixmapBytePad((int)gw, 32);
+                if (row_stride <= 0 || row_stride > 64 * 4)
+                    goto reject;
+                unsigned char tmp[64 * 64 * 4];
+                pScreen->GetImage(gpict->pDrawable, 0, 0, (int)gw, (int)gh,
+                                  ZPixmap, 0xffffffffUL, (char *)tmp);
+                size_t row_bytes = (size_t)gw * 4U;
+                for (unsigned row = 0; row < gh; ++row)
+                    memcpy(packed + row * row_bytes, tmp + row * (unsigned)row_stride, row_bytes);
+                alpha_len = row_bytes * (size_t)gh;
+                raw_width = (uint8_t)(gw | 0x80U);
+            }
+            uint32_t hval = fnv1a(packed, alpha_len, raw_width, (uint8_t)gh);
             uint32_t slot_idx = hval & (MAX_ALPHA_HASH - 1U);
             uint16_t found = UINT16_MAX;
             for (unsigned probe = 0; probe < MAX_ALPHA_HASH; ++probe) {
@@ -1565,6 +1958,7 @@ xb_alpha_glyphs(CARD8 op, PicturePtr pSrc, PicturePtr pDst,
                 uint16_t idx = entry - 1U;
                 AlphaDefMeta *m = &alpha_def_meta[idx];
                 if (m->hash == hval && m->width == gw && m->height == gh &&
+                    m->subpixel == (uint8_t)is_subpixel &&
                     !memcmp(alpha_defs_buf + m->offset + 4U, packed, alpha_len)) {
                     found = idx;
                     break;
@@ -1580,7 +1974,7 @@ xb_alpha_glyphs(CARD8 op, PicturePtr pSrc, PicturePtr pDst,
                 found = (uint16_t)alpha_defs++;
                 unsigned char *out = alpha_defs_buf + alpha_defs_len;
                 put_u16_le(out, found);
-                out[2] = (uint8_t)gw;
+                out[2] = raw_width;
                 out[3] = (uint8_t)gh;
                 memcpy(out + 4U, packed, alpha_len);
                 alpha_def_meta[found] = (AlphaDefMeta){
@@ -1588,6 +1982,7 @@ xb_alpha_glyphs(CARD8 op, PicturePtr pSrc, PicturePtr pDst,
                     .hash = hval,
                     .width = (uint8_t)gw,
                     .height = (uint8_t)gh,
+                    .subpixel = (uint8_t)is_subpixel,
                 };
                 alpha_defs_len += (uint32_t)rec_len;
                 alpha_hash[slot_idx] = (uint16_t)(found + 1U);
@@ -1799,9 +2194,15 @@ xb_request_done(void)
                 unsigned vis_idx = 0;
                 Bool dirty_scene = FALSE;
                 for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
-                    if (!win->viewable || win->drawable.class == InputOnly ||
-                        win->redirectDraw != RedirectDrawManual)
+                    if (!win->viewable || win->drawable.class == InputOnly)
                         continue;
+                    if (win->redirectDraw == RedirectDrawNone) {
+                        if (eligible_auto_redir_win(win)) {
+                            dirty_scene = TRUE;
+                            break;
+                        }
+                        continue;
+                    }
                     PixmapPtr pix = screen->GetWindowPixmap(win);
                     Layer *L = find_layer_by_pix(pix);
                     if (!L) {
@@ -2153,6 +2554,122 @@ layer_wire_budget(size_t root_bytes)
 }
 
 static Bool
+prepare_auto_redirects(WindowPtr root)
+{
+    if (!with_layers || noCompositeExtension || layers_in_fallback ||
+        layers_need_fallback || !root || xb_external_compositor_active(root))
+        return FALSE;
+    ScreenPtr screen = root->drawable.pScreen;
+    unsigned eligible_count = 0;
+    size_t budget = tracked_bytes;
+    WindowPtr to_redir[MAX_COMPOSITE_LAYERS];
+    unsigned n_to_redir = 0;
+
+    for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
+        if (!win->viewable || win->drawable.class == InputOnly)
+            continue;
+        size_t sz = 0;
+        if (win->redirectDraw == RedirectDrawNone) {
+            if (!eligible_auto_redir_win(win))
+                continue;
+            unsigned bw = (unsigned)win->borderWidth;
+            unsigned pw = (unsigned)win->drawable.width + (bw << 1);
+            unsigned ph = (unsigned)win->drawable.height + (bw << 1);
+            sz = (size_t)pw * (size_t)ph * 4U;
+            to_redir[n_to_redir++] = win;
+        } else {
+            PixmapPtr pix = screen->GetWindowPixmap(win);
+            if (!layer_pixmap_ok(win, pix)) {
+                layers_need_fallback = TRUE;
+                return FALSE;
+            }
+            if (!find_layer_by_pix(pix))
+                sz = (size_t)pix->drawable.width * (size_t)pix->drawable.height * 4U;
+        }
+        if (++eligible_count > MAX_COMPOSITE_LAYERS) {
+            layers_need_fallback = TRUE;
+            return FALSE;
+        }
+        if (sz > 0) {
+            if (sz > RESOURCE_BUDGET || budget > RESOURCE_BUDGET - sz) {
+                layers_need_fallback = TRUE;
+                return FALSE;
+            }
+            budget += sz;
+        }
+    }
+
+    for (unsigned i = 0; i < n_to_redir; ++i) {
+        WindowPtr win = to_redir[i];
+        XID ccw_id = xb_comp_auto_redirect(win);
+        if (ccw_id == None || win->redirectDraw != RedirectDrawAutomatic) {
+            if (ccw_id != None)
+                xb_comp_auto_unredirect(win, ccw_id);
+            layers_need_fallback = TRUE;
+            return FALSE;
+        }
+        record_auto_redir(win, ccw_id);
+        PixmapPtr pix = screen->GetWindowPixmap(win);
+        if (!enroll_layer(win, pix)) {
+            layers_need_fallback = TRUE;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static void
+flush_and_unredirect_auto_layers(WindowPtr root)
+{
+    typedef struct {
+        WindowPtr win;
+        XID wid;
+    } SavedWin;
+    SavedWin saved_auto[MAX_COMPOSITE_LAYERS];
+    unsigned n_saved_auto = 0;
+    AutoRedir saved_redirs[MAX_COMPOSITE_LAYERS];
+    unsigned n_saved_redirs = 0;
+
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
+        if (layers[i].pix && layers[i].win &&
+            layers[i].win->redirectDraw == RedirectDrawAutomatic) {
+            saved_auto[n_saved_auto++] = (SavedWin){
+                .win = layers[i].win,
+                .wid = layers[i].win->drawable.id,
+            };
+        }
+        if (auto_redirs[i].win && auto_redirs[i].ccw_id != None) {
+            saved_redirs[n_saved_redirs++] = auto_redirs[i];
+            auto_redirs[i] = (AutoRedir){0};
+        }
+    }
+
+    forget_all_layers(FALSE);
+    layers_in_fallback = TRUE;
+
+    for (unsigned i = 0; i < n_saved_redirs; ++i) {
+        WindowPtr found = NULL;
+        if (dixLookupWindow(&found, saved_redirs[i].wid, serverClient,
+                            DixReadAccess) == Success &&
+            found == saved_redirs[i].win) {
+            xb_comp_auto_unredirect(found, saved_redirs[i].ccw_id);
+        }
+    }
+    if (root && !xb_external_compositor_active(root)) {
+        for (unsigned i = 0; i < n_saved_auto; ++i) {
+            WindowPtr found = NULL;
+            if (dixLookupWindow(&found, saved_auto[i].wid, serverClient,
+                                DixReadAccess) == Success &&
+                found == saved_auto[i].win &&
+                found->viewable &&
+                found->redirectDraw == RedirectDrawAutomatic) {
+                xb_comp_flush_auto_layer(found);
+            }
+        }
+    }
+}
+
+static Bool
 layers_can_resume(WindowPtr root)
 {
     ScreenPtr screen = root->drawable.pScreen;
@@ -2164,23 +2681,35 @@ layers_can_resume(WindowPtr root)
     RegionInit(&clip, &box, 1);
     Bool ok = FALSE;
     for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
-        if (!win->viewable || win->drawable.class == InputOnly ||
-            win->redirectDraw != RedirectDrawManual)
+        if (!win->viewable || win->drawable.class == InputOnly)
             continue;
-        PixmapPtr pix = screen->GetWindowPixmap(win);
-        if (!layer_pixmap_ok(win, pix) || ++visible_redir > MAX_COMPOSITE_LAYERS)
+        size_t sz = 0;
+        int nclip = 0;
+        if (win->redirectDraw == RedirectDrawNone) {
+            if (!eligible_auto_redir_win(win))
+                continue;
+            unsigned bw = (unsigned)win->borderWidth;
+            unsigned pw = (unsigned)win->drawable.width + (bw << 1);
+            unsigned ph = (unsigned)win->drawable.height + (bw << 1);
+            sz = (size_t)pw * (size_t)ph * 4U;
+            nclip = 1;
+        } else {
+            PixmapPtr pix = screen->GetWindowPixmap(win);
+            if (!layer_pixmap_ok(win, pix))
+                goto done;
+            sz = (size_t)pix->drawable.width * pix->drawable.height * 4U;
+            RegionRec vis;
+            Bool valid = compute_layer_vis(root, win, pix, &clip, &vis);
+            nclip = valid ? RegionNumRects(&vis) : -1;
+            RegionUninit(&vis);
+            if (nclip < 0 || (unsigned)nclip > MAX_LAYER_CLIPS)
+                goto done;
+        }
+        if (++visible_redir > MAX_COMPOSITE_LAYERS)
             goto done;
-        size_t sz = (size_t)pix->drawable.width * pix->drawable.height * 4U;
         if (sz > RESOURCE_BUDGET || budget > RESOURCE_BUDGET - sz)
             goto done;
         budget += sz;
-        /* A fresh baseline needs a full patch only for visible layers. */
-        RegionRec vis;
-        Bool valid = compute_layer_vis(root, win, pix, &clip, &vis);
-        int nclip = valid ? RegionNumRects(&vis) : -1;
-        RegionUninit(&vis);
-        if (nclip < 0 || (unsigned)nclip > MAX_LAYER_CLIPS)
-            goto done;
         if (nclip) {
             size_t bytes = sz + 20U + 24U + 36U + (size_t)nclip * 16U;
             if (wire < bytes)
@@ -2544,7 +3073,10 @@ static void
 restart_layers(RegionPtr residual, Bool fallback)
 {
     BoxRec full = { 0, 0, w, h };
+    WindowPtr root = objects[0].pix ? objects[0].pix->drawable.pScreen->root : NULL;
     force_reset(UNPROVEN);
+    if (fallback && with_layers)
+        flush_and_unredirect_auto_layers(root);
     reset_publish_objects();
     layers_in_fallback = fallback;
     count = 0;
@@ -2580,13 +3112,13 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
 
     for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
         if (!win->viewable || win->drawable.class == InputOnly ||
-            win->redirectDraw != RedirectDrawManual)
+            win->redirectDraw == RedirectDrawNone)
             continue;
         PixmapPtr pix = screen->GetWindowPixmap(win);
         if (!layer_pixmap_ok(win, pix))
             return FALSE;
         Layer *L = find_layer_by_pix(pix);
-        if (!L)
+        if (!L || L->opaque != layer_is_opaque(win, pix))
             L = enroll_layer(win, pix);
         if (!L)
             return FALSE;
@@ -2602,8 +3134,20 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
 
     /* Drop previously tracked layers that are no longer visible top-level children. */
     for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
-        if (layers[i].pix && !seen[i])
+        if (layers[i].pix && !seen[i]) {
+            WindowPtr lw = layers[i].win;
+            AutoRedir *ar = find_auto_redir_by_win(lw);
             forget_layer(&layers[i], TRUE);
+            if (ar && lw && !lw->viewable) {
+                XID ccw_id = ar->ccw_id;
+                XID wid = ar->wid;
+                *ar = (AutoRedir){0};
+                WindowPtr found = NULL;
+                if (dixLookupWindow(&found, wid, serverClient,
+                                    DixReadAccess) == Success && found == lw)
+                    xb_comp_auto_unredirect(found, ccw_id);
+            }
+        }
     }
     if (layers_need_fallback)
         return FALSE;
@@ -2956,6 +3500,29 @@ publish(WindowPtr root, CARD32 frame)
         restart_layers(residual, TRUE);
         try_layers = FALSE;
         layer_flags = XB_LAYERS_FALLBACK;
+    }
+    if (try_layers) {
+        if (!prepare_auto_redirects(root)) {
+            restart_layers(residual, TRUE);
+            try_layers = FALSE;
+            layer_flags = XB_LAYERS_FALLBACK;
+        } else if (objects[0].damage) {
+            RegionPtr rd = DamageRegion(objects[0].damage);
+            if (RegionNotEmpty(rd)) {
+                BoxRec bounds = { 0, 0, (int)w, (int)h };
+                RegionRec clipped;
+                RegionInit(&clipped, &bounds, 1);
+                RegionIntersect(&clipped, &clipped, rd);
+                if (RegionNotEmpty(&clipped)) {
+                    RegionUnion(&dirty, &dirty, &clipped);
+                    RegionUnion(residual, residual, &clipped);
+                    check_region(&dirty);
+                    check_region(residual);
+                }
+                RegionUninit(&clipped);
+                DamageEmpty(objects[0].damage);
+            }
+        }
     }
     Bool soft_composite = with_layers && !noCompositeExtension && !ext_comp &&
         ((flags & PIXELS) || (layers_in_fallback && !try_layers));
@@ -3343,6 +3910,7 @@ xb_reset_state(void)
 {
     for (unsigned i = 0; i < MAX_OBJECTS; ++i)
         forget(&objects[i]);
+    memset(auto_redirs, 0, sizeof(auto_redirs));
     forget_all_layers(FALSE);
     forget_fallback_wins();
     prev_scene_count = 0;

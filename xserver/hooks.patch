@@ -39,6 +39,17 @@
      }
      return BadAlloc;
  }
+@@ -2284,6 +2290,10 @@
+                                          width,
+                                          nlines,
+                                          format, planemask, (void *) pBuf);
++            xb_overlay_auto_layers_for_getimage(pDraw, x, y + linesDone,
++                                                width, nlines, format,
++                                                planemask, pBuf,
++                                                widthBytesLine);
+             if (pVisibleRegion)
+                 XaceCensorImage(client, pVisibleRegion, widthBytesLine,
+                                 pDraw, x, y + linesDone, width,
 --- a/dix/property.c
 +++ b/dix/property.c
 @@ -51,6 +51,7 @@
@@ -323,7 +334,15 @@
      }
      cs->CopyWindow = pScreen->CopyWindow;
      pScreen->CopyWindow = compCopyWindow;
-@@ -649,7 +654,9 @@
+@@ -624,6 +629,7 @@
+     /* Did we just destroy the overlay window? */
+     if (pWin == cs->pOverlayWin)
+         cs->pOverlayWin = NULL;
++    xb_auto_redir_forget_win(pWin);
+ 
+ /*    compCheckTree (pWin->drawable.pScreen); can't check -- tree isn't good*/
+     return ret;
+@@ -649,7 +655,9 @@
      /*
       * Report that as damaged so it will be redrawn
       */
@@ -333,7 +352,7 @@
      RegionUninit(&damage);
      /*
       * Save the new border clip region
-@@ -667,6 +674,39 @@
+@@ -667,12 +675,108 @@
      return &cw->borderClip;
  }
  
@@ -370,10 +389,79 @@
 +    return csw && csw->update == CompositeRedirectManual;
 +}
 +
++XID
++xb_comp_auto_redirect(WindowPtr pWin)
++{
++    CompWindowPtr cw;
++    CompScreenPtr cs;
++
++    if (!pWin || !pWin->parent || pWin->drawable.class == InputOnly)
++        return None;
++    cs = GetCompScreen(pWin->drawable.pScreen);
++    if (!cs || pWin == cs->pOverlayWin)
++        return None;
++    if (pWin->redirectDraw != RedirectDrawNone)
++        return None;
++    if (compRedirectWindow(serverClient, pWin, CompositeRedirectAutomatic) != Success)
++        return None;
++    cw = GetCompWindow(pWin);
++    if (!cw || !cw->clients || cw->clients->update != CompositeRedirectAutomatic)
++        return None;
++    return cw->clients->id;
++}
++
++void
++xb_comp_auto_unredirect(WindowPtr pWin, XID ccw_id)
++{
++    CompWindowPtr cw;
++    CompClientWindowPtr ccw;
++
++    if (!pWin || ccw_id == None)
++        return;
++    cw = GetCompWindow(pWin);
++    if (!cw)
++        return;
++    for (ccw = cw->clients; ccw; ccw = ccw->next) {
++        if (ccw->id == ccw_id) {
++            FreeResource(ccw_id, RT_NONE);
++            return;
++        }
++    }
++}
++
++static void compWindowUpdateAutomatic(WindowPtr pWin);
++
++void
++xb_comp_flush_auto_layer(WindowPtr pWin)
++{
++    CompWindowPtr cw;
++
++    if (!pWin || !pWin->viewable || !pWin->parent ||
++        pWin->redirectDraw != RedirectDrawAutomatic)
++        return;
++    cw = GetCompWindow(pWin);
++    if (!cw || !cw->damage)
++        return;
++    DamageDamageRegion(&pWin->drawable, &pWin->borderSize);
++    compWindowUpdateAutomatic(pWin);
++    cw->damaged = FALSE;
++}
++
  static void
  compWindowUpdateAutomatic(WindowPtr pWin)
  {
-@@ -714,12 +754,14 @@
+     CompWindowPtr cw = GetCompWindow(pWin);
+     ScreenPtr pScreen = pWin->drawable.pScreen;
+     WindowPtr pParent = pWin->parent;
++
++    if (xb_comp_suppress_auto_update(pWin)) {
++        DamageEmpty(cw->damage);
++        return;
++    }
+     PixmapPtr pSrcPixmap = (*pScreen->GetWindowPixmap) (pWin);
+     PictFormatPtr pSrcFormat = PictureWindowFormat(pWin);
+     PictFormatPtr pDstFormat = PictureWindowFormat(pWin->parent);
+@@ -714,12 +818,14 @@
      /*
       * And paint
       */
@@ -460,3 +548,43 @@
 -                   filename, dlerror());
 +        LogMessageVerb(next ? X_INFO : X_ERROR, next ? 3 : 0,
 +                       "AIGLX: dlopen of %s failed (%s)\n", filename, dlerror());
+--- a/Xext/shm.c
++++ b/Xext/shm.c
+@@ -49,6 +49,7 @@
+ #include "resource.h"
+ #include "scrnintstr.h"
+ #include "windowstr.h"
++#include "xb_capture.h"
+ #include "pixmapstr.h"
+ #include "gcstruct.h"
+ #include "extnsionst.h"
+@@ -577,7 +578,15 @@
+         return BadValue;
+     }
+ 
+-    if ((((stuff->format == ZPixmap) && (stuff->srcX == 0)) ||
++    if (xb_shm_put_image_fast(pDraw, pGC, stuff->depth, stuff->format,
++                              stuff->totalWidth, stuff->totalHeight,
++                              stuff->srcX, stuff->srcY,
++                              stuff->srcWidth, stuff->srcHeight,
++                              stuff->dstX, stuff->dstY,
++                              shmdesc->addr + stuff->offset)) {
++        /* Handled by 64x64 exact dirty-tile filter. */
++    }
++    else if ((((stuff->format == ZPixmap) && (stuff->srcX == 0)) ||
+          ((stuff->format != ZPixmap) &&
+           (stuff->srcX < screenInfo.bitmapScanlinePad) &&
+           ((stuff->format == XYBitmap) ||
+@@ -694,6 +703,12 @@
+                                      stuff->width, stuff->height,
+                                      stuff->format, stuff->planeMask,
+                                      shmdesc->addr + stuff->offset);
++        xb_overlay_auto_layers_for_getimage(pDraw, stuff->x, stuff->y,
++                                            stuff->width, stuff->height,
++                                            stuff->format, stuff->planeMask,
++                                            shmdesc->addr + stuff->offset,
++                                            PixmapBytePad(stuff->width,
++                                                          pDraw->depth));
+         if (pVisibleRegion)
+             XaceCensorImage(client, pVisibleRegion,
+                     PixmapBytePad(stuff->width, pDraw->depth), pDraw,

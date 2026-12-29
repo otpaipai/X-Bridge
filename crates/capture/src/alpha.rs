@@ -14,6 +14,7 @@ pub struct AlphaGlyphDef {
     pub index: u16,
     pub width: u8,
     pub height: u8,
+    pub subpixel: bool,
     pub alpha: Vec<u8>,
 }
 
@@ -25,7 +26,8 @@ impl AlphaGlyphDef {
         {
             return Err(Error::Bounds);
         }
-        let expected = usize::from(self.width) * usize::from(self.height);
+        let bpp = if self.subpixel { 4 } else { 1 };
+        let expected = usize::from(self.width) * usize::from(self.height) * bpp;
         if self.alpha.len() != expected {
             return Err(Error::Length);
         }
@@ -54,6 +56,7 @@ pub struct AlphaGlyphRun {
 struct GlyphKey {
     width: u8,
     height: u8,
+    subpixel: bool,
     alpha: Vec<u8>,
 }
 
@@ -86,9 +89,14 @@ impl AlphaGlyphDict {
     }
 
     pub fn lookup(&self, width: u8, height: u8, alpha: &[u8]) -> Option<u16> {
+        self.lookup_subpixel(width, height, false, alpha)
+    }
+
+    pub fn lookup_subpixel(&self, width: u8, height: u8, subpixel: bool, alpha: &[u8]) -> Option<u16> {
         let key = GlyphKey {
             width,
             height,
+            subpixel,
             alpha: alpha.to_vec(),
         };
         self.by_key.get(&key).copied()
@@ -121,6 +129,7 @@ impl AlphaGlyphDict {
             let key = GlyphKey {
                 width: def.width,
                 height: def.height,
+                subpixel: def.subpixel,
                 alpha: def.alpha.clone(),
             };
             if let Some(&slot) = self.by_key.get(&key) {
@@ -166,6 +175,7 @@ impl AlphaGlyphDict {
                     let old_key = GlyphKey {
                         width: old.width,
                         height: old.height,
+                        subpixel: old.subpixel,
                         alpha: old.alpha,
                     };
                     self.by_key.remove(&old_key);
@@ -176,6 +186,7 @@ impl AlphaGlyphDict {
                 index: idx,
                 width: key.width,
                 height: key.height,
+                subpixel: key.subpixel,
                 alpha: key.alpha.clone(),
             };
             self.by_key.insert(key.clone(), idx);
@@ -191,16 +202,29 @@ impl AlphaGlyphDict {
 
     /// Returns `(slot_index, inserted_or_replaced)`.
     pub fn insert(&mut self, width: u8, height: u8, alpha: &[u8]) -> Result<(u16, bool)> {
+        self.insert_subpixel(width, height, false, alpha)
+    }
+
+    /// Returns `(slot_index, inserted_or_replaced)`.
+    pub fn insert_subpixel(
+        &mut self,
+        width: u8,
+        height: u8,
+        subpixel: bool,
+        alpha: &[u8],
+    ) -> Result<(u16, bool)> {
         if !(1..=64).contains(&width) || !(1..=64).contains(&height) {
             return Err(Error::Bounds);
         }
-        let expected = usize::from(width) * usize::from(height);
+        let bpp = if subpixel { 4 } else { 1 };
+        let expected = usize::from(width) * usize::from(height) * bpp;
         if alpha.len() != expected {
             return Err(Error::Length);
         }
         let key = GlyphKey {
             width,
             height,
+            subpixel,
             alpha: alpha.to_vec(),
         };
         if let Some(&idx) = self.by_key.get(&key) {
@@ -216,6 +240,7 @@ impl AlphaGlyphDict {
                 let old_key = GlyphKey {
                     width: old.width,
                     height: old.height,
+                    subpixel: old.subpixel,
                     alpha: old.alpha,
                 };
                 self.by_key.remove(&old_key);
@@ -226,6 +251,7 @@ impl AlphaGlyphDict {
             index: idx,
             width,
             height,
+            subpixel,
             alpha: key.alpha.clone(),
         };
         self.by_key.insert(key, idx);
@@ -256,7 +282,9 @@ pub(crate) fn parse_section(
     for expected_idx in 0..def_count {
         let meta = r.take(4)?;
         let index = u16::from_le_bytes([meta[0], meta[1]]);
-        let width = meta[2];
+        let raw_width = meta[2];
+        let subpixel = (raw_width & 0x80) != 0;
+        let width = raw_width & 0x7f;
         let height = meta[3];
         if usize::from(index) != expected_idx
             || !(1..=64).contains(&width)
@@ -264,12 +292,14 @@ pub(crate) fn parse_section(
         {
             return Err(Error::Bounds);
         }
-        let len = usize::from(width) * usize::from(height);
+        let bpp = if subpixel { 4 } else { 1 };
+        let len = usize::from(width) * usize::from(height) * bpp;
         let alpha = r.take(len)?.to_vec();
         defs.push(AlphaGlyphDef {
             index,
             width,
             height,
+            subpixel,
             alpha,
         });
     }

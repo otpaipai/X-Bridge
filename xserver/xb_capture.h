@@ -27,6 +27,19 @@ void xb_comp_move_notify_end(WindowPtr win);
 void xb_layer_alloc(WindowPtr win);
 void xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap);
 void xb_layer_drop(WindowPtr win);
+void xb_auto_redir_forget_win(WindowPtr win);
+Bool xb_comp_suppress_auto_update(WindowPtr win);
+XID xb_comp_auto_redirect(WindowPtr win);
+void xb_comp_auto_unredirect(WindowPtr win, XID ccw_id);
+void xb_comp_flush_auto_layer(WindowPtr win);
+void xb_overlay_auto_layers_for_getimage(DrawablePtr pDraw, int x, int y,
+                                         int width, int height, int format,
+                                         unsigned long planemask, char *buf,
+                                         long stride);
+Bool xb_shm_put_image_fast(DrawablePtr pDraw, GCPtr pGC, int depth,
+                           unsigned int format, int total_w, int total_h,
+                           int src_x, int src_y, int src_w, int src_h,
+                           int dst_x, int dst_y, char *data);
 RegionPtr xb_comp_redirect_clip(WindowPtr win);
 Bool xb_comp_overlay_mapped(ScreenPtr screen);
 Bool xb_external_compositor_active(WindowPtr root);

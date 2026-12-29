@@ -273,16 +273,16 @@ impl Capture {
 
         let mut total = estimate_frame_body_bytes(&self.frame)?;
         if !self.alpha_glyphs.is_empty() {
-            let mut seen_new: BTreeSet<(u8, u8, &[u8])> = BTreeSet::new();
+            let mut seen_new: BTreeSet<(u8, u8, bool, &[u8])> = BTreeSet::new();
             for def in &self.alpha_glyphs {
                 def.check()?;
                 if alpha_dict
-                    .lookup(def.width, def.height, &def.alpha)
+                    .lookup_subpixel(def.width, def.height, def.subpixel, &def.alpha)
                     .is_some()
                 {
                     continue;
                 }
-                if seen_new.insert((def.width, def.height, def.alpha.as_slice())) {
+                if seen_new.insert((def.width, def.height, def.subpixel, def.alpha.as_slice())) {
                     let entry = 16usize.checked_add(def.alpha.len()).ok_or(Error::Limit)?;
                     total = total.checked_add(entry).ok_or(Error::Limit)?;
                 }
@@ -450,6 +450,9 @@ impl Capture {
         }
 
         // Dry-run creation interleaving order so `alpha_dict` stays unchanged on failure.
+        if alpha_glyphs.iter().any(|d| d.subpixel) {
+            return Err(Error::Unsupported);
+        }
         {
             let mut next_def = 0usize;
             let mut max_gen = ROOT.generation;
@@ -560,6 +563,9 @@ impl Capture {
             out.push(Op::DropLayer(d));
         }
         for def in new_defs {
+            if def.subpixel {
+                return Err(Error::Unsupported);
+            }
             out.push(Op::DefineAlphaGlyph(AlphaGlyph {
                 index: def.index,
                 width: def.width,

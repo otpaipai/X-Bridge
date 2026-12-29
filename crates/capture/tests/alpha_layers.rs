@@ -126,6 +126,7 @@ fn alpha_glyph_slot_parses_root_and_preserves_op_order() {
             index: 0,
             width: 2,
             height: 2,
+            subpixel: false,
             alpha: vec![0, 64, 192, 255],
         }
     );
@@ -761,6 +762,7 @@ fn bridge_pins_hits_when_dict_is_full_and_rejects_bad_phase2_captures() {
         index: 0,
         width: 2,
         height: 1,
+        subpixel: false,
         alpha: first.to_vec(),
     });
     for k in 1..MAX_ALPHA_GLYPHS {
@@ -768,6 +770,7 @@ fn bridge_pins_hits_when_dict_is_full_and_rejects_bad_phase2_captures() {
             index: k as u16,
             width: 2,
             height: 1,
+            subpixel: false,
             alpha: vec![(k & 0xff) as u8, ((k >> 8) | 0x80) as u8],
         });
     }
@@ -865,6 +868,7 @@ fn bridge_pins_hits_when_dict_is_full_and_rejects_bad_phase2_captures() {
             index: 0,
             width: 1,
             height: 1,
+            subpixel: false,
             alpha: vec![255],
         }],
         alpha_runs: vec![
@@ -1192,6 +1196,7 @@ fn interleaved_create_and_layers_sort_by_gen_use_disjoint_ids_and_preserve_z_ord
             index: 0,
             width: 1,
             height: 1,
+            subpixel: false,
             alpha: vec![200],
         }],
         alpha_runs: vec![alpha::AlphaGlyphRun {
@@ -1268,6 +1273,7 @@ fn interleaved_create_and_layers_sort_by_gen_use_disjoint_ids_and_preserve_z_ord
             index: 0,
             width: 2,
             height: 2,
+            subpixel: false,
             alpha: vec![1, 2, 3, 4],
         }],
         alpha_runs: vec![alpha::AlphaGlyphRun {
@@ -1289,4 +1295,96 @@ fn interleaved_create_and_layers_sort_by_gen_use_disjoint_ids_and_preserve_z_ord
     assert_eq!(est_hit, 52);
     let f_hit = hit_cap.into_protocol_frame(&mut dict).unwrap();
     assert_eq!(encode_frame(&f_hit).unwrap().body.len(), est_hit);
+}
+
+#[test]
+fn parse_xba1_subpixel_and_reject_invalid() {
+    let root = Size { w: 16, h: 16 };
+    let glyph_op = [11, 0, 1, 0, 1, 0, 0, 2, 2, 0, 0, 0x112233];
+    let bgra: Vec<u8> = (0..16u8).collect();
+    let xba = encode_xba1(&[(0, 2 | 0x80, 2, &bgra)], &[&[(0, 1, 2)]]);
+    let mut data = make_slot(0, root, &[glyph_op], &[]);
+    word(&mut data, 24, XBA1);
+    word(&mut data, 25, xba.len() as u32);
+    word(&mut data, 26, 1);
+    data.extend_from_slice(&xba);
+
+    let cap = parse(&data, 5).unwrap();
+    assert_eq!(cap.alpha_glyphs.len(), 1);
+    assert_eq!(
+        cap.alpha_glyphs[0],
+        AlphaGlyphDef {
+            index: 0,
+            width: 2,
+            height: 2,
+            subpixel: true,
+            alpha: bgra.clone(),
+        }
+    );
+    assert!(cap.alpha_glyphs[0].check().is_ok());
+
+    // Bridging subpixel glyphs into xb_protocol::AlphaGlyph stays rejected for v11-int,
+    // without mutating the dictionary.
+    let mut dict = AlphaGlyphDict::default();
+    assert!(cap.into_protocol_frame(&mut dict).is_err());
+    assert!(dict.is_empty());
+
+    // raw_width = 0x80 (width 0 with subpixel flag) must fail with Bounds.
+    let mut bad_w = data.clone();
+    let xba_off = HEADER_SIZE + OP_SIZE;
+    bad_w[xba_off + 8 + 2] = 0x80;
+    assert_eq!(parse(&bad_w, 5).unwrap_err(), Error::Bounds);
+
+    // raw_width = 0x80 | 65 (width 65 with subpixel flag) must fail with Bounds.
+    let mut bad_w65 = data.clone();
+    bad_w65[xba_off + 8 + 2] = 0x80 | 65;
+    assert_eq!(parse(&bad_w65, 5).unwrap_err(), Error::Bounds);
+
+    // Truncated subpixel payload (not width*height*4) must fail with Length.
+    let mut trunc = data.clone();
+    trunc.pop();
+    word(&mut trunc, 25, (xba.len() - 1) as u32);
+    assert!(parse(&trunc, 5).is_err());
+
+    // AlphaGlyphDef::check rejects wrong length for subpixel flag.
+    let bad_def = AlphaGlyphDef {
+        index: 0,
+        width: 2,
+        height: 2,
+        subpixel: true,
+        alpha: vec![0; 4], // A8 length instead of 4x BGRA length
+    };
+    assert_eq!(bad_def.check().unwrap_err(), Error::Length);
+}
+
+#[test]
+fn alpha_glyph_dict_separates_a8_and_subpixel_same_dims() {
+    let mut dict = AlphaGlyphDict::default();
+    let a8_bytes = vec![10u8; 4]; // 2x2 A8
+    let lcd_bytes = vec![10u8; 16]; // 2x2 subpixel BGRA
+
+    let (i_a8, new_a8) = dict.insert_subpixel(2, 2, false, &a8_bytes).unwrap();
+    assert!(new_a8);
+    let (i_lcd, new_lcd) = dict.insert_subpixel(2, 2, true, &lcd_bytes).unwrap();
+    assert!(new_lcd);
+    assert_ne!(i_a8, i_lcd);
+
+    assert_eq!(dict.lookup(2, 2, &a8_bytes), Some(i_a8));
+    assert_eq!(dict.lookup_subpixel(2, 2, false, &a8_bytes), Some(i_a8));
+    assert_eq!(dict.lookup_subpixel(2, 2, true, &lcd_bytes), Some(i_lcd));
+    assert_eq!(dict.lookup_subpixel(2, 2, true, &a8_bytes), None);
+    assert_eq!(dict.lookup_subpixel(2, 2, false, &lcd_bytes), None);
+    assert!(!dict.get(i_a8).unwrap().subpixel);
+    assert!(dict.get(i_lcd).unwrap().subpixel);
+
+    // Same 4 bytes on a 1x1 glyph: A8 (1 byte) vs subpixel (4 bytes) never collide,
+    // and insert rejects mismatched byte length.
+    assert_eq!(
+        dict.insert_subpixel(1, 1, true, &[1]).unwrap_err(),
+        Error::Length
+    );
+    assert_eq!(
+        dict.insert_subpixel(1, 1, false, &[1, 2, 3, 4]).unwrap_err(),
+        Error::Length
+    );
 }
