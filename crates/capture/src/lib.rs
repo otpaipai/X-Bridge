@@ -63,7 +63,8 @@ impl Capture {
             | Op::CreateLayer { .. }
             | Op::UpdateLayer { .. }
             | Op::DropLayer(_)
-            | Op::SetScene(_) => false,
+            | Op::SetScene(_)
+            | Op::PreviewPatch { .. } => false,
         }) {
             return Err(Error::Unsupported);
         }

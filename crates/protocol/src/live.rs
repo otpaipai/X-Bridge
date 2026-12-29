@@ -415,7 +415,7 @@ impl LiveCodecScratch {
             let buf = match op {
                 Op::Patch { bgra, .. } => bgra,
                 Op::Scroll(scroll) => scroll.into_data(),
-                Op::UpdateLayer { data, .. } => data,
+                Op::UpdateLayer { data, .. } | Op::PreviewPatch { data, .. } => data,
                 _ => continue,
             };
             if buf.len() >= 4096 {

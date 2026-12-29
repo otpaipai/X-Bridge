@@ -533,3 +533,69 @@ fn update_layer_uses_xeda_v3_lossless_alpha_and_recycles_buffer() {
     bad_xeda_len.body[40..44].copy_from_slice(&((size.pixels().unwrap() * 4) as u32).to_le_bytes());
     assert_eq!(decode_live(&bad_xeda_len), Err(Error::Length));
 }
+
+#[test]
+fn preview_patch_uses_xeda_v3_and_recycles_buffer() {
+    let size = Size { w: 260, h: 200 };
+    let rect = Rect {
+        x: 3,
+        y: 5,
+        size: Size { w: 129, h: 131 },
+    };
+    let sample_size = Size { w: 65, h: 66 };
+    let mut data = Vec::with_capacity(sample_size.pixels().unwrap() * 4);
+    for y in 0..sample_size.h {
+        for x in 0..sample_size.w {
+            data.extend([
+                ((x * 2) & 0xff) as u8,
+                ((y * 2) & 0xff) as u8,
+                (((x + y) / 2) & 0xff) as u8,
+                255,
+            ]);
+        }
+    }
+    let raw_bytes = data.len();
+    let frame = Frame {
+        stamp: BASE,
+        base: 7,
+        size,
+        ops: vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect,
+            sample_size,
+            data,
+        }],
+    };
+    let mut scratch = LiveCodecScratch::new();
+    let pkt = encode_live_with_scratch(&frame, true, Compression::Lz4, &mut scratch).unwrap();
+    assert!(
+        pkt.body.len() < raw_bytes / 2,
+        "expected XEDA v3 compression on PreviewPatch, got {} vs raw {}",
+        pkt.body.len(),
+        raw_bytes
+    );
+    let first = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+    assert_eq!(first, frame);
+    let first_ptr = match &first.ops[0] {
+        Op::PreviewPatch { data, .. } => data.as_ptr(),
+        _ => panic!("expected PreviewPatch"),
+    };
+    scratch.recycle(first);
+    let second = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+    assert_eq!(second, frame);
+    let second_ptr = match &second.ops[0] {
+        Op::PreviewPatch { data, .. } => data.as_ptr(),
+        _ => panic!("expected PreviewPatch"),
+    };
+    assert_eq!(
+        first_ptr, second_ptr,
+        "expected recycled PreviewPatch buffer reuse"
+    );
+
+    // Reject invalid XEDA length >= raw bytes.
+    let raw_pkt = encode_frame(&frame).unwrap();
+    assert_eq!(raw_pkt.body[20], OP_PREVIEW_PATCH as u8);
+    let mut bad = raw_pkt;
+    bad.body[44..48].copy_from_slice(&(raw_bytes as u32).to_le_bytes());
+    assert_eq!(decode_live(&bad), Err(Error::Length));
+}

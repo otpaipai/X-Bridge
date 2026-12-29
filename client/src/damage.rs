@@ -337,6 +337,18 @@ impl Damage {
                         self.rects.clear();
                     }
                 }
+                Op::PreviewPatch { dst, rect, .. } => {
+                    if *dst == ROOT {
+                        self.mark_root(*rect, size);
+                    } else if let Some(&(generation, layer_size)) = self.layers.get(&dst.id)
+                        && generation == dst.generation
+                    {
+                        self.mark_layer_rect(*dst, *rect, layer_size, size);
+                    } else {
+                        self.full = true;
+                        self.rects.clear();
+                    }
+                }
                 Op::DropLayer(layer) => {
                     self.layer_dirty.remove(&layer.id);
                     if let Some((generation, layer_size)) = self.layers.remove(&layer.id)
@@ -1179,5 +1191,87 @@ mod tests {
             size: Size { w: 100, h: 80 },
         }));
         assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+    }
+
+    #[test]
+    fn preview_patch_marks_root_and_layer_damage() {
+        let mut d = Damage::default();
+        let root_rect = Rect {
+            x: 10,
+            y: 20,
+            size: Size { w: 129, h: 131 },
+        };
+        d.committed(&frame(vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect: root_rect,
+            sample_size: Size { w: 65, h: 66 },
+            data: vec![],
+        }]));
+        assert_eq!(d.source_rects(SIZE), Some(&[root_rect][..]));
+        assert_eq!(d.root_source_rects(SIZE), Some(&[root_rect][..]));
+        let _ = d.take_pending();
+
+        let l1 = Handle {
+            id: 200,
+            generation: 2,
+        };
+        d.committed(&frame(vec![
+            Op::CreateLayer {
+                layer: l1,
+                size: Size { w: 100, h: 80 },
+                opaque: true,
+            },
+            Op::SetScene(vec![LayerPlacement {
+                layer: l1,
+                x: 50,
+                y: 60,
+                clip: vec![],
+                opacity: 255,
+            }]),
+        ]));
+        let _ = d.take_pending();
+        let local = Rect {
+            x: 4,
+            y: 6,
+            size: Size { w: 40, h: 30 },
+        };
+        d.committed(&frame(vec![Op::PreviewPatch {
+            dst: l1,
+            rect: local,
+            sample_size: Size { w: 20, h: 15 },
+            data: vec![],
+        }]));
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 54,
+                    y: 66,
+                    size: Size { w: 40, h: 30 },
+                }][..]
+            )
+        );
+        assert_eq!(
+            d.layer_dirty(),
+            vec![LayerDirty {
+                handle: l1,
+                rects: Some(vec![local]),
+            }]
+        );
+        let _ = d.take_pending();
+
+        // Unknown layer falls back to full damage.
+        let unknown = Handle {
+            id: 205,
+            generation: 9,
+        };
+        d.committed(&frame(vec![Op::PreviewPatch {
+            dst: unknown,
+            rect: r(0, 0),
+            sample_size: Size { w: 5, h: 5 },
+            data: vec![],
+        }]));
+        assert!(d.source_rects(SIZE).is_none());
     }
 }

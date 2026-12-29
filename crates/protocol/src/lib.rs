@@ -365,6 +365,17 @@ pub enum Op {
     /// Replace the bottom-to-top compositing scene stack over `ROOT` without
     /// modifying the `ROOT` surface pixels.
     SetScene(Vec<LayerPlacement>),
+    /// Half-resolution (2x2 box-filtered) progressive preview patch for a
+    /// dirty region of `ROOT` or a live compositing layer. `sample_size` must
+    /// equal `(rect.size.w.div_ceil(2), rect.size.h.div_ceil(2))`, and `data`
+    /// holds `sample_size.pixels() * 4` BGRA bytes (XEDA v3 encoded in live
+    /// mode whenever strictly smaller).
+    PreviewPatch {
+        dst: Handle,
+        rect: Rect,
+        sample_size: Size,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

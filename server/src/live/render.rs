@@ -27,14 +27,14 @@ use xb_capture::{
     masks, scene,
 };
 use xb_protocol::{
-    Error, Frame, HEADER, MAX_BODY, MAX_SCENE_CLIPS, MICRO_HEADER, MaskHistory, Packet, Rect,
-    Stamp, check_frame_body_limit,
+    Error, Frame, HEADER, MAX_BODY, MAX_OPS, MAX_SCENE_CLIPS, MICRO_HEADER, MaskHistory, Op,
+    Packet, ROOT, Rect, Size, Stamp, check_frame_body_limit, estimate_op_body_bytes,
     live::{
         AssistNotice, Compression, CursorShape, Input, LiveCodecScratch, RateEstimator,
         encode_live_with_scratch, idle,
     },
 };
-use xb_raster::{DeltaStats, Desktop};
+use xb_raster::{DeltaStats, Desktop, downsample_2x2_box};
 use xb_transport::{WIRE_CHUNK_SIZE, Writer, is_bulk_tag};
 
 struct LeaseRef {
@@ -287,6 +287,411 @@ struct RenderReply {
     update: Update,
     wake_update: Option<Option<Wake>>,
     last_size: Option<xb_protocol::Size>,
+    convergence_deadline: Option<Instant>,
+}
+
+/// Progressive half-resolution preview emission and `80 ms` idle lossless
+/// convergence tracker.
+pub(super) mod progressive {
+    use super::*;
+
+    pub(super) const MIN_PREVIEW_SIDE: u32 = 128;
+    pub(super) const IDLE_CONVERGENCE_DELAY: Duration = Duration::from_millis(80);
+    const HIGH_CHURN_FRAMES: u32 = 4;
+    const HIGH_CHURN_GAP: Duration = Duration::from_millis(50);
+    const MAX_PENDING_RECTS: usize = 64;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct PreviewSignal {
+        pub congested: bool,
+        pub high_churn: bool,
+    }
+
+    pub(super) fn should_emit_preview(
+        rect: Rect,
+        signal: PreviewSignal,
+        preview_bytes: usize,
+        full_bytes: usize,
+    ) -> bool {
+        (signal.congested || signal.high_churn)
+            && rect.size.w >= MIN_PREVIEW_SIDE
+            && rect.size.h >= MIN_PREVIEW_SIDE
+            && preview_bytes < full_bytes
+    }
+
+    fn rect_bounds(r: Rect) -> (i64, i64, i64, i64) {
+        let x0 = i64::from(r.x);
+        let y0 = i64::from(r.y);
+        (x0, y0, x0 + i64::from(r.size.w), y0 + i64::from(r.size.h))
+    }
+
+    fn bounds_intersect(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> bool {
+        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+    }
+
+    fn to_rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Option<Rect> {
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        Some(Rect {
+            x: x0 as i32,
+            y: y0 as i32,
+            size: Size {
+                w: (x1 - x0) as u32,
+                h: (y1 - y0) as u32,
+            },
+        })
+    }
+
+    fn union_rect(a: Rect, b: Rect) -> Rect {
+        let ab = rect_bounds(a);
+        let bb = rect_bounds(b);
+        Rect {
+            x: ab.0.min(bb.0) as i32,
+            y: ab.1.min(bb.1) as i32,
+            size: Size {
+                w: (ab.2.max(bb.2) - ab.0.min(bb.0)) as u32,
+                h: (ab.3.max(bb.3) - ab.1.min(bb.1)) as u32,
+            },
+        }
+    }
+
+    fn rect_area(r: Rect) -> u64 {
+        u64::from(r.size.w) * u64::from(r.size.h)
+    }
+
+    fn subtract_into(target: Rect, hole: Rect, out: &mut Vec<Rect>) {
+        let tb = rect_bounds(target);
+        let hb = rect_bounds(hole);
+        if !bounds_intersect(tb, hb) {
+            out.push(target);
+            return;
+        }
+        let ix0 = tb.0.max(hb.0);
+        let iy0 = tb.1.max(hb.1);
+        let ix1 = tb.2.min(hb.2);
+        let iy1 = tb.3.min(hb.3);
+        if let Some(r) = to_rect(tb.0, tb.1, tb.2, iy0) {
+            out.push(r);
+        }
+        if let Some(r) = to_rect(tb.0, iy1, tb.2, tb.3) {
+            out.push(r);
+        }
+        if let Some(r) = to_rect(tb.0, iy0, ix0, iy1) {
+            out.push(r);
+        }
+        if let Some(r) = to_rect(ix1, iy0, tb.2, iy1) {
+            out.push(r);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct PreviewState {
+        pending: Vec<Rect>,
+        last_preview_at: Option<Instant>,
+        last_frame_at: Option<Instant>,
+        churn_streak: u32,
+    }
+
+    impl PreviewState {
+        pub(super) fn clear(&mut self) {
+            self.pending.clear();
+            self.last_preview_at = None;
+            self.last_frame_at = None;
+            self.churn_streak = 0;
+        }
+
+        #[cfg(test)]
+        pub(super) fn pending(&self) -> &[Rect] {
+            &self.pending
+        }
+
+        pub(super) fn convergence_deadline(&self) -> Option<Instant> {
+            if self.pending.is_empty() {
+                return None;
+            }
+            self.last_preview_at.map(|t| t + IDLE_CONVERGENCE_DELAY)
+        }
+
+        pub(super) fn convergence_due(&self, now: Instant) -> bool {
+            self.convergence_deadline().is_some_and(|d| now >= d)
+        }
+
+        /// Update frame churn tracking and return the effective signal.
+        pub(super) fn observe_frame(
+            &mut self,
+            now: Instant,
+            base_signal: PreviewSignal,
+        ) -> PreviewSignal {
+            if let Some(prev) = self.last_frame_at
+                && now.saturating_duration_since(prev) <= HIGH_CHURN_GAP
+            {
+                self.churn_streak = self.churn_streak.saturating_add(1);
+            } else {
+                self.churn_streak = 1;
+            }
+            self.last_frame_at = Some(now);
+            PreviewSignal {
+                congested: base_signal.congested,
+                high_churn: base_signal.high_churn || self.churn_streak >= HIGH_CHURN_FRAMES,
+            }
+        }
+
+        fn add_pending(&mut self, rect: Rect, now: Instant) {
+            if rect.size.w == 0 || rect.size.h == 0 {
+                return;
+            }
+            let nb = rect_bounds(rect);
+            if self.pending.iter().any(|&p| {
+                let pb = rect_bounds(p);
+                pb.0 <= nb.0 && pb.1 <= nb.1 && pb.2 >= nb.2 && pb.3 >= nb.3
+            }) {
+                self.last_preview_at = Some(now);
+                return;
+            }
+            self.pending.retain(|&p| {
+                let pb = rect_bounds(p);
+                !(nb.0 <= pb.0 && nb.1 <= pb.1 && nb.2 >= pb.2 && nb.3 >= pb.3)
+            });
+            self.pending.push(rect);
+            while self.pending.len() > MAX_PENDING_RECTS {
+                let mut best = (0usize, 1usize);
+                let mut best_waste = u64::MAX;
+                let mut best_area = u64::MAX;
+                for i in 0..self.pending.len() {
+                    let ai = rect_area(self.pending[i]);
+                    for j in (i + 1)..self.pending.len() {
+                        let u = union_rect(self.pending[i], self.pending[j]);
+                        let ua = rect_area(u);
+                        let waste = ua.saturating_sub(ai + rect_area(self.pending[j]));
+                        if (waste, ua) < (best_waste, best_area) {
+                            best = (i, j);
+                            best_waste = waste;
+                            best_area = ua;
+                        }
+                    }
+                }
+                let joined = union_rect(self.pending[best.0], self.pending[best.1]);
+                self.pending[best.0] = joined;
+                self.pending.swap_remove(best.1);
+            }
+            self.last_preview_at = Some(now);
+        }
+
+        fn subtract_pending(&mut self, hole: Rect) {
+            if self.pending.is_empty() || hole.size.w == 0 || hole.size.h == 0 {
+                return;
+            }
+            let mut next = Vec::with_capacity(self.pending.len());
+            for rect in self.pending.drain(..) {
+                subtract_into(rect, hole, &mut next);
+            }
+            self.pending = next;
+            if self.pending.is_empty() {
+                self.last_preview_at = None;
+            }
+        }
+
+        fn overlaps_pending(&self, r: Rect) -> bool {
+            let rb = rect_bounds(r);
+            self.pending
+                .iter()
+                .any(|&p| bounds_intersect(rect_bounds(p), rb))
+        }
+
+        /// Downgrade eligible large `ROOT` `Op::Patch` ops to half-res
+        /// `Op::PreviewPatch` while maintaining exact pending-lossless tracking
+        /// for all `ROOT`-mutating ops in order.
+        pub(super) fn apply_to_frame(
+            &mut self,
+            frame: &mut Frame,
+            signal: PreviewSignal,
+            now: Instant,
+            allow_preview: bool,
+        ) {
+            if frame.base == 0 {
+                self.clear();
+                return;
+            }
+            for op in &mut frame.ops {
+                match op {
+                    Op::Patch {
+                        dst: ROOT,
+                        rect,
+                        bgra,
+                    } => {
+                        let r = *rect;
+                        if allow_preview
+                            && (signal.congested || signal.high_churn)
+                            && r.size.w >= MIN_PREVIEW_SIDE
+                            && r.size.h >= MIN_PREVIEW_SIDE
+                            && let Ok((sample_size, data)) = downsample_2x2_box(r.size, bgra)
+                            && should_emit_preview(r, signal, data.len(), bgra.len())
+                        {
+                            *op = Op::PreviewPatch {
+                                dst: ROOT,
+                                rect: r,
+                                sample_size,
+                                data,
+                            };
+                            self.add_pending(r, now);
+                        } else {
+                            self.subtract_pending(r);
+                        }
+                    }
+                    Op::PreviewPatch {
+                        dst: ROOT, rect, ..
+                    } => {
+                        self.add_pending(*rect, now);
+                    }
+                    Op::Fill {
+                        dst: ROOT, rect, ..
+                    } => {
+                        self.subtract_pending(*rect);
+                    }
+                    Op::Copy {
+                        src,
+                        dst: ROOT,
+                        rects,
+                    } => {
+                        if *src != ROOT {
+                            for b in rects.iter() {
+                                self.subtract_pending(b.to);
+                            }
+                        } else {
+                            // Evaluate source overlap against pre-Copy pending state.
+                            let flags: Vec<bool> = rects
+                                .iter()
+                                .map(|b| {
+                                    self.overlaps_pending(Rect {
+                                        x: b.sx,
+                                        y: b.sy,
+                                        size: b.to.size,
+                                    })
+                                })
+                                .collect();
+                            for (b, copied_preview) in rects.iter().zip(flags) {
+                                if copied_preview {
+                                    self.add_pending(b.to, now);
+                                } else {
+                                    self.subtract_pending(b.to);
+                                }
+                            }
+                        }
+                    }
+                    Op::Scroll(patch) => {
+                        let r = patch.rect();
+                        if self.overlaps_pending(r) {
+                            self.add_pending(r, now);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// Emit exact bit-exact `Op::Patch` ops from `shadow` covering pending
+        /// preview regions within `max_body.min(MAX_BODY)`, slicing large rects
+        /// into row strips when necessary so convergence never fails with Limit.
+        pub(super) fn take_convergence_frame(
+            &mut self,
+            shadow: &Desktop,
+            epoch: u64,
+            base: u64,
+            next_seq: u64,
+            max_body: usize,
+        ) -> Result<Option<Frame>> {
+            if self.pending.is_empty() {
+                return Ok(None);
+            }
+            let Some((canvas, root_bgra)) = shadow.image() else {
+                self.pending.clear();
+                self.last_preview_at = None;
+                return Ok(None);
+            };
+            let body_limit = max_body.min(MAX_BODY);
+            let mut remaining_bytes = body_limit.saturating_sub(20);
+            let stride = canvas.w as usize * 4;
+            let mut ops = Vec::new();
+            let mut leftover = Vec::new();
+
+            for rect in self.pending.drain(..) {
+                let x0 = rect.x.max(0);
+                let y0 = rect.y.max(0);
+                let x1 =
+                    (i64::from(rect.x) + i64::from(rect.size.w)).min(i64::from(canvas.w)) as i32;
+                let y1 =
+                    (i64::from(rect.y) + i64::from(rect.size.h)).min(i64::from(canvas.h)) as i32;
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let rw = (x1 - x0) as u32;
+                let rh = (y1 - y0) as u32;
+                let row_bytes = rw as usize * 4;
+                if ops.len() >= MAX_OPS || remaining_bytes < 24 + row_bytes {
+                    leftover.push(Rect {
+                        x: x0,
+                        y: y0,
+                        size: Size { w: rw, h: rh },
+                    });
+                    continue;
+                }
+                let max_rows = ((remaining_bytes - 24) / row_bytes).min(rh as usize) as u32;
+                let emit_h = max_rows.max(1);
+                let emit_rect = Rect {
+                    x: x0,
+                    y: y0,
+                    size: Size { w: rw, h: emit_h },
+                };
+                let mut bgra = Vec::with_capacity(row_bytes * emit_h as usize);
+                for dy in 0..emit_h as usize {
+                    let off = (y0 as usize + dy) * stride + x0 as usize * 4;
+                    bgra.extend_from_slice(&root_bgra[off..off + row_bytes]);
+                }
+                let op = Op::Patch {
+                    dst: ROOT,
+                    rect: emit_rect,
+                    bgra,
+                };
+                let cost = estimate_op_body_bytes(&op)?;
+                remaining_bytes = remaining_bytes.saturating_sub(cost);
+                ops.push(op);
+                if emit_h < rh {
+                    leftover.push(Rect {
+                        x: x0,
+                        y: y0 + emit_h as i32,
+                        size: Size {
+                            w: rw,
+                            h: rh - emit_h,
+                        },
+                    });
+                }
+            }
+
+            self.pending = leftover;
+            if self.pending.is_empty() {
+                self.last_preview_at = None;
+            }
+            if ops.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(Frame {
+                stamp: Stamp {
+                    epoch,
+                    frame: next_seq,
+                },
+                base,
+                size: canvas,
+                ops,
+            }))
+        }
+    }
+}
+
+fn needs_server_fallback_baseline(server_layer_fallback: bool, capture: &Capture) -> bool {
+    server_layer_fallback
+        && capture.frame.base != 0
+        && (capture.layers.is_some() || !capture.alpha_runs.is_empty())
 }
 
 pub(crate) enum Phase2Convert {
@@ -564,12 +969,14 @@ struct RenderCore {
     compression: CompressionMode,
     codec_scratch: LiveCodecScratch,
     rate: Option<Arc<Mutex<RateEstimator>>>,
+    preview: progressive::PreviewState,
 }
 
 pub(super) struct Renderer {
     pub wake: Option<Wake>,
     has_stats: bool,
     last_size: Option<xb_protocol::Size>,
+    convergence_deadline: Option<Instant>,
     rate: Option<Arc<Mutex<RateEstimator>>>,
     worker: RenderWorker<RenderCore>,
 }
@@ -584,9 +991,14 @@ impl Renderer {
             wake: None,
             has_stats,
             last_size: None,
+            convergence_deadline: None,
             rate,
             worker,
         })
+    }
+
+    pub(super) fn convergence_deadline(&self) -> Option<Instant> {
+        self.convergence_deadline
     }
 
     pub(super) fn rate_tracker(&self) -> Option<Arc<Mutex<RateEstimator>>> {
@@ -646,6 +1058,7 @@ impl Renderer {
             self.wake = wake;
         }
         self.last_size = reply.last_size;
+        self.convergence_deadline = reply.convergence_deadline;
         Ok((self, reply.update))
     }
 }
@@ -681,6 +1094,7 @@ impl RenderCore {
             compression: options.compression,
             codec_scratch: LiveCodecScratch::new(),
             rate,
+            preview: progressive::PreviewState::default(),
         })
     }
 
@@ -715,7 +1129,7 @@ impl RenderCore {
             self.shadow = Some(Desktop::new(previous.epoch)?);
         }
         let mut wake_update = None;
-        let (capture, mut reference, cursor, current_assist) = {
+        let (mut capture, mut reference, cursor, current_assist) = {
             let mut device = display.lock().unwrap();
             // A disconnected reader can cancel this request while the
             // worker is still waiting for the display lock.
@@ -731,6 +1145,7 @@ impl RenderCore {
                 self.server_layer_fallback = false;
                 self.last_emitted_scene.clear();
                 self.alpha_dict.clear();
+                self.preview.clear();
             }
             let arm = matches!(sample, Sample::Window { arm: true, .. });
             let sampled = lease_for_sample.sample(
@@ -752,13 +1167,41 @@ impl RenderCore {
             (sampled.capture, sampled.reference, sampled.cursor, assist)
         };
         ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
+        // After a server-side layer overflow reset, never let incremental
+        // deltas referencing dropped layers pass through to plan_converted.
+        if needs_server_fallback_baseline(self.server_layer_fallback, &capture) {
+            let (fresh_cap, fresh_ref) = {
+                let mut device = display.lock().unwrap();
+                ensure!(*active.borrow(), "retired capture");
+                ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
+                let arm = matches!(sample, Sample::Window { arm: true, .. });
+                device.update(previous.epoch, true, &[], arm)?
+            };
+            capture = fresh_cap;
+            reference = fresh_ref;
+        }
         if resized || previous.frame == 0 || capture.frame.base == 0 {
             self.alpha_dict.clear();
             self.last_emitted_scene.clear();
+            self.preview.clear();
             if resized || previous.frame == 0 {
                 self.server_layer_fallback = false;
             }
         }
+        let now = Instant::now();
+        let base_signal = progressive::PreviewSignal {
+            congested: matches!(
+                sample,
+                Sample::Window {
+                    flow: stats::Flow {
+                        congested: true,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            high_churn: false,
+        };
         let move_groups = capture.move_groups;
         let redirected_subtrees = capture.redirected_subtrees;
         let stopped_after = capture.stopped_after;
@@ -806,7 +1249,7 @@ impl RenderCore {
                         layer_fallback,
                     } => {
                         self.in_layer_fallback = layer_fallback;
-                        if frame.base == 0 || !has_phase2 {
+                        if frame.base == 0 {
                             self.server_layer_fallback = false;
                         }
                         if frame.base != 0
@@ -838,6 +1281,7 @@ impl RenderCore {
                             self.alpha_dict.clear();
                             self.layer = None;
                             self.last_emitted_scene.clear();
+                            self.preview.clear();
                             self.server_layer_fallback = true;
                             server_overflow_frame = Some(mat);
                             (
@@ -867,6 +1311,7 @@ impl RenderCore {
                             self.alpha_dict.clear();
                             self.layer = None;
                             self.last_emitted_scene.clear();
+                            self.preview.clear();
                             self.in_layer_fallback =
                                 fallback_cap.layer_flags == LAYER_FLAG_FALLBACK;
                             self.server_layer_fallback = true;
@@ -893,6 +1338,7 @@ impl RenderCore {
                         self.alpha_dict.clear();
                         self.layer = None;
                         self.last_emitted_scene.clear();
+                        self.preview.clear();
                         self.in_layer_fallback = fallback_cap.layer_flags == LAYER_FLAG_FALLBACK;
                         self.server_layer_fallback = false;
                         measurement = self
@@ -939,6 +1385,7 @@ impl RenderCore {
             self.alpha_dict.clear();
             self.layer = None;
             self.last_emitted_scene.clear();
+            self.preview.clear();
             self.in_layer_fallback = fallback_cap.layer_flags == LAYER_FLAG_FALLBACK;
             measurement = self
                 .stats
@@ -997,6 +1444,7 @@ impl RenderCore {
                 update,
                 wake_update,
                 last_size: self.last_size,
+                convergence_deadline: self.preview.convergence_deadline(),
             });
         }
         let size_changed = self
@@ -1012,7 +1460,7 @@ impl RenderCore {
         } else {
             moves::Stats::default()
         };
-        let (planned, delta) = self.plan_converted(
+        let (planned, delta) = self.plan_converted_at(
             frame,
             has_phase2,
             scene_meta,
@@ -1021,6 +1469,8 @@ impl RenderCore {
             reference,
             previous,
             resized || size_changed,
+            base_signal,
+            now,
         )?;
         if let Some(s) = &mut measurement {
             s.planned(delta, moves)?;
@@ -1058,6 +1508,7 @@ impl RenderCore {
             update,
             wake_update,
             last_size: self.last_size,
+            convergence_deadline: self.preview.convergence_deadline(),
         })
     }
 
@@ -1097,9 +1548,36 @@ impl RenderCore {
         previous: Stamp,
         resized: bool,
     ) -> Result<(Option<Frame>, DeltaStats)> {
+        self.plan_at(
+            capture,
+            reference,
+            previous,
+            resized,
+            progressive::PreviewSignal::default(),
+            Instant::now(),
+        )
+    }
+
+    #[cfg(test)]
+    fn plan_at(
+        &mut self,
+        capture: Capture,
+        reference: Option<Vec<u8>>,
+        previous: Stamp,
+        resized: bool,
+        signal: progressive::PreviewSignal,
+        now: Instant,
+    ) -> Result<(Option<Frame>, DeltaStats)> {
         if resized || previous.frame == 0 || capture.frame.base == 0 {
             self.alpha_dict.clear();
             self.last_emitted_scene.clear();
+            self.preview.clear();
+            if resized || previous.frame == 0 {
+                self.server_layer_fallback = false;
+            }
+        }
+        if needs_server_fallback_baseline(self.server_layer_fallback, &capture) {
+            bail!(Error::Reset);
         }
         let redirected_subtrees = capture.redirected_subtrees;
         let stopped_after = capture.stopped_after;
@@ -1126,7 +1604,7 @@ impl RenderCore {
                     layer_fallback,
                 } => {
                     self.in_layer_fallback = layer_fallback;
-                    if frame.base == 0 || !has_phase2 {
+                    if frame.base == 0 {
                         self.server_layer_fallback = false;
                     }
                     if frame.base != 0
@@ -1151,6 +1629,7 @@ impl RenderCore {
                     self.alpha_dict.clear();
                     self.layer = None;
                     self.last_emitted_scene.clear();
+                    self.preview.clear();
                     self.server_layer_fallback = true;
                     (mat, false, None)
                 }
@@ -1158,7 +1637,7 @@ impl RenderCore {
             }
         };
         check_frame_body_limit(&frame, self.max_body)?;
-        self.plan_converted(
+        self.plan_converted_at(
             frame,
             has_phase2,
             scene_meta,
@@ -1167,11 +1646,39 @@ impl RenderCore {
             reference,
             previous,
             resized,
+            signal,
+            now,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn plan_converted(
+        &mut self,
+        frame: Frame,
+        has_phase2: bool,
+        scene_meta: Option<scene::Scene>,
+        redirected_subtrees: u32,
+        stopped_after: u32,
+        reference: Option<Vec<u8>>,
+        previous: Stamp,
+        resized: bool,
+    ) -> Result<(Option<Frame>, DeltaStats)> {
+        self.plan_converted_at(
+            frame,
+            has_phase2,
+            scene_meta,
+            redirected_subtrees,
+            stopped_after,
+            reference,
+            previous,
+            resized,
+            progressive::PreviewSignal::default(),
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_converted_at(
         &mut self,
         mut frame: Frame,
         has_phase2: bool,
@@ -1181,6 +1688,8 @@ impl RenderCore {
         reference: Option<Vec<u8>>,
         previous: Stamp,
         resized: bool,
+        base_signal: progressive::PreviewSignal,
+        now: Instant,
     ) -> Result<(Option<Frame>, DeltaStats)> {
         let mut delta = DeltaStats::default();
         let mut changed = !frame.ops.is_empty();
@@ -1261,6 +1770,7 @@ impl RenderCore {
                 }
             }
         }
+        let has_reference = reference.is_some();
         if let Some(image) = reference {
             if changed {
                 self.audit.apply(&frame)?;
@@ -1285,7 +1795,38 @@ impl RenderCore {
             changed || (previous.frame != 0 && !resized),
             "empty initial screen"
         );
-        Ok((changed.then_some(frame), delta))
+        if changed {
+            let signal = self.preview.observe_frame(now, base_signal);
+            self.preview
+                .apply_to_frame(&mut frame, signal, now, self.shadow.is_some());
+            return Ok((Some(frame), delta));
+        }
+        if !resized
+            && previous.frame != 0
+            && previous.frame == self.sequence
+            && self.preview.convergence_due(now)
+            && let Some(shadow) = &mut self.shadow
+        {
+            let n = self
+                .sequence
+                .checked_add(1)
+                .context("frame counter exhausted")?;
+            if let Some(conv) = self.preview.take_convergence_frame(
+                shadow,
+                previous.epoch,
+                previous.frame,
+                n,
+                self.max_body,
+            )? {
+                shadow.apply(&conv)?;
+                if has_reference {
+                    self.audit.apply(&conv)?;
+                }
+                self.sequence = n;
+                return Ok((Some(conv), delta));
+            }
+        }
+        Ok((None, delta))
     }
 }
 
@@ -2659,6 +3200,580 @@ mod tests {
         actual.apply(&decoded)?;
         assert_eq!(actual.layer_data(layer_h), Some(bgra.as_slice()));
         assert_eq!(actual, oracle);
+        Ok(())
+    }
+
+    #[test]
+    fn progressive_preview_triggers_and_converges_bit_exact_after_80ms() -> Result<()> {
+        use xb_protocol::{Blit, Op, ROOT, Rect, Size};
+
+        let size = Size { w: 400, h: 300 };
+        let make_pattern = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.extend([
+                        seed.wrapping_add(x as u8),
+                        seed.wrapping_mul(3).wrapping_add(y as u8),
+                        ((x ^ y) as u8).wrapping_add(seed),
+                        255,
+                    ]);
+                }
+            }
+            buf
+        };
+        let wrap = |base: u64, ops: Vec<Op>| -> Capture {
+            phase2_capture(
+                30,
+                base + 1,
+                base,
+                size,
+                ops,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+            )
+        };
+
+        let mut server = RenderCore::new(
+            30,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        let mut client = Desktop::new(30)?;
+        let t0 = Instant::now();
+
+        // Frame 1: RESET baseline always lossless.
+        let (Some(f1), _) = server.plan_at(
+            wrap(
+                0,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: vec![255u8; size.pixels()? * 4],
+                }],
+            ),
+            None,
+            Stamp {
+                epoch: 30,
+                frame: 0,
+            },
+            false,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: true,
+            },
+            t0,
+        )?
+        else {
+            panic!("expected reset frame");
+        };
+        assert!(matches!(f1.ops.as_slice(), [Op::Patch { .. }]));
+        client.apply(&f1)?;
+
+        // Frame 2: Uncongested large patch stays lossless Op::Patch.
+        let large_rect = Rect {
+            x: 10,
+            y: 10,
+            size: Size { w: 161, h: 135 },
+        };
+        let (Some(f2), _) = server.plan_at(
+            wrap(
+                1,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: large_rect,
+                    bgra: make_pattern(161, 135, 1),
+                }],
+            ),
+            None,
+            f1.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t0 + Duration::from_millis(100),
+        )?
+        else {
+            panic!("expected frame 2");
+        };
+        assert!(matches!(f2.ops.as_slice(), [Op::Patch { .. }]));
+        assert!(server.preview.pending().is_empty());
+        client.apply(&f2)?;
+
+        // Frame 3: Congested small patch (< 128x128) stays lossless Op::Patch.
+        let small_rect = Rect {
+            x: 20,
+            y: 20,
+            size: Size { w: 127, h: 128 },
+        };
+        let (Some(f3), _) = server.plan_at(
+            wrap(
+                2,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: small_rect,
+                    bgra: make_pattern(127, 128, 2),
+                }],
+            ),
+            None,
+            f2.stamp,
+            false,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: false,
+            },
+            t0 + Duration::from_millis(200),
+        )?
+        else {
+            panic!("expected frame 3");
+        };
+        assert!(matches!(f3.ops.as_slice(), [Op::Patch { .. }]));
+        assert!(server.preview.pending().is_empty());
+        client.apply(&f3)?;
+
+        // Frame 4: Congested large odd patch (>= 128x128) emits Op::PreviewPatch immediately.
+        let full_bgra = make_pattern(161, 135, 99);
+        let t_prev = t0 + Duration::from_millis(300);
+        let (Some(f4), _) = server.plan_at(
+            wrap(
+                3,
+                vec![Op::Patch {
+                    dst: ROOT,
+                    rect: large_rect,
+                    bgra: full_bgra.clone(),
+                }],
+            ),
+            None,
+            f3.stamp,
+            false,
+            progressive::PreviewSignal {
+                congested: true,
+                high_churn: false,
+            },
+            t_prev,
+        )?
+        else {
+            panic!("expected frame 4");
+        };
+        match f4.ops.as_slice() {
+            [
+                Op::PreviewPatch {
+                    dst: ROOT,
+                    rect,
+                    sample_size,
+                    data,
+                },
+            ] => {
+                assert_eq!(*rect, large_rect);
+                assert_eq!(*sample_size, Size { w: 81, h: 68 });
+                assert!(data.len() < full_bgra.len());
+            }
+            other => panic!("expected single PreviewPatch, got {other:?}"),
+        }
+        client.apply(&f4)?;
+        assert_ne!(
+            client.image().unwrap().1,
+            server.shadow.as_ref().unwrap().image().unwrap().1
+        );
+
+        // Frame 5: Copy reading from pending preview region propagates pending to destination.
+        let copied_dst = Rect {
+            x: 220,
+            y: 20,
+            size: Size { w: 64, h: 64 },
+        };
+        let (Some(f5), _) = server.plan_at(
+            wrap(
+                4,
+                vec![Op::Copy {
+                    src: ROOT,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx: 20,
+                        sy: 20,
+                        to: copied_dst,
+                    }],
+                }],
+            ),
+            None,
+            f4.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t_prev + Duration::from_millis(10),
+        )?
+        else {
+            panic!("expected frame 5");
+        };
+        client.apply(&f5)?;
+        assert!(server.preview.pending().len() >= 2);
+
+        // Frame 6: Partial Fill inside large_rect stays safe and leaves pending non-empty.
+        let fill_rect = Rect {
+            x: 20,
+            y: 20,
+            size: Size { w: 50, h: 50 },
+        };
+        let t_fill = t_prev + Duration::from_millis(20);
+        let (Some(f6), _) = server.plan_at(
+            wrap(
+                5,
+                vec![Op::Fill {
+                    dst: ROOT,
+                    rect: fill_rect,
+                    rgb: 0x336699,
+                }],
+            ),
+            None,
+            f5.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t_fill,
+        )?
+        else {
+            panic!("expected frame 6");
+        };
+        client.apply(&f6)?;
+
+        // Idle at +79 ms after last preview: no premature convergence yet.
+        let t_last_preview = t_prev + Duration::from_millis(10);
+        let (early, _) = server.plan_at(
+            wrap(6, Vec::new()),
+            None,
+            f6.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t_last_preview + Duration::from_millis(79),
+        )?;
+        assert!(early.is_none());
+
+        // Idle at +80 ms: emits exact lossless Op::Patch converging client bit-exact!
+        let (Some(conv), _) = server.plan_at(
+            wrap(6, Vec::new()),
+            None,
+            f6.stamp,
+            false,
+            progressive::PreviewSignal::default(),
+            t_last_preview + Duration::from_millis(80),
+        )?
+        else {
+            panic!("expected 80 ms lossless convergence frame");
+        };
+        assert!(
+            conv.ops
+                .iter()
+                .all(|op| matches!(op, Op::Patch { dst: ROOT, .. }))
+        );
+        client.apply(&conv)?;
+        assert!(server.preview.pending().is_empty());
+        assert_eq!(
+            client.image().unwrap().1,
+            server.shadow.as_ref().unwrap().image().unwrap().1
+        );
+
+        // High churn (4 fast frames <= 50ms) triggers PreviewPatch without congestion flag.
+        let mut prev = conv.stamp;
+        let mut saw_preview = false;
+        let churn_start = t_last_preview + Duration::from_millis(200);
+        for i in 0..4u32 {
+            let (Some(f), _) = server.plan_at(
+                wrap(
+                    prev.frame,
+                    vec![Op::Patch {
+                        dst: ROOT,
+                        rect: large_rect,
+                        bgra: make_pattern(161, 135, 10 + i as u8),
+                    }],
+                ),
+                None,
+                prev,
+                false,
+                progressive::PreviewSignal::default(),
+                churn_start + Duration::from_millis(u64::from(i) * 16),
+            )?
+            else {
+                panic!("expected churn frame {i}");
+            };
+            if matches!(f.ops.as_slice(), [Op::PreviewPatch { .. }]) {
+                saw_preview = true;
+            }
+            client.apply(&f)?;
+            prev = f.stamp;
+        }
+        assert!(saw_preview, "expected high-churn PreviewPatch trigger");
+        let (Some(conv2), _) = server.plan_at(
+            wrap(prev.frame, Vec::new()),
+            None,
+            prev,
+            false,
+            progressive::PreviewSignal::default(),
+            churn_start + Duration::from_millis(3 * 16 + 80),
+        )?
+        else {
+            panic!("expected second 80 ms convergence frame");
+        };
+        client.apply(&conv2)?;
+        assert_eq!(
+            client.image().unwrap().1,
+            server.shadow.as_ref().unwrap().image().unwrap().1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn server_layer_fallback_small_max_body_never_emits_dangling_deltas() -> Result<()> {
+        use xb_capture::composite::{LAYER_FLAG_ACTIVE, LayerDef, LayerPatch, LayerPlacement};
+        use xb_protocol::{Handle, Op, ROOT, Rect, Size};
+
+        let mut server = RenderCore::new(
+            31,
+            &RenderOptions::new(
+                true,
+                false,
+                false,
+                false,
+                CompressionMode::Lz4,
+                false,
+                false,
+                None,
+            )?,
+            None,
+        )?;
+        server.max_body = 4 * 1024 * 1024;
+        // Smaller canvas fits easily on frame 1 with a live layer.
+        let small = Size { w: 64, h: 64 };
+        let l1 = Handle {
+            id: 1,
+            generation: 2,
+        };
+        let f1 = phase2_capture(
+            31,
+            1,
+            0,
+            small,
+            vec![Op::Patch {
+                dst: ROOT,
+                rect: small.full(),
+                bgra: vec![255u8; small.pixels()? * 4],
+            }],
+            Vec::new(),
+            Vec::new(),
+            Some(LayerFrame {
+                drops: Vec::new(),
+                defs: vec![LayerDef {
+                    layer: l1,
+                    size: small,
+                    opaque: true,
+                }],
+                patches: vec![LayerPatch {
+                    layer: l1,
+                    rect: small.full(),
+                    bgra: vec![255u8; small.pixels()? * 4],
+                }],
+                scene: vec![LayerPlacement {
+                    layer: l1,
+                    x: 0,
+                    y: 0,
+                    size: small,
+                    opacity: 255,
+                    opaque: true,
+                    clip: vec![small.full()],
+                }],
+            }),
+            LAYER_FLAG_ACTIVE,
+        );
+        let (Some(out1), _) = server
+            .plan(
+                f1,
+                None,
+                Stamp {
+                    epoch: 31,
+                    frame: 0,
+                },
+                false,
+            )
+            .context("f1")?
+        else {
+            panic!("expected frame 1");
+        };
+        assert!(!server.server_layer_fallback);
+
+        // Frame 2: Overflow on negotiated 4 MiB max_body triggers server_layer_fallback.
+        // Use a 64x64 root with two ~2.4 MiB layers (> 4 MiB total, root fits in 4 MiB).
+        let mid = Size { w: 1024, h: 600 };
+        let f2_mid = phase2_capture(
+            31,
+            2,
+            1,
+            small,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(LayerFrame {
+                drops: Vec::new(),
+                defs: vec![
+                    LayerDef {
+                        layer: Handle {
+                            id: 2,
+                            generation: 3,
+                        },
+                        size: mid,
+                        opaque: true,
+                    },
+                    LayerDef {
+                        layer: Handle {
+                            id: 3,
+                            generation: 4,
+                        },
+                        size: mid,
+                        opaque: true,
+                    },
+                ],
+                patches: vec![
+                    LayerPatch {
+                        layer: Handle {
+                            id: 2,
+                            generation: 3,
+                        },
+                        rect: mid.full(),
+                        bgra: vec![255u8; mid.pixels()? * 4],
+                    },
+                    LayerPatch {
+                        layer: Handle {
+                            id: 3,
+                            generation: 4,
+                        },
+                        rect: mid.full(),
+                        bgra: vec![255u8; mid.pixels()? * 4],
+                    },
+                ],
+                scene: vec![
+                    LayerPlacement {
+                        layer: Handle {
+                            id: 2,
+                            generation: 3,
+                        },
+                        x: 0,
+                        y: 0,
+                        size: mid,
+                        opacity: 255,
+                        opaque: true,
+                        clip: vec![small.full()],
+                    },
+                    LayerPlacement {
+                        layer: Handle {
+                            id: 3,
+                            generation: 4,
+                        },
+                        x: 0,
+                        y: 0,
+                        size: mid,
+                        opacity: 255,
+                        opaque: true,
+                        clip: vec![small.full()],
+                    },
+                ],
+            }),
+            LAYER_FLAG_ACTIVE,
+        );
+        let (Some(out2), _) = server.plan(f2_mid, None, out1.stamp, false).context("f2")? else {
+            panic!("expected composited fallback reset");
+        };
+        assert_eq!(out2.base, 0);
+        assert!(server.server_layer_fallback);
+
+        // Frame 3: Root-only Fill MUST NOT clear server_layer_fallback.
+        let f3 = phase2_capture(
+            31,
+            3,
+            2,
+            small,
+            vec![Op::Fill {
+                dst: ROOT,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 8, h: 8 },
+                },
+                rgb: 0x123456,
+            }],
+            Vec::new(),
+            Vec::new(),
+            None,
+            LAYER_FLAG_ACTIVE,
+        );
+        let (Some(out3), _) = server.plan(f3, None, out2.stamp, false).context("f3")? else {
+            panic!("expected root-only fill");
+        };
+        assert!(server.server_layer_fallback);
+
+        // Frame 4: Incremental old-layer delta MUST require baseline reset instead of dangling delta.
+        let f4 = phase2_capture(
+            31,
+            4,
+            3,
+            small,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(LayerFrame {
+                drops: Vec::new(),
+                defs: Vec::new(),
+                patches: vec![LayerPatch {
+                    layer: l1,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        size: Size { w: 4, h: 4 },
+                    },
+                    bgra: vec![255u8; 4 * 4 * 4],
+                }],
+                scene: vec![LayerPlacement {
+                    layer: l1,
+                    x: 0,
+                    y: 0,
+                    size: small,
+                    opacity: 255,
+                    opaque: true,
+                    clip: vec![small.full()],
+                }],
+            }),
+            LAYER_FLAG_ACTIVE,
+        );
+        assert!(needs_server_fallback_baseline(
+            server.server_layer_fallback,
+            &f4
+        ));
+        assert!(server.plan(f4, None, out3.stamp, false).is_err());
+
+        // Frame 5: Fresh base=0 baseline fitting in max_body clears server_layer_fallback cleanly.
+        let f5 = phase2_capture(
+            31,
+            5,
+            0,
+            small,
+            vec![Op::Patch {
+                dst: ROOT,
+                rect: small.full(),
+                bgra: vec![255u8; small.pixels()? * 4],
+            }],
+            Vec::new(),
+            Vec::new(),
+            None,
+            0,
+        );
+        let (Some(_out5), _) = server.plan(f5, None, out3.stamp, false).context("f5")? else {
+            panic!("expected clean reset baseline");
+        };
+        assert!(!server.server_layer_fallback);
         Ok(())
     }
 }

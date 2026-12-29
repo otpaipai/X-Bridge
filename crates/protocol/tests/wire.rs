@@ -290,11 +290,154 @@ fn compact_rect_and_blit_reject_overflow_and_reserved_opcodes() {
     over_pixels.body[38..40].copy_from_slice(&2161u16.to_le_bytes());
     assert_eq!(decode_frame(&over_pixels), Err(Error::Bounds));
 
-    // Reserved Wave 3 opcode (18) still decodes as Unsupported.
+    // Reserved opcode (19) still decodes as Unsupported.
     f.ops = vec![Op::Drop(ROOT)];
     let mut reserved = encode_frame(&f).unwrap();
-    reserved.body[20..24].copy_from_slice(&OP_PREVIEW_PATCH.to_le_bytes());
+    reserved.body[20..24].copy_from_slice(&19u32.to_le_bytes());
     assert_eq!(decode_frame(&reserved), Err(Error::Unsupported));
+}
+
+#[test]
+fn preview_patch_op_18_roundtrips_and_rejects_bad_bounds() {
+    let size = Size { w: 200, h: 180 };
+    let layer = Handle {
+        id: LAYER_ID_BASE,
+        generation: 4,
+    };
+    let cases = [
+        (
+            ROOT,
+            Rect {
+                x: 1,
+                y: 2,
+                size: Size { w: 1, h: 1 },
+            },
+            Size { w: 1, h: 1 },
+        ),
+        (
+            ROOT,
+            Rect {
+                x: 10,
+                y: 12,
+                size: Size { w: 129, h: 131 },
+            },
+            Size { w: 65, h: 66 },
+        ),
+        (
+            layer,
+            Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 64, h: 33 },
+            },
+            Size { w: 32, h: 17 },
+        ),
+    ];
+    let ops: Vec<Op> = cases
+        .into_iter()
+        .enumerate()
+        .map(|(i, (dst, rect, sample_size))| {
+            let px = sample_size.pixels().unwrap();
+            let mut data = Vec::with_capacity(px * 4);
+            for p in 0..px {
+                let v = (p.wrapping_add(i * 17) & 0xff) as u8;
+                data.extend([v, v.wrapping_mul(3), v.wrapping_add(50), 255]);
+            }
+            Op::PreviewPatch {
+                dst,
+                rect,
+                sample_size,
+                data,
+            }
+        })
+        .collect();
+    let frame = Frame {
+        stamp: Stamp { epoch: 2, frame: 3 },
+        base: 2,
+        size,
+        ops,
+    };
+    let pkt = encode_frame(&frame).unwrap();
+    assert_eq!(decode_frame(&pkt).unwrap(), frame);
+    let est = estimate_frame_body_bytes(&frame).unwrap();
+    assert!(est >= pkt.body.len(), "est={est} < body={}", pkt.body.len());
+    check_frame_body_limit(&frame, est).unwrap();
+    assert_eq!(check_frame_body_limit(&frame, est - 1), Err(Error::Limit));
+
+    // Reject dst.id == 0 with non-ROOT generation.
+    let bad_dst = Frame {
+        ops: vec![Op::PreviewPatch {
+            dst: Handle {
+                id: 0,
+                generation: 2,
+            },
+            rect: Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 4, h: 4 },
+            },
+            sample_size: Size { w: 2, h: 2 },
+            data: vec![255; 16],
+        }],
+        ..frame.clone()
+    };
+    assert_eq!(encode_frame(&bad_dst), Err(Error::Generation));
+
+    // Reject wrong sample_size (not exact ceil(w/2) x ceil(h/2)).
+    let bad_sample = Frame {
+        ops: vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 5, h: 5 },
+            },
+            sample_size: Size { w: 2, h: 2 },
+            data: vec![255; 16],
+        }],
+        ..frame.clone()
+    };
+    assert_eq!(encode_frame(&bad_sample), Err(Error::Bounds));
+
+    // Reject mismatched data length.
+    let bad_len = Frame {
+        ops: vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 5, h: 5 },
+            },
+            sample_size: Size { w: 3, h: 3 },
+            data: vec![255; 32],
+        }],
+        ..frame.clone()
+    };
+    assert_eq!(encode_frame(&bad_len), Err(Error::Length));
+
+    // Reject wire-corrupted sample_size and out-of-bounds ROOT rect.
+    let single = Frame {
+        ops: vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect: Rect {
+                x: 190,
+                y: 0,
+                size: Size { w: 10, h: 10 },
+            },
+            sample_size: Size { w: 5, h: 5 },
+            data: vec![255; 100],
+        }],
+        ..frame
+    };
+    let mut bad_wire_sample = encode_frame(&single).unwrap();
+    // header(20) + op_header(12) + rect(8) = 40 -> sample_size u16 w, u16 h
+    bad_wire_sample.body[40..42].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(decode_frame(&bad_wire_sample), Err(Error::Bounds));
+
+    let mut bad_wire_oob = encode_frame(&single).unwrap();
+    // rect.x at offset 32..34 -> push past canvas width 200
+    bad_wire_oob.body[32..34].copy_from_slice(&191i16.to_le_bytes());
+    assert_eq!(decode_frame(&bad_wire_oob), Err(Error::Bounds));
 }
 
 #[test]
