@@ -58,9 +58,36 @@ pub struct Receipt {
     pub serial: u64,
     pub applied: bool,
     pub renew: bool,
+    pub server_send_us: u64,
+    pub client_recv_us: u64,
+    pub client_apply_us: u64,
 }
 
 impl Receipt {
+    pub const fn new(stamp: Stamp, serial: u64, applied: bool, renew: bool) -> Self {
+        Self {
+            stamp,
+            serial,
+            applied,
+            renew,
+            server_send_us: 0,
+            client_recv_us: 0,
+            client_apply_us: 0,
+        }
+    }
+
+    pub const fn with_timestamps(
+        mut self,
+        server_send_us: u64,
+        client_recv_us: u64,
+        client_apply_us: u64,
+    ) -> Self {
+        self.server_send_us = server_send_us;
+        self.client_recv_us = client_recv_us;
+        self.client_apply_us = client_apply_us;
+        self
+    }
+
     fn validate(self) -> Result<Self> {
         if self.stamp.epoch == 0
             || self.stamp.frame == 0
@@ -74,8 +101,12 @@ impl Receipt {
 
     pub fn encode(self) -> Result<Packet> {
         self.validate()?;
-        let mut body = self.serial.to_le_bytes().to_vec();
+        let mut body = Vec::with_capacity(34);
+        body.extend_from_slice(&self.serial.to_le_bytes());
         body.extend([self.applied as u8, self.renew as u8]);
+        body.extend_from_slice(&self.server_send_us.to_le_bytes());
+        body.extend_from_slice(&self.client_recv_us.to_le_bytes());
+        body.extend_from_slice(&self.client_apply_us.to_le_bytes());
         Ok(Packet {
             tag: RECEIPT,
             flags: 0,
@@ -88,7 +119,7 @@ impl Receipt {
         if p.tag != RECEIPT || p.flags != 0 {
             return Err(Error::Unsupported);
         }
-        if p.body.len() != 10 {
+        if p.body.len() != 34 {
             return Err(Error::Length);
         }
         let mut r = Reader::new(&p.body);
@@ -96,11 +127,17 @@ impl Receipt {
         let &[applied @ 0..=1, renew @ 0..=1] = r.take(2)? else {
             return Err(Error::Ack);
         };
+        let server_send_us = r.u64()?;
+        let client_recv_us = r.u64()?;
+        let client_apply_us = r.u64()?;
         Self {
             stamp: p.stamp,
             serial,
             applied: applied == 1,
             renew: renew == 1,
+            server_send_us,
+            client_recv_us,
+            client_apply_us,
         }
         .validate()
     }
@@ -136,13 +173,10 @@ mod tests {
 
     #[test]
     fn receipt_cannot_renew_an_invalidated_chain() {
-        let ack = Receipt {
-            stamp: BASE,
-            serial: 42,
-            applied: true,
-            renew: true,
-        };
+        let ack = Receipt::new(BASE, 42, true, true).with_timestamps(1_000, 2_500, 3_100);
         let mut p = ack.encode().unwrap();
+        assert_eq!(p.body.len(), 34);
+        assert!(p.can_use_micro_header());
         assert_eq!(Receipt::parse(&p), Ok(ack));
         for (i, value) in [(9, 2), (8, 2), (8, 0), (0, 0)] {
             p.body[i] = value;
@@ -151,5 +185,8 @@ mod tests {
         }
         p.body.push(0);
         assert!(Receipt::parse(&p).is_err());
+        let mut short = ack.encode().unwrap();
+        short.body.truncate(10);
+        assert_eq!(Receipt::parse(&short), Err(Error::Length));
     }
 }

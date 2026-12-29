@@ -11,7 +11,7 @@ use xb_protocol::live::{
 use xb_protocol::window::{Receipt, Window};
 use xb_protocol::{
     HEADER, MAX_BODY, MAX_CAPTURE_RESOURCES, MAX_CAPTURE_SURFACES, MAX_OPS, MAX_PIXELS, MAX_SIDE,
-    Packet, Size, Stamp, decode_frame, parse_applied,
+    MICRO_HEADER, MICRO_MAGIC, Packet, Size, Stamp, decode_frame, parse_applied,
 };
 
 struct Rng(u64);
@@ -159,10 +159,11 @@ fn adversarial_packet_headers_never_panic() {
     let mut rng = Rng(0x5eed_c0de_2026_0800);
     let mut header = [0u8; HEADER];
 
+    let mut micro = [0u8; MICRO_HEADER];
     for i in 0..2048 {
         rng.fill(&mut header);
         if i % 3 == 0 {
-            header[..4].copy_from_slice(b"XBR1");
+            header[..4].copy_from_slice(b"XBR2");
             header[4..6].copy_from_slice(&xb_protocol::VERSION.to_le_bytes());
         }
         if i % 5 == 0 {
@@ -181,16 +182,29 @@ fn adversarial_packet_headers_never_panic() {
             _ => usize::MAX,
         };
         let _ = Packet::from_header(&header, max);
+
+        rng.fill(&mut micro);
+        if i % 2 == 0 {
+            micro[..2].copy_from_slice(MICRO_MAGIC);
+        }
+        let _ = Packet::from_micro_header(&micro, max);
     }
 
     // Explicitly verify MAX_BODY + 1 and u32::MAX are rejected even with max = usize::MAX.
     for huge in [(MAX_BODY + 1) as u32, u32::MAX] {
         header = [0u8; HEADER];
-        header[..4].copy_from_slice(b"XBR1");
+        header[..4].copy_from_slice(b"XBR2");
         header[4..6].copy_from_slice(&xb_protocol::VERSION.to_le_bytes());
         header[8..12].copy_from_slice(&huge.to_le_bytes());
         assert!(Packet::from_header(&header, usize::MAX).is_err());
     }
+    // Micro-header with len=1 rejected when max=0, and wrong magic rejected.
+    micro = [0u8; MICRO_HEADER];
+    micro[..2].copy_from_slice(MICRO_MAGIC);
+    micro[3] = 1;
+    assert!(Packet::from_micro_header(&micro, 0).is_err());
+    micro[..2].copy_from_slice(b"XB");
+    assert!(Packet::from_micro_header(&micro, MAX_BODY).is_err());
 }
 
 #[test]
@@ -256,14 +270,10 @@ fn adversarial_control_and_frame_decoders_never_panic() {
         .expect("valid window encodes"),
     );
     seeds.push(
-        Receipt {
-            stamp,
-            serial: 1,
-            applied: true,
-            renew: true,
-        }
-        .encode()
-        .expect("valid receipt encodes"),
+        Receipt::new(stamp, 1, true, true)
+            .with_timestamps(100, 200, 300)
+            .encode()
+            .expect("valid receipt encodes"),
     );
     seeds.push(
         Clipboard::Write("hello world".into())

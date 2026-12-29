@@ -40,33 +40,34 @@ fn opaque_xeda_and_raw_forms_round_trip() {
 #[test]
 fn malformed_offsets_color_and_length_are_rejected() {
     let valid = encode_frame(&frame()).unwrap();
-    // Frame prefix (20), op header (12), rectangle (16), dx, dy, RGB key,
+    // Frame prefix (20), op header (12), compact rectangle (8), dx, dy, RGB key,
     // compressed byte count (zero for raw), then the pixel payload.
-    assert_eq!(valid.body.len(), 64 + 128 * 96 * 4);
+    assert_eq!(valid.body.len(), 56 + 128 * 96 * 4);
     for (at, bad) in [
         (0, 0u32),
         (24, 1),
         (28, 0),
-        (32, 1),
-        (36, u32::MAX),
         (40, 0),
-        (44, 0),
-        (48, 0),
-        (48, 128),
-        (48, i32::MIN as u32),
+        (40, 128),
+        (40, i32::MIN as u32),
+        (44, 1),
+        (48, 1 << 24),
+        (48, 0x123456),
         (52, 1),
-        (56, 1 << 24),
-        (56, 0x123456),
-        (60, 1),
-        (60, 128 * 96 * 4),
-        (60, u32::MAX),
-        (64, 1),
+        (52, 128 * 96 * 4),
+        (52, u32::MAX),
+        (56, 1),
     ] {
         let mut p = valid.clone();
         p.body[at..at + 4].copy_from_slice(&bad.to_le_bytes());
         assert!(decode_frame(&p).is_err(), "offset {at} payload {bad}");
     }
-    for len in [0, 20, 32, 51, 56, 62, 64, valid.body.len() - 1] {
+    for (at, bad) in [(32, 1u16), (34, u16::MAX), (36, 0), (38, 0)] {
+        let mut p = valid.clone();
+        p.body[at..at + 2].copy_from_slice(&bad.to_le_bytes());
+        assert!(decode_frame(&p).is_err(), "offset {at} rect {bad}");
+    }
+    for len in [0, 20, 32, 43, 48, 54, 56, valid.body.len() - 1] {
         let mut p = valid.clone();
         p.body.truncate(len);
         assert!(decode_frame(&p).is_err());

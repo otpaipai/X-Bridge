@@ -140,9 +140,10 @@ fn indexed_patch_roundtrips_and_has_a_cumulative_expansion_bound() {
         }],
     };
     let p = encode_live_with(&frame, true).unwrap();
+    // Prefix(20) + op_header(12) + compact rect(8) + len(4) + XEDA payload
     assert_eq!((p.flags, p.body[20]), (0, 10));
     assert_eq!(decode_live(&p).unwrap(), frame);
-    for (byte, value) in [(24, 1), (32, 1), (48, 0), (52, 0), (56, 1), (57, 10)] {
+    for (byte, value) in [(24, 1), (32, 1), (40, 0), (44, 0), (48, 1), (49, 10)] {
         let mut bad = p.clone();
         bad.body[byte] = value;
         assert!(decode_live(&bad).is_err(), "{byte}");
@@ -161,9 +162,13 @@ fn indexed_patch_roundtrips_and_has_a_cumulative_expansion_bound() {
         hostile.body.extend(i.to_le_bytes());
     }
     for _ in 0..5 {
-        for i in [10, 0, 1, 0, 0, size.w, size.h, tile.len() as u32] {
+        for i in [10u32, 0, 1] {
             hostile.body.extend(i.to_le_bytes());
         }
+        for i in [0u16, 0, size.w as u16, size.h as u16] {
+            hostile.body.extend(i.to_le_bytes());
+        }
+        hostile.body.extend((tile.len() as u32).to_le_bytes());
         hostile.body.extend_from_slice(&tile);
     }
     assert_eq!(decode_live(&hostile), Err(Error::Limit));
@@ -348,4 +353,88 @@ fn rate_estimator_selects_lossless_tier_after_rtt_calibration() {
         slow.observe(65_536, 53_000);
     }
     assert_eq!(slow.select(), Compression::Zstd4);
+}
+
+#[test]
+fn rate_estimator_one_way_handles_skew_wrap_and_non_monotonic_jumps() {
+    // Negative constant clock skew: client clock lags server by 500 ms.
+    let mut skewed = RateEstimator::default();
+    skewed.observe_one_way(64, 10_000_000, 9_510_000);
+    assert_eq!(skewed.min_owd_us(), Some(-490_000));
+    assert_eq!(skewed.estimated_bytes_per_sec(), None);
+    for _ in 0..4 {
+        // 64 KiB delivered with +6.5 ms transfer delay -> ~10 MB/s -> Zstd1
+        skewed.observe_one_way(65_536, 10_100_000, 9_616_500);
+    }
+    assert_eq!(skewed.select(), Compression::Zstd1);
+
+    // u64 timestamp wrap-around across u64::MAX boundary.
+    let mut wrapped = RateEstimator::default();
+    wrapped.observe_one_way(64, u64::MAX - 2_000, u64::MAX - 500);
+    assert_eq!(wrapped.min_owd_us(), Some(1_500));
+    for _ in 0..4 {
+        // Send near u64::MAX, receive past wrap (+1000 us above baseline -> ~65 MB/s -> Lz4)
+        wrapped.observe_one_way(65_536, u64::MAX - 1_000, 1_499);
+    }
+    assert_eq!(wrapped.select(), Compression::Lz4);
+
+    // Backward jump, zero timestamps, zero bytes, and huge outlier never panic or corrupt.
+    let mut edge = RateEstimator::default();
+    edge.observe_one_way(0, 100, 200);
+    edge.observe_one_way(65_536, 0, 200);
+    edge.observe_one_way(65_536, 100, 0);
+    assert_eq!(edge.min_owd_us(), None);
+    edge.observe_one_way(65_536, 5_000_000, 5_010_000);
+    assert_eq!(edge.min_owd_us(), Some(10_000));
+    assert_eq!(edge.estimated_bytes_per_sec(), None);
+    // Backward clock jump refreshes floor without recording a bogus rate.
+    edge.observe_one_way(65_536, 6_000_000, 1_000_000);
+    assert_eq!(edge.min_owd_us(), Some(-5_000_000));
+    assert_eq!(edge.estimated_bytes_per_sec(), None);
+    // Huge forward outlier (>= 5 s) is ignored.
+    edge.observe_one_way(65_536, 1_000_000, 1_000_000);
+    assert_eq!(edge.estimated_bytes_per_sec(), None);
+    assert_eq!(edge.select(), Compression::Lz4);
+}
+
+#[test]
+fn live_codec_scratch_matches_stateless_wrappers_across_modes() {
+    let size = Size { w: 128, h: 64 };
+    let mut smooth = Vec::with_capacity(size.pixels().unwrap() * 4);
+    for y in 0..size.h as usize {
+        for x in 0..size.w as usize {
+            smooth.extend([(x * 2) as u8, (y * 3) as u8, (x + y) as u8, 255]);
+        }
+    }
+    let frame = Frame {
+        stamp: BASE,
+        base: 7,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra: smooth,
+        }],
+    };
+    let mut scratch = LiveCodecScratch::new();
+    for mode in [Compression::Lz4, Compression::Zstd1, Compression::Zstd4] {
+        let with_scratch = encode_live_with_scratch(&frame, false, mode, &mut scratch).unwrap();
+        let stateless = encode_live_with_compression(&frame, false, mode).unwrap();
+        assert_eq!(with_scratch, stateless);
+        assert_eq!(decode_live_with_scratch(&with_scratch, &mut scratch).unwrap(), frame);
+    }
+    scratch.clear();
+    let small = Frame {
+        stamp: BASE,
+        base: 1,
+        size,
+        ops: vec![Op::Fill {
+            dst: ROOT,
+            rect: size.full(),
+            rgb: 0x112233,
+        }],
+    };
+    let pkt = encode_live_with_scratch(&small, false, Compression::Zstd4, &mut scratch).unwrap();
+    assert_eq!(pkt.flags, 0);
+    assert_eq!(decode_live_with_scratch(&pkt, &mut scratch).unwrap(), small);
 }

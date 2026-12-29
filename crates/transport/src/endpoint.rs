@@ -589,7 +589,8 @@ impl ClientEndpoint {
                 Ok((wire, None))
             }
             (None, Some(host)) => {
-                let wire = Wire::connect_compatible(|| self.subsystem(host))
+                let mut wire = self.subsystem(host).await?;
+                wire.hello()
                     .await
                     .with_context(|| format!(
                         "{}. For SSH subsystem errors ask the administrator to run sudo /opt/xbridge/check-runtime.sh --ssh",
@@ -614,17 +615,13 @@ impl ClientEndpoint {
         trust: ClientServerTrust,
         client_identity: Option<(&Path, &Path)>,
     ) -> Result<(Wire, String, Vec<u8>)> {
-        let (wire, (fp, der)) = Wire::connect_verified(|| async {
-            let (wire, fp, der) = timeout(
-                HANDSHAKE,
-                Self::dial_tls(endpoint, trust.clone(), client_identity),
-            )
-            .await
-            .context("TLS connection timeout")??;
-            Ok((wire, (fp, der)))
-        })
+        let (mut wire, fp, der) = timeout(
+            HANDSHAKE,
+            Self::dial_tls(endpoint, trust, client_identity),
+        )
         .await
-        .with_context(Self::negotiation_error)?;
+        .context("TLS connection timeout")??;
+        wire.hello().await.with_context(Self::negotiation_error)?;
         Ok((wire, fp, der))
     }
 
