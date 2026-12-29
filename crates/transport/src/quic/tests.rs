@@ -769,3 +769,82 @@ async fn cancel_ephemeral_preview_leaves_no_dangling_uni_stream_on_drain() -> Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn draining_receipts_retire_delivered_previews_before_control_reads() -> Result<()> {
+    use xb_protocol::{
+        Size,
+        control::{MAX_CONTROL, ShadowAccess},
+    };
+    let f = Fixture::new(true).await?;
+    let stamp = frame(0).stamp;
+    let size = Size { w: 1920, h: 1080 };
+    let access = ShadowAccess::SharedInput;
+    for (request, reply) in [
+        (Control::Resize(stamp, size), Control::Resized(stamp, size)),
+        (Control::Detach(stamp), Control::Detached(stamp)),
+        (
+            Control::SetShadowAccess(stamp, access),
+            Control::ShadowAccessChanged(stamp, access),
+        ),
+    ] {
+        let (mut client, mut server) = f.pair(true, false).await?;
+        // Reproduce marker-first delivery. Its fence keeps sequence 1 alive.
+        let marker = frame(20);
+        server.send(&marker).await?;
+        assert_eq!(client.read(MAX_BODY).await?, marker);
+        // Hold off application reads until Quinn has ACKed the entire
+        // preview, including FIN. RESET_STREAM can no longer withdraw it.
+        let p = preview(66);
+        let mut uni = connection(&server).open_uni().await?;
+        uni.write_all(&1u64.to_le_bytes()).await?;
+        uni.write_all(&p.header()?).await?;
+        uni.write_all(&p.body).await?;
+        uni.finish()?;
+        assert_eq!(timeout(HANDSHAKE, uni.stopped()).await??, None);
+        let ack = Receipt::new(stamp, 1, true, false).encode()?;
+        client.send(&ack).await?;
+        assert_eq!(server.read(MAX_BODY).await?, ack);
+        let (response, ()) = timeout(HANDSHAKE, async {
+            tokio::try_join!(
+                async {
+                    if matches!(request, Control::SetShadowAccess(..)) {
+                        client.control(request.clone()).await?;
+                        // Shadow access handles policy denials itself.
+                        Ok(Control::decode(&client.read(MAX_CONTROL).await?)?)
+                    } else {
+                        client.request(request.clone()).await
+                    }
+                },
+                async {
+                    assert_eq!(server.recv().await?, request);
+                    server.control(reply.clone()).await
+                }
+            )
+        })
+        .await??;
+        assert_eq!(response, reply);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retiring_previews_preserves_renewed_and_newer_stamps() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, mut server) = f.pair(true, false).await?;
+    let mut p = preview(66);
+    let stamp = p.stamp;
+    for (serial, renew) in [(1, true), (2, false)] {
+        let ack = Receipt::new(stamp, serial, true, renew).encode()?;
+        client.writer().send(&ack).await?;
+        assert_eq!(server.read(MAX_BODY).await?, ack);
+        // A marker may arrive before its paired preview during normal playback.
+        // Draining that marker must still allow the next outstanding credit.
+        if !renew {
+            p.stamp.frame += 1;
+        }
+        assert!(server.writer().send_ephemeral_preview(&p).await?);
+        assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, p);
+    }
+    Ok(())
+}

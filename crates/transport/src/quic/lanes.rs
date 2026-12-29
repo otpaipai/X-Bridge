@@ -8,7 +8,7 @@ use super::{preview, stream};
 use crate::{ByteStream, Incoming, Lane, TRANSFER};
 use anyhow::{Result, ensure};
 use quinn::Connection;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     sync::Mutex,
@@ -17,7 +17,7 @@ use tokio::{
 use xb_protocol::{
     APPLIED, FRAME, INVALIDATE, MAX_BODY, Packet, Stamp,
     live::{ASSIST, CURSOR, INPUT, POLL},
-    window::RECEIPT,
+    window::{RECEIPT, Receipt},
 };
 
 pub(crate) const MULTISTREAM: u32 = 1 << 31;
@@ -31,12 +31,13 @@ struct Sent {
     high: u64,
     bulk: u64,
     frame: Option<(Stamp, u64)>,
+    retired_preview: Option<Stamp>,
 }
 
 pub(crate) struct Tx {
     pub(crate) bulk: Mutex<Writer>,
     pub(crate) preview: preview::Sender,
-    sent: StdMutex<Sent>,
+    sent: Arc<StdMutex<Sent>>,
 }
 
 impl Tx {
@@ -77,6 +78,15 @@ impl Tx {
         *count = count.checked_add(1).ok_or(xb_protocol::Error::Sequence)?;
         if p.tag == FRAME {
             sent.frame = Some((p.stamp, sent.bulk));
+        } else if p.tag == RECEIPT && Receipt::parse(p).is_ok_and(|ack| !ack.renew) {
+            // A drained marker can leave its preview buffered in Quinn even
+            // after the sender resets the stream. Retire only through this
+            // receipt, never a newer preview from a still outstanding credit.
+            sent.retired_preview = Some(p.stamp);
+        } else if p.tag == APPLIED {
+            // A new single-frame baseline has its own reliable sequence
+            // fence. Do not carry a previous attachment's stamp across it.
+            sent.retired_preview = None;
         }
         Ok(())
     }
@@ -180,6 +190,7 @@ pub(crate) struct Rx {
     reader: Reader,
     incoming: Incoming,
     preview: preview::Receiver,
+    sent: Arc<StdMutex<Sent>>,
 }
 
 impl Rx {
@@ -202,7 +213,7 @@ impl Rx {
         let (reader, writer) = tokio::io::split(stream);
         let tx = Tx {
             bulk: Mutex::new(writer),
-            sent: StdMutex::default(),
+            sent: Arc::default(),
             preview: preview::Sender::new(conn.clone()),
         };
         let rx = Self {
@@ -214,6 +225,7 @@ impl Rx {
                 ..Default::default()
             },
             preview: preview::Receiver::new(conn),
+            sent: tx.sent.clone(),
         };
         Ok((tx, rx))
     }
@@ -249,7 +261,13 @@ impl Rx {
                         return Ok(p);
                     }
                 }
-                p = self.preview.receive(limit), if self.preview.enabled() => return p,
+                p = self.preview.receive(limit), if self.preview.enabled() => {
+                    let p = p?;
+                    let retired = self.sent.lock().unwrap().retired_preview;
+                    if !retired.is_some_and(|s| s.epoch == p.stamp.epoch && p.stamp.frame <= s.frame) {
+                        return Ok(p);
+                    }
+                }
             }
         }
     }
