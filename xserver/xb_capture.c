@@ -48,7 +48,12 @@
 #define MAX_LAYER_META_BYTES XB_MAX_LAYER_META_BYTES
 #define MAX_LAYER_SECTION_BYTES (XB_RESOURCE_BUDGET + MAX_LAYER_META_BYTES)
 #define MAX_LAYER_DROPS 64U
-#define MAX_LAYER_CLIPS 256U
+/* The slot is larger than a single XBR2 body. Keep the source and
+ * receiver on the same baseline when a scene exceeds the wire limits. */
+#define MAX_LAYER_CLIPS 64U
+#define MAX_WIRE_BODY (72U * 1024U * 1024U)
+#define WIRE_RESERVE (MAX_ALPHA_GLYPH_BYTES + MAX_MASK_ROWS * 4U + \
+                      MAX_LAYER_META_BYTES + MAX_OPS * 64U)
 #define MAX_TOTAL_LAYER_CLIPS 4096U
 #define MAX_NODES 1024
 #define MAX_LEARNS 128
@@ -314,6 +319,8 @@ queue_layer_drop(uint32_t id, uint32_t gen)
 }
 
 static void signal_change(void);
+static Bool compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
+                              RegionPtr clip_rgn, RegionPtr out_vis);
 
 static void
 layer_nonempty(DamagePtr damage, RegionPtr region, void *context)
@@ -431,7 +438,8 @@ layer_pixmap_ok(WindowPtr win, PixmapPtr pix)
     if ((d != 24 && d != 32) || pix->drawable.bitsPerPixel != 32)
         return FALSE;
     if (pix->drawable.width == 0 || pix->drawable.height == 0 ||
-        pix->drawable.width > XB_MAX_SIDE || pix->drawable.height > XB_MAX_SIDE)
+        pix->drawable.width > XB_MAX_SIDE || pix->drawable.height > XB_MAX_SIDE ||
+        (size_t)pix->drawable.width * pix->drawable.height > MAX_PIXELS)
         return FALSE;
     return TRUE;
 }
@@ -470,7 +478,7 @@ enroll_layer(WindowPtr win, PixmapPtr pix)
         .win = win,
         .pix = pix,
         .id = (uint32_t)(free_slot - layers) + 1U,
-        .gen = ++generation,
+        .gen = 0,
         .opaque = (pix->drawable.depth == 24),
         .announced = FALSE,
         .damage = dmg,
@@ -1768,7 +1776,7 @@ xb_request_done(void)
         cur_opcode = 0;
         if (root && op) {
             Bool ext_comp = xb_external_compositor_active(root);
-            if (ext_comp && !layers_in_fallback) {
+            if (ext_comp && (!layers_in_fallback || fallback_wins_valid)) {
                 signal_change();
             } else if (!ext_comp && layers_in_fallback &&
                        (op == X_ConfigureWindow || op == X_MapWindow ||
@@ -1801,42 +1809,9 @@ xb_request_done(void)
                         break;
                     }
                     RegionRec vis;
-                    RegionNull(&vis);
-                    RegionIntersect(&vis, &win->borderSize, &screen_rgn);
-                    BoxRec pbox = {
-                        pix->screen_x, pix->screen_y,
-                        pix->screen_x + (int)pix->drawable.width,
-                        pix->screen_y + (int)pix->drawable.height,
-                    };
-                    RegionRec prgn;
-                    RegionInit(&prgn, &pbox, 1);
-                    RegionIntersect(&vis, &vis, &prgn);
-                    RegionUninit(&prgn);
-                    if (RegionBroken(&vis)) {
+                    if (!compute_layer_vis(root, win, pix, &screen_rgn, &vis)) {
                         RegionUninit(&vis);
                         dirty_scene = TRUE;
-                        break;
-                    }
-                    for (WindowPtr above = root->firstChild; above && above != win;
-                         above = above->nextSib) {
-                        if (!above->viewable || above->drawable.class == InputOnly)
-                            continue;
-                        Bool occ = (above->redirectDraw != RedirectDrawManual);
-                        if (!occ) {
-                            PixmapPtr apix = screen->GetWindowPixmap(above);
-                            if (apix && apix->drawable.depth == 24 && layer_opacity(above) == 255)
-                                occ = TRUE;
-                        }
-                        if (occ) {
-                            RegionSubtract(&vis, &vis, &above->borderSize);
-                            if (RegionBroken(&vis)) {
-                                dirty_scene = TRUE;
-                                break;
-                            }
-                        }
-                    }
-                    if (dirty_scene) {
-                        RegionUninit(&vis);
                         break;
                     }
                     int nclip = RegionNumRects(&vis);
@@ -2133,31 +2108,6 @@ commit_learns(void)
 }
 
 static Bool
-layers_can_resume(WindowPtr root)
-{
-    if (noCompositeExtension || !root || xb_external_compositor_active(root))
-        return FALSE;
-    ScreenPtr screen = root->drawable.pScreen;
-    unsigned visible_redir = 0;
-    size_t budget = 0;
-    for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
-        if (!win->viewable || win->drawable.class == InputOnly ||
-            win->redirectDraw != RedirectDrawManual)
-            continue;
-        PixmapPtr pix = screen->GetWindowPixmap(win);
-        if (!layer_pixmap_ok(win, pix))
-            return FALSE;
-        if (++visible_redir > MAX_COMPOSITE_LAYERS)
-            return FALSE;
-        size_t sz = (size_t)pix->drawable.width * (size_t)pix->drawable.height * 4U;
-        if (sz > RESOURCE_BUDGET || budget > RESOURCE_BUDGET - sz)
-            return FALSE;
-        budget += sz;
-    }
-    return TRUE;
-}
-
-static Bool
 compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
                   RegionPtr clip_rgn, RegionPtr out_vis)
 {
@@ -2191,6 +2141,57 @@ compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
         }
     }
     return TRUE;
+}
+
+/* Bound the whole XBL1 section, including patch metadata. Reserve the
+ * worst case for masks, glyphs and the expansion of op headers. */
+static size_t
+layer_wire_budget(size_t root_bytes)
+{
+    size_t cap = MAX_WIRE_BODY - WIRE_RESERVE;
+    return root_bytes < cap ? cap - root_bytes : 0;
+}
+
+static Bool
+layers_can_resume(WindowPtr root)
+{
+    ScreenPtr screen = root->drawable.pScreen;
+    unsigned visible_redir = 0;
+    size_t budget = tracked_bytes;
+    size_t wire = layer_wire_budget((size_t)w * h * 4U);
+    BoxRec box = { 0, 0, (int)w, (int)h };
+    RegionRec clip;
+    RegionInit(&clip, &box, 1);
+    Bool ok = FALSE;
+    for (WindowPtr win = root->lastChild; win; win = win->prevSib) {
+        if (!win->viewable || win->drawable.class == InputOnly ||
+            win->redirectDraw != RedirectDrawManual)
+            continue;
+        PixmapPtr pix = screen->GetWindowPixmap(win);
+        if (!layer_pixmap_ok(win, pix) || ++visible_redir > MAX_COMPOSITE_LAYERS)
+            goto done;
+        size_t sz = (size_t)pix->drawable.width * pix->drawable.height * 4U;
+        if (sz > RESOURCE_BUDGET || budget > RESOURCE_BUDGET - sz)
+            goto done;
+        budget += sz;
+        /* A fresh baseline needs a full patch only for visible layers. */
+        RegionRec vis;
+        Bool valid = compute_layer_vis(root, win, pix, &clip, &vis);
+        int nclip = valid ? RegionNumRects(&vis) : -1;
+        RegionUninit(&vis);
+        if (nclip < 0 || (unsigned)nclip > MAX_LAYER_CLIPS)
+            goto done;
+        if (nclip) {
+            size_t bytes = sz + 20U + 24U + 36U + (size_t)nclip * 16U;
+            if (wire < bytes)
+                goto done;
+            wire -= bytes;
+        }
+    }
+    ok = wire >= 16U;
+done:
+    RegionUninit(&clip);
+    return ok;
 }
 
 static void
@@ -2540,12 +2541,12 @@ reset_publish_objects(void)
 }
 
 static void
-enter_layers_fallback(RegionPtr residual)
+restart_layers(RegionPtr residual, Bool fallback)
 {
     BoxRec full = { 0, 0, w, h };
     force_reset(UNPROVEN);
     reset_publish_objects();
-    layers_in_fallback = TRUE;
+    layers_in_fallback = fallback;
     count = 0;
     RegionReset(residual, &full);
     RegionReset(&dirty, &full);
@@ -2554,10 +2555,8 @@ enter_layers_fallback(RegionPtr residual)
 static void
 set_layer_fallback_headers(uint32_t layer_flags)
 {
-    /* Make RESET header invariants explicit even if snapshot_tree changes. */
-    slot->reserved[8] = 0;
-    slot->reserved[9] = 0;
-    slot->reserved[10] = 0;
+    /* External compositors still allow root glyphs. XBA1 is independent
+     * of XBL1 and was already cleared by snapshot_tree on a RESET. */
     slot->reserved[11] = 0;
     slot->reserved[12] = 0;
     slot->reserved[13] = 0;
@@ -2671,21 +2670,17 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
 
     uint32_t drop_count = pending_layer_drop_count;
     uint32_t def_count = 0, patch_count = 0;
-    Layer *sorted_defs[MAX_COMPOSITE_LAYERS];
+    /* A hidden window may first become visible after newer layers or
+     * pixmaps have already been published. Allocate its generation on
+     * first publication so creates stay globally increasing across frames. */
+    Layer *defs[MAX_COMPOSITE_LAYERS];
     for (unsigned i = 0; i < scene_count; ++i) {
-        if (!scene[i]->announced)
-            sorted_defs[def_count++] = scene[i];
-    }
-    /* Emit CreateLayer definitions in strictly ascending creation generation order
-       regardless of bottom-to-top stacking order in `scene`. */
-    for (uint32_t i = 1; i < def_count; ++i) {
-        Layer *key = sorted_defs[i];
-        uint32_t j = i;
-        while (j > 0 && sorted_defs[j - 1]->gen > key->gen) {
-            sorted_defs[j] = sorted_defs[j - 1];
-            --j;
+        if (!scene[i]->announced) {
+            if (generation == UINT32_MAX)
+                goto done;
+            scene[i]->gen = ++generation;
+            defs[def_count++] = scene[i];
         }
-        sorted_defs[j] = key;
     }
 
     Bool scene_same = prev_scene_valid ? (scene_count == prev_scene_count) : (scene_count == 0);
@@ -2749,7 +2744,7 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
         p += 8U;
     }
     for (uint32_t i = 0; i < def_count; ++i) {
-        Layer *L = sorted_defs[i];
+        Layer *L = defs[i];
         put_u32_le(p, L->id);
         put_u32_le(p + 4U, L->gen);
         put_u32_le(p + 8U, L->pix->drawable.width);
@@ -2823,7 +2818,11 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
     }
 
     size_t total = (size_t)(p - dst);
-    if (total > MAX_LAYER_SECTION_BYTES || total > UINT32_MAX)
+    /* Each alpha run is already represented by an entry in count. Allow
+     * one additional definition per distinct glyph and one SetScene. */
+    if (count + mask_count + alpha_defs + drop_count + def_count +
+        patch_count + 1U > MAX_OPS ||
+        total > MAX_LAYER_SECTION_BYTES || total > UINT32_MAX)
         goto done;
     put_u32_le(dst, drop_count);
     put_u32_le(dst + 4U, def_count);
@@ -2917,7 +2916,7 @@ publish(WindowPtr root, CARD32 frame)
         }
     }
     if (!(flags & RESET) &&
-        (RegionBroken(residual) || count + mask_count + RegionNumRects(residual) > limit ||
+        (RegionBroken(residual) || count + mask_count + alpha_defs + RegionNumRects(residual) > limit ||
          !within_budget(residual)))
         force_reset(OVERFLOW);
     if (flags & RESET) {
@@ -2926,9 +2925,6 @@ publish(WindowPtr root, CARD32 frame)
         RegionReset(residual, &full);
         RegionReset(&dirty, &full);
     }
-    Bool had_active_layers = with_layers &&
-        ((prev_scene_valid && prev_scene_count > 0) || has_any_layer() ||
-         pending_layer_drop_count > 0);
     if (flags & (RESET | PIXELS))
         reset_publish_objects();
     /* Decide whether external compositor owns compositing vs standalone RedirectDrawManual. */
@@ -2937,40 +2933,43 @@ publish(WindowPtr root, CARD32 frame)
         xb_external_compositor_active(root);
     Bool try_layers = with_layers && !noCompositeExtension && !(flags & PIXELS) && !ext_comp;
     if (ext_comp) {
-        if (!layers_in_fallback) {
+        if (!layers_in_fallback || fallback_wins_valid) {
             forget_fallback_wins();
-            if (had_active_layers) {
-                enter_layers_fallback(residual);
-            } else {
-                forget_all_layers(FALSE);
-                prev_scene_valid = FALSE;
-                prev_scene_count = 0;
-                layers_in_fallback = TRUE;
-            }
+            restart_layers(residual, TRUE);
         }
         try_layers = FALSE;
         layer_flags = XB_LAYERS_FALLBACK;
     } else if (with_layers && !noCompositeExtension && layers_in_fallback) {
-        if (layers_can_resume(root)) {
+        if (try_layers && layers_can_resume(root)) {
+            /* The previous root includes the software-composited pixels.
+             * Replace it before drawing the new layers, even on an idle root. */
             forget_fallback_wins();
-            layers_in_fallback = FALSE;
-            layers_need_fallback = FALSE;
+            restart_layers(residual, FALSE);
         } else {
+            if (!fallback_wins_valid && !(flags & RESET))
+                restart_layers(residual, TRUE);
             try_layers = FALSE;
             layer_flags = XB_LAYERS_FALLBACK;
         }
     }
     if (try_layers && layers_need_fallback) {
-        enter_layers_fallback(residual);
+        restart_layers(residual, TRUE);
         try_layers = FALSE;
         layer_flags = XB_LAYERS_FALLBACK;
     }
     Bool soft_composite = with_layers && !noCompositeExtension && !ext_comp &&
         ((flags & PIXELS) || (layers_in_fallback && !try_layers));
     if (soft_composite && !(flags & RESET)) {
+        /* Root ops read and write the uncomposited root on the X server.
+         * A client holding a flattened root must receive final pixels instead. */
+        if (count || mask_count || nlearns) {
+            RegionUnion(residual, residual, &dirty);
+            count = 0;
+            reset_publish_objects();
+        }
         sync_fallback_wins(root, residual, fallback_wins_valid);
         if (RegionBroken(residual) ||
-            count + mask_count + RegionNumRects(residual) > limit ||
+            count + mask_count + alpha_defs + RegionNumRects(residual) > limit ||
             !within_budget(residual)) {
             BoxRec full = { 0, 0, w, h };
             force_reset(OVERFLOW);
@@ -2981,7 +2980,7 @@ publish(WindowPtr root, CARD32 frame)
         }
     }
     if (nlearns)
-        prepare_learns(RegionNumRects(residual)+mask_count);
+        prepare_learns(RegionNumRects(residual) + mask_count + alpha_defs);
     /* One full snapshot always fits, even if the event budget was exhausted. */
     limit = MAX_OPS;
     size_t bytes = 0;
@@ -3037,8 +3036,9 @@ publish(WindowPtr root, CARD32 frame)
     if (try_layers) {
         size_t slot_pixels_cap = slot_len - sizeof(Slot);
         size_t layer_cap = ext_end <= slot_pixels_cap ? slot_pixels_cap - ext_end : 0;
-        if (layer_cap > MAX_LAYER_SECTION_BYTES)
-            layer_cap = MAX_LAYER_SECTION_BYTES;
+        size_t wire = layer_wire_budget(bytes);
+        if (layer_cap > wire)
+            layer_cap = wire;
         if (build_layers_section(root, slot->pixels + ext_end, layer_cap,
                                  &layers_bytes, &layers_count)) {
             if (layers_bytes > 0) {
@@ -3053,7 +3053,7 @@ publish(WindowPtr root, CARD32 frame)
                 slot->reserved[14] = 0;
             }
         } else {
-            enter_layers_fallback(residual);
+            restart_layers(residual, TRUE);
             BoxRec full = { 0, 0, w, h };
             bytes = 0;
             Op *op = record(XB_PATCH, objects, &full);

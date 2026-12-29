@@ -37,12 +37,15 @@ store.restype = None
 
 
 class Slot:
-    def __init__(self, tree=False, masks=False):
+    def __init__(self, tree=False, masks=False, *, layers=False):
         self.fd = os.memfd_create('xbridge-test', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         self.tree=tree
         self.masks=masks
+        self.layers=layers
+        # Optional XBA1 + XBL1 body and metadata, matching xb_abi_limits.h.
+        extra = (1024 + 128 * 1024 + 256) * 1024 if layers else 0
         os.ftruncate(self.fd, IMAGE_OFFSET + SCREEN + (MAX_TREE if tree else 0)
-                     + (MAX_MASK_BYTES if masks else 0))
+                     + (MAX_MASK_BYTES if masks else 0) + extra)
         fcntl.fcntl(self.fd, fcntl.F_ADD_SEALS,
                     fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
         self.mem = mmap.mmap(self.fd, 0)
@@ -181,6 +184,8 @@ def display(binary, log, slot=None, split=False, pixmaps=False, raster=False, fl
         elif slot:
             server_env['XB_CAPTURE_FD'] = str(slot.fd)
         if slot:
+            if slot.layers:
+                server_env.update(XB_LAYERS='1', XB_ALPHA_GLYPHS='1')
             if slot.tree:
                 server_env['XB_SCENE'] = '1'
             if slot.masks:
