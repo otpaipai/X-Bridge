@@ -194,7 +194,7 @@ impl Slot {
             sequence: 0,
             scratch: vec![0; HEADER_SIZE],
             pool: xb_capture::ImagePool::new(),
-            use_pool: env_flag_enabled("XB_CAPTURE_POOL", true),
+            use_pool: layers_on && env_flag_enabled("XB_CAPTURE_POOL", true),
             size,
             tree_capacity,
             mask_capacity,
@@ -258,81 +258,88 @@ impl Slot {
         let data = &mut self.scratch;
         self.file.read_exact_at(&mut data[..HEADER_SIZE], 0)?;
         ensure!(data[..4] == ack, "mismatched shared memory publication");
-        let count = u32::from_le_bytes(data[32..36].try_into()?) as usize;
-        let bytes = u32::from_le_bytes(data[36..40].try_into()?) as usize;
-        let tree = u32::from_le_bytes(data[68..72].try_into()?) as usize;
-        let masks = u32::from_le_bytes(data[84..88].try_into()?) as usize;
-        let alpha_bytes =
-            u32::from_le_bytes(data[ALPHA_BYTES_OFFSET..ALPHA_BYTES_OFFSET + 4].try_into()?)
-                as usize;
-        let layers_bytes =
-            u32::from_le_bytes(data[LAYERS_BYTES_OFFSET..LAYERS_BYTES_OFFSET + 4].try_into()?)
-                as usize;
-        ensure!(
-            count <= MAX_OPS
-                && bytes <= self.size.pixels()? * 4
-                && tree <= self.tree_capacity
-                && masks <= self.mask_capacity
-                && alpha_bytes <= self.alpha_capacity
-                && layers_bytes <= self.layer_capacity,
-            "slot overrun"
-        );
-        ensure!(
-            u32::from_le_bytes(data[92..96].try_into()?) as usize == self.stats_bytes,
-            "unexpected capture metrics size"
-        );
-        let records = HEADER_SIZE + count * OP_SIZE;
-        let prefix_len = records + bytes + tree + masks + self.stats_bytes + alpha_bytes;
-        let len = prefix_len + layers_bytes;
-        // Keep a high-water buffer for one common desktop update, never pin
-        // a many-layer RESET for the life of an idle desktop.
-        const MAX_REUSE: usize = 32 * 1024 * 1024;
-        let direct_layers = self.use_pool && layers_bytes >= 64 * 1024;
-        let read_len = if direct_layers { prefix_len } else { len };
-        let mut oversized;
-        let data = if read_len > MAX_REUSE {
-            oversized = vec![0; read_len];
-            oversized[..HEADER_SIZE].copy_from_slice(&data[..HEADER_SIZE]);
-            &mut oversized[..]
-        } else {
-            if data.len() < read_len {
-                data.reserve_exact(read_len - data.len());
-                data.resize(read_len, 0);
-            }
-            &mut data[..read_len]
-        };
-        self.file
-            .read_exact_at(&mut data[HEADER_SIZE..records], HEADER_SIZE as u64)?;
-        self.file
-            .read_exact_at(&mut data[records..], IMAGE_OFFSET as u64)?;
-        let mut cap = if direct_layers {
-            let layers_base = (IMAGE_OFFSET + (prefix_len - records)) as u64;
-            let mut io_err: Option<std::io::Error> = None;
-            let parsed = xb_capture::parse_prefix_and_layers(
-                data,
-                layers_bytes,
-                epoch,
-                Some(&self.pool),
-                |off, dst| {
-                    if let Err(err) = self.file.read_exact_at(dst, layers_base + off as u64) {
-                        io_err = Some(err);
-                        return Err(xb_protocol::Error::Length);
-                    }
-                    Ok(())
-                },
+        // Once the publication ID matches, always release `ready` back to Xvfb
+        // (and advance `sequence` only if clearing succeeded) even when header
+        // checks, prefix reads, or XBL1 direct reads fail.
+        let mut io_err: Option<std::io::Error> = None;
+        let read_result: Result<Capture> = (|| {
+            let count = u32::from_le_bytes(data[32..36].try_into()?) as usize;
+            let bytes = u32::from_le_bytes(data[36..40].try_into()?) as usize;
+            let tree = u32::from_le_bytes(data[68..72].try_into()?) as usize;
+            let masks = u32::from_le_bytes(data[84..88].try_into()?) as usize;
+            let alpha_bytes =
+                u32::from_le_bytes(data[ALPHA_BYTES_OFFSET..ALPHA_BYTES_OFFSET + 4].try_into()?)
+                    as usize;
+            let layers_bytes =
+                u32::from_le_bytes(data[LAYERS_BYTES_OFFSET..LAYERS_BYTES_OFFSET + 4].try_into()?)
+                    as usize;
+            ensure!(
+                count <= MAX_OPS
+                    && bytes <= self.size.pixels()? * 4
+                    && tree <= self.tree_capacity
+                    && masks <= self.mask_capacity
+                    && alpha_bytes <= self.alpha_capacity
+                    && layers_bytes <= self.layer_capacity,
+                "slot overrun"
             );
-            // Release the slot back to Xvfb even if parsing rejected malformed XBL1.
-            self.file.write_all_at(&[0; 4], 0)?;
-            self.sequence = id;
-            if let Some(err) = io_err {
-                return Err(err.into());
+            ensure!(
+                u32::from_le_bytes(data[92..96].try_into()?) as usize == self.stats_bytes,
+                "unexpected capture metrics size"
+            );
+            let records = HEADER_SIZE + count * OP_SIZE;
+            let prefix_len = records + bytes + tree + masks + self.stats_bytes + alpha_bytes;
+            let len = prefix_len + layers_bytes;
+            // Keep a high-water buffer for one common desktop update, never pin
+            // a many-layer RESET for the life of an idle desktop.
+            const MAX_REUSE: usize = 32 * 1024 * 1024;
+            let direct_layers = self.use_pool && layers_bytes >= 64 * 1024;
+            let read_len = if direct_layers { prefix_len } else { len };
+            let mut oversized;
+            let data = if read_len > MAX_REUSE {
+                oversized = vec![0; read_len];
+                oversized[..HEADER_SIZE].copy_from_slice(&data[..HEADER_SIZE]);
+                &mut oversized[..]
+            } else {
+                if data.len() < read_len {
+                    data.reserve_exact(read_len - data.len());
+                    data.resize(read_len, 0);
+                }
+                &mut data[..read_len]
+            };
+            self.file
+                .read_exact_at(&mut data[HEADER_SIZE..records], HEADER_SIZE as u64)?;
+            self.file
+                .read_exact_at(&mut data[records..], IMAGE_OFFSET as u64)?;
+            if direct_layers {
+                let layers_base = (IMAGE_OFFSET + (prefix_len - records)) as u64;
+                xb_capture::parse_prefix_and_layers(
+                    data,
+                    layers_bytes,
+                    epoch,
+                    Some(&self.pool),
+                    |off, dst| {
+                        if let Err(err) = self.file.read_exact_at(dst, layers_base + off as u64) {
+                            io_err = Some(err);
+                            return Err(xb_protocol::Error::Length);
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(Into::into)
+            } else {
+                xb_capture::parse_with_pool(data, epoch, self.use_pool.then_some(&self.pool))
+                    .map_err(Into::into)
             }
-            parsed?
-        } else {
-            self.file.write_all_at(&[0; 4], 0)?;
+        })();
+        let release = self.file.write_all_at(&[0; 4], 0);
+        if release.is_ok() {
             self.sequence = id;
-            xb_capture::parse(data, epoch)?
-        };
+        }
+        if let Some(err) = io_err {
+            return Err(err.into());
+        }
+        let mut cap = read_result?;
+        release?;
         if self.alpha_capacity == 0 && self.layer_capacity == 0 {
             cap.validate_live(self.pixmaps, self.raster, self.mask_capacity != 0)
                 .context("unexpected live resource")?;
@@ -480,6 +487,128 @@ mod tests {
         );
         assert!(cap.layers.is_some());
         assert_eq!(cap.layer_flags, LAYER_FLAG_ACTIVE);
+        Ok(())
+    }
+
+    fn make_test_slot(file_len: u64, layer_capacity: usize) -> Result<(Slot, File, UnixStream)> {
+        let file = File::from(memfd_create(
+            "xb-slot-test",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?);
+        file.set_len(file_len)?;
+        let peer_file = file.try_clone()?;
+        let (ours, theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        let channel = UnixStream::from(ours);
+        let peer_chan = UnixStream::from(theirs);
+        let slot = Slot {
+            wake: None,
+            file,
+            channel,
+            sequence: 0,
+            scratch: vec![0; HEADER_SIZE],
+            pool: xb_capture::ImagePool::new(),
+            use_pool: layer_capacity != 0,
+            size: Size { w: 16, h: 16 },
+            tree_capacity: 0,
+            mask_capacity: 0,
+            stats_bytes: 0,
+            alpha_capacity: 0,
+            layer_capacity,
+            pixmaps: false,
+            raster: false,
+        };
+        Ok((slot, peer_file, peer_chan))
+    }
+
+    fn read_ready(file: &File) -> u32 {
+        let mut buf = [0u8; 4];
+        file.read_exact_at(&mut buf, 0).unwrap();
+        u32::from_le_bytes(buf)
+    }
+
+    fn send_ack(peer: &mut UnixStream, ack: u32) {
+        let mut req = [0u8; 8];
+        peer.read_exact(&mut req).unwrap();
+        peer.write_all(&ack.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn capture_releases_slot_after_matched_id_errors_but_not_mismatch() -> Result<()> {
+        let (mut slot, peer_file, mut peer_chan) = make_test_slot(IMAGE_OFFSET as u64, 1024)?;
+
+        // 1. Mismatched publication ID must NOT clear ready or advance sequence.
+        let mut hdr = vec![0u8; HEADER_SIZE];
+        write_word(&mut hdr, 0, 99);
+        peer_file.write_all_at(&hdr, 0)?;
+        let t = std::thread::spawn(move || {
+            send_ack(&mut peer_chan, 1);
+            peer_chan
+        });
+        assert!(slot.capture(1, false, false, false).is_err());
+        let mut peer_chan = t.join().unwrap();
+        assert_eq!(read_ready(&peer_file), 99);
+        assert_eq!(slot.sequence, 0);
+
+        // 2. Matched ID + word 28 layers overrun must clear ready and advance sequence.
+        hdr.fill(0);
+        write_word(&mut hdr, 0, 1);
+        write_word(&mut hdr, 28, 2048);
+        peer_file.write_all_at(&hdr, 0)?;
+        let t = std::thread::spawn(move || {
+            send_ack(&mut peer_chan, 1);
+            peer_chan
+        });
+        assert!(slot.capture(1, false, false, false).is_err());
+        let mut peer_chan = t.join().unwrap();
+        assert_eq!(read_ready(&peer_file), 0);
+        assert_eq!(slot.sequence, 1);
+
+        // 3. Matched ID + word 23 stats_bytes mismatch must clear ready and advance sequence.
+        hdr.fill(0);
+        write_word(&mut hdr, 0, 2);
+        write_word(&mut hdr, 23, 8);
+        peer_file.write_all_at(&hdr, 0)?;
+        let t = std::thread::spawn(move || {
+            send_ack(&mut peer_chan, 2);
+            peer_chan
+        });
+        assert!(slot.capture(1, false, false, false).is_err());
+        let mut peer_chan = t.join().unwrap();
+        assert_eq!(read_ready(&peer_file), 0);
+        assert_eq!(slot.sequence, 2);
+
+        // 4. Matched ID + direct XBL1 short read must preserve UnexpectedEof, clear ready, advance sequence.
+        let (mut short_slot, short_file, mut short_peer) =
+            make_test_slot((IMAGE_OFFSET + 32) as u64, 128 * 1024)?;
+        let mut shdr = vec![0u8; HEADER_SIZE];
+        write_word(&mut shdr, 0, 1);
+        write_word(&mut shdr, 4, u32::from_le_bytes(*b"XBC1"));
+        write_word(&mut shdr, 5, 1); // RESET
+        write_word(&mut shdr, 6, 16);
+        write_word(&mut shdr, 7, 16);
+        write_word(&mut shdr, 27, XBL1);
+        write_word(&mut shdr, 28, 70 * 1024);
+        write_word(&mut shdr, 29, 0);
+        write_word(&mut shdr, 30, LAYER_FLAG_ACTIVE);
+        short_file.write_all_at(&shdr, 0)?;
+        let t = std::thread::spawn(move || {
+            send_ack(&mut short_peer, 1);
+            short_peer
+        });
+        let err = short_slot.capture(1, false, false, false).unwrap_err();
+        let _ = t.join().unwrap();
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .expect("expected raw io::Error preserved");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_ready(&short_file), 0);
+        assert_eq!(short_slot.sequence, 1);
+        let _ = &mut peer_chan;
         Ok(())
     }
 }

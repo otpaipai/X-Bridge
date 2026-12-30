@@ -151,6 +151,10 @@ where
         })
     }
 
+    fn remaining(&self) -> usize {
+        self.total_len.saturating_sub(self.offset)
+    }
+
     fn end(&self) -> Result<()> {
         if self.offset == self.total_len {
             Ok(())
@@ -335,6 +339,9 @@ where
         let rect = r.rect()?;
         let pixels = rect.checked(layer_size)?;
         let byte_len = pixels.checked_mul(4).ok_or(Error::Limit)?;
+        if byte_len > r.remaining() {
+            return Err(Error::Length);
+        }
         let mut bgra = match pool {
             Some(p) => p.take_initialized(byte_len),
             None => vec![0u8; byte_len],

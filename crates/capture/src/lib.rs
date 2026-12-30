@@ -942,6 +942,11 @@ fn parse_inner(
         }
         _ => return Err(Error::Unsupported),
     };
+    if let Some((ext_len, _)) = &external_layers
+        && *ext_len != layers_bytes
+    {
+        return Err(Error::Length);
+    }
     let layers = match (layers_tag, layers_bytes, layer_count_hdr, layer_flags) {
         (0, 0, 0, 0) | (0, 0, 0, composite::LAYER_FLAG_FALLBACK) => None,
         (
@@ -954,10 +959,7 @@ fn parse_inner(
                 return Err(Error::Unsupported);
             }
             Some(match external_layers {
-                Some((ext_len, read_at)) => {
-                    if ext_len != layers_bytes {
-                        return Err(Error::Length);
-                    }
+                Some((_, read_at)) => {
                     composite::parse_section_at(layers_bytes, layer_count_hdr, size, pool, read_at)?
                 }
                 None => {
@@ -1249,5 +1251,58 @@ mod tests {
         let inner = pool.0.lock().unwrap();
         assert_eq!(inner.total_bytes, 0);
         assert!(inner.bufs.is_empty());
+    }
+
+    #[test]
+    fn truncated_layer_patch_rejects_before_taking_from_pool() {
+        let pool = ImagePool::new();
+        let warm = vec![0x5au8; 96 * 1024];
+        let warm_ptr = warm.as_ptr();
+        pool.recycle(warm);
+
+        // XBL1 header: 0 drops, 0 defs, 1 patch, 1 scene item.
+        let mut xbl = Vec::new();
+        for w in [0u32, 0, 1, 1] {
+            xbl.extend_from_slice(&w.to_le_bytes());
+        }
+        // Scene item: layer (1, 2), x=0, y=0, size=256x128, opacity=255, opaque=1, 1 clip.
+        for w in [1u32, 2, 0, 0, 256, 128, 255, 1, 1, 0, 0, 256, 128] {
+            xbl.extend_from_slice(&w.to_le_bytes());
+        }
+        // Patch header claims 256x96 (96 KiB), but zero pixel bytes follow.
+        for w in [1u32, 2, 0, 0, 256, 96] {
+            xbl.extend_from_slice(&w.to_le_bytes());
+        }
+        let err = composite::parse_section_at(
+            xbl.len(),
+            1,
+            Size { w: 256, h: 128 },
+            Some(&pool),
+            |off, dst| {
+                let end = off.checked_add(dst.len()).ok_or(Error::Length)?;
+                dst.copy_from_slice(xbl.get(off..end).ok_or(Error::Length)?);
+                Ok(())
+            },
+        );
+        assert_eq!(err.unwrap_err(), Error::Length);
+        // The 96 KiB pooled buffer must still be sitting untouched in the pool.
+        let inner = pool.0.lock().unwrap();
+        assert_eq!(inner.bufs.len(), 1);
+        assert_eq!(inner.bufs[0].as_ptr(), warm_ptr);
+    }
+
+    #[test]
+    fn parse_prefix_and_layers_rejects_nonzero_external_length_without_layers() {
+        let mut prefix = vec![0u8; 128];
+        prefix[0..4].copy_from_slice(&1u32.to_le_bytes());
+        prefix[16..20].copy_from_slice(b"XBC1");
+        prefix[20..24].copy_from_slice(&RESET.to_le_bytes());
+        prefix[24..28].copy_from_slice(&16u32.to_le_bytes());
+        prefix[28..32].copy_from_slice(&16u32.to_le_bytes());
+        for layer_flags in [0u32, composite::LAYER_FLAG_FALLBACK] {
+            prefix[116..120].copy_from_slice(&layer_flags.to_le_bytes());
+            let err = parse_prefix_and_layers(&prefix, 16, 1, None, |_, _| Ok(()));
+            assert_eq!(err.unwrap_err(), Error::Length);
+        }
     }
 }
