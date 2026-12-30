@@ -81,6 +81,7 @@ pub struct View {
     pub frames: u64,
     pub bytes: usize,
     pub copies: usize,
+    pub scene_moves: usize,
     pub copied_pixels: u64,
     pub patched_pixels: u64,
     pub restored_pixels: u64,
@@ -181,6 +182,7 @@ impl View {
             frames: 0,
             bytes: 0,
             copies: 0,
+            scene_moves: 0,
             copied_pixels: 0,
             patched_pixels: 0,
             restored_pixels: 0,
@@ -549,7 +551,22 @@ impl View {
         }
         let result = {
             let mut desktop = self.desktop.write().unwrap();
+            // Count actual repositioning, not an unchanged SetScene or
+            // the initial placement of a newly allocated layer.
+            let moved = frame.base != 0
+                && frame.ops.iter().any(|op| {
+                    let Op::SetScene(next) = op else { return false };
+                    next.iter().any(|p| {
+                        desktop
+                            .scene()
+                            .iter()
+                            .any(|q| p.layer == q.layer && (p.x, p.y) != (q.x, q.y))
+                    })
+                });
             let res = desktop.apply(&frame);
+            if res.is_ok() && moved {
+                self.scene_moves += 1;
+            }
             if res.is_ok()
                 && let Some(damage) = &self.damage
             {
@@ -856,7 +873,7 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
         );
         writeln!(
             w,
-            "tick,start_us,applied_us,updated,bytes,copied,patched,restored,marker,file_bytes"
+            "tick,start_us,applied_us,updated,bytes,copied,patched,restored,marker,file_bytes,scene_moves"
         )?;
         Some(w)
     } else {
@@ -899,6 +916,7 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
         }
         due += period;
         let batch = events.remove(&i).unwrap_or_default();
+        let scene_moves = view.scene_moves;
         let (bytes, copied, patched, restored) = (
             view.bytes,
             view.copied_pixels,
@@ -921,14 +939,15 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
             let at = start.elapsed().as_micros();
             writeln!(
                 log,
-                "{i},{begin},{at},{},{},{},{},{},{},{}",
+                "{i},{begin},{at},{},{},{},{},{},{},{},{}",
                 u8::from(updated),
                 view.bytes - bytes,
                 view.copied_pixels - copied,
                 view.patched_pixels - patched,
                 view.restored_pixels - restored,
                 marker_hit(&view, &args.marker),
-                progress.load(Ordering::Relaxed)
+                progress.load(Ordering::Relaxed),
+                view.scene_moves - scene_moves
             )?;
         }
         if !updated {
@@ -959,7 +978,7 @@ pub async fn observe(wire: &mut Wire, endpoint: &Connection, args: Observe) -> R
     }
     let mut summary = json!({"id":view.session.id.to_string(),"epoch":view.session.epoch,"frames":view.frames,
         "idle":idle,"bytes":view.bytes,"resets":view.resets,"compressed":view.compressed,
-        "copies":view.copies,"elapsed_us":start.elapsed().as_micros() as u64,
+        "copies":view.copies,"scene_moves":view.scene_moves,"elapsed_us":start.elapsed().as_micros() as u64,
         "cursor_changes":view.cursor_changes,"cursor_bytes":view.cursor_bytes,
         "cursor":view.cursor.as_ref().map(|shape|[shape.width,shape.height,shape.xhot,shape.yhot])});
     if let Some(file) = file {
@@ -1093,6 +1112,7 @@ mod tests {
             frames: 1,
             bytes: 0,
             copies: 0,
+            scene_moves: 0,
             copied_pixels: 0,
             patched_pixels: 0,
             restored_pixels: 0,
@@ -1316,6 +1336,7 @@ mod tests {
             frames: 1,
             bytes: 0,
             copies: 0,
+            scene_moves: 0,
             copied_pixels: 0,
             patched_pixels: 0,
             restored_pixels: 0,
@@ -1449,6 +1470,7 @@ mod tests {
             zstd_frames: 0,
             delta_frames: 0,
             copies: 0,
+            scene_moves: 0,
             copied_pixels: 0,
             patched_pixels: 0,
             restored_pixels: 0,
@@ -1614,6 +1636,7 @@ mod tests {
             zstd_frames: 0,
             delta_frames: 0,
             copies: 0,
+            scene_moves: 0,
             copied_pixels: 0,
             patched_pixels: 0,
             restored_pixels: 0,

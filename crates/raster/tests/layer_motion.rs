@@ -180,3 +180,43 @@ fn layer_copy_rejects_stale_and_out_of_bounds_and_reset() {
         assert!(baseline(true).apply(&reset).is_err());
     }
 }
+
+#[test]
+fn covering_opaque_layer_can_be_borrowed_until_clipped_or_translucent() {
+    let mut d = baseline(true);
+    let full = SIZE.full();
+    let scene = |clip, opacity| {
+        Op::SetScene(vec![LayerPlacement {
+            layer: L,
+            x: 0,
+            y: 0,
+            clip,
+            opacity,
+        }])
+    };
+    let _ = d.composited_bgra().unwrap();
+    d.apply(&frame(2, vec![scene(vec![full], 255)])).unwrap();
+    let ptr = d.layer_data(L).unwrap().as_ptr();
+    assert_eq!(d.composited_pixels().unwrap().1.as_ptr(), ptr);
+    assert_eq!(d.composited_bgra().unwrap().1.as_ptr(), ptr);
+    d.apply(&frame(
+        3,
+        vec![Op::Fill {
+            dst: ROOT,
+            rect: full,
+            rgb: 0x112233,
+        }],
+    ))
+    .unwrap();
+    assert_eq!(d.composited_bgra().unwrap().1.as_ptr(), ptr);
+    d.apply(&frame(4, vec![scene(vec![RECT], 255)])).unwrap();
+    assert_eq!(
+        &d.composited_bgra().unwrap().1[..4],
+        &[0x33, 0x22, 0x11, 255]
+    );
+    d.apply(&frame(5, vec![scene(vec![], 0)])).unwrap();
+    assert_eq!(
+        &d.composited_bgra().unwrap().1[..4],
+        &[0x33, 0x22, 0x11, 255]
+    );
+}

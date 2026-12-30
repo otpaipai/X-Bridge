@@ -289,7 +289,7 @@ impl Desktop {
         self.apply_observing(f, |pos, target, rect, bgra| {
             let surface = match target {
                 PatchTarget::Root(s) => s,
-                PatchTarget::Layer(_) if !layer_copy => return,
+                PatchTarget::Layer(_) if !layer_copy || f.base == 0 => return,
                 PatchTarget::Layer(layer) => {
                     stats.inspected += bgra.len() / 4;
                     if let Some(Plan::Areas(blits, bands)) = motion::layer_plan(

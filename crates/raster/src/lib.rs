@@ -1350,6 +1350,23 @@ impl Desktop {
             .get(&0)
             .map(|s| (s.info.size, s.data.as_slice()))
     }
+    // A maximized opaque canvas often covers the complete remote desktop.
+    // Require an exact stride and a proven full clip. Any dialog, partial
+    // coverage, preview or transparency takes the normal compositor path.
+    fn covering_layer(&self, canvas: Size) -> Option<u32> {
+        let top = self.scene.last()?;
+        let info = self.layers.get(&top.layer.id)?.info;
+        (info.handle == top.layer
+            && info.size == canvas
+            && info.opaque
+            && top.opacity == 255
+            && top.x == 0
+            && top.y == 0
+            && (top.clip.is_empty() || top.clip.contains(&canvas.full()))
+            && !self.has_preview_overlay())
+        .then_some(top.layer.id)
+    }
+
     /// Returns the composited desktop pixels (bottom-to-top `scene` over `ROOT`,
     /// with any active ephemeral `preview_overlay` blended on top).
     /// Zero-copy direct borrow of `&root.data` when `scene` and `preview_overlay`
@@ -1359,6 +1376,12 @@ impl Desktop {
         let canvas = root.info.size;
         if self.scene.is_empty() && !self.has_preview_overlay() {
             return Some((canvas, root.data.as_slice()));
+        }
+        if let Some(id) = self.covering_layer(canvas) {
+            // Do not reuse stale underlying pixels when a popup appears.
+            self.composited_valid = false;
+            self.cache_dirty.clear();
+            return Some((canvas, &self.layers[&id].data));
         }
         if !self.composited_valid || self.composited.len() != root.data.len() {
             self.composited.clear();
@@ -1409,6 +1432,9 @@ impl Desktop {
         let canvas = root.info.size;
         if self.scene.is_empty() && !self.has_preview_overlay() {
             return Some((canvas, Cow::Borrowed(root.data.as_slice())));
+        }
+        if let Some(id) = self.covering_layer(canvas) {
+            return Some((canvas, Cow::Borrowed(&self.layers[&id].data)));
         }
         if self.composited_valid
             && self.cache_dirty.is_empty()

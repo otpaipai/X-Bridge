@@ -1017,8 +1017,13 @@ mod tests {
             );
         }
         for n in 0..4 {
-            q.acknowledge(Receipt::new(Stamp { frame: 4, ..BASE }, 14 + n, true, false))
-                .unwrap();
+            q.acknowledge(Receipt::new(
+                Stamp { frame: 4, ..BASE },
+                14 + n,
+                true,
+                false,
+            ))
+            .unwrap();
         }
         assert_eq!((q.credits, q.bytes, q.confirmed.frame), (0, 0, 4));
 

@@ -949,6 +949,34 @@ mod tests {
         assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
         let _ = d.take_pending();
 
+        d.committed(&frame(vec![Op::CopyLayer {
+            layer: l1,
+            blit: xb_protocol::Blit {
+                sx: 0,
+                sy: 0,
+                to: l1_patch,
+            },
+        }]));
+        assert_eq!(
+            d.source_rects(SIZE),
+            Some(
+                &[Rect {
+                    x: 110,
+                    y: 212,
+                    ..l1_patch
+                }][..]
+            )
+        );
+        assert_eq!(d.root_source_rects(SIZE), Some(&[][..]));
+        assert_eq!(
+            d.take_layer_dirty(),
+            vec![LayerDirty {
+                handle: l1,
+                rects: Some(vec![l1_patch])
+            }]
+        );
+        let _ = d.take_pending();
+
         // UpdateLayer + layer GlyphRun intersect active scene placement; zero root damage.
         let g_clip = Rect {
             x: 5,

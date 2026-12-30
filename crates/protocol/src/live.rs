@@ -29,6 +29,13 @@ fn block_size(len: usize) -> Option<usize> {
 fn pack_blocks(raw: &[u8], block: usize, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     let bound = lz4_flex::block::get_maximum_output_size(block);
     let count = raw.len().div_ceil(block);
+    // Do not retain an exceptional multi-layer RESET-sized allocation.
+    let mut oversized = Vec::new();
+    let buf = if count * bound > 32 * 1024 * 1024 {
+        &mut oversized
+    } else {
+        buf
+    };
     if buf.len() < count * bound {
         buf.resize(count * bound, 0);
     }
@@ -39,12 +46,13 @@ fn pack_blocks(raw: &[u8], block: usize, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
             .zip(buf.chunks_mut(bound))
             .zip(&mut lengths)
         {
-            let compress = move || {
-                *len = lz4_flex::block::compress_into(input, output)
-                    .unwrap_or(input.len())
-                    .min(input.len());
-            };
-            scope.spawn(compress);
+            // If the OS cannot grant another worker this block stays literal.
+            *len = input.len();
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if let Ok(n) = lz4_flex::block::compress_into(input, output) {
+                    *len = n.min(input.len());
+                }
+            });
         }
     });
     let n = 4 + 4 * count + lengths.iter().sum::<usize>();
@@ -609,7 +617,9 @@ fn encode_stateless_with_tag(
     match compression {
         Compression::Lz4 => {
             let max_out = lz4_flex::block::get_maximum_output_size(raw_len);
-            scratch.compress_buf.resize(4 + max_out, 0);
+            if scratch.compress_buf.len() < 4 + max_out {
+                scratch.compress_buf.resize(4 + max_out, 0);
+            }
             scratch.compress_buf[..4].copy_from_slice(&(raw_len as u32).to_le_bytes());
             if let Ok(written) =
                 lz4_flex::block::compress_into(&scratch.frame_buf, &mut scratch.compress_buf[4..])

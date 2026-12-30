@@ -290,10 +290,10 @@ fn compact_rect_and_blit_reject_overflow_and_reserved_opcodes() {
     over_pixels.body[38..40].copy_from_slice(&2161u16.to_le_bytes());
     assert_eq!(decode_frame(&over_pixels), Err(Error::Bounds));
 
-    // Reserved opcode (19) still decodes as Unsupported.
+    // Reserved opcode (20) still decodes as Unsupported.
     f.ops = vec![Op::Drop(ROOT)];
     let mut reserved = encode_frame(&f).unwrap();
-    reserved.body[20..24].copy_from_slice(&19u32.to_le_bytes());
+    reserved.body[20..24].copy_from_slice(&20u32.to_le_bytes());
     assert_eq!(decode_frame(&reserved), Err(Error::Unsupported));
 }
 
