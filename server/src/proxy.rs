@@ -168,6 +168,13 @@ impl Idle {
     }
 }
 
+pub(crate) async fn forward_downstream(writer: &xb_transport::Writer, pkt: &Packet) -> Result<()> {
+    if matches!(pkt.tag, TAG_DETACHED | TAG_COMPLETE) {
+        writer.cancel_ephemeral_preview();
+    }
+    writer.forward(pkt).await
+}
+
 /// Bidirectional packet bridge between two framed `Wire` streams.
 pub async fn splice_packets(mut client: Wire, mut backend: Wire, mode: Relay) -> Result<()> {
     let restrict_shadow_controls = mode == Relay::Shadow;
@@ -266,7 +273,7 @@ pub async fn splice_packets(mut client: Wire, mut backend: Wire, mode: Relay) ->
                     return Ok::<_, anyhow::Error>(());
                 }
                 let terminal = matches!(pkt.tag, TAG_DETACHED | TAG_COMPLETE);
-                to_client.send(&pkt).await?;
+                forward_downstream(&to_client, &pkt).await?;
                 if terminal {
                     return Ok::<_, anyhow::Error>(());
                 }
@@ -282,7 +289,7 @@ pub async fn splice_packets(mut client: Wire, mut backend: Wire, mode: Relay) ->
                 {
                     *idle.0.lock().unwrap() = None;
                 }
-                to_client.send(&pkt).await?;
+                forward_downstream(&to_client, &pkt).await?;
             }
         }
     };

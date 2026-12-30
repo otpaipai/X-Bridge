@@ -311,6 +311,7 @@ pub async fn splice_routed_with_dlp(
     node_policy: DlpPolicy,
     audit: &DlpAuditContext,
 ) -> Result<()> {
+    let downstream = client.writer();
     let backend_has_dlp = backend.negotiated().has(xb_protocol::control::FEAT_MFA_DLP);
     let mut pending_bind: Option<(xb_protocol::control::Id, u64, Channel)> = None;
 
@@ -370,7 +371,7 @@ pub async fn splice_routed_with_dlp(
                     // Any other control reply (e.g. `Denied`) settles the bind.
                     pending_bind = None;
                 }
-                client.send(&pkt).await?;
+                crate::proxy::forward_downstream(&downstream, &pkt).await?;
             }
         }
     }

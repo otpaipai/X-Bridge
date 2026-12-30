@@ -10,19 +10,31 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use tokio::time::{Instant, timeout, timeout_at};
-use xb_protocol::{HEADER, MICRO_HEADER, MICRO_MAGIC, Packet};
+use xb_protocol::{HEADER, MICRO_HEADER, MICRO_MAGIC, Packet, Stamp};
 
 const OBSOLETE: u32 = 1;
 
 #[derive(Default)]
 struct Slot {
     seq: u64,
+    stamp: Option<Stamp>,
+    // Keep watermarks when the active stream finishes or is reset. A
+    // matching marker still permits delivery, a drain retires it inclusively.
+    latest: Option<Stamp>,
+    retired: Option<Stamp>,
     stream: Option<SendStream>,
     waiter: Option<Waker>,
 }
 
 impl Slot {
+    fn advance(watermark: &mut Option<Stamp>, stamp: Stamp) {
+        if watermark.is_none_or(|s| s.epoch != stamp.epoch || s.frame < stamp.frame) {
+            *watermark = Some(stamp);
+        }
+    }
+
     fn cancel(&mut self) {
+        self.stamp = None;
         if let Some(mut stream) = self.stream.take() {
             // Also works after finish while unacknowledged data remains.
             let _ = stream.reset(OBSOLETE.into());
@@ -36,6 +48,12 @@ impl Slot {
 pub(crate) struct Sender {
     conn: Connection,
     slot: Arc<Mutex<Slot>>,
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 // The stream stays in the slot, even while blocked on flow control. Another
@@ -76,6 +94,33 @@ impl Sender {
         slot.seq
     }
 
+    /// A QUIC relay can see the preview before its own marker and even
+    /// before earlier reliable frames. Only a newer frame supersedes it.
+    pub(crate) fn relay_floor(&self, stamp: Stamp) -> u64 {
+        let mut slot = self.slot.lock().unwrap();
+        Slot::advance(&mut slot.latest, stamp);
+        if slot
+            .stamp
+            .is_some_and(|s| s.epoch == stamp.epoch && s.frame >= stamp.frame)
+        {
+            // A stamp is published only after assigning the (nonzero) sequence.
+            return slot.seq - 1;
+        }
+        slot.cancel();
+        slot.seq
+    }
+
+    pub(crate) fn retire(&self, stamp: Stamp) {
+        let mut slot = self.slot.lock().unwrap();
+        Slot::advance(&mut slot.retired, stamp);
+        if slot
+            .stamp
+            .is_some_and(|s| s.epoch == stamp.epoch && s.frame <= stamp.frame)
+        {
+            slot.cancel();
+        }
+    }
+
     /// Start sending a best-effort preview on a fresh uni-stream without
     /// blocking on QUIC flow control. Returns `(opened, obsolete_floor)` where
     /// `obsolete_floor` discards all prior previews while keeping this one
@@ -87,6 +132,18 @@ impl Sender {
         );
         let (mut attempt, seq, floor) = {
             let mut slot = self.slot.lock().unwrap();
+            // A relay may observe an earlier preview after a newer FRAME or
+            // preview. Test before touching the active stream or its sequence.
+            if slot
+                .latest
+                .is_some_and(|s| s.epoch == p.stamp.epoch && p.stamp.frame < s.frame)
+                || slot
+                    .retired
+                    .is_some_and(|s| s.epoch == p.stamp.epoch && p.stamp.frame <= s.frame)
+            {
+                return Ok((false, slot.seq - u64::from(slot.stamp.is_some())));
+            }
+            Slot::advance(&mut slot.latest, p.stamp);
             slot.cancel();
             let floor = slot.seq;
             // Never queue a preview waiting for another MAX_STREAMS grant.
@@ -102,6 +159,7 @@ impl Sender {
                 .checked_add(1)
                 .ok_or(xb_protocol::Error::Sequence)?;
             let seq = slot.seq;
+            slot.stamp = Some(p.stamp);
             slot.stream = Some(stream);
             (
                 Attempt {
@@ -214,6 +272,7 @@ impl Sender {
                 .seq
                 .checked_add(1)
                 .ok_or(xb_protocol::Error::Sequence)?;
+            slot.stamp = Some(p.stamp);
             slot.stream = Some(stream);
             Attempt {
                 slot: Arc::clone(&self.slot),

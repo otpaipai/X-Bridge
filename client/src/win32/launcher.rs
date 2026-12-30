@@ -23,7 +23,7 @@ use windows_sys::Win32::{
     },
 };
 use xb_client::{
-    connection::{self, Connection, MfaChallenge, MfaPrompter},
+    connection::{self, Connection, MfaChallenge, MfaPrompter, NativeMode},
     pairing::Pairing,
     profiles::{DEFAULT_WINDOW, History, MAX_BYTES, Profile, session_label, suggested_name},
     site::{self, Login, certs_ready},
@@ -170,6 +170,7 @@ struct Job {
 }
 
 struct Reply {
+    quic: bool,
     sessions: Vec<ClusterInfo>,
     catalog: LaunchCatalog,
     canvas: Option<xb_protocol::control::CanvasLimits>,
@@ -425,8 +426,10 @@ impl Job {
             } else {
                 None
             };
+            let quic = wire.is_quic();
             wire.finish().await?;
             Ok(Reply {
+                quic,
                 canvas,
                 sessions,
                 catalog,
@@ -971,11 +974,7 @@ impl Launcher {
         }
         // Trust follows a server address across users, never a tab or a
         // partially edited address. Only carry the relevant transport's pin.
-        for entry in history
-            .entries()
-            .iter()
-            .filter(|e| e.ssh == ssh && e.host.eq_ignore_ascii_case(&site.host))
-        {
+        for entry in history.entries().iter().filter(|e| e.same_host(&site)) {
             if ssh && entry.ssh_host_fp.is_some() {
                 site.ssh_host_fp.clone_from(&entry.ssh_host_fp);
                 break;
@@ -1244,12 +1243,10 @@ impl Launcher {
             if !site.user.is_empty() {
                 caption.push_str(&format!("   ·   {}", site.user));
             }
-            if entries.iter().any(|p| {
-                p.ssh == site.ssh
-                    && p.host == site.host
-                    && p.jump == site.jump
-                    && p.config != site.config
-            }) {
+            if entries
+                .iter()
+                .any(|p| p.same_host(site) && p.jump == site.jump && p.config != site.config)
+            {
                 let config = if site.config.is_empty() {
                     tr("Default", "默认配置")
                 } else {
@@ -1333,6 +1330,8 @@ impl Launcher {
         const RATE_BASE: usize = 200;
         const PAINT_DIRTY: usize = 300;
         const PAINT_FULL: usize = 301;
+        const TRANSPORT: usize = 400;
+        const MODES: [NativeMode; 3] = [NativeMode::Auto, NativeMode::Tcp, NativeMode::Quic];
 
         let menu = exchange::Menu::popup(&self.labels)?;
         let mut checked = Vec::new();
@@ -1456,8 +1455,42 @@ impl Launcher {
         checked.push(if full { PAINT_FULL } else { PAINT_DIRTY } as u32);
         menu.submenu(tr("Local rendering mode", "本地渲染方式"), paint_sub)?;
 
+        let address = text_of(h, HOST);
+        let (current, host) = NativeMode::split(&address);
+        if !self.ssh.get() {
+            let native = exchange::Menu::popup(&self.labels)?;
+            for (idx, mode) in MODES.into_iter().enumerate() {
+                let label = match mode {
+                    NativeMode::Auto => tr(
+                        "Auto · QUIC first, TCP fallback",
+                        "自动 · 优先 QUIC，UDP 不通时用 TCP",
+                    ),
+                    NativeMode::Tcp => tr("TCP only", "仅 TCP"),
+                    NativeMode::Quic => tr("QUIC only", "仅 QUIC"),
+                };
+                native.item(TRANSPORT + idx, label)?;
+                if mode == current {
+                    checked.push((TRANSPORT + idx) as u32);
+                }
+            }
+            menu.submenu(tr("Native transport", "原生传输协议"), native)?;
+        }
         let choice = menu.below_checked(h, item(h, PRESET), &checked)?;
         match choice {
+            id if !self.ssh.get() && (TRANSPORT..TRANSPORT + MODES.len()).contains(&id) => {
+                let mode = MODES[id - TRANSPORT];
+                // The address and identity are unchanged. Avoid triggering
+                // EN_CHANGE's account reset when updating only its scheme.
+                self.switching.set(true);
+                set(h, HOST, &format!("{}{host}", mode.prefix()));
+                self.switching.set(false);
+                if let Some(c) = self.active.borrow_mut().as_mut()
+                    && let Some(addr) = c.endpoint.native_address().map(str::to_owned)
+                {
+                    mode.select(&mut c.endpoint, addr);
+                }
+                self.save_preference(h)?;
+            }
             PRESET_BALANCED if self.forced.is_none() => {
                 self.depth.set(DEFAULT_WINDOW);
                 self.file_mbps.set(None);
@@ -2222,8 +2255,12 @@ impl Launcher {
                 self.status.replace(
                     if save(&self.history.borrow()).is_err() {
                         tr("Loaded · preferences not saved", "已加载 · 未保存偏好")
+                    } else if self.ssh.get() {
+                        tr("Sessions loaded · SSH", "已获取会话 · SSH")
+                    } else if reply.quic {
+                        tr("Sessions loaded · QUIC", "已获取会话 · QUIC")
                     } else {
-                        tr("Sessions loaded", "已获取会话")
+                        tr("Sessions loaded · TCP/TLS", "已获取会话 · TCP/TLS")
                     }
                     .into(),
                 );

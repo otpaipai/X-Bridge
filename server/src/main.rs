@@ -278,7 +278,7 @@ impl Service {
 
     async fn handle(&self, mut wire: Wire, mut ctx: ConnContext) -> Result<()> {
         use Control::*;
-        wire.accept_hello().await?;
+        wire.accept_relay_hello(ctx.from_ingress).await?;
         let peer_label = ctx
             .peer_ip
             .map_or_else(|| "local".to_owned(), |ip| ip.to_string());
@@ -1437,7 +1437,10 @@ async fn serve(mut args: Serve) -> Result<()> {
                 cert_der: srv_der,
                 port: local_port,
             });
-            Some((gate.listen(tcp, args.quic)?, NativeGate::Dynamic(gate)))
+            Some((
+                gate.listen(tcp, args.transport.mode())?,
+                NativeGate::Dynamic(gate),
+            ))
         } else {
             let cert_p = args.cert.as_deref().context("server cert")?;
             let der = parse_pem_cert(&fs::read(cert_p)?)?;
@@ -1452,7 +1455,10 @@ async fn serve(mut args: Serve) -> Result<()> {
                 args.key.as_deref().context("key")?,
                 args.allow_client.into_iter().map(|path| (path, ())),
             )?;
-            Some((gate.listen(tcp, args.quic)?, NativeGate::Strict(gate)))
+            Some((
+                gate.listen(tcp, args.transport.mode())?,
+                NativeGate::Strict(gate),
+            ))
         }
     } else {
         None
@@ -1530,6 +1536,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         fs::symlink_metadata(&args.socket)?.ino(),
     );
     let tls_addr = if let Some((l, _)) = &native {
+        cli::NativeOptions::report(l)?;
         l.local_addr()?.to_string()
     } else {
         "off".to_string()

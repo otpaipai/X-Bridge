@@ -46,7 +46,10 @@ fn client_endpoint(bind: SocketAddr) -> io::Result<Endpoint> {
 }
 
 // Keep flow-control credit for High even when Bulk and all previews stall.
-const PREVIEWS: u32 = 4;
+// A spent stream slot is returned only after a round trip. Give each
+// outstanding frame one grant, even when older streams are being reset.
+// The receiver still assembles a single overlay, and the server grants zero.
+const PREVIEWS: u32 = xb_protocol::window::MAX_DEPTH as u32;
 const STREAM_WINDOW: u32 = (WIRE_CHUNK_SIZE * 8) as u32;
 
 fn transport(server: bool) -> Arc<TransportConfig> {
@@ -62,7 +65,27 @@ fn transport(server: bool) -> Arc<TransportConfig> {
     Arc::new(config)
 }
 
-/// TCP is always available. An opted-in UDP socket uses the *bound* TCP
+/// UDP policy for a native listener. The default keeps TCP available on
+/// machines where the matching UDP port is already in use or unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuicMode {
+    #[default]
+    Auto,
+    Required,
+    Disabled,
+}
+
+impl From<bool> for QuicMode {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Required
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// TCP is always available. The UDP socket uses the *bound* TCP
 /// address, even for a request for an ephemeral port.
 pub struct NativeListener {
     tcp: TcpListener,
@@ -70,8 +93,8 @@ pub struct NativeListener {
 }
 
 impl NativeListener {
-    pub(crate) fn new(tcp: TcpListener, tls: &TlsAcceptor, quic: bool) -> Result<Self> {
-        let udp = if quic {
+    pub(crate) fn new(tcp: TcpListener, tls: &TlsAcceptor, quic: QuicMode) -> Result<Self> {
+        let udp = if quic != QuicMode::Disabled {
             let addr = tcp.local_addr()?;
             let mut config = (**tls.config()).clone();
             config.alpn_protocols = vec![ALPN.to_vec()];
@@ -81,13 +104,26 @@ impl NativeListener {
             let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
             server.transport_config(transport(true));
             server.migration(false);
-            let ep = Endpoint::server(server, addr)
-                .with_context(|| format!("bind QUIC UDP listener at {addr}"))?;
-            Some((ep, tls.config().clone()))
+            match Endpoint::server(server, addr) {
+                Ok(ep) => Some((ep, tls.config().clone())),
+                Err(e) if quic == QuicMode::Auto => {
+                    eprintln!(
+                        "warning: QUIC UDP unavailable at {addr}: {e}; TCP/TLS remains active"
+                    );
+                    None
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("bind QUIC UDP listener at {addr}"));
+                }
+            }
         } else {
             None
         };
         Ok(Self { tcp, udp })
+    }
+
+    pub fn quic_enabled(&self) -> bool {
+        self.udp.is_some()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -207,49 +243,69 @@ fn peer_leaf(conn: &Connection) -> Result<Option<CertificateDer<'static>>> {
     ))
 }
 
+// The probe only waits for a QUIC handshake response. Once TLS speaks,
+// finish that handshake under the normal deadline, without trying TCP.
+const AUTO_PROBE: Duration = Duration::from_millis(500);
+
 pub(crate) async fn connect(
     host: &str,
     port: u16,
     mut tls: rustls::ClientConfig,
-) -> Result<(NativeStream, Vec<u8>)> {
+    auto: bool,
+) -> Result<Option<(NativeStream, Vec<u8>)>> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.enable_early_data = false;
     let crypto = QuicClientConfig::try_from(tls)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(transport(false));
-    let mut addresses = lookup_host((host, port)).await?.peekable();
-    let mut remote = addresses.next().context("no QUIC addresses")?;
+    let mut addresses: Vec<_> = lookup_host((host, port)).await?.collect();
+    ensure!(!addresses.is_empty(), "no QUIC addresses");
+    if auto {
+        // Bound probing even on hosts with many addresses. Try the other
+        // address family too (e.g. localhost may be IPv6-first).
+        let first = addresses[0];
+        let other = addresses
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv4() != first.is_ipv4());
+        addresses.truncate(1);
+        addresses.extend(other);
+    }
+    let deadline = tokio::time::Instant::now() + AUTO_PROBE;
+    let mut addresses = addresses.into_iter();
     let conn = loop {
+        let Some(remote) = addresses.next() else {
+            return Ok(None);
+        };
         let any = if remote.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
         };
-        let attempt = async {
-            let ep = client_endpoint(any.parse()?)?;
-            let connecting = ep.connect_with(config.clone(), remote, host)?;
-            Ok::<_, anyhow::Error>(connecting.await?)
+        let ep = match client_endpoint(any.parse()?) {
+            Ok(ep) => ep,
+            Err(_) if auto || addresses.len() > 0 => continue,
+            Err(e) => return Err(e.into()),
         };
-        // Allow another DNS result a chance within the overall deadline.
-        if addresses.peek().is_none() {
-            break attempt.await?;
-        }
-        match timeout(Duration::from_secs(2), attempt).await {
-            Ok(Ok(conn)) => break conn,
-            Ok(Err(e))
-                if matches!(
-                    e.downcast_ref::<quinn::ConnectionError>(),
-                    Some(quinn::ConnectionError::TransportError(_))
-                ) =>
-            {
-                return Err(e);
+        let mut connecting = ep.connect_with(config.clone(), remote, host)?;
+        let wait = if auto {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+                / (1 + addresses.len() as u32)
+        } else {
+            Duration::from_secs(2)
+        };
+        if auto || addresses.len() > 0 {
+            match timeout(wait, connecting.handshake_data()).await {
+                Err(_) | Ok(Err(quinn::ConnectionError::TimedOut)) => continue,
+                Ok(Err(e)) => return Err(e.into()),
+                Ok(Ok(_)) => {}
             }
-            _ => remote = addresses.next().unwrap(),
         }
+        break connecting.await?;
     };
     let leaf = peer_leaf(&conn)?.context("missing QUIC server certificate")?;
     let (send, recv) = conn.open_bi().await?;
-    Ok((primary(conn, send, recv)?, leaf.to_vec()))
+    Ok(Some((primary(conn, send, recv)?, leaf.to_vec())))
 }
 
 // An explicit Wire::finish must outlive the final packet even if the client

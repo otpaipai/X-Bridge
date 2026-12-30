@@ -5,6 +5,35 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 use xb_protocol::Size;
 
+#[derive(Args, Clone, Copy)]
+pub struct NativeOptions {
+    /// Require QUIC alongside TCP. By default UDP bind failures only warn.
+    #[arg(long, requires = "listen", conflicts_with = "no_quic")]
+    quic: bool,
+    /// Only listen on TCP/TLS. Native listeners otherwise try both transports.
+    #[arg(long, requires = "listen")]
+    no_quic: bool,
+}
+
+impl NativeOptions {
+    pub fn mode(self) -> xb_transport::QuicMode {
+        if self.no_quic {
+            xb_transport::QuicMode::Disabled
+        } else if self.quic {
+            xb_transport::QuicMode::Required
+        } else {
+            xb_transport::QuicMode::Auto
+        }
+    }
+
+    pub fn report(listener: &xb_transport::NativeListener) -> anyhow::Result<()> {
+        if listener.quic_enabled() {
+            eprintln!("QUIC listening on udp://{}", listener.local_addr()?);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Parser)]
 #[command(version)]
 pub struct Options {
@@ -256,9 +285,8 @@ pub struct Serve {
     pub capture_stats: Option<PathBuf>,
     #[arg(long)]
     pub listen: Option<std::net::SocketAddr>,
-    /// Also accept QUIC on the same UDP address and port as --listen.
-    #[arg(long, requires = "listen")]
-    pub quic: bool,
+    #[command(flatten)]
+    pub transport: crate::cli::NativeOptions,
     /// Automatically generate/load server TLS credentials and enable hot-reloaded device pairing.
     #[arg(long, requires = "listen")]
     pub auto_tls: bool,

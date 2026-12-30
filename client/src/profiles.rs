@@ -69,9 +69,23 @@ impl Profile {
         custom_route || self.window != DEFAULT_WINDOW || self.file_mbps.is_some() || self.paint_full
     }
 
+    /// Authenticated site identity is independent of a native carrier
+    /// preference. SSH aliases keep their own namespace and trust store.
+    pub fn same_host(&self, other: &Self) -> bool {
+        if self.ssh != other.ssh {
+            return false;
+        }
+        if self.ssh || self.host == other.host {
+            return self.host.eq_ignore_ascii_case(&other.host);
+        }
+        use crate::connection::native_host_port;
+        matches!((native_host_port(&self.host), native_host_port(&other.host)),
+            (Ok((a, x)), Ok((b, y))) if x == y && a.eq_ignore_ascii_case(b))
+    }
+
     pub fn matches(&self, other: &Self) -> bool {
-        self.ssh == other.ssh
-            && self.host == other.host
+        self.same_host(other)
+            && (!self.ssh || self.host == other.host)
             && self.config == other.config
             && self.jump == other.jump
     }

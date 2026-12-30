@@ -42,7 +42,7 @@
 
 类型 4 为临时预览帧 `PREVIEW_FRAME`（`tag = 4`），正文布局与 `FRAME` 相同但仅允许携带 `PreviewPatch`（op 18）等可丢弃叠加更新，不推进可靠基准、`frame` 确认或流水额度。在多流 QUIC 上由服务端经独立单向流非阻塞发送，并与可靠的零操作配对 `FRAME` 标记配合，通过 `Desktop::apply_ephemeral_preview` 写入独立 `preview_overlay` 叠加层（不参与无损状态等价比较），确保丢包或取消后零像素漂移。
 
-除默认 TCP + TLS 1.3 外，`XBR2` 可选用原生 **QUIC** 传输（`--quic` / `quic://`，`ALPN = "xbr2"`，TLS 1.3，禁用 0-RTT）。`v1.1.0-preview` 支持外部 QUIC 跳点逐跳协商（扩展位 `1 << 31`）的**多流布局**：Stream 0（`High`，8 B 依赖序号）与 Stream 1（`Bulk`，魔数 `XBL2`，8 B 依赖序号 + 8 B `preview_floor`）物理隔离控制与大帧/文件流，并由服务端经 `open_uni()` 发送可取消（`RESET_STREAM(1)`）的 `PREVIEW_FRAME`（`tag = 4`），配合非续发 `Receipt` 的 `retired_preview` 水位防止排空后陈旧预览进入控制读路径。详见 [crates/transport/QUIC.md](../crates/transport/QUIC.md)。
+`XBR2` 原生端口默认同时提供 TCP + TLS 1.3 和 **QUIC** 传输（`--quic` / `quic://`，`ALPN = "xbr2"`，TLS 1.3，禁用 0-RTT）。`v1.1.0-preview` 支持外部 QUIC 跳点逐跳协商（扩展位 `1 << 31`）的**多流布局**：Stream 0（`High`，8 B 依赖序号）与 Stream 1（`Bulk`，魔数 `XBL2`，8 B 依赖序号 + 8 B `preview_floor`）物理隔离控制与大帧/文件流，并由服务端经 `open_uni()` 发送可取消（`RESET_STREAM(1)`）的 `PREVIEW_FRAME`（`tag = 4`），配合非续发 `Receipt` 的 `retired_preview` 水位防止排空后陈旧预览进入控制读路径。详见 [crates/transport/QUIC.md](../crates/transport/QUIC.md)。
 
 ## 控制、输入与实时画面
 
@@ -145,9 +145,9 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 | `0x2000000` | `FEAT_LAYER_COPY` | 可选 | 同一图层内的无损平移（op 19） |
 | `0x4000000` | `FEAT_LZ4_BLOCKS` | 可选 | 独立分块 LZ4（可靠帧标志 `0x21`） |
 
-实现能力与服务端实际启用的优化开关分离。外部 QUIC 多流布局使用独立的逐跳位 31（`1 << 31`），不计入 `NEGOTIATE`。
+实现能力与服务端实际启用的优化开关分离。外部 QUIC 多流布局通过逐跳位 31（`1 << 31`）协商。位 30（`1 << 30`）只在已核对对端身份的网关与服务之间逐跳协商，表示下游能接收独立的临时预览；两者都不计入 `NEGOTIATE`，不改变协议版本。网关向后端发起握手时通过 `RelayOffer` 同时传递前一跳已协商的可选图形能力位（如位 25/26）和下游正文上限，在转发欢迎消息时去掉内部能力位 30/31。若任一必要跳点未协商成功，渲染端继续把预览放入可靠帧。
 
-`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = 0x1ffffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。`v1.0.0` 和 `v1.1.0` 缺少位 23 或 24。原有 `v1.1.1` 和 `v1.1.2` 端满足基线，缺少可选位时继续使用 `UpdateLayer` 或单块 LZ4。网关向后端发起握手时只声明前一跳也支持的图形能力。正文上限按各跳单独协商。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
+`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = 0x1ffffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。`v1.0.0` 和 `v1.1.0` 缺少位 23 或 24。原有 `v1.1.1` 和 `v1.1.2` 端满足基线，缺少可选位 25/26 时继续使用 `UpdateLayer` 或单块 LZ4。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
 
 历史 `XBR1`（`0.9.x` 及更早版本）连接、`LegacyInput`、0.6.0/0.7.0 原样回显垫片以及 `connect_compatible` 重试逻辑已在 `XBR2` 中移除。旧版客户端收到 `Incompatible` 或因魔数不符断开连接，升级时请同步更新客户端、网关与服务端。
 
