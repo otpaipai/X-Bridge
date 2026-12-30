@@ -2,7 +2,7 @@
 
 **English** · [中文](README.md)
 
-> **v1.1.2-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
+> **v1.2.0-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
 
 *Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
 
@@ -12,8 +12,8 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
-- Native listeners use **TCP/TLS 1.3** and **[QUIC/UDP](crates/transport/QUIC.md)** on the same port by default. The Windows launcher tries QUIC first and falls back to TCP when UDP is unavailable. Both transports and the **SSH** subsystem share sessions. The earlier 1.1.2 preview packages still require explicit QUIC opt-in.
-- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.1.2-preview` keeps the `XBR2` (`VERSION = 2`) `NEGOTIATE` mask at `0x1ffffff` (wire-compatible with `v1.1.1`, adding the dedicated RHEL / CentOS 7.9 build). When upgrading from `1.1.0` or earlier, update clients, gateways, and servers together. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
+- Native listeners use **TCP/TLS 1.3** and **[QUIC/UDP](crates/transport/QUIC.md)** on the same port by default. The Windows launcher tries QUIC first and falls back to TCP when UDP is unavailable. Both transports and the **SSH** subsystem share sessions. `1.1.x` servers listen on UDP only with `--quic` (new clients automatically fall back to TCP); allow `14500/udp` through firewalls for cross-host QUIC.
+- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.2.0-preview` keeps the **`XBR2`** (`VERSION = 2`) baseline at **`MIN_COMPAT_FEATURES = 0x1ffffff`** (interoperates with `v1.1.1`/`v1.1.2`), with full `NEGOTIATE = 0x7ffffff`; optional feature bits are used only when both peers support them. When upgrading from `1.1.0` or earlier, update clients, gateways, and servers together. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
 
 ## One-command installation
 
@@ -21,14 +21,14 @@ Universal Linux binaries are built against **glibc 2.28+**, alongside a dedicate
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.1.2.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.2.preview-1.el8.x86_64.rpm` |
-| RHEL / CentOS 7.9 (dedicated) | `xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.2.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.2.preview-1_amd64.deb` |
-| Other Linux (portable, glibc 2.28+) | `X-Bridge-1.1.2-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| RHEL / CentOS 7.9 (portable, glibc 2.17) | `X-Bridge-1.1.2-preview-linux-rhel7.9-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| Windows x64 | `X-Bridge-1.1.2-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.2.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.2.0.preview-1.el8.x86_64.rpm` |
+| RHEL / CentOS 7.9 (dedicated) | `xbridge-1.2.0.preview-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.2.0.preview-1.el7_9.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.2.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.2.0.preview-1_amd64.deb` |
+| Other Linux (portable, glibc 2.28+) | `X-Bridge-1.2.0-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| RHEL / CentOS 7.9 (portable, glibc 2.17) | `X-Bridge-1.2.0-preview-linux-rhel7.9-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-1.2.0-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
 
-On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.1.2.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
+On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.2.0.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
 
 SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.preview` to match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), while `.deb`/`.rpm` internal metadata retains `~preview` for proper package sorting. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
 
@@ -38,10 +38,11 @@ The packaged gateway and personal service default to Linux login through the ded
 
 For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. Installations and upgrades check SSSD mappings without changing them by default. With site approval, set `XBRIDGE_SSSD_AD=example.com` on the RPM command to add a missing mapping and restart an active SSSD in the same transaction. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权).
 
-## `v1.1.2-preview` highlights
+## `v1.2.0-preview` highlights
 
-- **Dedicated RHEL / CentOS 7.9 edition (`glibc 2.17`, `systemd 219`, `rpm 4.11`)**: ships `X-Bridge-1.1.2-preview-linux-rhel7.9-x64.tar.gz` and `xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` (no `Recommends` weak-dependency tags, EL7.9 base-repo `Requires`, `/etc/locale.conf` + `en_US.UTF-8` fallback, `systemd 219` units, and `ensure_user_state_dir`; no `systemctl --user`, use the system gateway or standalone SSH/portable mode). Wire-compatible with `1.1.1` (`NEGOTIATE = 0x1ffffff`).
-- **Upgrade recovery & reproducible timestamps**: `xb-restart-self --force` lets regular users terminate their own older session daemon and desktops after an incompatible protocol upgrade without `sudo`; Windows ZIP entries now derive deterministic UTC timestamps from `SOURCE_DATE_EPOCH` instead of a hardcoded `2026-12-24`.
+- **Default dual native listeners & QUIC auto-probe**: `serve`/`node`/`ingress` listen on both **TCP/TLS 1.3** and **QUIC/UDP** on the same port (`--quic` requires both, `--no-quic` is TCP-only; allow `14500/udp` through firewalls). The Windows launcher auto-probes QUIC (500 ms budget, TCP fallback when UDP is unavailable, no downgrade on certificate/fingerprint/login rejection) and lets users choose Auto / TCP only / QUIC only under Advanced → Performance → Native transport. Cross-gateway cancellable previews use hop-local negotiation and monotonic watermarks.
+- **Heavy EDA layout acceleration**: adds optional `FEAT_LAYER_COPY` (`1 << 25`, intra-layer lossless `op 19`), `FEAT_LZ4_BLOCKS` (`1 << 26`, parallel LZ4 blocks), zero-copy full-canvas opaque layer borrowing, and bounded 2-frame LAN overlap (up to `16 MiB`). [Benchmarks](docs/benchmarks/eda-heavy.md): horizontal pan `159.92 → 32.50 ms`, vertical pan `111.62 → 32.78 ms`, zoom `163.47 → 64.52 ms`, arrow-key-to-visible `187.95 → 95.56 ms`.
+- **First public RHEL / CentOS 7.9 edition & recovery tools**: ships `X-Bridge-1.2.0-preview-linux-rhel7.9-x64.tar.gz` and `xbridge-1.2.0.preview-1.el7_9.x86_64.rpm` (`glibc 2.17`, `systemd 219`, `rpm 4.11`), `xb-restart-self --force`, and deterministic UTC Windows ZIP timestamps from `SOURCE_DATE_EPOCH`.
 - **Retains all `v1.1.1` / `v1.1.0` capabilities**: `XBL1` `32` layers / `256 MiB` budget / `192 MiB` `MAX_BODY` (`FEAT_V111_LAYER_CAPACITY = 1 << 24`), `/usr/bin/xb-restart-self` and `man1` pages, `RedirectDrawAutomatic` GPU layers, multi-stream QUIC & ephemeral `PREVIEW_FRAME` (`tag = 4`), 512 KiB streaming Zstd, safe SIMD kernels, `MIT-SHM` `64×64` dirty-tile filter, LCD subpixel glyphs, DXGI `Waitable SwapChain(latency=1)`, and launcher/GDI recovery (`05a1676` / `f3a6caf`).
 
 ## Enterprise and cluster features
