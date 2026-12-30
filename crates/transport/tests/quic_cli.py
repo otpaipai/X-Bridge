@@ -28,7 +28,7 @@ def cli(*args, password=None):
     return json.loads(run(CLIENT, *args, password=password).splitlines()[-1])
 
 
-def wine_replay(work, ep, auth):
+def wine_replay(work, ep, auth, server_options):
     sys.path.insert(0, str(ROOT / "tests"))
     from wine import BIN as WINDOWS_BIN, native, wine_display
 
@@ -42,6 +42,16 @@ def wine_replay(work, ep, auth):
         assert result["verified"] and result["applied"] == 35 and result["resets"] == 2, result
         native(env, [*direct, "terminate", item["id"], "--epoch", "1"], True)
         print("Windows QUIC client under Wine", result)
+        # Leave a real UDP socket bound but silent, like a path that drops
+        # datagrams. Windows must still log in to the same site over TCP.
+        fallback = work / "tcp-only"
+        fallback.mkdir(mode=0o700)
+        with serve(fallback, "--no-quic", *server_options) as tcp_ep:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.bind(("127.0.0.1", int(tcp_ep.rsplit(":", 1)[1])))
+                status = native(env, [exe, "--auto", tcp_ep, *auth, "whoami"], True)
+                assert status["transport"] == "tcp", status
+                print("Windows automatic TCP fallback on silent UDP passed")
 
 
 @contextmanager
@@ -72,8 +82,9 @@ def check(work):
     run(SERVER, "init-tls", "--output", root, "--host", "127.0.0.1")
     srv = root / "server"
     client = root / "client"
-    with serve(work, "--ca", srv / "ca.pem", "--cert", srv / "server.pem",
-               "--key", srv / "server.key", "--allow-client", srv / "client.pem") as ep:
+    server_options = ["--ca", srv / "ca.pem", "--cert", srv / "server.pem",
+                      "--key", srv / "server.key", "--allow-client", srv / "client.pem"]
+    with serve(work, *server_options) as ep:
         auth = ["--ca", client / "ca.pem", "--cert", client / "client.pem",
                 "--key", client / "client.key"]
         assert cli("--auto", ep, *auth, "whoami")["transport"] == "quic"
@@ -85,9 +96,8 @@ def check(work):
         assert result["verified"] and result["applied"] == 35 and result["resets"] == 2, result
         print("Static mTLS, TCP co-listener, QUIC attach with invalidation", result)
         if os.environ.get("XB_QUIC_WINE") == "1":
-            wine_replay(work, ep, auth)
-    with serve(work, "--no-quic", "--ca", srv / "ca.pem", "--cert", srv / "server.pem",
-               "--key", srv / "server.key", "--allow-client", srv / "client.pem") as ep:
+            wine_replay(work, ep, auth, server_options)
+    with serve(work, "--no-quic", *server_options) as ep:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.1", int(ep.rsplit(":", 1)[1])))
             assert isinstance(cli("--tls", ep, *auth, "list"), list)

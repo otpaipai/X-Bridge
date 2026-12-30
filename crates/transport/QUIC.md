@@ -37,6 +37,8 @@ QUIC 使用 TLS 1.3 和 ALPN `xbr2`。两种传输共用 CA、设备证书、首
 
 ## 本机验证
 
+[弱网对照方法和实测结果](../../docs/benchmarks/quic-wan.md)包含通过节点网关的两档丢包测试和逐像素收敛检查。
+
 ```sh
 CARGO_BUILD_JOBS=2 cargo test --locked -p xb-transport quic::
 CARGO_BUILD_JOBS=2 cargo build --locked -p xb-client -p xb-server
