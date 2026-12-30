@@ -522,10 +522,28 @@ def test_p0_3_and_p0_4_device_revocation_and_shared_perms(work: Path) -> None:
         )
         combined = (revoked_res.stderr + revoked_res.stdout).lower()
         require(
-            revoked_res.returncode != 0
-            and ('unknownca' in combined or 'authentication required' in combined),
+            revoked_res.returncode != 0 and any(reason in combined for reason in (
+                'unknownca', 'authentication required', 'connection reset by peer', 'broken pipe',
+            )),
             ('expected TLS rejection for revoked cert', revoked_res.returncode, combined),
         )
+
+        # A TLS 1.3 client can race the peer's fatal alert by writing Hello.
+        # Require the actual unknown_ca alert on a fresh connection to the
+        # same test server, without sending application data. EOF, reset,
+        # timeout, or a server certificate verification error must fail.
+        import ssl
+        ctx = ssl.create_default_context(cafile=str(tls_dir / 'server.pem'))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(client_home / 'client.pem', client_home / 'client.key')
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as tcp:
+            try:
+                with ctx.wrap_socket(tcp, server_hostname='localhost') as probe:
+                    probe.recv(1)
+            except ssl.SSLError as exc:
+                require(exc.reason == 'TLSV1_ALERT_UNKNOWN_CA', ('unexpected TLS alert', str(exc)))
+            else:
+                raise AssertionError('missing TLS unknown_ca for revoked device')
 
         # Also test SSH PairDevice preserves 02750/0640 and xb-server devices revoke cleans up.
         ssh_certs = base / 'ssh_certs'
