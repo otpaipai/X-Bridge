@@ -75,6 +75,7 @@ rust:
 
 test:
 	$(PYTHON) -B tests/eda_observer.py
+	$(PYTHON) -B tests/eda_latency_checks.py
 	$(PYTHON) -B tests/netem_checks.py
 	$(PYTHON) -B tests/v091_packaging.py
 	$(CARGO) fmt --all --check

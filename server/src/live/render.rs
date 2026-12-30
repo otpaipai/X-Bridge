@@ -1487,6 +1487,9 @@ impl RenderCore {
             (sampled.capture, sampled.reference, sampled.cursor, assist)
         };
         ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
+        if self.stats.is_some() {
+            self.costs.capture(&capture);
+        }
         // After a server-side layer overflow reset or oversized repair fallback,
         // never let incremental deltas pass through to plan_converted.
         if (self.force_next_capture_reset && capture.frame.base != 0)
@@ -1500,6 +1503,9 @@ impl RenderCore {
                 device.update(previous.epoch, true, &[], arm)?
             };
             capture = fresh_cap;
+            if self.stats.is_some() {
+                self.costs.capture(&capture);
+            }
             reference = fresh_ref;
         }
         if resized || previous.frame == 0 || capture.frame.base == 0 {
@@ -1631,6 +1637,9 @@ impl RenderCore {
                                 let arm = matches!(sample, Sample::Window { arm: true, .. });
                                 device.update(previous.epoch, true, &[], arm)?
                             };
+                            if self.stats.is_some() {
+                                self.costs.capture(&fallback_cap);
+                            }
                             reference = fallback_ref;
                             self.alpha_dict.clear();
                             self.layer = None;
@@ -1658,6 +1667,9 @@ impl RenderCore {
                             let arm = matches!(sample, Sample::Window { arm: true, .. });
                             device.update(previous.epoch, true, &[], arm)?
                         };
+                        if self.stats.is_some() {
+                            self.costs.capture(&fallback_cap);
+                        }
                         reference = fallback_ref;
                         self.alpha_dict.clear();
                         self.layer = None;
@@ -1705,6 +1717,9 @@ impl RenderCore {
                 let arm = matches!(sample, Sample::Window { arm: true, .. });
                 device.update(previous.epoch, true, &[], arm)?
             };
+            if self.stats.is_some() {
+                self.costs.capture(&fallback_cap);
+            }
             reference = fallback_ref;
             self.alpha_dict.clear();
             self.layer = None;
@@ -2052,7 +2067,10 @@ impl RenderCore {
                 self.layer = None;
             }
             let movement = if let Some(cache) = &mut self.layer {
-                cache.plan(&mut frame, scene_meta)?.movement
+                let underlay = cache.plan(&mut frame, scene_meta)?;
+                self.costs.underlay_tested = underlay.tested;
+                self.costs.underlay_restored = underlay.restored;
+                underlay.movement
             } else {
                 None
             };
@@ -2142,7 +2160,11 @@ impl RenderCore {
                 return Ok((Some(frame), delta));
             }
             let signal = self.preview.observe_frame(now, base_signal);
-            let before = frame.ops.len();
+            let repairs = if frame.base == 0 {
+                0
+            } else {
+                pre_readback_repairs.len()
+            };
             if !self.preview.apply_to_frame(
                 &mut frame,
                 signal,
@@ -2182,6 +2204,7 @@ impl RenderCore {
                 }
                 return Ok((Some(baseline), delta));
             }
+            let before = frame.ops.len();
             // Flush any pending regions that have waited >= 80 ms even while
             // unrelated small updates keep arriving (prevents starvation).
             if frame.base != 0
@@ -2190,7 +2213,7 @@ impl RenderCore {
                 self.preview
                     .append_due_convergence_ops(shadow, &mut frame, now, self.max_body)?;
             }
-            self.costs.repairs = frame.ops.len() - before;
+            self.costs.repairs = repairs + frame.ops.len().saturating_sub(before);
             return Ok((Some(frame), delta));
         }
         if !resized

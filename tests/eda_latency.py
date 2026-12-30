@@ -37,7 +37,7 @@ def pair(slots, view, strict):
         require(all(k in slots[0] for k in PREVIEW), 'missing preview accounting')
         require(not any(s[k] for s in slots for k in PREVIEW), 'preview or repair in strict run')
     frames = [s['frame'] for s in slots if s['updated']]
-    require(frames and len(set(frames)) == len(frames), 'missing or duplicate reliable frames')
+    require(frames and frames == sorted(set(frames)), 'missing or duplicate reliable frames')
     events = [v for v in view if v['event'] == 'frame']
     require([v['frame'] for v in events] == frames, 'incomplete or mismatched frame sequence')
     decoded = {v['frame']: v for v in events}
@@ -50,6 +50,38 @@ def pair(slots, view, strict):
     return decoded, painted
 
 
+def displayed_age(decoded, paints):
+    """Receipt-to-display age over time, not source age or external visibility.
+
+    Each distinct paint starts a linear age ramp that ends at the next
+    paint. Quantile by elapsed microseconds, so a freeze is not one sample.
+    """
+    ramps = []
+    for a, b in zip(paints, paints[1:]):
+        received = decoded[a['frame']]['read_us']
+        start, stop = a['end_us']-received, b['end_us']-received
+        require(stop >= start >= 0, 'inconsistent presentation clock')
+        if stop > start:
+            ramps.append((start, stop))
+    if not ramps:
+        return None
+    duration = sum(b-a for a, b in ramps)
+    last = max(b for _, b in ramps)
+
+    def quantile(p):
+        low, high = 0, last
+        while low < high:
+            mid = (low+high)//2
+            below = sum(max(0, min(mid, b)-a) for a, b in ramps)
+            if below*100 < duration*p:
+                low = mid+1
+            else:
+                high = mid
+        return low
+
+    return dict(duration_us=duration, p50=quantile(50), p95=quantile(95), max=last)
+
+
 def summarize(slots, decoded, painted):
     sent = [s for s in slots if s['updated']]
     require(sent, 'no updates in this interval')
@@ -58,7 +90,9 @@ def summarize(slots, decoded, painted):
     result = dict(updates=len(sent), painted=len(paints), unpainted=len(sent)-len(paints),
                   planned_bytes=sum(s['wire_bytes'] for s in slots))
     for k in ('read_bytes', 'layer_read_bytes', 'layer_copied', 'layer_patched',
-              'cache_lookups', 'cache_hits', 'cache_saved_raw_bytes', *PREVIEW):
+              'cache_lookups', 'cache_hits', 'cache_saved_raw_bytes', 'cache_skip_size',
+              'cache_skip_uniform', 'cache_skip_budget', 'cache_evictions', 'cache_reset_entries',
+              'mask_history_draws', 'alpha_glyphs', 'scenes', 'underlay_restored', *PREVIEW):
         result[k] = sum(s[k] for s in slots) if k in slots[0] else None
     for group, fields in ((sent, ('capture_us', 'plan_us', 'serialize_image_us',
                                    'outer_compress_us', 'encode_us', 'wire_bytes')),
@@ -67,10 +101,12 @@ def summarize(slots, decoded, painted):
             result[k] = samples(v[k] for v in group) if k in group[0] else None
     result['parallel_frames'] = sum(v['lz4_parallel'] for v in views) if 'lz4_parallel' in views[0] else None
     result['readback_us'] = samples(s['readback_end_us']-s['publish_us'] for s in sent)
+    result['wait_for_frame_us'] = samples(v['read_us']-v['begin_us'] for v in views)
     result['decode_us'] = samples(v['decoded_us']-v['read_us'] for v in views)
     result['apply_us'] = samples(v['applied_us']-v['decoded_us'] for v in views)
     result['draw_us'] = samples(v['end_us']-v['begin_us'] for v in paints)
     result['paint_interval_us'] = samples(b['end_us']-a['end_us'] for a, b in zip(paints, paints[1:]))
+    result['age_since_receive_us'] = displayed_age(decoded, paints)
     return result
 
 
@@ -95,6 +131,8 @@ def analyze(path, strict=False):
             marks = [tuple(map(int, row)) for row in csv.reader(f)]
         require(marks and all(n == i+1 and b >= a for i, (n, a, b) in enumerate(marks)),
                 'invalid key marker sequence')
+        require(sum(v['submitted'] for k, v in result.items() if k.startswith('test-k-')) == len(marks),
+                'key marker count mismatch')
         result['key_visible_us'] = samples(b-a for _, a, b in marks)
     return result
 

@@ -3108,7 +3108,8 @@ static Bool
 read_opaque_layer(const Layer *layer, const BoxRec *box, unsigned char *out)
 {
     PixmapPtr pix = layer->pix;
-    if (!fast_layer_read || !layer->opaque || !pix->devPrivate.ptr ||
+    if (!fast_layer_read || IMAGE_BYTE_ORDER != LSBFirst ||
+        !layer->opaque || !pix->devPrivate.ptr ||
         pix->drawable.bitsPerPixel != 32 ||
         (pix->drawable.depth != 24 && pix->drawable.depth != 32) ||
         pix->devKind < (int)pix->drawable.width * 4 || (pix->devKind & 3))

@@ -57,6 +57,8 @@ def read(path, epoch, client):
                 and bool(r['compression_tier']) == bool(r['updated']), ('encode stages', i))
         require(r['client_process_us'] < 5_000_000 and r['applied_frame'] <= r['frame'],
                 ('receipt sample', i))
+        require(r['captures'] >= 1 and r['mask_history_draws'] <= r['mask_draws']
+                and r['underlay_restored'] <= r['underlay_tested'], ('reuse accounting', i))
     return rows
 
 

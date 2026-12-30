@@ -15,17 +15,31 @@ use std::{
     time::Instant,
 };
 use xb_capture::{Capture, metrics::KEYS};
-use xb_protocol::{Frame, Op, ROOT, live::Compression};
+use xb_protocol::{Frame, MAX_MASKS, Op, ROOT, live::Compression};
 use xb_raster::DeltaStats;
 
 #[derive(Default)]
 pub(super) struct Costs {
+    layer_read_bytes: usize,
+    captures: u8,
+    pub underlay_tested: usize,
+    pub underlay_restored: usize,
     pub serialize_us: u64,
     pub compress_us: u64,
     pub cache: CacheStats,
     pub repairs: usize,
     pub tier: Option<Compression>,
     pub rate: Option<u64>,
+}
+
+impl Costs {
+    /// Include rejected XBL1 payloads even when a second capture is needed.
+    pub fn capture(&mut self, capture: &Capture) {
+        self.captures += 1;
+        if let Some(layers) = &capture.layers {
+            self.layer_read_bytes += layers.patches.iter().map(|p| p.bgra.len()).sum::<usize>();
+        }
+    }
 }
 
 /// Window state at capture admission. Zeros for ordinary polls. Deferrals
@@ -68,7 +82,6 @@ pub struct Observer {
 pub struct Sample {
     line: String,
     done: Instant,
-    layer_read_bytes: usize,
     applied: Application,
 }
 
@@ -91,7 +104,7 @@ impl Log {
         )?;
         writeln!(
             file,
-            ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes"
+            ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes,captures,underlay_tested,underlay_restored,scenes,mask_defs,mask_draws,mask_history_draws,alpha_defs,alpha_glyphs"
         )?;
         Ok(Arc::new(Self {
             file: Mutex::new(file),
@@ -152,10 +165,6 @@ impl Observer {
         )?;
         Ok(Sample {
             line,
-            layer_read_bytes: capture
-                .layers
-                .as_ref()
-                .map_or(0, |l| l.patches.iter().map(|p| p.bgra.len()).sum()),
             applied: flow.applied,
             done: Instant::now(),
         })
@@ -173,6 +182,8 @@ impl Observer {
         let mut layer_patched = 0;
         let mut layer_copied = 0;
         let (mut previews, mut preview_pixels, mut preview_data) = (0, 0, 0);
+        let (mut scenes, mut mask_defs, mut masks, mut history, mut alpha_defs, mut glyphs) =
+            (0, 0, 0, 0, 0, 0);
         if let Some(frame) = frame {
             for op in &frame.ops {
                 match op {
@@ -212,10 +223,20 @@ impl Observer {
                     Op::Patch {
                         dst: ROOT, rect, ..
                     } => patched += rect.size.pixels()?,
+                    Op::SetScene(_) => scenes += 1,
+                    Op::DefineMask(_) => mask_defs += 1,
+                    Op::Mask {
+                        dst: ROOT, index, ..
+                    } => {
+                        masks += 1;
+                        history += usize::from(*index as usize >= MAX_MASKS);
+                        draw_ops += 1;
+                    }
+                    Op::DefineAlphaGlyph(_) => alpha_defs += 1,
+                    Op::GlyphRun { glyphs: run, .. } => glyphs += run.len(),
                     Op::Fill { dst: ROOT, .. }
                     | Op::Logic { dst: ROOT, .. }
-                    | Op::Line { dst: ROOT, .. }
-                    | Op::Mask { dst: ROOT, .. } => draw_ops += 1,
+                    | Op::Line { dst: ROOT, .. } => draw_ops += 1,
                     _ => (),
                 }
             }
@@ -240,7 +261,7 @@ impl Observer {
         write!(
             sample.line,
             ",{},{layer_copied},{previews},{preview_pixels},{preview_data},{separate},{},{},{},{},{},{},{tier},{},{},{},{}",
-            sample.layer_read_bytes,
+            costs.layer_read_bytes,
             costs.repairs,
             cache.lookups,
             cache.hits,
@@ -254,7 +275,7 @@ impl Observer {
         )?;
         writeln!(
             sample.line,
-            ",{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{scenes},{mask_defs},{masks},{history},{alpha_defs},{glyphs}",
             costs.serialize_us,
             costs.compress_us,
             cache.skipped_size,
@@ -262,6 +283,9 @@ impl Observer {
             cache.skipped_budget,
             cache.reset_entries,
             cache.peak_bytes,
+            costs.captures,
+            costs.underlay_tested,
+            costs.underlay_restored,
         )?;
         self.log
             .file
