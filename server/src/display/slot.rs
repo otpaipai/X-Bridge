@@ -103,6 +103,8 @@ pub(super) struct Slot {
     channel: UnixStream,
     sequence: u32,
     scratch: Vec<u8>,
+    pool: xb_capture::ImagePool,
+    use_pool: bool,
     pub(super) size: Size,
     tree_capacity: usize,
     pub(super) mask_capacity: usize,
@@ -191,6 +193,8 @@ impl Slot {
             channel,
             sequence: 0,
             scratch: vec![0; HEADER_SIZE],
+            pool: xb_capture::ImagePool::new(),
+            use_pool: env_flag_enabled("XB_CAPTURE_POOL", true),
             size,
             tree_capacity,
             mask_capacity,
@@ -216,7 +220,12 @@ impl Slot {
             "Xvfb rejected geometry"
         );
         self.size = size;
+        self.pool.clear();
         Ok(())
+    }
+
+    pub(super) fn image_pool(&self) -> Option<xb_capture::ImagePool> {
+        self.use_pool.then(|| self.pool.clone())
     }
 
     pub(super) fn capture(
@@ -273,29 +282,57 @@ impl Slot {
             "unexpected capture metrics size"
         );
         let records = HEADER_SIZE + count * OP_SIZE;
-        let len = records + bytes + tree + masks + self.stats_bytes + alpha_bytes + layers_bytes;
+        let prefix_len = records + bytes + tree + masks + self.stats_bytes + alpha_bytes;
+        let len = prefix_len + layers_bytes;
         // Keep a high-water buffer for one common desktop update, never pin
         // a many-layer RESET for the life of an idle desktop.
         const MAX_REUSE: usize = 32 * 1024 * 1024;
+        let direct_layers = self.use_pool && layers_bytes >= 64 * 1024;
+        let read_len = if direct_layers { prefix_len } else { len };
         let mut oversized;
-        let data = if len > MAX_REUSE {
-            oversized = vec![0; len];
+        let data = if read_len > MAX_REUSE {
+            oversized = vec![0; read_len];
             oversized[..HEADER_SIZE].copy_from_slice(&data[..HEADER_SIZE]);
             &mut oversized[..]
         } else {
-            if data.len() < len {
-                data.reserve_exact(len - data.len());
-                data.resize(len, 0);
+            if data.len() < read_len {
+                data.reserve_exact(read_len - data.len());
+                data.resize(read_len, 0);
             }
-            &mut data[..len]
+            &mut data[..read_len]
         };
         self.file
             .read_exact_at(&mut data[HEADER_SIZE..records], HEADER_SIZE as u64)?;
         self.file
             .read_exact_at(&mut data[records..], IMAGE_OFFSET as u64)?;
-        self.file.write_all_at(&[0; 4], 0)?;
-        self.sequence = id;
-        let mut cap = xb_capture::parse(data, epoch)?;
+        let mut cap = if direct_layers {
+            let layers_base = (IMAGE_OFFSET + (prefix_len - records)) as u64;
+            let mut io_err: Option<std::io::Error> = None;
+            let parsed = xb_capture::parse_prefix_and_layers(
+                data,
+                layers_bytes,
+                epoch,
+                Some(&self.pool),
+                |off, dst| {
+                    if let Err(err) = self.file.read_exact_at(dst, layers_base + off as u64) {
+                        io_err = Some(err);
+                        return Err(xb_protocol::Error::Length);
+                    }
+                    Ok(())
+                },
+            );
+            // Release the slot back to Xvfb even if parsing rejected malformed XBL1.
+            self.file.write_all_at(&[0; 4], 0)?;
+            self.sequence = id;
+            if let Some(err) = io_err {
+                return Err(err.into());
+            }
+            parsed?
+        } else {
+            self.file.write_all_at(&[0; 4], 0)?;
+            self.sequence = id;
+            xb_capture::parse(data, epoch)?
+        };
         if self.alpha_capacity == 0 && self.layer_capacity == 0 {
             cap.validate_live(self.pixmaps, self.raster, self.mask_capacity != 0)
                 .context("unexpected live resource")?;

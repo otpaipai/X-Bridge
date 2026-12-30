@@ -2,9 +2,7 @@
 //! Maps 1:1 onto `DropLayer` / `CreateLayer` / `UpdateLayer` / `SetScene`
 //! without modifying `xb_protocol::Op`.
 use std::collections::{BTreeMap, BTreeSet};
-use xb_protocol::{
-    Error, Handle, MAX_CAPTURE_RESOURCES, MAX_LAYERS, MAX_OPS, Reader, Rect, Result, Size,
-};
+use xb_protocol::{Error, Handle, MAX_CAPTURE_RESOURCES, MAX_LAYERS, MAX_OPS, Rect, Result, Size};
 
 pub const TAG: u32 = u32::from_le_bytes(*b"XBL1");
 pub const MAX_COMPOSITE_LAYERS: usize = MAX_LAYERS;
@@ -71,15 +69,132 @@ pub(crate) fn check_layer_handle(h: Handle) -> Result<()> {
     Ok(())
 }
 
+const SECTION_BUF_LEN: usize = 4096;
+
+struct SectionReader<F> {
+    total_len: usize,
+    offset: usize,
+    buf: [u8; SECTION_BUF_LEN],
+    pos: usize,
+    filled: usize,
+    read_at: F,
+}
+
+impl<F> SectionReader<F>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<()>,
+{
+    fn new(total_len: usize, read_at: F) -> Self {
+        Self {
+            total_len,
+            offset: 0,
+            buf: [0; SECTION_BUF_LEN],
+            pos: 0,
+            filled: 0,
+            read_at,
+        }
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
+        if dst.len() > self.total_len.saturating_sub(self.offset) {
+            return Err(Error::Length);
+        }
+        while !dst.is_empty() {
+            let avail = self.filled - self.pos;
+            if avail > 0 {
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                self.offset += take;
+                dst = &mut dst[take..];
+            } else if dst.len() >= self.buf.len() {
+                (self.read_at)(self.offset, dst)?;
+                self.offset += dst.len();
+                return Ok(());
+            } else {
+                let rem = self.total_len - self.offset;
+                let chunk = rem.min(self.buf.len());
+                self.pos = 0;
+                self.filled = 0;
+                (self.read_at)(self.offset, &mut self.buf[..chunk])?;
+                self.filled = chunk;
+            }
+        }
+        Ok(())
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn handle(&mut self) -> Result<Handle> {
+        Ok(Handle {
+            id: self.u32()?,
+            generation: self.u32()?,
+        })
+    }
+
+    fn size(&mut self) -> Result<Size> {
+        Ok(Size {
+            w: self.u32()?,
+            h: self.u32()?,
+        })
+    }
+
+    fn rect(&mut self) -> Result<Rect> {
+        Ok(Rect {
+            x: self.u32()? as i32,
+            y: self.u32()? as i32,
+            size: self.size()?,
+        })
+    }
+
+    fn end(&self) -> Result<()> {
+        if self.offset == self.total_len {
+            Ok(())
+        } else {
+            Err(Error::Length)
+        }
+    }
+}
+
+pub(crate) fn take_bgra(pool: Option<&crate::ImagePool>, src: &[u8]) -> Vec<u8> {
+    match pool {
+        Some(p) => p.take_copy(src),
+        None => src.to_vec(),
+    }
+}
+
 pub(crate) fn parse_section(
     bytes: &[u8],
     scene_count_hdr: usize,
     root_size: Size,
+    pool: Option<&crate::ImagePool>,
 ) -> Result<LayerFrame> {
-    if bytes.len() > MAX_LAYER_SECTION_BYTES {
+    parse_section_at(bytes.len(), scene_count_hdr, root_size, pool, |off, dst| {
+        let end = off.checked_add(dst.len()).ok_or(Error::Length)?;
+        let src = bytes.get(off..end).ok_or(Error::Length)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    })
+}
+
+pub(crate) fn parse_section_at<F>(
+    total_len: usize,
+    scene_count_hdr: usize,
+    root_size: Size,
+    pool: Option<&crate::ImagePool>,
+    read_at: F,
+) -> Result<LayerFrame>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<()>,
+{
+    if total_len > MAX_LAYER_SECTION_BYTES {
         return Err(Error::Limit);
     }
-    let mut r = Reader::new(bytes);
+    let mut r = SectionReader::new(total_len, read_at);
     let drop_count = r.u32()? as usize;
     let def_count = r.u32()? as usize;
     let patch_count = r.u32()? as usize;
@@ -182,7 +297,7 @@ pub(crate) fn parse_section(
         }
         let mut clip = Vec::with_capacity(clip_count);
         for _ in 0..clip_count {
-            let rect = crate::read_rect(&mut r)?;
+            let rect = r.rect()?;
             rect.checked(root_size)?;
             clip.push(rect);
         }
@@ -217,10 +332,14 @@ pub(crate) fn parse_section(
         if live_handle != layer {
             return Err(Error::Generation);
         }
-        let rect = crate::read_rect(&mut r)?;
+        let rect = r.rect()?;
         let pixels = rect.checked(layer_size)?;
         let byte_len = pixels.checked_mul(4).ok_or(Error::Limit)?;
-        let mut bgra = r.take(byte_len)?.to_vec();
+        let mut bgra = match pool {
+            Some(p) => p.take_initialized(byte_len),
+            None => vec![0u8; byte_len],
+        };
+        r.read_exact(&mut bgra)?;
         if opaque && !xb_protocol::is_opaque(bgra.as_chunks::<4>().0) {
             for p in bgra.as_chunks_mut::<4>().0 {
                 p[3] = 255;

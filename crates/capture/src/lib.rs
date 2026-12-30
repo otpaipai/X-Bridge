@@ -720,8 +720,156 @@ pub(crate) fn read_rect(r: &mut Reader<'_>) -> Result<Rect> {
     })
 }
 
+const MIN_POOL_BUF_BYTES: usize = 64 * 1024;
+const MAX_POOL_BUF_BYTES: usize = 32 * 1024 * 1024;
+const MAX_POOL_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct PoolInner {
+    bufs: Vec<Vec<u8>>,
+    total_bytes: usize,
+}
+
+/// Bounded per-session buffer pool for large capture pixel payloads.
+/// Avoids repeated `mmap`/`munmap` page faults across frames while releasing
+/// evicted allocations outside the mutex.
+#[derive(Clone, Default)]
+pub struct ImagePool(std::sync::Arc<std::sync::Mutex<PoolInner>>);
+
+impl ImagePool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take a pooled buffer of length `len` (preserving initialized high-water
+    /// bytes so callers can `read_exact_at` or `copy_from_slice` without an
+    /// intermediate `memset(0)`). Callers must completely overwrite `0..len`.
+    pub fn take_initialized(&self, len: usize) -> Vec<u8> {
+        let mut buf = if (MIN_POOL_BUF_BYTES..=MAX_POOL_BUF_BYTES).contains(&len) {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let best = inner
+                .bufs
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() >= len)
+                .min_by_key(|(_, b)| b.capacity())
+                .map(|(idx, _)| idx);
+            if let Some(idx) = best {
+                let b = inner.bufs.swap_remove(idx);
+                inner.total_bytes = inner.total_bytes.saturating_sub(b.capacity());
+                b
+            } else {
+                vec![0u8; len]
+            }
+        } else {
+            vec![0u8; len]
+        };
+        if buf.len() >= len {
+            buf.truncate(len);
+        } else {
+            buf.resize(len, 0);
+        }
+        buf
+    }
+
+    /// Take a pooled buffer large enough for `src` (smallest-fit) or allocate
+    /// a fresh one, then overwrite `0..src.len()` completely outside the lock.
+    pub fn take_copy(&self, src: &[u8]) -> Vec<u8> {
+        let mut buf = self.take_initialized(src.len());
+        buf.copy_from_slice(src);
+        buf
+    }
+
+    /// Return a buffer to the pool if its capacity fits the per-buffer and
+    /// per-session caps. Preserves initialized high-water length for
+    /// [`Self::take_initialized`] and drops evicted buffers after unlocking.
+    pub fn recycle(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if !(MIN_POOL_BUF_BYTES..=MAX_POOL_BUF_BYTES).contains(&cap) {
+            return;
+        }
+        let mut to_drop = Vec::new();
+        {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.total_bytes.saturating_add(cap) > MAX_POOL_TOTAL_BYTES
+                && !inner.bufs.is_empty()
+            {
+                let victim = inner
+                    .bufs
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, b)| b.capacity())
+                    .map(|(idx, _)| idx)
+                    .unwrap();
+                let evicted = inner.bufs.swap_remove(victim);
+                inner.total_bytes = inner.total_bytes.saturating_sub(evicted.capacity());
+                to_drop.push(evicted);
+            }
+            if inner.total_bytes.saturating_add(cap) <= MAX_POOL_TOTAL_BYTES {
+                inner.total_bytes += cap;
+                inner.bufs.push(buf);
+            }
+        }
+        drop(to_drop);
+    }
+
+    /// Drain reusable image buffers out of a finished `Frame` after encoding.
+    pub fn recycle_frame(&self, frame: &mut Frame) {
+        for op in &mut frame.ops {
+            let buf = match op {
+                Op::Patch { bgra, .. } => std::mem::take(bgra),
+                Op::UpdateLayer { data, .. } => std::mem::take(data),
+                Op::PreviewPatch { data, .. } => std::mem::take(data),
+                _ => continue,
+            };
+            self.recycle(buf);
+        }
+    }
+
+    pub fn clear(&self) {
+        let drained = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.total_bytes = 0;
+            std::mem::take(&mut inner.bufs)
+        };
+        drop(drained);
+    }
+}
+
 /// A compact slot has no padding between the last record and first pixel.
 pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
+    parse_with_pool(data, epoch, None)
+}
+
+/// Same as [`parse`], reusing large pixel buffers from `pool` when provided.
+pub fn parse_with_pool(data: &[u8], epoch: u64, pool: Option<&ImagePool>) -> Result<Capture> {
+    parse_inner(data, epoch, pool, None)
+}
+
+/// Parse a slot whose `XBL1` layer section is still in the backing file/memfd,
+/// letting the caller `read_exact_at` patch pixels directly into pooled
+/// high-water buffers without copying them through a staging buffer.
+pub fn parse_prefix_and_layers<F>(
+    prefix: &[u8],
+    layers_len: usize,
+    epoch: u64,
+    pool: Option<&ImagePool>,
+    mut read_layers_at: F,
+) -> Result<Capture>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<()>,
+{
+    parse_inner(prefix, epoch, pool, Some((layers_len, &mut read_layers_at)))
+}
+
+type LayerReader<'a> = &'a mut dyn FnMut(usize, &mut [u8]) -> Result<()>;
+
+fn parse_inner(
+    data: &[u8],
+    epoch: u64,
+    pool: Option<&ImagePool>,
+    external_layers: Option<(usize, LayerReader<'_>)>,
+) -> Result<Capture> {
     let mut r = Reader::new(data);
     let id = u64::from(r.u32()?);
     r.take(12)?;
@@ -805,11 +953,17 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
             if flags & PIXELS != 0 {
                 return Err(Error::Unsupported);
             }
-            Some(composite::parse_section(
-                r.take(layers_bytes)?,
-                layer_count_hdr,
-                size,
-            )?)
+            Some(match external_layers {
+                Some((ext_len, read_at)) => {
+                    if ext_len != layers_bytes {
+                        return Err(Error::Length);
+                    }
+                    composite::parse_section_at(layers_bytes, layer_count_hdr, size, pool, read_at)?
+                }
+                None => {
+                    composite::parse_section(r.take(layers_bytes)?, layer_count_hdr, size, pool)?
+                }
+            })
         }
         _ => return Err(Error::Unsupported),
     };
@@ -980,9 +1134,11 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
                 if dst != ROOT {
                     return Err(Error::Unsupported);
                 }
-                let mut bgra = payload.take(rect.checked(size)? * 4)?.to_vec();
-                for p in bgra.as_chunks_mut::<4>().0 {
-                    p[3] = 255;
+                let mut bgra = composite::take_bgra(pool, payload.take(rect.checked(size)? * 4)?);
+                if !is_opaque(bgra.as_chunks::<4>().0) {
+                    for p in bgra.as_chunks_mut::<4>().0 {
+                        p[3] = 255;
+                    }
                 }
                 ops.push(Op::Patch { dst, rect, bgra });
             }
@@ -1029,4 +1185,69 @@ pub fn parse(data: &[u8], epoch: u64) -> Result<Capture> {
             ops,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_pool_reuses_exact_allocation_and_enforces_budget() {
+        let pool = ImagePool::new();
+        let size = 128 * 1024;
+        let a = vec![0x11u8; size];
+        let mut frame = Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size: Size { w: 256, h: 128 },
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 256, h: 128 },
+                },
+                bgra: pool.take_copy(&a),
+            }],
+        };
+        let ptr_before = match &frame.ops[0] {
+            Op::Patch { bgra, .. } => bgra.as_ptr(),
+            _ => unreachable!(),
+        };
+        let cap_before = match &frame.ops[0] {
+            Op::Patch { bgra, .. } => bgra.capacity(),
+            _ => unreachable!(),
+        };
+        pool.recycle_frame(&mut frame);
+
+        let b = vec![0x22u8; size];
+        let reused = pool.take_copy(&b);
+        assert_eq!(reused.as_ptr(), ptr_before);
+        assert_eq!(reused.capacity(), cap_before);
+        assert_eq!(reused, b);
+        pool.recycle(reused);
+
+        // Enforce 32 MiB total cap by evicting smallest buffers.
+        let big = 20 * 1024 * 1024;
+        pool.recycle(vec![0u8; big]);
+        pool.recycle(vec![0u8; big]);
+        {
+            let inner = pool.0.lock().unwrap();
+            assert!(inner.total_bytes <= MAX_POOL_TOTAL_BYTES);
+            assert_eq!(inner.bufs.len(), 1);
+        }
+
+        // Oversized and tiny buffers are never pooled.
+        pool.recycle(vec![0u8; 1024]);
+        pool.recycle(vec![0u8; MAX_POOL_BUF_BYTES + 1]);
+        {
+            let inner = pool.0.lock().unwrap();
+            assert_eq!(inner.bufs.len(), 1);
+        }
+
+        pool.clear();
+        let inner = pool.0.lock().unwrap();
+        assert_eq!(inner.total_bytes, 0);
+        assert!(inner.bufs.is_empty());
+    }
 }

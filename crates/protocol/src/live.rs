@@ -594,6 +594,7 @@ pub struct LiveCodecScratch {
     parallel_lz4_decode: bool,
     encode_timing: bool,
     last_encode_times_us: (u64, u64),
+    last_encode_meta: (usize, u8),
     decode_timing: bool,
     last_decode_timing: DecodeTiming,
 }
@@ -623,12 +624,20 @@ impl LiveCodecScratch {
         self.encode_timing = enabled;
         if !enabled {
             self.last_encode_times_us = (0, 0);
+            self.last_encode_meta = (0, 0);
         }
     }
 
     /// Returns `(serialize_image_us, outer_compress_us)` from the most recent encode call.
     pub fn encode_times_us(&self) -> (u64, u64) {
         self.last_encode_times_us
+    }
+
+    /// Returns `(raw_frame_bytes, lz4_blocks)` from the most recent encode call
+    /// when `set_encode_timing(true)` is enabled (`lz4_blocks == 0` for
+    /// uncompressed/Zstd, `1` for single-block LZ4, `2..=6` for `LZ4_BLOCKS`).
+    pub fn encode_meta(&self) -> (usize, u8) {
+        self.last_encode_meta
     }
 
     /// Enable or disable per-decode outer-decompression / XEDA / body timing.
@@ -747,6 +756,7 @@ fn encode_stateless_with_tag(
         }
         if scratch.encode_timing {
             scratch.last_encode_times_us = (elapsed_us(ser_t0), 0);
+            scratch.last_encode_meta = (scratch.frame_buf.len(), 0);
         }
         return Ok(Packet {
             tag,
@@ -763,22 +773,30 @@ fn encode_stateless_with_tag(
         && let Some(block) = block_size(raw_len)
         && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
     {
-        let pkt = match pack_blocks(&scratch.frame_buf, block, &mut scratch.compress_buf) {
-            Some(body) => Packet {
-                tag,
-                flags: LZ4 | LZ4_BLOCKS,
-                stamp: frame.stamp,
-                body,
-            },
-            None => Packet {
-                tag,
-                flags: 0,
-                stamp: frame.stamp,
-                body: scratch.frame_buf.clone(),
-            },
+        let (pkt, blocks) = match pack_blocks(&scratch.frame_buf, block, &mut scratch.compress_buf)
+        {
+            Some(body) => (
+                Packet {
+                    tag,
+                    flags: LZ4 | LZ4_BLOCKS,
+                    stamp: frame.stamp,
+                    body,
+                },
+                raw_len.div_ceil(block) as u8,
+            ),
+            None => (
+                Packet {
+                    tag,
+                    flags: 0,
+                    stamp: frame.stamp,
+                    body: scratch.frame_buf.clone(),
+                },
+                0u8,
+            ),
         };
         if scratch.encode_timing {
             scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+            scratch.last_encode_meta = (raw_len, blocks);
         }
         return Ok(pkt);
     }
@@ -795,6 +813,7 @@ fn encode_stateless_with_tag(
             {
                 if scratch.encode_timing {
                     scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+                    scratch.last_encode_meta = (raw_len, 1);
                 }
                 return Ok(Packet {
                     tag,
@@ -823,6 +842,7 @@ fn encode_stateless_with_tag(
             {
                 if scratch.encode_timing {
                     scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+                    scratch.last_encode_meta = (raw_len, 0);
                 }
                 return Ok(Packet {
                     tag,
@@ -845,6 +865,7 @@ fn encode_stateless_with_tag(
                 if scratch.encode_timing {
                     ser_us = ser_us.saturating_add(elapsed_us(re_t0));
                     scratch.last_encode_times_us = (ser_us, cmp_us);
+                    scratch.last_encode_meta = (scratch.frame_buf.len(), 0);
                 }
                 return Ok(Packet {
                     tag,
@@ -857,6 +878,7 @@ fn encode_stateless_with_tag(
     }
     if scratch.encode_timing {
         scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+        scratch.last_encode_meta = (raw_len, 0);
     }
     Ok(Packet {
         tag,
@@ -920,6 +942,7 @@ pub fn encode_live_streaming_with_scratch(
         }
         if scratch.encode_timing {
             scratch.last_encode_times_us = (elapsed_us(ser_t0), 0);
+            scratch.last_encode_meta = (scratch.frame_buf.len(), 0);
         }
         return Ok(Packet {
             tag: super::codec::FRAME,
@@ -984,6 +1007,7 @@ pub fn encode_live_streaming_with_scratch(
         }
         if scratch.encode_timing {
             scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+            scratch.last_encode_meta = (raw_len, 0);
         }
         return Ok(Packet {
             tag: super::codec::FRAME,
@@ -1014,6 +1038,7 @@ pub fn encode_live_streaming_with_scratch(
     }
     if scratch.encode_timing {
         scratch.last_encode_times_us = (ser_us, cmp_us);
+        scratch.last_encode_meta = (scratch.frame_buf.len(), 0);
     }
     Ok(Packet {
         tag: super::codec::FRAME,

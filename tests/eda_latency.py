@@ -95,7 +95,8 @@ def summarize(slots, decoded, painted):
               'mask_history_draws', 'alpha_glyphs', 'scenes', 'underlay_restored', *PREVIEW):
         result[k] = sum(s[k] for s in slots) if k in slots[0] else None
     for group, fields in ((sent, ('capture_us', 'plan_us', 'serialize_image_us',
-                                   'outer_compress_us', 'encode_us', 'wire_bytes')),
+                                   'outer_compress_us', 'encode_us', 'wire_bytes',
+                                   'raw_frame_bytes', 'lz4_blocks')),
                           (views, ('decompress_us', 'xeda_us', 'body_us', 'xeda_tiles'))):
         for k in fields:
             result[k] = samples(v[k] for v in group) if k in group[0] else None

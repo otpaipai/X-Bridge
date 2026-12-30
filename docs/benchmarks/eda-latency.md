@@ -93,3 +93,20 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 - **下一步重点**：
   - 合成图下缩放段 XEDA 高于外层 LZ4（编码 `9.1–9.6 ms` / 解码 `9.2–10.3 ms` vs LZ4 `3.6–4.7 ms` / `2.3–4.1 ms`）；而 Astra `#244` 在真实密集版图（`CPU 0–7`，`XB_FAST_LAYER_READ=1`，关闭并行 LZ4，1 次隔离回放，停稳像素一致）上测得：缩放（`29/40`，中位间隔 `54.95 ms`，`3.97 MB`）服务端序列化/外压为 `13.37 / 13.91 ms`、客户端 XEDA/外解压为 `8.97 / 8.19 ms`；方向键（`12/12`，`P50 92.37 ms` / `max 104.55 ms`，`1.16 MB`）服务端序列化/外压为 `4.64 / 12.86 ms`、客户端 XEDA/外解压为 `5.29 / 4.45 ms`（且最慢键 #12 `readback_end=13.54 ms → admit=59.93 ms`，入队等待仅 `8 µs`）。**真实负载下外层 LZ4 与 XEDA 占比接近甚至更高**，后续须按真实负载与合成图分组，一起评估外层 LZ4、XEDA 与 `readback_end → admit`。
   - 按键与缩放中 `readback_end → admit` 仍有约 `17–26 ms`（其中规划约 `9–11 ms`、编码约 `3–4 ms`，剩余为捕获后处理与转换），后续可拆细捕获后处理与 dense 版图复测 `>300 ms` 偶发尖峰（目前推测与本机密集版图下的大帧编码/排队或调度相关，需在带 `capture-transport.csv` 的密集版图回放中确认）。
+
+### W1 第二轮：XBL1 直读 + 缓冲池与编码元数据（合成图，CPU 8–15，锁定 LZ4）
+
+1. **诊断扩展（`#248`）**：`LiveCodecScratch::encode_meta()` 返回 `(raw_frame_bytes, lz4_blocks)`，`capture.csv` 末尾追加 `raw_frame_bytes,lz4_blocks`（`capture_stats.py` 校验 `bool(raw_frame_bytes) == bool(updated)` 且 `(lz4_blocks >= 2) == bool(frame_flags & 32)`）。
+2. **首版仅池化（`build/w1p`）负面对照**：仅把 `r.take()?.to_vec()` 改为 `ImagePool::take_copy`（不跳过 `Slot::scratch` 中转拷贝）对 `cap − rb` 收益 `< 0.3 ms`（glibc 动态抬高 `M_MMAP_THRESHOLD`，`14.62 MB` 缓冲已在 `brk` 堆内复用，真正开销是 `Slot::scratch` → `LayerPatch.bgra` 的二次 `14.62 MB` 拷贝与 L3 冲刷）。
+3. **升级为 XBL1 直读 + 已初始化高水位缓冲池（`XB_CAPTURE_POOL=1`，默认开启，可设为 `0` 回退）**：`crates/capture` 新增 `ImagePool`（每缓冲 `64 KiB–32 MiB`、每会话上限 `32 MiB`、保留高水位长度免 `memset`、锁外释放）与 `parse_prefix_and_layers` / `composite::parse_section_at`（4 KiB 缓冲头读取，补丁像素直接 `pread64` 写入目标缓冲），`crates/raster` 新增 `compact_motion_with_layers_into` 回收被替换的大缓冲，线格式零改动、零 `unsafe`。
+
+锁定 `--compression lz4`、`XB_FAST_LAYER_READ=1`、`strict-lossless`、CPU `8–15`、纯合成图（`off-1 / on-1 / on-2 / off-2` 交替，单位 ms，括号内为独立绘制帧数）：
+
+| 操作 | `POST_RB` (`off` → `on`) | `capture_us` (`off` → `on`) | 绘制间隔 / 帧数 (`off` → `on`) | `raw_frame_bytes` / `wb` / `lz4_blocks` |
+|---|---:|---:|---:|---:|
+| `m` 双缓冲平移 | 9.03 / 9.09 → **5.79 / 5.63** (`-37%`) | 13.39 / 13.31 → **9.69 / 9.36** | 18.98 / 18.91 (62–65) → **16.31 / 16.34** (76–79) | 9.4 KB / 2.0 KB / 1 |
+| `x` 自拷贝平移 | 7.97 / 8.18 → **5.49 / 5.02** (`-35%`) | 12.57 / 12.92 → **10.43 / 9.62** | 17.84 / 18.74 (68–71) → **16.65 / 16.07** (74–78) | 9.4 KB / 2.0 KB / 1 |
+| `Z` 连续缩放 | 9.86 / 9.14 → **6.59 / 5.44** (`-37%`) | 15.28 / 14.56 → **11.29 / 10.14** | 42.60 / 37.85 (39–40) → **37.97 / 39.59** (39) | 1811.4 KB / 322.4 KB / 1 |
+| `k` 方向键 | 13.46 / 14.17 → **8.53 / 8.30** (`-39%`) | 22.43 / 23.18 → **16.68 / 17.77** | `key_visible` 71.03 / 72.51 → **66.87 / 68.72** | 356.9 KB / 43.6 KB / 1 |
+
+总体 `server_wait_us` 中位数从 `15.01 / 15.61 ms` 降至 **`12.64 / 12.10 ms`**，四组全部停稳像素一致且 `client_process_invalid=0`。合成 `Z` 缩放 `raw_frame_bytes = 1811.4 KB`（`1.77 MiB`），恰好低于 `2 MiB` 的 `LZ4_BLOCKS` 分块阈值（`lz4_blocks = 1`）。下一步建议在真实密集版图用 `XB_CAPTURE_POOL=0/1` 复核（尤其观察方向键 `1.16 MB` 压后帧对应的 `raw_frame_bytes` 与 `lz4_blocks`），并评估 `is_opaque` 重复扫描及 `1 MiB–2 MiB` 区间是否值得协商更细的 `LZ4_BLOCKS` 阈值。

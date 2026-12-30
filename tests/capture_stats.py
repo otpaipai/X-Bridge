@@ -23,7 +23,7 @@ ACCUMULATE = ('examined','accepted','rejected','accepted_area','rejected_area',
               'plan_us','searches','candidates','translated','predicted','encode_us',
               'copied','restored','patched','wire_bytes','layer_copied','layer_read_bytes',
               'serialize_image_us','outer_compress_us','cache_lookups','cache_hits',
-              'cache_stores','cache_evictions','cache_saved_raw_bytes',*PREVIEW)
+              'cache_stores','cache_evictions','cache_saved_raw_bytes','raw_frame_bytes',*PREVIEW)
 
 
 def read(path, epoch, client):
@@ -55,6 +55,8 @@ def read(path, epoch, client):
                 and r['cache_peak_bytes'] <= 16*1024*1024, ('cache accounting', i))
         require(r['serialize_image_us'] + r['outer_compress_us'] <= r['encode_us']
                 and bool(r['compression_tier']) == bool(r['updated']), ('encode stages', i))
+        require(bool(r['raw_frame_bytes']) == bool(r['updated'])
+                and (r['lz4_blocks'] >= 2) == bool(r['frame_flags'] & 32), ('encode meta', i))
         require(r['client_process_us'] < 5_000_000 and r['applied_frame'] <= r['frame'],
                 ('receipt sample', i))
         require(r['captures'] >= 1 and r['mask_history_draws'] <= r['mask_draws']

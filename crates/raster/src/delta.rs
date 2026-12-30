@@ -211,7 +211,7 @@ impl Desktop {
     /// and rebuild both sides from a complete image.
     /// If all operations disappear, send Idle and reuse this frame number.
     pub fn compact(&mut self, f: &mut Frame) -> Result<DeltaStats> {
-        self.reduce(f, false, None, false)
+        self.reduce(f, false, None, false, None)
     }
 
     /// As for compact, with optional lossless translation of root patches.
@@ -228,7 +228,7 @@ impl Desktop {
         f: &mut Frame,
         shift: Option<(i32, i32)>,
     ) -> Result<DeltaStats> {
-        self.reduce(f, true, shift, false)
+        self.reduce(f, true, shift, false, None)
     }
 
     /// Enable layer-local translations only for viewers that advertised
@@ -239,7 +239,19 @@ impl Desktop {
         shift: Option<(i32, i32)>,
         layer_copy: bool,
     ) -> Result<DeltaStats> {
-        self.reduce(f, true, shift, layer_copy)
+        self.reduce(f, true, shift, layer_copy, None)
+    }
+
+    /// Same as [`compact_motion_with_layers`], returning replaced large pixel
+    /// buffers (`>= 64 KiB`) in `recycled` so callers can pool them.
+    pub fn compact_motion_with_layers_into(
+        &mut self,
+        f: &mut Frame,
+        shift: Option<(i32, i32)>,
+        layer_copy: bool,
+        recycled: &mut Vec<Vec<u8>>,
+    ) -> Result<DeltaStats> {
+        self.reduce(f, true, shift, layer_copy, Some(recycled))
     }
 
     fn reduce(
@@ -248,6 +260,7 @@ impl Desktop {
         translate: bool,
         shift: Option<(i32, i32)>,
         layer_copy: bool,
+        mut recycled: Option<&mut Vec<Vec<u8>>>,
     ) -> Result<DeltaStats> {
         let mut stats = DeltaStats::default();
         let previous = self.stamp;
@@ -470,11 +483,22 @@ impl Desktop {
                                 data: bgra,
                             });
                         }
+                        if data.capacity() >= 64 * 1024
+                            && let Some(out) = recycled.as_deref_mut()
+                        {
+                            out.push(data);
+                        }
                         continue;
                     }
                     let (src_rect, src_bgra, copies, bands) = match replacement {
                         Plan::Sparse(patch) => {
                             f.ops.push(Op::Scroll(patch));
+                            if let Op::Patch { bgra, .. } = op
+                                && bgra.capacity() >= 64 * 1024
+                                && let Some(out) = recycled.as_deref_mut()
+                            {
+                                out.push(bgra);
+                            }
                             continue;
                         }
                         Plan::Trimmed(sub_rect, copies, sub_bgra, bands) => {
@@ -506,6 +530,12 @@ impl Desktop {
                     }
                     f.ops
                         .extend(bands.into_iter().map(|band| crop(src_rect, pixels, band)));
+                    if let Op::Patch { bgra, .. } = op
+                        && bgra.capacity() >= 64 * 1024
+                        && let Some(out) = recycled.as_deref_mut()
+                    {
+                        out.push(bgra);
+                    }
                 } else {
                     f.ops.push(op);
                 }
@@ -686,7 +716,7 @@ mod tests {
             ops: vec![Op::Patch {
                 dst: ROOT,
                 rect: size.full(),
-                bgra: img0,
+                bgra: img0.clone(),
             }],
         };
         sender.compact_motion(&mut f1.clone()).unwrap();
@@ -749,5 +779,43 @@ mod tests {
             stats3.translated > 0,
             "expected reuse on frame 3: {stats3:?}"
         );
+
+        // Verify `compact_motion_with_layers_into` matches ops and recycles large buffers.
+        let mut sender_a = Desktop::new(1).unwrap();
+        let mut sender_b = Desktop::new(1).unwrap();
+        let mut f1_a = Frame {
+            size,
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: img0.clone(),
+            }],
+        };
+        let mut f1_b = f1_a.clone();
+        sender_a
+            .compact_motion_with_layers(&mut f1_a, None, true)
+            .unwrap();
+        let mut recycled = Vec::new();
+        sender_b
+            .compact_motion_with_layers_into(&mut f1_b, None, true, &mut recycled)
+            .unwrap();
+        let mut f2_a = make_step(2, 60, 60);
+        let mut f2_b = f2_a.clone();
+        let orig_ptr = match &f2_b.ops[0] {
+            Op::Patch { bgra, .. } if bgra.capacity() >= 64 * 1024 => Some(bgra.as_ptr()),
+            _ => None,
+        };
+        sender_a
+            .compact_motion_with_layers(&mut f2_a, None, true)
+            .unwrap();
+        sender_b
+            .compact_motion_with_layers_into(&mut f2_b, None, true, &mut recycled)
+            .unwrap();
+        assert_eq!(f2_a, f2_b);
+        if let Some(ptr) = orig_ptr {
+            assert!(recycled.iter().any(|b| b.as_ptr() == ptr));
+        }
     }
 }

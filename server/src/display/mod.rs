@@ -430,6 +430,10 @@ impl Display {
         self.slot.wake.clone()
     }
 
+    pub fn image_pool(&self) -> Option<xb_capture::ImagePool> {
+        self.slot.image_pool()
+    }
+
     pub fn update(
         &mut self,
         epoch: u64,

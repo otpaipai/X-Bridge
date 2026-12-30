@@ -1202,6 +1202,8 @@ struct RenderCore {
     layer_copy: bool,
     layer: Option<Underlay>,
     image_cache: Option<ResidualCache>,
+    image_pool: Option<xb_capture::ImagePool>,
+    recycle_bufs: Vec<Vec<u8>>,
     merge_moves: bool,
     xeda: bool,
     compression: CompressionMode,
@@ -1346,6 +1348,8 @@ impl RenderCore {
             shadow: options.delta.then(|| Desktop::new(epoch)).transpose()?,
             layer: None,
             image_cache: options.image_cache.then(ResidualCache::new),
+            image_pool: None,
+            recycle_bufs: Vec::new(),
             merge_moves: options.merge_moves,
             scroll: options.scroll,
             layer_copy: false,
@@ -1397,8 +1401,11 @@ impl RenderCore {
     fn record_encode_times(&mut self) {
         if self.stats.is_some() {
             let (serialize, compress) = self.codec_scratch.encode_times_us();
+            let (raw_bytes, lz4_blocks) = self.codec_scratch.encode_meta();
             self.costs.serialize_us += serialize;
             self.costs.compress_us += compress;
+            self.costs.raw_bytes += raw_bytes;
+            self.costs.lz4_blocks = self.costs.lz4_blocks.max(lz4_blocks);
         }
     }
 
@@ -1462,6 +1469,9 @@ impl RenderCore {
             ensure!(*active.borrow(), "retired capture");
             ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
             let reset = previous.frame == 0;
+            if reset || resized || self.image_pool.is_none() {
+                self.image_pool = device.image_pool();
+            }
             if reset {
                 wake_update = Some(device.wake());
                 self.masks = device.masks_enabled().then(MaskHistory::default);
@@ -1782,6 +1792,9 @@ impl RenderCore {
             if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
                 log.finish(s, planned.as_ref(), &update, &self.costs)?;
             }
+            if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
+                pool.recycle_frame(&mut frame);
+            }
             return Ok(RenderReply {
                 update,
                 wake_update,
@@ -1847,6 +1860,9 @@ impl RenderCore {
         };
         if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
             log.finish(s, planned.as_ref(), &update, &self.costs)?;
+        }
+        if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
+            pool.recycle_frame(&mut frame);
         }
         Ok(RenderReply {
             update,
@@ -2091,7 +2107,21 @@ impl RenderCore {
             }
             if let Some(replica) = &mut self.shadow {
                 delta = if self.scroll {
-                    replica.compact_motion_with_layers(&mut frame, movement, self.layer_copy)?
+                    if let Some(pool) = &self.image_pool {
+                        self.recycle_bufs.clear();
+                        let st = replica.compact_motion_with_layers_into(
+                            &mut frame,
+                            movement,
+                            self.layer_copy,
+                            &mut self.recycle_bufs,
+                        )?;
+                        for buf in self.recycle_bufs.drain(..) {
+                            pool.recycle(buf);
+                        }
+                        st
+                    } else {
+                        replica.compact_motion_with_layers(&mut frame, movement, self.layer_copy)?
+                    }
                 } else {
                     replica.compact(&mut frame)?
                 };

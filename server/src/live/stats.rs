@@ -69,6 +69,8 @@ pub(super) struct Costs {
     pub underlay_restored: usize,
     pub serialize_us: u64,
     pub compress_us: u64,
+    pub raw_bytes: usize,
+    pub lz4_blocks: u8,
     pub cache: CacheStats,
     pub repairs: usize,
     pub tier: Option<Compression>,
@@ -226,7 +228,7 @@ impl Log {
         )?;
         writeln!(
             file,
-            ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes,captures,underlay_tested,underlay_restored,scenes,mask_defs,mask_draws,mask_history_draws,alpha_defs,alpha_glyphs"
+            ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes,captures,underlay_tested,underlay_restored,scenes,mask_defs,mask_draws,mask_history_draws,alpha_defs,alpha_glyphs,raw_frame_bytes,lz4_blocks"
         )?;
         let sidecar = transport_path(path);
         let mut transport = OpenOptions::new()
@@ -412,7 +414,7 @@ impl Observer {
         )?;
         writeln!(
             sample.line,
-            ",{},{},{},{},{},{},{},{},{},{},{scenes},{mask_defs},{masks},{history},{alpha_defs},{glyphs}",
+            ",{},{},{},{},{},{},{},{},{},{},{scenes},{mask_defs},{masks},{history},{alpha_defs},{glyphs},{},{}",
             costs.serialize_us,
             costs.compress_us,
             cache.skipped_size,
@@ -423,6 +425,8 @@ impl Observer {
             costs.captures,
             costs.underlay_tested,
             costs.underlay_restored,
+            costs.raw_bytes,
+            costs.lz4_blocks,
         )?;
         self.log
             .file

@@ -1081,13 +1081,17 @@ fn codec_scratch_reports_encode_and_decode_timing_only_when_enabled() {
     scratch.set_lz4_blocks(true);
     let _ = encode_live_with_scratch(&f, true, Compression::Lz4, &mut scratch).unwrap();
     assert_eq!(scratch.encode_times_us(), (0, 0));
+    assert_eq!(scratch.encode_meta(), (0, 0));
 
     scratch.set_encode_timing(true);
     let pkt = encode_live_with_scratch(&f, true, Compression::Lz4, &mut scratch).unwrap();
     let (ser_us, cmp_us) = scratch.encode_times_us();
     assert!(ser_us > 0 || cmp_us > 0, "expected encode timing > 0");
+    let (raw_bytes, blocks) = scratch.encode_meta();
+    assert!(raw_bytes > 0, "expected raw_bytes > 0");
+    assert_eq!(blocks >= 2, pkt.flags & LZ4_BLOCKS != 0);
 
-    // Streaming Zstd path also populates encode_times_us.
+    // Streaming Zstd path also populates encode_times_us and encode_meta.
     let _ = encode_live_streaming_with_scratch(&f, true, Compression::Zstd1, true, &mut scratch)
         .unwrap();
     let (z_ser, z_cmp) = scratch.encode_times_us();
@@ -1095,9 +1099,13 @@ fn codec_scratch_reports_encode_and_decode_timing_only_when_enabled() {
         z_ser > 0 || z_cmp > 0,
         "expected streaming encode timing > 0"
     );
+    let (z_raw, z_blocks) = scratch.encode_meta();
+    assert!(z_raw > 0);
+    assert_eq!(z_blocks, 0);
 
     scratch.set_encode_timing(false);
     assert_eq!(scratch.encode_times_us(), (0, 0));
+    assert_eq!(scratch.encode_meta(), (0, 0));
 
     // Decode timing off by default.
     let decoded = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
