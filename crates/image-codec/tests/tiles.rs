@@ -521,3 +521,156 @@ fn opaque_check_rejects_every_position_and_missing_bit() {
         input[i][3] = 255;
     }
 }
+
+#[test]
+fn batch_2bpp_4bpp_raw_and_mru_alternation_exact_and_reject_every_lane() {
+    let make_stipple = |w: u32, h: u32, colors: u32| -> Vec<u8> {
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let c = if colors == 2 {
+                    (x + y) % 2
+                } else {
+                    (x % 2) * (colors / 2) + ((x / 2 + y * 3) % colors)
+                } % colors;
+                let p = [
+                    (c * 29 + 11) as u8,
+                    (c * 53 + 23) as u8,
+                    (c * 71 + 41) as u8,
+                    255,
+                ];
+                out[idx..idx + 4].copy_from_slice(&p);
+            }
+        }
+        out
+    };
+
+    let mut enc = EncoderScratch::new();
+    let mut dec = DecoderScratch::new();
+    let mut buf = Vec::new();
+    let mut dst = Vec::new();
+
+    for (w, h) in [
+        (64u32, 64u32),
+        (65, 33),
+        (640, 1125),
+        (1280, 1024),
+        (3250, 1125),
+    ] {
+        for colors in [2u32, 3, 4, 9, 15, 16] {
+            let input = make_stipple(w, h, colors);
+            assert!(encode_into(w, h, &input, &mut enc, &mut buf).unwrap());
+            dst.resize(input.len(), 0);
+            dst.fill(0x55);
+            decode_into_with_scratch(w, h, &buf, &mut dst, &mut dec).unwrap();
+            assert_eq!(dst, input, "mismatch {w}x{h} colors={colors}");
+        }
+        // >256-color opaque RAW BGR path.
+        if w <= 1280 {
+            let input = ui_text_like(w, h);
+            if encode_into(w, h, &input, &mut enc, &mut buf).unwrap() {
+                dst.resize(input.len(), 0);
+                dst.fill(0xaa);
+                decode_into_with_scratch(w, h, &buf, &mut dst, &mut dec).unwrap();
+                assert_eq!(dst, input, "ui_text_like mismatch {w}x{h}");
+            }
+        }
+    }
+
+    // Reject out-of-range palette indices in every single lane (0..8) of 2bpp and 4bpp batches.
+    let two_img = make_stipple(64, 64, 3);
+    let two_enc = encode(64, 64, &two_img).unwrap().unwrap();
+    let two_idx_off = 14 + 1 + 1 + 3 * 3;
+    for lane in 0..8usize {
+        let byte_off = two_idx_off + lane / 4;
+        let shift = (lane % 4) * 2;
+        let mut bad = two_enc.clone();
+        bad[byte_off] = (bad[byte_off] & !(0x03 << shift)) | (0x03 << shift);
+        assert_eq!(decode(64, 64, &bad), Err(Error::Palette), "TWO lane={lane}");
+    }
+
+    for n in [5u32, 9, 15] {
+        let four_img = make_stipple(64, 64, n);
+        let four_enc = encode(64, 64, &four_img).unwrap().unwrap();
+        let four_idx_off = 14 + 1 + 1 + n as usize * 3;
+        for lane in 0..8usize {
+            let byte_off = four_idx_off + lane / 2;
+            let shift = (lane % 2) * 4;
+            for bad_val in [n as u8, 15u8] {
+                let mut bad = four_enc.clone();
+                bad[byte_off] = (bad[byte_off] & !(0x0f << shift)) | (bad_val << shift);
+                assert_eq!(
+                    decode(64, 64, &bad),
+                    Err(Error::Palette),
+                    "FOUR n={n} lane={lane} bad_val={bad_val}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_xeda_eda_patches() {
+    fn make_pattern(w: u32, h: u32, colors: u32) -> Vec<u8> {
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let tag = (x / 9 + 3 * (y / 29)) % colors;
+                let rgb = if y % 11 == 0 || x % 29 == 0 {
+                    [0x30u8, 0xcf, 0xff, 255]
+                } else if (x + y) % 5 == 0 {
+                    [0, 0, 0, 255]
+                } else {
+                    [
+                        ((tag + 1) * 0x27) as u8,
+                        ((tag + 1) * 0x6f) as u8,
+                        ((tag + 1) * 0x19) as u8,
+                        255,
+                    ]
+                };
+                out[idx..idx + 4].copy_from_slice(&rgb);
+            }
+        }
+        out
+    }
+
+    let mut enc = EncoderScratch::new();
+    let mut dec = DecoderScratch::new();
+    let mut encoded = Vec::new();
+    for (label, w, h, colors) in [
+        ("k-like-9c", 640u32, 1125u32, 9u32),
+        ("k-like-48c", 640, 1125, 48),
+        ("z-like-9c", 3250, 1125, 9),
+        ("z-like-48c", 3250, 1125, 48),
+    ] {
+        let img = make_pattern(w, h, colors);
+        let mut out = vec![0u8; img.len()];
+        assert!(encode_into(w, h, &img, &mut enc, &mut encoded).unwrap());
+        for _ in 0..5 {
+            assert!(encode_into(w, h, &img, &mut enc, &mut encoded).unwrap());
+            decode_into_with_scratch(w, h, &encoded, &mut out, &mut dec).unwrap();
+        }
+        let mut e_us = Vec::with_capacity(30);
+        let mut d_us = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            encode_into(w, h, &img, &mut enc, &mut encoded).unwrap();
+            e_us.push(t0.elapsed().as_micros() as u64);
+            let t1 = std::time::Instant::now();
+            decode_into_with_scratch(w, h, &encoded, &mut out, &mut dec).unwrap();
+            d_us.push(t1.elapsed().as_micros() as u64);
+        }
+        assert_eq!(out, img);
+        e_us.sort_unstable();
+        d_us.sort_unstable();
+        println!(
+            "{label:12} {w}x{h} enc_bytes={} enc_med={}us dec_med={}us",
+            encoded.len(),
+            e_us[e_us.len() / 2],
+            d_us[d_us.len() / 2],
+        );
+    }
+}

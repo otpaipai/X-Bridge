@@ -11,6 +11,7 @@ struct Palette {
     slots: [u32; PALETTE_SLOTS],
     stamp: u32,
     table: [Color; 256],
+    table_u32: [u32; 256],
     next: usize,
 }
 
@@ -20,6 +21,7 @@ impl Palette {
             slots: [0; PALETTE_SLOTS],
             stamp: 0,
             table: [[0; 4]; 256],
+            table_u32: [0; 256],
             next: 0,
         }
     }
@@ -36,18 +38,19 @@ impl Palette {
     }
 
     #[inline]
-    fn insert_first(&mut self, pixel: Color) {
+    fn insert_first(&mut self, pixel: Color, pu: u32) {
         let tag = self.stamp << 9;
-        let key = u32::from_le_bytes(pixel).wrapping_mul(0x9e37_79b1) >> 22;
+        let key = pu.wrapping_mul(0x9e37_79b1) >> 22;
         self.table[0] = pixel;
+        self.table_u32[0] = pu;
         self.next = 1;
         self.slots[key as usize] = tag;
     }
 
     #[inline]
-    fn index(&mut self, pixel: Color) -> Option<u8> {
+    fn index_u32(&mut self, pu: u32, pixel: Color) -> Option<u8> {
         let tag = self.stamp << 9;
-        let key = u32::from_le_bytes(pixel).wrapping_mul(0x9e37_79b1) >> 22;
+        let key = pu.wrapping_mul(0x9e37_79b1) >> 22;
         for probe in 0..PALETTE_PROBES {
             let slot = &mut self.slots[(key as usize + probe) & (PALETTE_SLOTS - 1)];
             if (*slot & !0x1ff) != tag {
@@ -56,12 +59,13 @@ impl Palette {
                 }
                 let n = self.next;
                 self.table[n] = pixel;
+                self.table_u32[n] = pu;
                 self.next += 1;
                 *slot = tag | (n as u32);
                 return Some(n as u8);
             }
             let index = (*slot & 0xff) as usize;
-            if self.table[index] == pixel {
+            if self.table_u32[index] == pu {
                 return Some(index as u8);
             }
         }
@@ -346,11 +350,13 @@ impl Tile {
 
         let palette = &mut scratch.palette;
         palette.clear();
-        palette.insert_first(first);
+        palette.insert_first(first, first_u32);
 
         let mut palette_ok = true;
         let mut prev_u32 = first_u32;
         let mut prev_idx = 0u8;
+        let mut prev2_u32 = first_u32;
+        let mut prev2_idx = 0u8;
         let mut alpha_diff = 0u8;
 
         let mut cursor = pos;
@@ -360,16 +366,23 @@ impl Tile {
             for &p in &input[row_start + dx_start..row_start + self.w] {
                 let pu = u32::from_le_bytes(p);
                 alpha_diff |= p[3] ^ first_a;
-                if pu != prev_u32 {
-                    if let Some(ix) = palette.index(p) {
-                        prev_idx = ix;
-                        prev_u32 = pu;
-                    } else {
-                        palette_ok = false;
-                        break 'scan;
-                    }
-                }
-                scratch.indices[cursor] = prev_idx;
+                let ix = if pu == prev_u32 {
+                    prev_idx
+                } else if pu == prev2_u32 {
+                    std::mem::swap(&mut prev_u32, &mut prev2_u32);
+                    std::mem::swap(&mut prev_idx, &mut prev2_idx);
+                    prev_idx
+                } else if let Some(ix) = palette.index_u32(pu, p) {
+                    prev2_u32 = prev_u32;
+                    prev2_idx = prev_idx;
+                    prev_u32 = pu;
+                    prev_idx = ix;
+                    ix
+                } else {
+                    palette_ok = false;
+                    break 'scan;
+                };
+                scratch.indices[cursor] = ix;
                 cursor += 1;
             }
         }

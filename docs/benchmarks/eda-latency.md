@@ -152,4 +152,25 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 - `pool → fine`：`k`（`raw=1,780,685 B`，全 `1 → 6` 块，`wb` `1,163,815 → 1,166,179.5 B`，仅 `+0.20%`）外压 P50 `9.32 / 8.68 → 8.81 / 7.65`、P95 **`18.37 / 17.90 → 10.68 / 9.59`**，标记可见 P50 **`82.78 / 83.46 → 78.13 / 77.00`**。
 - `fine → both`（开启 `XB_LZ4_PARALLEL_DECODE=1`）：`k`（`24/24` 并行）解压 `2.90 / 3.40 → 2.01 / 2.09`、标记 `78.13 / 77.00 → 76.64 / 77.80`；`Z`（`47/47` 并行）解压 `6.64 / 6.62 → 6.93 / 8.56`、绘制间隔 `69.20 / 74.07 → 70.50 / 78.78`。**暂不建议全局默认开启并行解压**（回放仅覆盖本机 Wine GDI，后续仍需原生 Windows / 更大样本复核）。
 
-> 后续修复：`#259/#260` 指出的 `pack_blocks` 超 32 MiB 提前丢弃 `res.buf` panic（P1）、按实际 `Vec::capacity()` 执行 32 MiB 留存上限（含 `dec_in`）以及 `unpack_blocks` 池路径全块校验通过后再写 `out`（P2）已在随后提交修复并补齐回归单测。
+> 后续修复：`#259/#260` 指出的 `pack_blocks` 超 32 MiB 提前丢弃 `res.buf` panic（P1）、按实际 `Vec::capacity()` 执行 32 MiB 留存上限（含 `dec_in`）以及 `unpack_blocks` 池路径全块校验通过后再写 `out`（P2）已在 `8ad1080` / `2dfde92` 修复并获 Astra `#264` 签收（CPU `0 / 0–1 / 0–7` 各 `63 passed, 0 failed, 1 ignored`）。
+
+### W1 第四轮：XEDA 双寄存器 MRU + 8 像素批解包 + 解码并发度收敛
+
+1. **负面对照（已丢弃）**：先尝试在 `xb-image-codec` 内实现零 `unsafe` 常驻线程池 `XedaWorkerPool`（`build/w1x`，CPU `8–15`）。由于 `#![forbid(unsafe_code)]` 要求 `'static` 所有权，`encode_parallel` 须将 `14.625 MB` BGRA 整帧拷贝进 `Arc<Vec<u8>>`，使 `Z` 的 `serialize_image_us` 从 `8.27 / 8.63 ms` 退化至 `9.77 / 9.74 ms`（**`+1.3 ms`**）；后续将解码完全退回单核（`DECODE_TILES_PER_THREAD = 192`）时，`k`（`180` 瓦片、间隔 `350 ms` 落在 `800 MHz` 冷核）从 `4.21 ms` 退化至 `5.35 ms`。因此两者均未合入，改为零拷贝内层优化与折中并发度。
+2. **最终实现（零 `unsafe`、零新增常驻线程/缓冲、XEDA 编码逐字节不变）**：
+   - `crates/image-codec/src/encode.rs`：`Palette` 新增 `table_u32: [u32; 256]` 直接做 `u32` 比较；`Tile::encode` 将单像素缓存升级为双寄存器 MRU（覆盖双色交替网格/点画而不改变调色板编号顺序）。
+   - `crates/image-codec/src/decode.rs`：`RAW` 不透明 `BGR → BGRA`、`TWO`（`2bpp`）、`FOUR`（`4bpp`）均改为 8 像素（32 字节整写）批处理解包，`FOUR` 越界校验保持精确 `.max()`。
+   - 解码并发度收敛为 `PARALLEL_PIXELS = 512×512`、`MAX_DECODE_THREADS = 4`、`DECODE_TILES_PER_THREAD = 56`：`Z`（`918` 瓦片）由 8 线程收敛至 4 线程减少 Wine 线程开销，`k`（`180` 瓦片）使用 3 线程兼顾冷核。
+3. **微基准（`bench_xeda_eda_patches`，CPU `8–15`，`release`）**：`k-like-9c`（`640×1125`）`enc=1.75 ms / dec=0.98 ms`、`k-like-48c` `1.73 / 0.77 ms`、`z-like-9c`（`3250×1125`）`7.07 / 3.17 ms`、`z-like-48c` `6.00 / 2.05 ms`。
+
+锁定 `--compression lz4`、`XB_FAST_LAYER_READ=1`、`XB_LZ4_FINE_BLOCKS=1`、`strict-lossless`、CPU `8–15`、纯合成图（对比 `2dfde92` 基线 `build/w1x/scope-{1,2}` 与本轮 `build/w1x3/opt-{1,par-1,2}`，单位 ms）：
+
+| 组别 | `m` / `x` `xeda_us` P50/P95 | `Z` `serialize_image` | `Z` `xeda_us` P50 / P95 | `Z` `decompress` | `Z` `paint_interval` (`painted`) | `k` `xeda_us` | `k` 可见 P50 / max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `2dfde92 scope-1` | 0.15 / 0.30 | 8.27 | 14.28 / 18.01 | 3.75 | 38.75 (39) | 4.21 | 67.41 / 72.07 |
+| `2dfde92 scope-2` | 0.15 / 0.30 | 8.63 | 14.51 / 17.57 | 3.76 | 42.01 (39) | 4.31 | 68.55 / 74.70 |
+| `opt-1` | **0.13 / 0.26** | 9.18 | **11.28 / 12.81** | 3.70 | 42.35 (39) | 4.79 | **66.34** / 72.97 |
+| `opt-par-1` | **0.13 / 0.24** | 8.69 | **10.61 / 13.59** | **1.31** | 46.01 (39) | 4.78 | 68.12 / 71.80 |
+| `opt-2` | **0.13 / 0.27** | 9.00 | **10.94 / 12.51** | 3.46 | **37.69** (39) | 4.86 | **66.08 / 68.08** |
+
+全部三组 `client_process_invalid = 0`、`spikes = 0`、停稳像素一致，`Z` 的 `raw_frame_bytes = 1,854,842 B`、`wire_bytes = 333,747 B` 与 `build/w1f` 逐字节一致。`Z` 的 `xeda_us` P50 下降 **`22%–27%`**、P95 下降 **`25%–30%`**，`m`/`x` 的 `xeda_us` P50 下降 **`13%`**（`opt-1` 的 `x` 达 `80/84` 帧、`opt-par-1` 的 `m` 达 `80/84` 帧）。下一步建议 Astra 在 CPU `0–7` 真实密集版图（`Z` `7.58 MiB`、`k` `1.70 MiB`）复核 `MAX_DECODE_THREADS = 4` 的表现。

@@ -298,8 +298,9 @@ fn decode_prescanned(
     if g.count() >= PARALLEL_PIXELS && g.tiles_y >= 2 {
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .min(MAX_THREADS)
-            .min(g.tiles_y);
+            .min(MAX_DECODE_THREADS)
+            .min(g.tiles_y)
+            .min(g.tile_count() / DECODE_TILES_PER_THREAD);
         if threads >= 2 {
             let band_tile_rows = g.tiles_y.div_ceil(threads);
             let band_px_stride = band_tile_rows * TILE * g.width;
@@ -399,7 +400,21 @@ fn decode_tile(tile: Tile, span: TileSpan, data: &[u8], dst: &mut [Color]) -> Re
                 let mut src = payload.as_chunks::<3>().0;
                 for row in tile.rows() {
                     let (line, rest) = src.split_at(tile.w);
-                    for (p, &c) in dst[row].iter_mut().zip(line) {
+                    let (in_chunks, in_tail) = line.as_chunks::<8>();
+                    let (out_chunks, out_tail) = dst[row].as_chunks_mut::<8>();
+                    for (ic, oc) in in_chunks.iter().zip(out_chunks) {
+                        *oc = [
+                            [ic[0][0], ic[0][1], ic[0][2], const_alpha],
+                            [ic[1][0], ic[1][1], ic[1][2], const_alpha],
+                            [ic[2][0], ic[2][1], ic[2][2], const_alpha],
+                            [ic[3][0], ic[3][1], ic[3][2], const_alpha],
+                            [ic[4][0], ic[4][1], ic[4][2], const_alpha],
+                            [ic[5][0], ic[5][1], ic[5][2], const_alpha],
+                            [ic[6][0], ic[6][1], ic[6][2], const_alpha],
+                            [ic[7][0], ic[7][1], ic[7][2], const_alpha],
+                        ];
+                    }
+                    for (p, &c) in out_tail.iter_mut().zip(in_tail) {
                         *p = [c[0], c[1], c[2], const_alpha];
                     }
                     src = rest;
@@ -486,24 +501,49 @@ impl Tile {
             if n == 4 {
                 for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 4 }>().0) {
                     let out = &mut dst[row];
-                    for (&b, quad) in row_bytes.iter().zip(out.as_chunks_mut::<4>().0) {
-                        quad[0] = t[usize::from(b & 3)];
-                        quad[1] = t[usize::from((b >> 2) & 3)];
-                        quad[2] = t[usize::from((b >> 4) & 3)];
-                        quad[3] = t[usize::from(b >> 6)];
+                    for (pair, oct) in row_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(out.as_chunks_mut::<8>().0)
+                    {
+                        let w = usize::from(u16::from_le_bytes(*pair));
+                        *oct = [
+                            t[w & 3],
+                            t[(w >> 2) & 3],
+                            t[(w >> 4) & 3],
+                            t[(w >> 6) & 3],
+                            t[(w >> 8) & 3],
+                            t[(w >> 10) & 3],
+                            t[(w >> 12) & 3],
+                            t[w >> 14],
+                        ];
                     }
                 }
                 return Ok(());
             }
-            let mut bad = 0u8;
+            let mut bad = 0u16;
             for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 4 }>().0) {
                 let out = &mut dst[row];
-                for (&b, quad) in row_bytes.iter().zip(out.as_chunks_mut::<4>().0) {
-                    bad |= b & (b >> 1) & 0x55;
-                    quad[0] = t[usize::from(b & 3)];
-                    quad[1] = t[usize::from((b >> 2) & 3)];
-                    quad[2] = t[usize::from((b >> 4) & 3)];
-                    quad[3] = t[usize::from(b >> 6)];
+                for (pair, oct) in row_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<8>().0)
+                {
+                    let raw = u16::from_le_bytes(*pair);
+                    bad |= raw & (raw >> 1) & 0x5555;
+                    let w = usize::from(raw);
+                    *oct = [
+                        t[w & 3],
+                        t[(w >> 2) & 3],
+                        t[(w >> 4) & 3],
+                        t[(w >> 6) & 3],
+                        t[(w >> 8) & 3],
+                        t[(w >> 10) & 3],
+                        t[(w >> 12) & 3],
+                        t[w >> 14],
+                    ];
                 }
             }
             return if bad == 0 {
@@ -538,9 +578,23 @@ impl Tile {
             if n == 16 {
                 for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 2 }>().0) {
                     let out = &mut dst[row];
-                    for (&b, pair) in row_bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-                        pair[0] = t[usize::from(b & 15)];
-                        pair[1] = t[usize::from(b >> 4)];
+                    for (quad, oct) in row_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(out.as_chunks_mut::<8>().0)
+                    {
+                        let w = u32::from_le_bytes(*quad);
+                        *oct = [
+                            t[(w & 0xf) as usize],
+                            t[((w >> 4) & 0xf) as usize],
+                            t[((w >> 8) & 0xf) as usize],
+                            t[((w >> 12) & 0xf) as usize],
+                            t[((w >> 16) & 0xf) as usize],
+                            t[((w >> 20) & 0xf) as usize],
+                            t[((w >> 24) & 0xf) as usize],
+                            t[(w >> 28) as usize],
+                        ];
                     }
                 }
                 return Ok(());
@@ -548,12 +602,25 @@ impl Tile {
             let mut largest = 0usize;
             for (row, row_bytes) in self.rows().zip(packed.as_chunks::<{ TILE / 2 }>().0) {
                 let out = &mut dst[row];
-                for (&b, pair) in row_bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-                    let i0 = usize::from(b & 15);
-                    let i1 = usize::from(b >> 4);
-                    largest = largest.max(i0).max(i1);
-                    pair[0] = t[i0];
-                    pair[1] = t[i1];
+                for (quad, oct) in row_bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<8>().0)
+                {
+                    let w = u32::from_le_bytes(*quad);
+                    let i0 = (w & 0xf) as usize;
+                    let i1 = ((w >> 4) & 0xf) as usize;
+                    let i2 = ((w >> 8) & 0xf) as usize;
+                    let i3 = ((w >> 12) & 0xf) as usize;
+                    let i4 = ((w >> 16) & 0xf) as usize;
+                    let i5 = ((w >> 20) & 0xf) as usize;
+                    let i6 = ((w >> 24) & 0xf) as usize;
+                    let i7 = (w >> 28) as usize;
+                    let m0 = i0.max(i1).max(i2.max(i3));
+                    let m1 = i4.max(i5).max(i6.max(i7));
+                    largest = largest.max(m0.max(m1));
+                    *oct = [t[i0], t[i1], t[i2], t[i3], t[i4], t[i5], t[i6], t[i7]];
                 }
             }
             return if largest < n {
