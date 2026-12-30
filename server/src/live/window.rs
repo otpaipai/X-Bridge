@@ -382,18 +382,17 @@ impl Queue {
         }
         let now = Instant::now();
         if next.changed {
-            self.applied = if ack.applied
-                && ack.client_recv_us != 0
-                && let Some(elapsed_us) = ack.client_apply_us.checked_sub(ack.client_recv_us)
-                && elapsed_us < 5_000_000
-            {
+            self.applied = super::stats::valid_client_process_us(
+                ack.applied,
+                ack.client_recv_us,
+                ack.client_apply_us,
+            )
+            .map_or_else(super::stats::Application::default, |elapsed_us| {
                 super::stats::Application {
                     frame: ack.stamp.frame,
                     elapsed_us,
                 }
-            } else {
-                super::stats::Application::default()
-            };
+            });
         }
         if ack.applied
             && let (Some(rate), Some(start)) = (&self.rate, next.issued)
@@ -616,12 +615,20 @@ impl Stream {
                 } else {
                     quiet.saturating_add(1)
                 };
-                if let Some(tr) = &transport {
+                let admitted_serial = if let Some(tr) = &transport {
                     let wait_start = Instant::now();
-                    let (pending, pending_bytes) = loop {
+                    let (serial, pending, pending_bytes) = loop {
                         let admitted = {
                             let mut q = queue.lock().unwrap();
-                            q.enqueue(flight)?.then_some((q.inflight.len(), q.bytes))
+                            if q.enqueue(flight)? {
+                                let serial = q
+                                    .serial
+                                    .checked_add(q.inflight.len() as u64)
+                                    .ok_or_else(|| anyhow::anyhow!("pipeline serial overflow"))?;
+                                Some((serial, q.inflight.len(), q.bytes))
+                            } else {
+                                None
+                            }
                         };
                         if let Some(state) = admitted {
                             break state;
@@ -631,21 +638,24 @@ impl Stream {
                     let wait_us = wait_start.elapsed().as_micros() as u64;
                     tr.admit(
                         flight.stamp,
+                        serial,
                         flight.changed,
                         flight.reset,
                         flight.bytes,
                         pending,
                         pending_bytes,
                         wait_us,
-                    );
+                    )?;
+                    Some(serial)
                 } else {
                     while !queue.lock().unwrap().enqueue(flight)? {
                         wake.notified().await;
                     }
-                }
+                    None
+                };
                 update.send(&writer).await?;
-                if let Some(tr) = &transport {
-                    tr.written(flight.stamp);
+                if let (Some(tr), Some(serial)) = (&transport, admitted_serial) {
+                    tr.written(flight.stamp, serial)?;
                 }
             }
         };
@@ -671,12 +681,12 @@ impl Stream {
                     (q.credits == 0).then_some((q.confirmed, q.serial))
                 };
                 if let Some(tr) = &transport {
-                    let client_process_us = if ack.client_recv_us != 0 {
-                        ack.client_apply_us.saturating_sub(ack.client_recv_us)
-                    } else {
-                        0
-                    };
-                    tr.ack(ack.stamp, ack.applied, client_process_us);
+                    let client_process_us = super::stats::valid_client_process_us(
+                        ack.applied,
+                        ack.client_recv_us,
+                        ack.client_apply_us,
+                    );
+                    tr.ack(ack.stamp, ack.serial, ack.applied, client_process_us)?;
                 }
                 if let Some(result) = done {
                     return Ok(Some(result));

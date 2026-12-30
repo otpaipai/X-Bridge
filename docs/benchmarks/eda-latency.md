@@ -60,7 +60,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 
 ## Carbon 第二轮（合成图，CPU 8–15）
 
-本轮在不改动 `capture.csv` 表头的前提下，为 `--capture-stats` 增加可选旁路日志 `<stem>-transport.csv`（mode `0600`），使用与 Xvfb `XBD1` 及 `tests/eda_replay.c` 同源的 `CLOCK_MONOTONIC` 记录每帧 `admit`、`written`、`ack`（含入队等待 `wait_us`、入队后 `pending`/`pending_bytes` 及回执携带的 `client_process_us`），关闭统计时零额外开销，写盘前释放队列锁。`tests/eda_latency.py` 自动按 `changed=1` 帧配对（忽略复用同帧号的 idle 保活事件），并输出 `>200 ms` 按键的 `spikes` 时间线。
+本轮在不改动 `capture.csv` 表头的前提下，为 `--capture-stats` 增加可选旁路日志 `<stem>-transport.csv`（mode `0600`，15 列），使用与 Xvfb `XBD1` 及 `tests/eda_replay.c` 同源的 `CLOCK_MONOTONIC` 记录每帧 `admit`、`written`、`ack`（以 FIFO 槽位 `serial` 唯一关联三事件，避免复用同帧号的 idle 保活事件混淆；含入队等待 `wait_us`、入队后 `pending`/`pending_bytes`、复用窗口有效规则的 `client_process_valid`/`client_process_us`，以及写盘错误显式上报）。关闭统计时零文件、零新时钟、零队列锁外额外开销；同步写盘位于队列锁外但仍在窗口任务内，因此 `written − admit` 含诊断写盘开销，不等同纯网络时间。首帧 `Poll` 不在窗口旁路中。`tests/eda_latency.py` 严格校验 `attachment`/`epoch`、`serial` 单调唯一、字节数一致、三事件齐全、时间戳单调，剔除无效 `client_process_us` 样本，并在 `>200 ms` 按键 `spikes` 中同列 `admit_wait_us` 与源端 `test-k` 的 `pre`/`submit`/`end`。
 
 同机回环、CPU `8–15`、`3440 × 1440` Xfce → 网关 TCP/TLS → Wine GDI 1∶1、严格无损、**纯合成图（未使用本机用户版图 PNG）**。Phase A（改动前基线）与 Phase C（带时间线复测）各交替跑 2 组对照与 2 组双开关（`XB_FAST_LAYER_READ=1 XB_LZ4_PARALLEL_DECODE=1`）。合成缩放帧约 `330 KB`，低于 `2 MiB` 的 `LZ4_BLOCKS` 阈值，因此 `parallel_frames=0`，本轮收益主要反映 `XB_FAST_LAYER_READ=1`。
 
@@ -91,5 +91,5 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 - **合成图未复现 `>300 ms` 或 `>200 ms` 卡顿**（8 组 `k` 最大 `80.53 ms`）。以最慢键相对按键发起时刻分解：`control-2` 键 #2（`80.53 ms`）为 `publish=10.18`、`readback_end=20.81`、`admit=47.97`、`written=48.09`、`ack=60.11 ms`；`fast-1` 键 #2（`71.54 ms`）为 `publish=9.92`、`readback_end=13.88`、`admit=39.84`、`written=39.94`、`ack=51.87 ms`。两端 `wait_us` 均为 `0.01 ms`，回环 `write_us` 仅 `0.10 ms`，客户端回执 `client_process_us` 约 `10.2 ms`，其余为 GDI 绘制（约 `14 ms`）与外层轮询。
 - **`XB_FAST_LAYER_READ=1` 稳定有效**：四项操作读回中位数均下降约 `33%–60%`，`x` 自拷贝绘制间隔从 `26–31 ms` 降至 `19–21 ms`（绘制次数从 `44–50` 增至 `63–67`），`Z` 缩放稳定达到 `39–40 / 40` 帧。
 - **下一步重点**：
-  - 缩放段编解码占比：`serialize_image_us`（XEDA 编码）约 `9.1–9.6 ms`、`outer_compress_us`（LZ4）约 `3.6–4.7 ms`；客户端 `xeda_us` 约 `9.2–10.3 ms`、`decompress_us` 约 `2.3–4.1 ms`——**XEDA 编解码明显高于外层 LZ4**。
+  - 合成图下缩放段 XEDA 高于外层 LZ4（编码 `9.1–9.6 ms` / 解码 `9.2–10.3 ms` vs LZ4 `3.6–4.7 ms` / `2.3–4.1 ms`）；而 Astra `#244` 在真实密集版图（`CPU 0–7`，`XB_FAST_LAYER_READ=1`，关闭并行 LZ4，1 次隔离回放，停稳像素一致）上测得：缩放（`29/40`，中位间隔 `54.95 ms`，`3.97 MB`）服务端序列化/外压为 `13.37 / 13.91 ms`、客户端 XEDA/外解压为 `8.97 / 8.19 ms`；方向键（`12/12`，`P50 92.37 ms` / `max 104.55 ms`，`1.16 MB`）服务端序列化/外压为 `4.64 / 12.86 ms`、客户端 XEDA/外解压为 `5.29 / 4.45 ms`（且最慢键 #12 `readback_end=13.54 ms → admit=59.93 ms`，入队等待仅 `8 µs`）。**真实负载下外层 LZ4 与 XEDA 占比接近甚至更高**，后续须按真实负载与合成图分组，一起评估外层 LZ4、XEDA 与 `readback_end → admit`。
   - 按键与缩放中 `readback_end → admit` 仍有约 `17–26 ms`（其中规划约 `9–11 ms`、编码约 `3–4 ms`，剩余为捕获后处理与转换），后续可拆细捕获后处理与 dense 版图复测 `>300 ms` 偶发尖峰（目前推测与本机密集版图下的大帧编码/排队或调度相关，需在带 `capture-transport.csv` 的密集版图回放中确认）。

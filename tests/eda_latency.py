@@ -110,37 +110,107 @@ def summarize(slots, decoded, painted):
     return result
 
 
-def transport_summary(slots, transport_rows, marks=None):
+TRANSPORT_COLUMNS = (
+    'event', 'attachment', 'epoch', 'frame', 'serial', 'mono_us', 'changed', 'reset',
+    'bytes', 'pending', 'pending_bytes', 'wait_us', 'applied', 'client_process_valid',
+    'client_process_us',
+)
+
+
+def transport_summary(slots, transport_rows, marks=None, key_ops=None):
+    identities = {(s['attachment'], s['epoch']) for s in slots}
+    require(len(identities) == 1, 'transport join requires one attachment and epoch')
+    attachment, epoch = next(iter(identities))
     sent = {s['frame']: s for s in slots if s['updated']}
+    require(transport_rows, 'empty transport trace')
+    require(all(tuple(row.keys()) == TRANSPORT_COLUMNS for row in transport_rows),
+            'unexpected transport CSV columns')
+
     admits, writtens, acks = {}, {}, {}
+    last_serial = {'admit': -1, 'written': -1, 'ack': -1}
+    changed_by_frame = {}
     for row in transport_rows:
-        f = row['frame']
-        if not f:
-            continue
+        require((row['attachment'], row['epoch']) == (attachment, epoch),
+                'transport attachment or epoch mismatch')
         ev = row['event']
-        if ev == 'admit' and row['changed']:
-            admits.setdefault(f, row)
-        elif ev == 'written' and f in admits:
-            writtens.setdefault(f, row)
-        elif ev == 'ack' and f in admits:
-            acks.setdefault(f, row)
-    server_wait, write_dur, ack_after, client_proc = [], [], [], []
+        require(ev in last_serial, f'unknown transport event: {ev}')
+        serial = row['serial']
+        frame = row['frame']
+        require(serial > last_serial[ev], f'non-monotonic {ev} serial: {serial}')
+        last_serial[ev] = serial
+        if ev == 'admit':
+            require(row['bytes'] > 0, f'invalid admit bytes for serial {serial}')
+            admits[serial] = row
+            if row['changed']:
+                require(frame not in changed_by_frame, f'duplicate changed admit for frame {frame}')
+                changed_by_frame[frame] = row
+        elif ev == 'written':
+            ad = admits.get(serial)
+            require(ad is not None and ad['frame'] == frame, f'unmatched written serial {serial}')
+            require(row['mono_us'] >= ad['mono_us'], f'written before admit for serial {serial}')
+            writtens[serial] = row
+        elif ev == 'ack':
+            ad = admits.get(serial)
+            wr = writtens.get(serial)
+            require(ad is not None and wr is not None and ad['frame'] == frame,
+                    f'unmatched ack serial {serial}')
+            require(row['mono_us'] >= wr['mono_us'], f'ack before written for serial {serial}')
+            require(row['client_process_valid'] in (0, 1), 'invalid client_process_valid flag')
+            if row['client_process_valid']:
+                require(row['applied'] == 1 and 0 <= row['client_process_us'] < 5_000_000,
+                        f'invalid timed client_process_us for serial {serial}')
+            acks[serial] = row
+
+    # Require complete admit/written/ack triples for every slot in the window,
+    # and strictly contiguous serials so deleting all 3 lines of a slot fails.
+    require(set(admits) == set(writtens) == set(acks),
+            'incomplete transport admit/written/ack triple')
+    ordered_serials = sorted(admits)
+    for prev, cur in zip(ordered_serials, ordered_serials[1:]):
+        require(cur == prev + 1, f'gap in transport serial sequence: {prev} -> {cur}')
+    require(changed_by_frame, 'no changed window frames in transport trace')
+    untracked_poll_frames = []
+    window_frames = {}
     for frame, s in sorted(sent.items()):
-        a, w, k = admits.get(frame), writtens.get(frame), acks.get(frame)
-        if not (a and w and k):
-            continue
-        server_wait.append(a['mono_us'] - s['readback_end_us'])
-        write_dur.append(w['mono_us'] - a['mono_us'])
-        ack_after.append(k['mono_us'] - w['mono_us'])
-        client_proc.append(k['client_process_us'])
+        if s['credits'] == 0:
+            untracked_poll_frames.append(frame)
+        else:
+            window_frames[frame] = s
+    require(set(changed_by_frame) == set(window_frames),
+            f'window frame mismatch: missing={sorted(set(window_frames)-set(changed_by_frame))}, '
+            f'extra={sorted(set(changed_by_frame)-set(window_frames))}')
+    server_wait, write_dur, ack_after, client_proc = [], [], [], []
+    client_proc_invalid = 0
+    for frame, s in sorted(window_frames.items()):
+        ad = changed_by_frame[frame]
+        serial = ad['serial']
+        wr, ak = writtens[serial], acks[serial]
+        require(ad['bytes'] == s['wire_bytes'],
+                f'wire byte mismatch for frame {frame}: {ad["bytes"]} != {s["wire_bytes"]}')
+        require(ad['mono_us'] >= s['readback_end_us'],
+                f'admit before readback_end for frame {frame}')
+        server_wait.append(ad['mono_us'] - s['readback_end_us'])
+        write_dur.append(wr['mono_us'] - ad['mono_us'])
+        ack_after.append(ak['mono_us'] - wr['mono_us'])
+        if ak['applied'] == 1 and ak['client_process_valid'] == 1:
+            client_proc.append(ak['client_process_us'])
+        else:
+            client_proc_invalid += 1
+
     out = dict(
         paired_frames=len(server_wait),
+        untracked_poll_frames=len(untracked_poll_frames),
+        client_process_invalid=client_proc_invalid,
         server_wait_us=samples(server_wait),
         write_us=samples(write_dur),
         ack_after_write_us=samples(ack_after),
         client_process_us=samples(client_proc),
     )
     if marks is not None:
+        key_by_idx = {}
+        if key_ops is not None:
+            for row in key_ops:
+                key_by_idx[int(row[1])] = tuple(map(int, row[2:5]))
         spikes = []
         for idx, a_ts, b_ts in marks:
             dur = b_ts - a_ts
@@ -153,12 +223,17 @@ def transport_summary(slots, transport_rows, marks=None):
                 pub = s['publish_us']
                 if a_ts <= pub <= b_ts:
                     f = s['frame']
-                    ad, wr, ak = admits.get(f), writtens.get(f), acks.get(f)
+                    ad = changed_by_frame.get(f)
+                    wr = writtens.get(ad['serial']) if ad else None
+                    ak = acks.get(ad['serial']) if ad else None
+                    valid_cp = ak and ak['applied'] == 1 and ak['client_process_valid'] == 1
                     frames.append(dict(
                         frame=f,
+                        serial=ad['serial'] if ad else None,
                         publish_rel_us=pub - a_ts,
                         readback_rel_us=s['readback_end_us'] - a_ts,
                         admit_rel_us=ad['mono_us'] - a_ts if ad else None,
+                        admit_wait_us=ad['wait_us'] if ad else None,
                         written_rel_us=wr['mono_us'] - a_ts if wr else None,
                         ack_rel_us=ak['mono_us'] - a_ts if ak else None,
                         capture_us=s['capture_us'],
@@ -166,14 +241,23 @@ def transport_summary(slots, transport_rows, marks=None):
                         encode_us=s['encode_us'],
                         wire_bytes=s['wire_bytes'],
                         pending=ad['pending'] if ad else None,
-                        client_process_us=ak['client_process_us'] if ak else None,
+                        client_process_us=ak['client_process_us'] if valid_cp else None,
                     ))
-            spikes.append(dict(
+            src = key_by_idx.get(idx)
+            entry = dict(
                 key=idx,
                 duration_us=dur,
                 no_publish=not frames,
                 frames=frames,
-            ))
+            )
+            if src is not None:
+                pre, submit, end = src
+                entry['source_pre_rel_us'] = pre - a_ts
+                entry['source_submit_rel_us'] = submit - a_ts
+                entry['source_end_rel_us'] = end - a_ts
+                entry['source_pre_to_submit_us'] = submit - pre
+                entry['source_submit_to_end_us'] = end - submit
+            spikes.append(entry)
         out['spikes'] = spikes
     return out
 
@@ -182,12 +266,15 @@ def analyze(path, strict=False):
     slots = rows(path/'capture.csv')
     decoded, painted = pair(slots, rows(path/'view.csv'), strict)
     result = {'whole': summarize(slots, decoded, painted)}
+    key_ops = None
     # Only the optional X11 fixture and Xvfb share a CLOCK_MONOTONIC domain.
     for data in sorted(path.glob('test-*.csv')):
         with data.open() as f:
             ops = list(csv.reader(f))
         require(ops and all(len(r) == 5 and int(r[1]) == i+1 for i, r in enumerate(ops)),
                 'invalid stimulus sequence')
+        if data.name.startswith('test-k-'):
+            key_ops = ops
         first, last = int(ops[0][3]), int(ops[-1][4])
         section = [s for s in slots if first <= s['publish_us'] <= last+450_000]
         summary = summarize(section, decoded, painted)
@@ -205,7 +292,7 @@ def analyze(path, strict=False):
         result['key_visible_us'] = samples(b-a for _, a, b in marks)
     sidecar = path/'capture-transport.csv'
     if sidecar.exists():
-        tr = transport_summary(slots, rows(sidecar), marks)
+        tr = transport_summary(slots, rows(sidecar), marks, key_ops)
         result['spikes'] = tr.pop('spikes', [])
         result['transport'] = tr
     return result

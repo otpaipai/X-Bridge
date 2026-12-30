@@ -18,7 +18,26 @@ use xb_capture::{Capture, metrics::KEYS};
 use xb_protocol::{Frame, MAX_MASKS, Op, ROOT, Stamp, live::Compression};
 use xb_raster::DeltaStats;
 
-const TRANSPORT_HEADER: &str = "event,attachment,epoch,frame,mono_us,changed,reset,bytes,pending,pending_bytes,wait_us,applied,client_process_us";
+const TRANSPORT_HEADER: &str = "event,attachment,epoch,frame,serial,mono_us,changed,reset,bytes,pending,pending_bytes,wait_us,applied,client_process_valid,client_process_us";
+
+/// Shared validation rule for receiver processing latency reported in `Receipt`.
+/// Excludes unapplied frames, missing timestamps, clock regressions, and
+/// implausible stalls >= 5 s.
+pub(super) fn valid_client_process_us(
+    applied: bool,
+    client_recv_us: u64,
+    client_apply_us: u64,
+) -> Option<u64> {
+    if applied
+        && client_recv_us != 0
+        && let Some(elapsed_us) = client_apply_us.checked_sub(client_recv_us)
+        && elapsed_us < 5_000_000
+    {
+        Some(elapsed_us)
+    } else {
+        None
+    }
+}
 
 /// Monotonic timestamp in microseconds, sharing the clock domain of Xvfb
 /// `XBD1` metrics (`publish_us`, `readback_end_us`) and `tests/eda_replay.c`.
@@ -103,8 +122,11 @@ pub struct Observer {
 }
 
 /// Cloneable sidecar writer sharing `capture.csv`'s attachment number.
-/// `pending` and `pending_bytes` on `admit` reflect queue state immediately
-/// after admission.
+/// `serial` uniquely identifies each FIFO pipeline slot (including `idle`
+/// messages that reuse `frame`). `pending` and `pending_bytes` on `admit`
+/// reflect queue state immediately after admission. Synchronous file writes
+/// run outside the queue mutex but still inside the window task, so `written`
+/// minus `admit` includes diagnostic I/O and is not pure network time.
 #[derive(Clone)]
 pub(super) struct Transport {
     log: Arc<Log>,
@@ -112,63 +134,68 @@ pub(super) struct Transport {
 }
 
 impl Transport {
+    fn write_row(&self, line: &str) -> Result<()> {
+        self.log
+            .transport
+            .lock()
+            .unwrap()
+            .write_all(line.as_bytes())
+            .context("write transport statistics")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn admit(
         &self,
         stamp: Stamp,
+        serial: u64,
         changed: bool,
         reset: bool,
         bytes: usize,
         pending: usize,
         pending_bytes: usize,
         wait_us: u64,
-    ) {
+    ) -> Result<()> {
         let now = monotonic_us();
         let line = format!(
-            "admit,{},{},{},{now},{},{},{bytes},{pending},{pending_bytes},{wait_us},0,0\n",
+            "admit,{},{},{},{serial},{now},{},{},{bytes},{pending},{pending_bytes},{wait_us},0,0,0\n",
             self.number,
             stamp.epoch,
             stamp.frame,
             u8::from(changed),
             u8::from(reset),
         );
-        let _ = self
-            .log
-            .transport
-            .lock()
-            .unwrap()
-            .write_all(line.as_bytes());
+        self.write_row(&line)
     }
 
-    pub fn written(&self, stamp: Stamp) {
+    pub fn written(&self, stamp: Stamp, serial: u64) -> Result<()> {
         let now = monotonic_us();
         let line = format!(
-            "written,{},{},{},{now},0,0,0,0,0,0,0,0\n",
+            "written,{},{},{},{serial},{now},0,0,0,0,0,0,0,0,0\n",
             self.number, stamp.epoch, stamp.frame,
         );
-        let _ = self
-            .log
-            .transport
-            .lock()
-            .unwrap()
-            .write_all(line.as_bytes());
+        self.write_row(&line)
     }
 
-    pub fn ack(&self, stamp: Stamp, applied: bool, client_process_us: u64) {
+    pub fn ack(
+        &self,
+        stamp: Stamp,
+        serial: u64,
+        applied: bool,
+        client_process_us: Option<u64>,
+    ) -> Result<()> {
         let now = monotonic_us();
+        let (valid, elapsed) = match client_process_us {
+            Some(us) => (1u8, us),
+            None => (0u8, 0),
+        };
         let line = format!(
-            "ack,{},{},{},{now},0,0,0,0,0,0,{},{client_process_us}\n",
+            "ack,{},{},{},{serial},{now},0,0,0,0,0,0,{},{valid},{elapsed}\n",
             self.number,
             stamp.epoch,
             stamp.frame,
             u8::from(applied),
         );
-        let _ = self
-            .log
-            .transport
-            .lock()
-            .unwrap()
-            .write_all(line.as_bytes());
+        self.write_row(&line)
     }
 }
 
@@ -435,7 +462,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transport_sidecar_writes_aligned_columns() -> Result<()> {
+    fn transport_sidecar_writes_aligned_columns_and_reports_errors() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "xb-stats-test-{}-{}",
             std::process::id(),
@@ -448,18 +475,25 @@ mod tests {
         let obs = log.attach();
         let tr = obs.transport();
         let stamp = Stamp { epoch: 7, frame: 3 };
-        tr.admit(stamp, true, false, 1234, 2, 2048, 55);
-        tr.written(stamp);
-        tr.ack(stamp, true, 420);
+        tr.admit(stamp, 11, true, false, 1234, 2, 2048, 55)?;
+        tr.written(stamp, 11)?;
+        tr.ack(stamp, 11, true, valid_client_process_us(true, 100, 520))?;
         drop(tr);
         drop(obs);
         drop(log);
+
+        assert_eq!(valid_client_process_us(false, 100, 520), None);
+        assert_eq!(valid_client_process_us(true, 0, 520), None);
+        assert_eq!(valid_client_process_us(true, 520, 100), None);
+        assert_eq!(valid_client_process_us(true, 100, 5_000_100), None);
+        assert_eq!(valid_client_process_us(true, 100, 520), Some(420));
 
         let text = std::fs::read_to_string(&sidecar_path)?;
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0], TRANSPORT_HEADER);
         let cols = lines[0].split(',').count();
+        assert_eq!(cols, 15);
         for (idx, row) in lines[1..].iter().enumerate() {
             assert_eq!(
                 row.split(',').count(),
@@ -467,11 +501,21 @@ mod tests {
                 "row {idx} column count mismatch: {row}"
             );
         }
-        assert!(lines[1].starts_with("admit,1,7,3,"));
-        assert!(lines[1].ends_with(",1,0,1234,2,2048,55,0,0"));
-        assert!(lines[2].starts_with("written,1,7,3,"));
-        assert!(lines[3].starts_with("ack,1,7,3,"));
-        assert!(lines[3].ends_with(",1,420"));
+        assert!(lines[1].starts_with("admit,1,7,3,11,"));
+        assert!(lines[1].ends_with(",1,0,1234,2,2048,55,0,0,0"));
+        assert!(lines[2].starts_with("written,1,7,3,11,"));
+        assert!(lines[3].starts_with("ack,1,7,3,11,"));
+        assert!(lines[3].ends_with(",1,1,420"));
+
+        // Verify write_all failures propagate as Err instead of being swallowed.
+        let ro_file = File::open(&sidecar_path)?;
+        let ro_log = Arc::new(Log {
+            file: Mutex::new(File::open(&cap_path)?),
+            transport: Mutex::new(ro_file),
+            next: AtomicU64::new(1),
+        });
+        let ro_tr = ro_log.attach().transport();
+        assert!(ro_tr.written(stamp, 12).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
