@@ -1238,6 +1238,12 @@ impl Renderer {
         core.codec_scratch.set_encode_timing(has_stats);
         core.codec_scratch
             .set_lz4_blocks(neg.has(xb_protocol::control::FEAT_LZ4_BLOCKS));
+        let fine_blocks = neg.has(xb_protocol::control::FEAT_LZ4_FINE_BLOCKS)
+            && std::env::var_os("XB_LZ4_FINE_BLOCKS").as_deref() == Some(std::ffi::OsStr::new("1"));
+        core.codec_scratch.set_lz4_fine_blocks(fine_blocks);
+        if std::env::var_os("XB_LZ4_POOL").as_deref() == Some(std::ffi::OsStr::new("0")) {
+            core.codec_scratch.set_lz4_pool(false);
+        }
         let worker = RenderWorker::spawn(format!("xb-render-{epoch}"), core)?;
         Ok(Self {
             wake: None,

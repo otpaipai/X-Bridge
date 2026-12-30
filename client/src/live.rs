@@ -184,6 +184,9 @@ impl View {
         {
             codec_scratch.set_parallel_lz4_decode(true);
         }
+        if std::env::var_os("XB_LZ4_POOL").as_deref() == Some(std::ffi::OsStr::new("0")) {
+            codec_scratch.set_lz4_pool(false);
+        }
         let desktop = Desktop::new(s.epoch)?;
         Ok(Self {
             damage: None,

@@ -59,6 +59,8 @@ pub const TAG_QUERY_DESKTOP: u16 = 104;
 pub const FEAT_LAYER_COPY: u32 = 1 << 25;
 /// Independent LZ4 blocks in a single reliable frame.
 pub const FEAT_LZ4_BLOCKS: u32 = 1 << 26;
+/// Optional fine-grained independent LZ4 blocks (256 KiB min, 512 KiB..6 MiB frames).
+pub const FEAT_LZ4_FINE_BLOCKS: u32 = 1 << 27;
 /// Required 1.1.1 baseline. Older viewers can still receive literal layer patches.
 pub const MIN_COMPAT_FEATURES: u32 = BASE_FEATURES
     | FEAT_CLUSTER_SHADOW
@@ -73,7 +75,8 @@ pub const MIN_COMPAT_FEATURES: u32 = BASE_FEATURES
     | FEAT_FILE_MANAGE
     | FEAT_V11_GRAPHICS_STREAM
     | FEAT_V111_LAYER_CAPACITY;
-pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS;
+pub const NEGOTIATE: u32 =
+    MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2376,6 +2379,21 @@ mod tests {
             MIN_COMPAT_FEATURES
         );
         assert!(current.negotiate(&current).unwrap().has(FEAT_LAYER_COPY));
+        assert!(current.negotiate(&current).unwrap().has(FEAT_LZ4_BLOCKS));
+        assert!(
+            current
+                .negotiate(&current)
+                .unwrap()
+                .has(FEAT_LZ4_FINE_BLOCKS)
+        );
+        let v120 = Requirements {
+            features: MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS,
+            version: "1.2.0".into(),
+            ..current.clone()
+        };
+        let neg_v120 = current.negotiate(&v120).unwrap();
+        assert!(neg_v120.has(FEAT_LZ4_BLOCKS));
+        assert!(!neg_v120.has(FEAT_LZ4_FINE_BLOCKS));
         assert_eq!(
             current.negotiate(&current),
             Some(Negotiated {
@@ -2384,7 +2402,7 @@ mod tests {
             })
         );
         let with_future_bit = Requirements {
-            features: NEGOTIATE | (1 << 27),
+            features: NEGOTIATE | (1 << 28),
             max_body: 36 * 1024 * 1024,
             version: "2.0.0".into(),
         };

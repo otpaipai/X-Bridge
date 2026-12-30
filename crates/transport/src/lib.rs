@@ -1823,12 +1823,16 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_never_upgrades_viewer_graphics_features() -> Result<()> {
-        use xb_protocol::control::{FEAT_LAYER_COPY, FEAT_LZ4_BLOCKS, MIN_COMPAT_FEATURES};
+        use xb_protocol::control::{
+            FEAT_LAYER_COPY, FEAT_LZ4_BLOCKS, FEAT_LZ4_FINE_BLOCKS, MIN_COMPAT_FEATURES,
+        };
         for extra in [
             0,
             FEAT_LAYER_COPY,
             FEAT_LZ4_BLOCKS,
+            FEAT_LZ4_FINE_BLOCKS,
             FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS,
+            FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS,
         ] {
             let advertised = MIN_COMPAT_FEATURES | extra;
             let (mut gw, mut backend) = pair();

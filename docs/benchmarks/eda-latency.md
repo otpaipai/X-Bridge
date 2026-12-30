@@ -6,6 +6,9 @@
 |---|---|
 | 服务端 `serve --strict-lossless` | 保留 EDA 配置，在规划时禁止临时预览，含混合帧和独立预览。整条轨迹应无预览或修复 |
 | 服务端 `XB_FAST_LAYER_READ=1` | 自编 Xvfb 在合适的小端、不透明、32 bpp 图层上合并读取和 alpha 归一化。其它情况沿用 GetImage。仍读取全部脏区 |
+| 服务端 `XB_CAPTURE_POOL=0` | 关闭 XBL1 直读缓冲池，回退到常规缓冲分配（默认开启） |
+| 服务端 `XB_LZ4_FINE_BLOCKS=1` | 双方协商 `FEAT_LZ4_FINE_BLOCKS`（位 27）后，对 `512 KiB..6 MiB` 可靠帧改用 `256 KiB` 最小块（标志 `0x61`，最多 6 块）；默认关闭 |
+| 服务端 / 客户端 `XB_LZ4_POOL=0` | 关闭常驻 LZ4 工作线程池，回退到按帧 `std::thread::scope` 线程创建路径（默认开启，最多 5 个常驻守护线程 + 调用线程参与） |
 | 客户端 `XB_LZ4_PARALLEL_DECODE=1` | 已协商的分块 LZ4 可用至多 6 个执行线程，含调用线程。每进程最多一路并行解压，忙或单核走串行 |
 
 ## 复现
@@ -109,4 +112,34 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 | `Z` 连续缩放 | 9.86 / 9.14 → **6.59 / 5.44** (`-37%`) | 15.28 / 14.56 → **11.29 / 10.14** | 42.60 / 37.85 (39–40) → **37.97 / 39.59** (39) | 1811.4 KB / 322.4 KB / 1 |
 | `k` 方向键 | 13.46 / 14.17 → **8.53 / 8.30** (`-39%`) | 22.43 / 23.18 → **16.68 / 17.77** | `key_visible` 71.03 / 72.51 → **66.87 / 68.72** | 356.9 KB / 43.6 KB / 1 |
 
-总体 `server_wait_us` 中位数从 `15.01 / 15.61 ms` 降至 **`12.64 / 12.10 ms`**，四组全部停稳像素一致且 `client_process_invalid=0`。合成 `Z` 缩放 `raw_frame_bytes = 1811.4 KB`（`1.77 MiB`），恰好低于 `2 MiB` 的 `LZ4_BLOCKS` 分块阈值（`lz4_blocks = 1`）。下一步建议在真实密集版图用 `XB_CAPTURE_POOL=0/1` 复核（尤其观察方向键 `1.16 MB` 压后帧对应的 `raw_frame_bytes` 与 `lz4_blocks`），并评估 `is_opaque` 重复扫描及 `1 MiB–2 MiB` 区间是否值得协商更细的 `LZ4_BLOCKS` 阈值。
+总体 `server_wait_us` 中位数从 `15.01 / 15.61 ms` 降至 **`12.64 / 12.10 ms`**，四组全部停稳像素一致且 `client_process_invalid=0`。合成 `Z` 缩放 `raw_frame_bytes = 1811.4 KB`（`1.77 MiB`），恰好低于 `2 MiB` 的 `LZ4_BLOCKS` 分块阈值（`lz4_blocks = 1`）。
+
+### Astra `#250` 真实密集版图复核（`7530a28`，CPU `0–7`）
+
+锁定 `XB_FAST_LAYER_READ=1`、`--compression lz4`、并行 LZ4 关闭、`XB_CAPTURE_POOL=0 → 1`，停稳像素一致：
+
+- `m` 双缓冲平移：`capture` `13.76 → 9.04 ms`，绘制间隔 `20.43 (61/84) → 16.24 ms (78/84)`。
+- `x` 自拷贝平移：`capture` `12.57 → 10.38 ms`，绘制间隔 `17.96 (71/84) → 16.76 ms (74/84)`。
+- `Z` 连续缩放（`raw=7,950,510 B`，`28/28` 全 6 块）：`capture` `14.84 → 10.67 ms`，绘制间隔 `58.56 → 58.27 ms (28/40)`。
+- `k` 方向键（`raw=1,778,574 / 1,782,796 B ≈ 1.698 MiB`，`wb=1.16 MB`，全 `lz4_blocks=1`，`outer_compress_us` `9.77 → 10.22 ms`）：`capture` `20.80 → 18.00 ms`，标记 P50 `93.73 → 92.69 ms`（max `98.25 → 100.30`）。
+- 总体 `server_wait` P50 `15.55 → 12.55 ms`。
+
+### W1 第三轮：常驻 LZ4 线程池 + `FEAT_LZ4_FINE_BLOCKS` + XEDA 调用线程复用
+
+1. **根因诊断（Xeon Gold 5218R，`intel_pstate` / `powersave`，`800 MHz..2.9 GHz`）**：原 `pack_blocks` 每帧调用 `std::thread::scope` 创建新内核线程且让主调用线程干等。Linux 调度器给新线程按低利用度分配到 `800 MHz` 空闲核（Wine 客户端每次 `CreateThread` 还触发 `wineserver` RPC）。独立微基准（CPU `8–15`，`lz4_pool_bench.rs`）中，`1.70 MiB` 6 块在 `scope` 下 `blk=2` 反而慢于单核（`14.18` vs `7.88 ms`），`blk=6` 为 `5.50 / 1.17 ms`；改用常驻线程池 + 调用线程参与后，`blk=6` 压/解压降至 **`1.35 / 0.30 ms`**（约 `5.9× / 5.6×`，包体仅 `+794 B`）。`7.58 MiB` 6 块压缩从 `15.76` 降至 **`7.45 ms`**（`2.1×`）。
+2. **实现**：
+   - 协议新增可选能力位 `FEAT_LZ4_FINE_BLOCKS = 1 << 27`（`NEGOTIATE = 0xfffffff`，`v1.2.0-preview` 缺位 27 仍保持 `1 MiB` 粗分块兼容）。可靠帧标志 `LZ4 | LZ4_BLOCKS | LZ4_FINE_BLOCKS = 0x61` 对 `512 KiB ≤ N < 6 MiB` 按 `256 KiB` 最小块切分（最多 6 块）；`N ≥ 6 MiB` 保持 `0x21`。
+   - `crates/protocol/src/live.rs` 新增零 `unsafe`、进程级有界常驻线程池 `Lz4WorkerPool`（最多 5 个守护线程 + 调用线程共同消费队列，`try_lock` 忙则退回串行，`catch_unwind` 防死锁，释放 `Arc` 后再扣减 `pending` 避免复制），服务端默认启用、默认关闭 `XB_LZ4_FINE_BLOCKS=1`；客户端 `XB_LZ4_PARALLEL_DECODE=1` 时同样复用线程池，双方均支持 `XB_LZ4_POOL=0` 回退对照。
+   - `crates/image-codec/src/{encode,decode}.rs` 改为调用线程参与首段编码/解码（减少 1 个线程创建，保持错误顺序和输出逐字节一致）。
+   - 同时修正 `d99bb38` 复核遗留的 `crates/capture/src/lib.rs` 测试偏移勘误（`id=2, flags=0`，`prefix[120..124]`）。
+
+锁定 `--compression lz4`、`XB_FAST_LAYER_READ=1`、`strict-lossless`、CPU `8–15`、纯合成图（`build/w1f`，`base-1 / fine-1 / fine-par-1 / base-2`，单位 ms）：
+
+| 组别 | `Z` `lz4_blocks` / `parallel` | `Z` `raw` / `wb` | `Z` `outer_compress` P50 / P95 | `Z` `decompress` P50 / P95 | `Z` `paint_interval` (`painted`) | `k` 可见 P50 / max | 总体 `server_wait` P50 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `base-1` | `1 / 0` | 1811.4 / 322.4 KB | 3.43 / 9.97 | 4.08 / 5.28 | 39.68 (39) | 66.14 / 68.34 | 13.70 |
+| `fine-1` | `6 / 0` | 1811.4 / 325.9 KB | **2.35 / 2.91** | 3.86 / 5.29 | **35.70** (39) | **65.21** / 67.67 | 13.87 |
+| `fine-par-1` | `6 / 39` | 1811.4 / 325.9 KB | **2.36 / 3.98** | **1.37 / 1.70** | 39.27 (39) | 65.57 / **67.07** | 13.54 |
+| `base-2` | `1 / 0` | 1811.4 / 322.4 KB | 3.59 / 8.89 | 4.00 / 5.01 | 37.14 (39) | 65.61 / 68.10 | 13.33 |
+
+全部四组 `client_process_invalid = 0`、`spikes = 0`、停稳像素一致。合成 `Z`（`1.77 MiB`）启用 `XB_LZ4_FINE_BLOCKS=1` 后，服务端外层 LZ4 P50 下降 **`33%`**、P95 下降 **`58%–69%`**（包体仅 `+3.5 KB` / `+1.1%`）；叠加 `XB_LZ4_PARALLEL_DECODE=1`（常驻线程池，39/39 帧并行）后，客户端外层解压 P50 下降 **`66%`**（`4.04 → 1.37 ms`）、P95 下降 **`67%`**（`5.15 → 1.70 ms`）。合成 `k` 仅 `356.9 KB`（低于 `512 KiB`），保持 `lz4_blocks = 1`。下一步建议在真实密集版图分别对照 `XB_LZ4_POOL=0/1`（`Z` `7.58 MiB`）、`XB_LZ4_FINE_BLOCKS=0/1`（`k` `1.70 MiB`）与 `XB_LZ4_PARALLEL_DECODE=0/1`。

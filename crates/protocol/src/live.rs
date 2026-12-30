@@ -15,61 +15,361 @@ const ROW_DELTA: u32 = 4;
 pub const ZSTD_STREAM: u32 = 8;
 pub const ZSTD_STREAM_RESET: u32 = 16;
 pub const LZ4_BLOCKS: u32 = 32;
+pub const LZ4_FINE_BLOCKS: u32 = 64;
 
-// The raw frame length alone fixes both block count and output offsets.
-// No table of peer-supplied offsets, dictionary, or cross-frame state.
+// The raw frame length (plus LZ4_FINE_BLOCKS when negotiated) fixes both block
+// count and output offsets. No table of peer-supplied offsets, dictionary, or
+// cross-frame state.
 const BLOCK_MIN: usize = 1024 * 1024;
+const FINE_BLOCK_MIN: usize = 256 * 1024;
 const MAX_BLOCKS: usize = 6;
+const MAX_RETAINED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 
-fn block_size(len: usize) -> Option<usize> {
-    let count = (len / BLOCK_MIN).min(MAX_BLOCKS);
+fn block_size_with_min(len: usize, min_block: usize) -> Option<usize> {
+    let count = (len / min_block).min(MAX_BLOCKS);
     (count >= 2).then(|| len.div_ceil(count))
 }
 
-fn pack_blocks(raw: &[u8], block: usize, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let bound = lz4_flex::block::get_maximum_output_size(block);
-    let count = raw.len().div_ceil(block);
-    // Do not retain an exceptional multi-layer RESET-sized allocation.
-    let mut oversized = Vec::new();
-    let buf = if count * bound > 32 * 1024 * 1024 {
-        &mut oversized
-    } else {
-        buf
-    };
-    if buf.len() < count * bound {
-        buf.resize(count * bound, 0);
-    }
-    let mut lengths = [0; MAX_BLOCKS];
-    std::thread::scope(|scope| {
-        for ((input, output), len) in raw
-            .chunks(block)
-            .zip(buf.chunks_mut(bound))
-            .zip(&mut lengths)
-        {
-            // If the OS cannot grant another worker this block stays literal.
-            *len = input.len();
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                if let Ok(n) = lz4_flex::block::compress_into(input, output) {
-                    *len = n.min(input.len());
-                }
-            });
-        }
-    });
-    let n = 4 + 4 * count + lengths.iter().sum::<usize>();
-    if n >= raw.len() {
+#[cfg(test)]
+fn block_size(len: usize) -> Option<usize> {
+    block_size_with_min(len, BLOCK_MIN)
+}
+
+fn select_block_size(len: usize, allow_coarse: bool, allow_fine: bool) -> Option<(usize, u32)> {
+    if !allow_coarse {
         return None;
     }
-    let mut body = Vec::with_capacity(n);
-    body.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    for ((input, output), len) in raw.chunks(block).zip(buf.chunks(bound)).zip(lengths) {
-        body.extend_from_slice(&(len as u32).to_le_bytes());
-        body.extend_from_slice(if len == input.len() {
-            input
+    let coarse = block_size_with_min(len, BLOCK_MIN);
+    if allow_fine {
+        let fine = block_size_with_min(len, FINE_BLOCK_MIN);
+        if fine.is_some() && fine != coarse {
+            return fine.map(|b| (b, LZ4 | LZ4_BLOCKS | LZ4_FINE_BLOCKS));
+        }
+    }
+    coarse.map(|b| (b, LZ4 | LZ4_BLOCKS))
+}
+
+enum Lz4Job {
+    Compress {
+        idx: usize,
+        raw: std::sync::Arc<Vec<u8>>,
+        start: usize,
+        end: usize,
+        bound: usize,
+        buf: Vec<u8>,
+    },
+    Decompress {
+        idx: usize,
+        payload: std::sync::Arc<Vec<u8>>,
+        start: usize,
+        end: usize,
+        dst_len: usize,
+        buf: Vec<u8>,
+    },
+}
+
+struct Lz4JobResult {
+    idx: usize,
+    len_or_ok: usize,
+    ok: bool,
+    buf: Vec<u8>,
+}
+
+struct Lz4PoolInner {
+    pending: usize,
+    jobs: Vec<Lz4Job>,
+    results: [Option<Lz4JobResult>; MAX_BLOCKS],
+}
+
+struct Lz4PoolState {
+    inner: std::sync::Mutex<Lz4PoolInner>,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+}
+
+struct Lz4WorkerPool {
+    lock: std::sync::Mutex<()>,
+    state: std::sync::Arc<Lz4PoolState>,
+    workers: usize,
+}
+
+fn run_lz4_job(job: Lz4Job) -> Lz4JobResult {
+    match job {
+        Lz4Job::Compress {
+            idx,
+            raw,
+            start,
+            end,
+            bound,
+            mut buf,
+        } => {
+            if buf.len() < bound {
+                buf.resize(bound, 0);
+            }
+            let input = &raw[start..end];
+            let mut len = input.len();
+            if let Ok(n) = lz4_flex::block::compress_into(input, &mut buf[..bound]) {
+                len = n.min(input.len());
+            }
+            drop(raw);
+            Lz4JobResult {
+                idx,
+                len_or_ok: len,
+                ok: true,
+                buf,
+            }
+        }
+        Lz4Job::Decompress {
+            idx,
+            payload,
+            start,
+            end,
+            dst_len,
+            mut buf,
+        } => {
+            if buf.len() < dst_len {
+                buf.resize(dst_len, 0);
+            }
+            let data = &payload[start..end];
+            let ok = unpack_one_block(data, &mut buf[..dst_len]).is_ok();
+            drop(payload);
+            Lz4JobResult {
+                idx,
+                len_or_ok: dst_len,
+                ok,
+                buf,
+            }
+        }
+    }
+}
+
+fn finish_lz4_job(state: &Lz4PoolState, res: Lz4JobResult) {
+    let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = res.idx;
+    if idx < MAX_BLOCKS {
+        g.results[idx] = Some(res);
+    }
+    if g.pending > 0 {
+        g.pending -= 1;
+        if g.pending == 0 {
+            state.done_cv.notify_one();
+        }
+    }
+}
+
+fn execute_lz4_job(state: &Lz4PoolState, job: Lz4Job) {
+    let idx = match &job {
+        Lz4Job::Compress { idx, .. } | Lz4Job::Decompress { idx, .. } => *idx,
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_lz4_job(job)));
+    let res = outcome.unwrap_or(Lz4JobResult {
+        idx,
+        len_or_ok: 0,
+        ok: false,
+        buf: Vec::new(),
+    });
+    finish_lz4_job(state, res);
+}
+
+fn lz4_worker_pool() -> &'static Lz4WorkerPool {
+    static POOL: std::sync::OnceLock<Lz4WorkerPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let state = std::sync::Arc::new(Lz4PoolState {
+            inner: std::sync::Mutex::new(Lz4PoolInner {
+                pending: 0,
+                jobs: Vec::with_capacity(MAX_BLOCKS),
+                results: [const { None }; MAX_BLOCKS],
+            }),
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+        });
+        let target = std::thread::available_parallelism()
+            .map_or(0, |n| n.get().saturating_sub(1))
+            .min(MAX_BLOCKS - 1);
+        let mut workers = 0usize;
+        for i in 0..target {
+            let st = std::sync::Arc::clone(&state);
+            if std::thread::Builder::new()
+                .name(format!("xb-lz4-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.jobs.is_empty() {
+                                g = st.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            g.jobs.pop()
+                        };
+                        if let Some(job) = job {
+                            execute_lz4_job(&st, job);
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                workers += 1;
+            }
+        }
+        Lz4WorkerPool {
+            lock: std::sync::Mutex::new(()),
+            state,
+            workers,
+        }
+    })
+}
+
+fn run_lz4_batch(jobs: Vec<Lz4Job>) -> [Option<Lz4JobResult>; MAX_BLOCKS] {
+    let pool = lz4_worker_pool();
+    let count = jobs.len();
+    let mut g = pool.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.pending = count;
+    g.results = [const { None }; MAX_BLOCKS];
+    g.jobs.clear();
+    // Reverse order so `pop()` hands out block 0 first.
+    g.jobs.extend(jobs.into_iter().rev());
+    pool.state.work_cv.notify_all();
+    drop(g);
+
+    loop {
+        let next = {
+            let mut g = pool.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.jobs.pop()
+        };
+        let Some(job) = next else {
+            break;
+        };
+        execute_lz4_job(&pool.state, job);
+    }
+
+    let mut g = pool.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    while g.pending > 0 {
+        g = pool
+            .state
+            .done_cv
+            .wait(g)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    std::mem::replace(&mut g.results, [const { None }; MAX_BLOCKS])
+}
+
+fn reset_block_bufs(block_bufs: &mut [Vec<u8>; MAX_BLOCKS]) {
+    for buf in block_bufs {
+        *buf = Vec::new();
+    }
+}
+
+fn pack_blocks(
+    raw: &mut Vec<u8>,
+    block: usize,
+    block_bufs: &mut [Vec<u8>; MAX_BLOCKS],
+    use_pool: bool,
+) -> Option<Vec<u8>> {
+    let raw_len = raw.len();
+    let bound = lz4_flex::block::get_maximum_output_size(block);
+    let count = raw_len.div_ceil(block);
+    debug_assert!((2..=MAX_BLOCKS).contains(&count));
+    let retain = count.saturating_mul(bound) <= MAX_RETAINED_BLOCK_BYTES;
+    let mut lengths = [0usize; MAX_BLOCKS];
+
+    if use_pool {
+        let pool = lz4_worker_pool();
+        if pool.workers >= 1
+            && let Ok(_guard) = pool.lock.try_lock()
+        {
+            let raw_arc = std::sync::Arc::new(std::mem::take(raw));
+            let mut jobs = Vec::with_capacity(count);
+            for (i, slot) in block_bufs.iter_mut().enumerate().take(count) {
+                let start = i * block;
+                let end = (start + block).min(raw_len);
+                jobs.push(Lz4Job::Compress {
+                    idx: i,
+                    raw: std::sync::Arc::clone(&raw_arc),
+                    start,
+                    end,
+                    bound,
+                    buf: std::mem::take(slot),
+                });
+            }
+            let mut results = run_lz4_batch(jobs);
+            *raw = std::sync::Arc::try_unwrap(raw_arc).unwrap_or_else(|a| (*a).clone());
+            for i in 0..count {
+                let start = i * block;
+                let end = (start + block).min(raw_len);
+                let input_len = end - start;
+                if let Some(res) = results[i].take() {
+                    lengths[i] = if res.ok {
+                        res.len_or_ok.min(input_len)
+                    } else {
+                        input_len
+                    };
+                    if retain {
+                        block_bufs[i] = res.buf;
+                    }
+                } else {
+                    lengths[i] = input_len;
+                }
+            }
         } else {
-            &output[..len]
+            // Pool busy or single-core: compress serially to avoid oversubscription.
+            for (i, (input, len)) in raw.chunks(block).zip(&mut lengths).enumerate() {
+                let buf = &mut block_bufs[i];
+                if buf.len() < bound {
+                    buf.resize(bound, 0);
+                }
+                *len = lz4_flex::block::compress_into(input, &mut buf[..bound])
+                    .map_or(input.len(), |n| n.min(input.len()));
+            }
+        }
+    } else {
+        // Legacy scoped-thread path for XB_LZ4_POOL=0 A/B comparison.
+        for slot in block_bufs.iter_mut().take(count) {
+            if slot.len() < bound {
+                slot.resize(bound, 0);
+            }
+        }
+        let (first_in, rest_in) = raw.split_at(block.min(raw_len));
+        let (first_buf, rest_bufs) = block_bufs.split_first_mut().unwrap();
+        let (first_len, rest_lens) = lengths.split_first_mut().unwrap();
+        std::thread::scope(|scope| {
+            for ((input, output), len) in rest_in
+                .chunks(block)
+                .zip(rest_bufs.iter_mut())
+                .zip(rest_lens.iter_mut())
+            {
+                *len = input.len();
+                let out_slice = &mut output[..bound];
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    if let Ok(n) = lz4_flex::block::compress_into(input, out_slice) {
+                        *len = n.min(input.len());
+                    }
+                });
+            }
+            *first_len = lz4_flex::block::compress_into(first_in, &mut first_buf[..bound])
+                .map_or(first_in.len(), |n| n.min(first_in.len()));
         });
     }
-    Some(body)
+
+    let n = 4 + 4 * count + lengths[..count].iter().sum::<usize>();
+    let body = if n < raw_len {
+        let mut out = Vec::with_capacity(n);
+        out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+        for (i, input) in raw.chunks(block).enumerate() {
+            let len = lengths[i];
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+            out.extend_from_slice(if len == input.len() {
+                input
+            } else {
+                &block_bufs[i][..len]
+            });
+        }
+        Some(out)
+    } else {
+        None
+    };
+    if !retain {
+        reset_block_bufs(block_bufs);
+    }
+    body
 }
 
 fn unpack_one_block(data: &[u8], dst: &mut [u8]) -> Result<()> {
@@ -115,25 +415,40 @@ fn try_parallel_slot() -> Option<ParallelSlot> {
 /// Pre-validates every block header, length bound, and trailing byte before
 /// touching `out` or spawning bounded worker threads. Returns `true` when
 /// multi-threaded decompression ran.
-fn unpack_blocks(payload: &[u8], out: &mut [u8], parallel: bool) -> Result<bool> {
-    let block = block_size(out.len()).ok_or(Error::Length)?;
-    let mut spans: [&[u8]; MAX_BLOCKS] = [&[]; MAX_BLOCKS];
+fn unpack_blocks(
+    payload: &[u8],
+    out: &mut [u8],
+    fine: bool,
+    parallel: bool,
+    use_pool: bool,
+    dec_in: &mut Vec<u8>,
+    block_bufs: &mut [Vec<u8>; MAX_BLOCKS],
+) -> Result<bool> {
+    let min_block = if fine { FINE_BLOCK_MIN } else { BLOCK_MIN };
+    let block = block_size_with_min(out.len(), min_block).ok_or(Error::Length)?;
+    let mut ranges: [(usize, usize); MAX_BLOCKS] = [(0, 0); MAX_BLOCKS];
+    let mut dst_lens: [usize; MAX_BLOCKS] = [0; MAX_BLOCKS];
     let mut count = 0usize;
     let mut r = Reader::new(payload);
+    let mut offset = 0usize;
     for dst in out.chunks(block) {
         let n = r.u32()? as usize;
+        offset += 4;
         if n == 0 || n > dst.len() {
             return Err(Error::Length);
         }
-        spans[count] = r.take(n)?;
+        let _ = r.take(n)?;
+        ranges[count] = (offset, offset + n);
+        offset += n;
+        dst_lens[count] = dst.len();
         count += 1;
     }
     r.end()?;
 
-    let active = &spans[..count];
     let serial_unpack = |out: &mut [u8]| -> Result<bool> {
-        for (dst, &data) in out.chunks_mut(block).zip(active) {
-            unpack_one_block(data, dst)?;
+        for (i, dst) in out.chunks_mut(block).enumerate() {
+            let (start, end) = ranges[i];
+            unpack_one_block(&payload[start..end], dst)?;
         }
         Ok(false)
     };
@@ -152,9 +467,66 @@ fn unpack_blocks(payload: &[u8], out: &mut [u8], parallel: bool) -> Result<bool>
         return serial_unpack(out);
     };
 
+    if use_pool {
+        let pool = lz4_worker_pool();
+        if pool.workers >= 1
+            && let Ok(_guard) = pool.lock.try_lock()
+        {
+            dec_in.clear();
+            dec_in.extend_from_slice(payload);
+            let payload_arc = std::sync::Arc::new(std::mem::take(dec_in));
+            let retain = count.saturating_mul(block) <= MAX_RETAINED_BLOCK_BYTES;
+            let mut jobs = Vec::with_capacity(count);
+            for i in 0..count {
+                let (start, end) = ranges[i];
+                jobs.push(Lz4Job::Decompress {
+                    idx: i,
+                    payload: std::sync::Arc::clone(&payload_arc),
+                    start,
+                    end,
+                    dst_len: dst_lens[i],
+                    buf: std::mem::take(&mut block_bufs[i]),
+                });
+            }
+            let mut results = run_lz4_batch(jobs);
+            *dec_in = std::sync::Arc::try_unwrap(payload_arc).unwrap_or_else(|a| (*a).clone());
+
+            let mut all_ok = true;
+            for i in 0..count {
+                if let Some(res) = results[i].take() {
+                    if !res.ok {
+                        all_ok = false;
+                    }
+                    if retain {
+                        block_bufs[i] = res.buf;
+                    } else if all_ok {
+                        let dst_start = i * block;
+                        out[dst_start..dst_start + dst_lens[i]]
+                            .copy_from_slice(&res.buf[..dst_lens[i]]);
+                    }
+                } else {
+                    all_ok = false;
+                }
+            }
+            if !all_ok {
+                if !retain {
+                    reset_block_bufs(block_bufs);
+                }
+                return Err(Error::Length);
+            }
+            if retain {
+                for (i, dst) in out.chunks_mut(block).enumerate() {
+                    dst.copy_from_slice(&block_bufs[i][..dst.len()]);
+                }
+            }
+            return Ok(true);
+        }
+        return serial_unpack(out);
+    }
+
     let queue = std::sync::Mutex::new(
         out.chunks_mut(block)
-            .zip(active.iter().copied())
+            .zip(&ranges[..count])
             .rev()
             .collect::<Vec<_>>(),
     );
@@ -163,10 +535,10 @@ fn unpack_blocks(payload: &[u8], out: &mut [u8], parallel: bool) -> Result<bool>
     let drain = || {
         while !failed.load(std::sync::atomic::Ordering::Relaxed) {
             let item = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            let Some((dst, data)) = item else {
+            let Some((dst, &(start, end))) = item else {
                 break;
             };
-            if unpack_one_block(data, dst).is_err() {
+            if unpack_one_block(&payload[start..end], dst).is_err() {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 break;
             }
@@ -578,6 +950,8 @@ pub struct LiveCodecScratch {
     frame_buf: Vec<u8>,
     compress_buf: Vec<u8>,
     decode_buf: Vec<u8>,
+    lz4_dec_in: Vec<u8>,
+    lz4_block_bufs: [Vec<u8>; MAX_BLOCKS],
     tile_buf: Vec<u8>,
     image_pool: Vec<Vec<u8>>,
     image_enc: Option<xb_image_codec::EncoderScratch>,
@@ -591,6 +965,8 @@ pub struct LiveCodecScratch {
     stream_tier: Option<Compression>,
     dec_stream_ready: bool,
     allow_lz4_blocks: bool,
+    allow_lz4_fine_blocks: bool,
+    disable_lz4_pool: bool,
     parallel_lz4_decode: bool,
     encode_timing: bool,
     last_encode_times_us: (u64, u64),
@@ -607,6 +983,17 @@ impl LiveCodecScratch {
     /// Call only after negotiating the viewer's end-to-end capabilities.
     pub fn set_lz4_blocks(&mut self, enabled: bool) {
         self.allow_lz4_blocks = enabled;
+    }
+
+    /// Enable fine-grained (`256 KiB` min) LZ4 blocks for `512 KiB..6 MiB` frames.
+    /// Call only after negotiating `FEAT_LZ4_FINE_BLOCKS`.
+    pub fn set_lz4_fine_blocks(&mut self, enabled: bool) {
+        self.allow_lz4_fine_blocks = enabled;
+    }
+
+    /// Toggle the persistent worker pool for `LZ4_BLOCKS` (enabled by default).
+    pub fn set_lz4_pool(&mut self, enabled: bool) {
+        self.disable_lz4_pool = !enabled;
     }
 
     /// Toggle bounded parallel decompression of negotiated `LZ4_BLOCKS` frames.
@@ -768,17 +1155,24 @@ fn encode_stateless_with_tag(
     let mut ser_us = elapsed_us(ser_t0);
     let cmp_t0 = scratch.encode_timing.then(std::time::Instant::now);
     if compression == Compression::Lz4
-        && scratch.allow_lz4_blocks
         && tag == super::codec::FRAME
-        && let Some(block) = block_size(raw_len)
+        && let Some((block, flags)) = select_block_size(
+            raw_len,
+            scratch.allow_lz4_blocks,
+            scratch.allow_lz4_fine_blocks,
+        )
         && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
     {
-        let (pkt, blocks) = match pack_blocks(&scratch.frame_buf, block, &mut scratch.compress_buf)
-        {
+        let (pkt, blocks) = match pack_blocks(
+            &mut scratch.frame_buf,
+            block,
+            &mut scratch.lz4_block_bufs,
+            !scratch.disable_lz4_pool,
+        ) {
             Some(body) => (
                 Packet {
                     tag,
-                    flags: LZ4 | LZ4_BLOCKS,
+                    flags,
                     stamp: frame.stamp,
                     body,
                 },
@@ -1119,7 +1513,7 @@ fn decode_with_tag(
         return Ok(frame);
     }
     let allowed = if allow_stream {
-        CODEC_MASK | ROW_DELTA | ZSTD_STREAM | ZSTD_STREAM_RESET | LZ4_BLOCKS
+        CODEC_MASK | ROW_DELTA | ZSTD_STREAM | ZSTD_STREAM_RESET | LZ4_BLOCKS | LZ4_FINE_BLOCKS
     } else {
         CODEC_MASK | ROW_DELTA
     };
@@ -1132,6 +1526,7 @@ fn decode_with_tag(
     let stream_reset = p.flags & ZSTD_STREAM_RESET != 0;
     if !matches!(codec, LZ4 | ZSTD)
         || (p.flags & LZ4_BLOCKS != 0 && codec != LZ4)
+        || (p.flags & LZ4_FINE_BLOCKS != 0 && p.flags & LZ4_BLOCKS == 0)
         || (row_delta && codec != ZSTD)
         || (stream && codec != ZSTD)
         || (stream_reset && !stream)
@@ -1166,7 +1561,16 @@ fn decode_with_tag(
     let mut lz4_blocks_parallel = false;
     match codec {
         LZ4 if p.flags & LZ4_BLOCKS != 0 => {
-            lz4_blocks_parallel = unpack_blocks(payload, out, scratch.parallel_lz4_decode)?;
+            let fine = p.flags & LZ4_FINE_BLOCKS != 0;
+            lz4_blocks_parallel = unpack_blocks(
+                payload,
+                out,
+                fine,
+                scratch.parallel_lz4_decode,
+                !scratch.disable_lz4_pool,
+                &mut scratch.lz4_dec_in,
+                &mut scratch.lz4_block_bufs,
+            )?;
         }
         LZ4 => {
             let expanded =
@@ -1513,10 +1917,12 @@ mod tests {
 
     #[test]
     fn parallel_lz4_gate_falls_back_to_serial_when_busy() {
-        let raw = synthetic_compressible_6mib();
+        let mut raw = synthetic_compressible_6mib();
         let block = block_size(raw.len()).expect("6 MiB should split into blocks");
-        let mut buf = Vec::new();
-        let body = pack_blocks(&raw, block, &mut buf).expect("synthetic payload must compress");
+        let mut bufs: [Vec<u8>; MAX_BLOCKS] = std::array::from_fn(|_| Vec::new());
+        let mut dec_in = Vec::new();
+        let body =
+            pack_blocks(&mut raw, block, &mut bufs, true).expect("synthetic payload must compress");
         let payload = &body[4..];
         let mut out = vec![0u8; raw.len()];
 
@@ -1526,7 +1932,8 @@ mod tests {
         }
         assert!(!guards.is_empty());
 
-        let used_parallel = unpack_blocks(payload, &mut out, true).unwrap();
+        let used_parallel =
+            unpack_blocks(payload, &mut out, false, true, true, &mut dec_in, &mut bufs).unwrap();
         assert!(!used_parallel, "busy gate must fall back to serial");
         assert_eq!(out, raw);
 
@@ -1537,7 +1944,8 @@ mod tests {
         );
 
         out.fill(0);
-        let _ = unpack_blocks(payload, &mut out, true).unwrap();
+        let _ =
+            unpack_blocks(payload, &mut out, false, true, true, &mut dec_in, &mut bufs).unwrap();
         assert_eq!(out, raw);
         assert!(
             ACTIVE_PARALLEL_LZ4_DECODES.load(std::sync::atomic::Ordering::Acquire)
@@ -1548,23 +1956,43 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_lz4_blocks_serial_vs_parallel() {
-        let raw = synthetic_compressible_6mib();
+        let mut raw = synthetic_compressible_6mib();
         let block = block_size(raw.len()).expect("6 MiB should split into blocks");
         let count = raw.len().div_ceil(block);
-        let mut buf = Vec::new();
-        let body = pack_blocks(&raw, block, &mut buf).expect("synthetic payload must compress");
+        let mut bufs: [Vec<u8>; MAX_BLOCKS] = std::array::from_fn(|_| Vec::new());
+        let mut dec_in = Vec::new();
+        let body =
+            pack_blocks(&mut raw, block, &mut bufs, true).expect("synthetic payload must compress");
         let payload = &body[4..];
         let mut out = vec![0u8; raw.len()];
 
         let mut measure = |parallel: bool| -> (u64, u64, bool) {
             let mut ran_parallel = false;
             for _ in 0..5 {
-                ran_parallel |= unpack_blocks(payload, &mut out, parallel).unwrap();
+                ran_parallel |= unpack_blocks(
+                    payload,
+                    &mut out,
+                    false,
+                    parallel,
+                    true,
+                    &mut dec_in,
+                    &mut bufs,
+                )
+                .unwrap();
             }
             let mut samples = Vec::with_capacity(50);
             for _ in 0..50 {
                 let t0 = std::time::Instant::now();
-                ran_parallel |= unpack_blocks(payload, &mut out, parallel).unwrap();
+                ran_parallel |= unpack_blocks(
+                    payload,
+                    &mut out,
+                    false,
+                    parallel,
+                    true,
+                    &mut dec_in,
+                    &mut bufs,
+                )
+                .unwrap();
                 samples.push(t0.elapsed().as_micros() as u64);
             }
             assert_eq!(out, raw);

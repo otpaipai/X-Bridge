@@ -1194,3 +1194,144 @@ fn two_tier_encode_decode_is_deterministic() {
         assert_eq!(out_serial, out_parallel);
     }
 }
+
+#[test]
+fn lz4_fine_blocks_threshold_pool_equivalence_and_rejections() {
+    fn compressible_frame(raw_bytes: usize) -> Frame {
+        let pixels = raw_bytes.div_ceil(4);
+        let w = 1024u32;
+        let h = pixels.div_ceil(w as usize) as u32;
+        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut i = 0;
+        while i < bgra.len() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let run = 8 + ((state as usize) % 24);
+            let v = ((state >> 24) & 0x3f) as u8;
+            let take = run.min(bgra.len() - i);
+            bgra[i..i + take].fill(v);
+            i += take;
+        }
+        let size = Size { w, h };
+        Frame {
+            stamp: BASE,
+            base: BASE.frame - 1,
+            size,
+            ops: vec![Op::UpdateLayer {
+                layer: Handle {
+                    id: 2,
+                    generation: 3,
+                },
+                rect: size.full(),
+                data: bgra,
+            }],
+        }
+    }
+
+    let has_par = std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2);
+
+    // 1.70 MiB: coarse stays single-block (flags=1); fine splits into 6 blocks (flags=0x61).
+    let f_mid = compressible_frame(1_780_685);
+    let mut enc_coarse = LiveCodecScratch::new();
+    enc_coarse.set_encode_timing(true);
+    enc_coarse.set_lz4_blocks(true);
+    let pkt_coarse =
+        encode_live_with_scratch(&f_mid, false, Compression::Lz4, &mut enc_coarse).unwrap();
+    assert_eq!(pkt_coarse.flags, 1);
+    assert_eq!(enc_coarse.encode_meta().1, 1);
+    assert_eq!(decode_live(&pkt_coarse).unwrap(), f_mid);
+
+    let mut enc_fine_pool = LiveCodecScratch::new();
+    enc_fine_pool.set_encode_timing(true);
+    enc_fine_pool.set_lz4_blocks(true);
+    enc_fine_pool.set_lz4_fine_blocks(true);
+    enc_fine_pool.set_lz4_pool(true);
+    let pkt_fine_pool =
+        encode_live_with_scratch(&f_mid, false, Compression::Lz4, &mut enc_fine_pool).unwrap();
+
+    let mut enc_fine_scope = LiveCodecScratch::new();
+    enc_fine_scope.set_encode_timing(true);
+    enc_fine_scope.set_lz4_blocks(true);
+    enc_fine_scope.set_lz4_fine_blocks(true);
+    enc_fine_scope.set_lz4_pool(false);
+    let pkt_fine_scope =
+        encode_live_with_scratch(&f_mid, false, Compression::Lz4, &mut enc_fine_scope).unwrap();
+
+    assert_eq!(pkt_fine_pool.flags, pkt_fine_scope.flags);
+    assert_eq!(pkt_fine_pool.body, pkt_fine_scope.body);
+
+    let mut dec_serial = LiveCodecScratch::new();
+    let mut dec_par_pool = LiveCodecScratch::new();
+    dec_par_pool.set_parallel_lz4_decode(true);
+    dec_par_pool.set_lz4_pool(true);
+    let mut dec_par_scope = LiveCodecScratch::new();
+    dec_par_scope.set_parallel_lz4_decode(true);
+    dec_par_scope.set_lz4_pool(false);
+    assert_eq!(
+        decode_live_with_scratch(&pkt_fine_pool, &mut dec_serial).unwrap(),
+        f_mid
+    );
+    assert_eq!(
+        decode_live_with_scratch(&pkt_fine_pool, &mut dec_par_pool).unwrap(),
+        f_mid
+    );
+    assert_eq!(
+        decode_live_with_scratch(&pkt_fine_pool, &mut dec_par_scope).unwrap(),
+        f_mid
+    );
+
+    if has_par {
+        assert_eq!(pkt_fine_pool.flags, 1 | LZ4_BLOCKS | LZ4_FINE_BLOCKS);
+        assert_eq!(enc_fine_pool.encode_meta().1, 6);
+
+        // Reject LZ4_FINE_BLOCKS without LZ4_BLOCKS, with Zstd, or on PREVIEW_FRAME.
+        let mut bad = pkt_fine_pool.clone();
+        bad.flags = 1 | LZ4_FINE_BLOCKS;
+        assert!(decode_live(&bad).is_err());
+        bad.flags = 2 | LZ4_BLOCKS | LZ4_FINE_BLOCKS;
+        assert!(decode_live(&bad).is_err());
+        bad.flags = pkt_fine_pool.flags;
+        bad.tag = PREVIEW_FRAME;
+        assert!(decode_preview_live_with_scratch(&bad, &mut dec_serial).is_err());
+
+        // Reject 0x61 packet claiming raw_len < 512 KiB.
+        let mut tiny = pkt_fine_pool.clone();
+        tiny.body[..4].copy_from_slice(&(256 * 1024u32).to_le_bytes());
+        assert!(decode_live_with_scratch(&tiny, &mut dec_serial).is_err());
+        assert!(decode_live_with_scratch(&tiny, &mut dec_par_pool).is_err());
+
+        // Corrupt block #2 and confirm serial, pooled parallel, and scoped parallel all reject.
+        let first_len = u32::from_le_bytes(pkt_fine_pool.body[4..8].try_into().unwrap()) as usize;
+        let second_off = 4 + 4 + first_len;
+        if second_off + 8 < pkt_fine_pool.body.len() {
+            let mut corrupt = pkt_fine_pool.clone();
+            corrupt.body[second_off..second_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            assert!(decode_live_with_scratch(&corrupt, &mut dec_serial).is_err());
+            assert!(decode_live_with_scratch(&corrupt, &mut dec_par_pool).is_err());
+            assert!(decode_live_with_scratch(&corrupt, &mut dec_par_scope).is_err());
+        }
+    }
+
+    // < 512 KiB stays single-block even when fine blocks are enabled.
+    let f_small = compressible_frame(256 * 1024);
+    let pkt_small =
+        encode_live_with_scratch(&f_small, false, Compression::Lz4, &mut enc_fine_pool).unwrap();
+    assert_eq!(pkt_small.flags, 1);
+    assert_eq!(enc_fine_pool.encode_meta().1, 1);
+    assert_eq!(decode_live(&pkt_small).unwrap(), f_small);
+
+    // >= 6 MiB emits coarse 0x21 (both coarse and fine produce 6 blocks).
+    let f_big = compressible_frame(6 * 1024 * 1024 + 4096);
+    let pkt_big =
+        encode_live_with_scratch(&f_big, false, Compression::Lz4, &mut enc_fine_pool).unwrap();
+    if has_par {
+        assert_eq!(pkt_big.flags, 1 | LZ4_BLOCKS);
+        assert_eq!(enc_fine_pool.encode_meta().1, 6);
+    }
+    assert_eq!(
+        decode_live_with_scratch(&pkt_big, &mut dec_par_pool).unwrap(),
+        f_big
+    );
+}

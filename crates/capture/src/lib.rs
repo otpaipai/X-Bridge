@@ -1294,13 +1294,16 @@ mod tests {
     #[test]
     fn parse_prefix_and_layers_rejects_nonzero_external_length_without_layers() {
         let mut prefix = vec![0u8; 128];
-        prefix[0..4].copy_from_slice(&1u32.to_le_bytes());
+        // id=2, flags=0 empty incremental frame so word 30 (layer_flags) is tested cleanly.
+        prefix[0..4].copy_from_slice(&2u32.to_le_bytes());
         prefix[16..20].copy_from_slice(b"XBC1");
-        prefix[20..24].copy_from_slice(&RESET.to_le_bytes());
+        prefix[20..24].copy_from_slice(&0u32.to_le_bytes());
         prefix[24..28].copy_from_slice(&16u32.to_le_bytes());
         prefix[28..32].copy_from_slice(&16u32.to_le_bytes());
         for layer_flags in [0u32, composite::LAYER_FLAG_FALLBACK] {
-            prefix[116..120].copy_from_slice(&layer_flags.to_le_bytes());
+            prefix[120..124].copy_from_slice(&layer_flags.to_le_bytes());
+            let ok = parse_prefix_and_layers(&prefix, 0, 1, None, |_, _| Ok(())).unwrap();
+            assert_eq!(ok.layer_flags, layer_flags);
             let err = parse_prefix_and_layers(&prefix, 16, 1, None, |_, _| Ok(()));
             assert_eq!(err.unwrap_err(), Error::Length);
         }

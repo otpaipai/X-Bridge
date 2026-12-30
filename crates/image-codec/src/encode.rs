@@ -230,26 +230,28 @@ fn encode_parallel(
             let idx = item.0 % worker_count;
             buckets[idx].push(item);
         }
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for (ws, mut my_bands) in worker_slice.iter_mut().zip(buckets) {
-                let used_ref = &used_bytes;
-                handles.push(scope.spawn(move || {
-                    for (ty, buf) in &mut my_bands {
-                        let before = buf.len();
-                        for tx in 0..g.tiles_x {
-                            g.tile_at(tx, *ty).encode(input, ws, buf);
-                        }
-                        let added = buf.len() - before;
-                        let prev = used_ref.fetch_add(added, Ordering::Relaxed);
-                        if prev.saturating_add(added) >= limit {
-                            return true;
-                        }
-                    }
-                    false
-                }));
+        let mut iter = worker_slice.iter_mut().zip(buckets);
+        let (ws0, mut bands0) = iter.next().unwrap();
+        let run_bands = |ws: &mut TileScratch, my_bands: &mut [(usize, &mut Vec<u8>)]| {
+            for (ty, buf) in my_bands {
+                let before = buf.len();
+                for tx in 0..g.tiles_x {
+                    g.tile_at(tx, *ty).encode(input, ws, buf);
+                }
+                let added = buf.len() - before;
+                let prev = used_bytes.fetch_add(added, Ordering::Relaxed);
+                if prev.saturating_add(added) >= limit {
+                    return true;
+                }
             }
-            let mut any_aborted = false;
+            false
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count.saturating_sub(1));
+            for (ws, mut my_bands) in iter {
+                handles.push(scope.spawn(move || run_bands(ws, &mut my_bands)));
+            }
+            let mut any_aborted = run_bands(ws0, &mut bands0);
             for handle in handles {
                 any_aborted |= handle.join().unwrap_or(true);
             }
@@ -257,32 +259,33 @@ fn encode_parallel(
         })
     } else {
         let chunk_tiles = total_tiles.div_ceil(worker_count);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for (ci, (ws, buf)) in worker_slice
-                .iter_mut()
-                .zip(chunk_slice.iter_mut())
-                .enumerate()
-            {
-                let start = ci * chunk_tiles;
-                let end = (start + chunk_tiles).min(total_tiles);
-                let used_ref = &used_bytes;
-                handles.push(scope.spawn(move || {
-                    for tile_idx in start..end {
-                        let ty = tile_idx / g.tiles_x;
-                        let tx = tile_idx % g.tiles_x;
-                        let before = buf.len();
-                        g.tile_at(tx, ty).encode(input, ws, buf);
-                        let added = buf.len() - before;
-                        let prev = used_ref.fetch_add(added, Ordering::Relaxed);
-                        if prev.saturating_add(added) >= limit {
-                            return true;
-                        }
-                    }
-                    false
-                }));
+        let mut iter = worker_slice
+            .iter_mut()
+            .zip(chunk_slice.iter_mut())
+            .enumerate();
+        let (ci0, (ws0, buf0)) = iter.next().unwrap();
+        let run_chunk = |ci: usize, ws: &mut TileScratch, buf: &mut Vec<u8>| {
+            let start = ci * chunk_tiles;
+            let end = (start + chunk_tiles).min(total_tiles);
+            for tile_idx in start..end {
+                let ty = tile_idx / g.tiles_x;
+                let tx = tile_idx % g.tiles_x;
+                let before = buf.len();
+                g.tile_at(tx, ty).encode(input, ws, buf);
+                let added = buf.len() - before;
+                let prev = used_bytes.fetch_add(added, Ordering::Relaxed);
+                if prev.saturating_add(added) >= limit {
+                    return true;
+                }
             }
-            let mut any_aborted = false;
+            false
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count.saturating_sub(1));
+            for (ci, (ws, buf)) in iter {
+                handles.push(scope.spawn(move || run_chunk(ci, ws, buf)));
+            }
+            let mut any_aborted = run_chunk(ci0, ws0, buf0);
             for handle in handles {
                 any_aborted |= handle.join().unwrap_or(true);
             }

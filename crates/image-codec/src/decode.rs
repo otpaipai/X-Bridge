@@ -304,27 +304,30 @@ fn decode_prescanned(
             let band_tile_rows = g.tiles_y.div_ceil(threads);
             let band_px_stride = band_tile_rows * TILE * g.width;
             let bands: Vec<&mut [Color]> = dst.chunks_mut(band_px_stride).collect();
-            return std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(bands.len());
-                for (bi, band) in bands.into_iter().enumerate() {
-                    let ty_start = bi * band_tile_rows;
-                    let ty_end = (ty_start + band_tile_rows).min(g.tiles_y);
-                    let band_h = band.len() / g.width;
-                    let span_start = ty_start * g.tiles_x;
-                    let span_end = ty_end * g.tiles_x;
-                    let band_spans = &spans[span_start..span_end];
-                    handles.push(scope.spawn(move || {
-                        for local_ty in 0..(ty_end - ty_start) {
-                            for tx in 0..g.tiles_x {
-                                let tile = g.tile_in_band(tx, local_ty, band_h);
-                                let span = band_spans[local_ty * g.tiles_x + tx];
-                                decode_tile(tile, span, data, band)?;
-                            }
-                        }
-                        Ok::<(), Error>(())
-                    }));
+            let run_band = |bi: usize, band: &mut [Color]| -> Result<()> {
+                let ty_start = bi * band_tile_rows;
+                let ty_end = (ty_start + band_tile_rows).min(g.tiles_y);
+                let band_h = band.len() / g.width;
+                let span_start = ty_start * g.tiles_x;
+                let span_end = ty_end * g.tiles_x;
+                let band_spans = &spans[span_start..span_end];
+                for local_ty in 0..(ty_end - ty_start) {
+                    for tx in 0..g.tiles_x {
+                        let tile = g.tile_in_band(tx, local_ty, band_h);
+                        let span = band_spans[local_ty * g.tiles_x + tx];
+                        decode_tile(tile, span, data, band)?;
+                    }
                 }
-                let mut first_err = None;
+                Ok(())
+            };
+            let mut iter = bands.into_iter().enumerate();
+            let (bi0, band0) = iter.next().unwrap();
+            return std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (bi, band) in iter {
+                    handles.push(scope.spawn(move || run_band(bi, band)));
+                }
+                let mut first_err = run_band(bi0, band0).err();
                 for handle in handles {
                     match handle.join() {
                         Ok(Ok(())) => {}
