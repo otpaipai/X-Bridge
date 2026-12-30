@@ -1205,6 +1205,7 @@ struct RenderCore {
     audit: Desktop,
     shadow: Option<Desktop>,
     scroll: bool,
+    layer_copy: bool,
     layer: Option<Underlay>,
     image_cache: Option<ResidualCache>,
     merge_moves: bool,
@@ -1226,11 +1227,18 @@ pub(super) struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(epoch: u64, options: &RenderOptions, max_body: usize) -> Result<Self> {
+    pub fn new(
+        epoch: u64,
+        options: &RenderOptions,
+        neg: xb_protocol::control::Negotiated,
+    ) -> Result<Self> {
         let rate = Some(Arc::new(Mutex::new(RateEstimator::default())));
         let has_stats = options.stats.is_some();
         let mut core = RenderCore::new(epoch, options, rate.clone())?;
-        core.max_body = max_body.min(MAX_BODY);
+        core.max_body = (neg.max_body as usize).min(MAX_BODY);
+        core.layer_copy = neg.has(xb_protocol::control::FEAT_LAYER_COPY);
+        core.codec_scratch
+            .set_lz4_blocks(neg.has(xb_protocol::control::FEAT_LZ4_BLOCKS));
         let worker = RenderWorker::spawn(format!("xb-render-{epoch}"), core)?;
         Ok(Self {
             wake: None,
@@ -1336,6 +1344,7 @@ impl RenderCore {
             image_cache: options.image_cache.then(ResidualCache::new),
             merge_moves: options.merge_moves,
             scroll: options.scroll,
+            layer_copy: false,
             xeda: options.xeda,
             compression: options.compression,
             codec_scratch: LiveCodecScratch::new(),
@@ -2052,7 +2061,7 @@ impl RenderCore {
             }
             if let Some(replica) = &mut self.shadow {
                 delta = if self.scroll {
-                    replica.compact_motion_with_hint(&mut frame, movement)?
+                    replica.compact_motion_with_layers(&mut frame, movement, self.layer_copy)?
                 } else {
                     replica.compact(&mut frame)?
                 };

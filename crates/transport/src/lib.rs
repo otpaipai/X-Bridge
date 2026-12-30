@@ -910,7 +910,14 @@ impl Wire {
     }
 
     pub async fn hello(&mut self) -> Result<()> {
-        let local = self.requirements();
+        self.hello_for(NEGOTIATE).await
+    }
+
+    /// A terminating gateway can re-negotiate stream layout on each hop, but
+    /// must never add a graphics feature the downstream viewer cannot decode.
+    pub async fn hello_for(&mut self, downstream: u32) -> Result<()> {
+        let mut local = self.requirements();
+        local.features &= downstream | quic::MULTISTREAM;
         let response = timeout(HANDSHAKE, self.request(Control::Hello(local.clone()))).await??;
         match response {
             Control::Welcome(peer) => {
@@ -1725,6 +1732,24 @@ mod tests {
         micro.write(&mut high_interrupt)?;
         let mut wire_hi = Wire::new(std::io::Cursor::new(high_interrupt));
         assert!(wire_hi.read(MAX_BODY).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_never_upgrades_viewer_graphics_features() -> Result<()> {
+        use xb_protocol::control::{FEAT_LAYER_COPY, FEAT_LZ4_BLOCKS, MIN_COMPAT_FEATURES};
+        for extra in [
+            0,
+            FEAT_LAYER_COPY,
+            FEAT_LZ4_BLOCKS,
+            FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS,
+        ] {
+            let advertised = MIN_COMPAT_FEATURES | extra;
+            let (mut gw, mut backend) = pair();
+            tokio::try_join!(gw.hello_for(advertised), backend.accept_hello())?;
+            assert_eq!(backend.negotiated().features, advertised);
+            assert_eq!(gw.negotiated().features, advertised);
+        }
         Ok(())
     }
 

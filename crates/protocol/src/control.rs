@@ -19,7 +19,7 @@ pub const MAX_CHALLENGE_INFO: usize = 512;
 /// User answer to one challenge round (may legitimately be empty, e.g. Duo push).
 pub const MAX_CHALLENGE_RESPONSE: usize = 256;
 /// XBR2 capability bitmask. All feature bits below are unified into
-/// `MIN_COMPAT_FEATURES = NEGOTIATE` (no v0.6–v0.9 partial-capability shims).
+/// The unified v1.1.1 baseline is mandatory. Newer features may be optional.
 /// - Bits 0..=12 (`0x1fff`): base, raster, masks, opaque XEDA, local cursor,
 ///   auxiliary streams, resize, async input, bounded update windows, lossless
 ///   scroll patches, per-download sender rate, Zstd / row-delta coding, mask history.
@@ -55,8 +55,12 @@ pub const FEAT_V11_GRAPHICS_STREAM: u32 = 1 << 23;
 pub const FEAT_V111_LAYER_CAPACITY: u32 = 1 << 24;
 /// Control tag for `Control::QueryDesktop`.
 pub const TAG_QUERY_DESKTOP: u16 = 104;
-/// Full XBR2 feature bitset advertised by this build.
-pub const NEGOTIATE: u32 = BASE_FEATURES
+/// Optional lossless translation inside an existing XBL1 surface.
+pub const FEAT_LAYER_COPY: u32 = 1 << 25;
+/// Independent LZ4 blocks in a single reliable frame.
+pub const FEAT_LZ4_BLOCKS: u32 = 1 << 26;
+/// Required 1.1.1 baseline. Older viewers can still receive literal layer patches.
+pub const MIN_COMPAT_FEATURES: u32 = BASE_FEATURES
     | FEAT_CLUSTER_SHADOW
     | FEAT_LAUNCH_CATALOG
     | FEAT_V07_INPUT_CLIP
@@ -69,8 +73,7 @@ pub const NEGOTIATE: u32 = BASE_FEATURES
     | FEAT_FILE_MANAGE
     | FEAT_V11_GRAPHICS_STREAM
     | FEAT_V111_LAYER_CAPACITY;
-/// Minimum required peer feature mask in clean-slate XBR2 (unified with `NEGOTIATE`).
-pub const MIN_COMPAT_FEATURES: u32 = NEGOTIATE;
+pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2363,8 +2366,16 @@ mod tests {
     #[test]
     fn requirements_negotiate_requires_unified_xbr2_baseline() {
         let current = Requirements::local();
-        assert_eq!(current.features, 0x1ff_ffff);
-        assert_eq!(MIN_COMPAT_FEATURES, NEGOTIATE);
+        assert_eq!(MIN_COMPAT_FEATURES, 0x1ff_ffff);
+        let old = Requirements {
+            features: MIN_COMPAT_FEATURES,
+            ..current.clone()
+        };
+        assert_eq!(
+            current.negotiate(&old).unwrap().features,
+            MIN_COMPAT_FEATURES
+        );
+        assert!(current.negotiate(&current).unwrap().has(FEAT_LAYER_COPY));
         assert_eq!(
             current.negotiate(&current),
             Some(Negotiated {
@@ -2373,7 +2384,7 @@ mod tests {
             })
         );
         let with_future_bit = Requirements {
-            features: NEGOTIATE | (1 << 25),
+            features: NEGOTIATE | (1 << 27),
             max_body: 36 * 1024 * 1024,
             version: "2.0.0".into(),
         };

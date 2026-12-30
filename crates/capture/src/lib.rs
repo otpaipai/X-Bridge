@@ -53,7 +53,7 @@ impl Capture {
             Op::Fill { dst, .. } | Op::Patch { dst, .. } => dst == ROOT,
             Op::Logic { dst, .. } | Op::Line { dst, .. } => raster && dst == ROOT,
             // The optional motion planner runs only after capture.
-            Op::Scroll(_) => false,
+            Op::Scroll(_) | Op::CopyLayer { .. } => false,
             Op::DefineMask(_) => masks,
             Op::Mask { dst, .. } => masks && dst == ROOT,
             Op::Copy { dst, src, .. } => valid(src) && valid(dst),

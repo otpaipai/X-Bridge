@@ -221,7 +221,7 @@ pub(crate) fn parse_section(
         let pixels = rect.checked(layer_size)?;
         let byte_len = pixels.checked_mul(4).ok_or(Error::Limit)?;
         let mut bgra = r.take(byte_len)?.to_vec();
-        if opaque {
+        if opaque && !xb_protocol::is_opaque(bgra.as_chunks::<4>().0) {
             for p in bgra.as_chunks_mut::<4>().0 {
                 p[3] = 255;
             }

@@ -1,6 +1,6 @@
 //! Optional sender-side shadow. No tile history, approximate comparison or
 //! extra dependency on the wire. A dropped connection drops the whole shadow.
-use super::{Desktop, Surface};
+use super::{Desktop, PatchTarget, Surface};
 use xb_protocol::*;
 mod motion;
 
@@ -211,7 +211,7 @@ impl Desktop {
     /// and rebuild both sides from a complete image.
     /// If all operations disappear, send Idle and reuse this frame number.
     pub fn compact(&mut self, f: &mut Frame) -> Result<DeltaStats> {
-        self.reduce(f, false, None)
+        self.reduce(f, false, None, false)
     }
 
     /// As for compact, with optional lossless translation of root patches.
@@ -228,7 +228,18 @@ impl Desktop {
         f: &mut Frame,
         shift: Option<(i32, i32)>,
     ) -> Result<DeltaStats> {
-        self.reduce(f, true, shift)
+        self.reduce(f, true, shift, false)
+    }
+
+    /// Enable layer-local translations only for viewers that advertised
+    /// FEAT_LAYER_COPY. The authoritative replica always sees literal updates.
+    pub fn compact_motion_with_layers(
+        &mut self,
+        f: &mut Frame,
+        shift: Option<(i32, i32)>,
+        layer_copy: bool,
+    ) -> Result<DeltaStats> {
+        self.reduce(f, true, shift, layer_copy)
     }
 
     fn reduce(
@@ -236,6 +247,7 @@ impl Desktop {
         f: &mut Frame,
         translate: bool,
         shift: Option<(i32, i32)>,
+        layer_copy: bool,
     ) -> Result<DeltaStats> {
         let mut stats = DeltaStats::default();
         let previous = self.stamp;
@@ -274,7 +286,35 @@ impl Desktop {
                 push_shift(shifts, s);
             }
         };
-        self.apply_observing(f, |pos, surface, rect, bgra| {
+        self.apply_observing(f, |pos, target, rect, bgra| {
+            let surface = match target {
+                PatchTarget::Root(s) => s,
+                PatchTarget::Layer(_) if !layer_copy => return,
+                PatchTarget::Layer(layer) => {
+                    stats.inspected += bgra.len() / 4;
+                    if let Some(Plan::Areas(blits, bands)) = motion::layer_plan(
+                        layer,
+                        rect,
+                        bgra,
+                        available + 1,
+                        &mut stats,
+                        previous_shift,
+                        &mut remaining_2d_steps,
+                    ) {
+                        let parts = blits.len() + bands.len();
+                        stats.omitted += (bgra.len() - kept_bytes(&bands)) / 4;
+                        stats.fragments += parts;
+                        available = available + 1 - parts;
+                        let plan = Plan::Areas(blits, bands);
+                        record_shift(
+                            hints.get_or_insert_with(|| initial_shifts(f, shift, previous_shift)),
+                            &plan,
+                        );
+                        replacements.push((pos, plan));
+                    }
+                    return;
+                }
+            };
             let frame_shifts = hints.get_or_insert_with(|| {
                 if translate {
                     initial_shifts(f, shift, previous_shift)
@@ -414,6 +454,24 @@ impl Desktop {
             for (index, op) in ops.into_iter().enumerate() {
                 if plans.peek().is_some_and(|(i, ..)| *i == index) {
                     let (_, replacement) = plans.next().unwrap();
+                    if let Op::UpdateLayer { layer, rect, data } = op {
+                        let Plan::Areas(blits, bands) = replacement else {
+                            unreachable!()
+                        };
+                        f.ops
+                            .extend(blits.into_iter().map(|blit| Op::CopyLayer { layer, blit }));
+                        for band in bands {
+                            let Op::Patch { rect, bgra, .. } = crop(rect, &data, band) else {
+                                unreachable!()
+                            };
+                            f.ops.push(Op::UpdateLayer {
+                                layer,
+                                rect,
+                                data: bgra,
+                            });
+                        }
+                        continue;
+                    }
                     let (src_rect, src_bgra, copies, bands) = match replacement {
                         Plan::Sparse(patch) => {
                             f.ops.push(Op::Scroll(patch));

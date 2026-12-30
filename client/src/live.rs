@@ -627,6 +627,11 @@ impl View {
                         }
                     }
                 }
+                Op::CopyLayer { blit, .. } => {
+                    self.copies += 1;
+                    self.copied_pixels += blit.to.size.pixels()? as u64;
+                }
+                Op::UpdateLayer { rect, .. } => self.patched_pixels += rect.size.pixels()? as u64,
                 Op::Scroll(patch) => {
                     self.copied_pixels += patch.inherited() as u64;
                     self.patched_pixels += (patch.rect().size.pixels()? - patch.inherited()) as u64;

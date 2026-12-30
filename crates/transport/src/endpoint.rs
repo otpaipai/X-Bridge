@@ -635,11 +635,29 @@ impl ClientEndpoint {
         trust: ClientServerTrust,
         client_identity: Option<(&Path, &Path)>,
     ) -> Result<(Wire, String, Vec<u8>)> {
+        Self::connect_tls_for(
+            endpoint,
+            trust,
+            client_identity,
+            xb_protocol::control::NEGOTIATE,
+        )
+        .await
+    }
+
+    /// Restrict the optional application features on a routed TLS hop.
+    pub async fn connect_tls_for(
+        endpoint: &str,
+        trust: ClientServerTrust,
+        client_identity: Option<(&Path, &Path)>,
+        downstream: u32,
+    ) -> Result<(Wire, String, Vec<u8>)> {
         let (mut wire, fp, der) =
             timeout(HANDSHAKE, Self::dial_tls(endpoint, trust, client_identity))
                 .await
                 .context("TLS connection timeout")??;
-        wire.hello().await.with_context(Self::negotiation_error)?;
+        wire.hello_for(downstream)
+            .await
+            .with_context(Self::negotiation_error)?;
         Ok((wire, fp, der))
     }
 

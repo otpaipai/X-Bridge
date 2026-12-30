@@ -353,6 +353,10 @@ impl ResidualCache {
                     }
                     peak_external = peak_external.max(sim_external);
                 }
+                Op::CopyLayer { layer, blit } => {
+                    check_existing_layer(*layer, &sim_layers)?;
+                    total_work = total_work.saturating_add(blit.to.size.pixels()?);
+                }
                 Op::UpdateLayer { layer, rect, data } => {
                     check_existing_layer(*layer, &sim_layers)?;
                     let pixels = rect.size.pixels()?;
@@ -555,6 +559,12 @@ impl ResidualCache {
                         layer: self.remap_existing_layer(layer)?,
                         rect,
                         data,
+                    });
+                }
+                Op::CopyLayer { layer, blit } => {
+                    out.push(Op::CopyLayer {
+                        layer: self.remap_existing_layer(layer)?,
+                        blit,
                     });
                 }
                 Op::DropLayer(layer) => {
@@ -1300,6 +1310,18 @@ mod tests {
                         size: Size { w: 4, h: 4 },
                     },
                     data: vec![64u8; 4 * 4 * 4],
+                },
+                Op::CopyLayer {
+                    layer: l1_g2,
+                    blit: xb_protocol::Blit {
+                        sx: 0,
+                        sy: 0,
+                        to: Rect {
+                            x: 1,
+                            y: 1,
+                            size: Size { w: 3, h: 3 },
+                        },
+                    },
                 },
                 Op::SetScene(vec![LayerPlacement {
                     layer: l1_g2,

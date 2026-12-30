@@ -79,7 +79,7 @@ fn validate_live_ops(cap: &Capture, pixmaps: bool, raster: bool, masks: bool) ->
         cap.frame.ops.iter().all(|op| match *op {
             Op::Fill { dst, .. } | Op::Patch { dst, .. } => dst == ROOT,
             Op::Logic { dst, .. } | Op::Line { dst, .. } => raster && dst == ROOT,
-            Op::Scroll(_) => false,
+            Op::Scroll(_) | Op::CopyLayer { .. } => false,
             Op::DefineMask(_) => masks,
             Op::Mask { dst, .. } => masks && dst == ROOT,
             Op::Copy { dst, src, .. } => valid(src) && valid(dst),
@@ -102,6 +102,7 @@ pub(super) struct Slot {
     file: File,
     channel: UnixStream,
     sequence: u32,
+    scratch: Vec<u8>,
     pub(super) size: Size,
     tree_capacity: usize,
     pub(super) mask_capacity: usize,
@@ -185,6 +186,7 @@ impl Slot {
             file,
             channel,
             sequence: 0,
+            scratch: vec![0; HEADER_SIZE],
             size,
             tree_capacity,
             mask_capacity,
@@ -240,8 +242,8 @@ impl Slot {
         ensure!(u32::from_le_bytes(ack) == id, "lost live snapshot");
         // The producer cannot touch the record or pixel data until the next
         // control request. Read only the valid bytes, with no shared Rust references.
-        let mut data = vec![0; HEADER_SIZE];
-        self.file.read_exact_at(&mut data, 0)?;
+        let data = &mut self.scratch;
+        self.file.read_exact_at(&mut data[..HEADER_SIZE], 0)?;
         ensure!(data[..4] == ack, "mismatched shared memory publication");
         let count = u32::from_le_bytes(data[32..36].try_into()?) as usize;
         let bytes = u32::from_le_bytes(data[36..40].try_into()?) as usize;
@@ -267,17 +269,29 @@ impl Slot {
             "unexpected capture metrics size"
         );
         let records = HEADER_SIZE + count * OP_SIZE;
-        data.resize(
-            records + bytes + tree + masks + self.stats_bytes + alpha_bytes + layers_bytes,
-            0,
-        );
+        let len = records + bytes + tree + masks + self.stats_bytes + alpha_bytes + layers_bytes;
+        // Keep a high-water buffer for one common desktop update, never pin
+        // a many-layer RESET for the life of an idle desktop.
+        const MAX_REUSE: usize = 32 * 1024 * 1024;
+        let mut oversized;
+        let data = if len > MAX_REUSE {
+            oversized = vec![0; len];
+            oversized[..HEADER_SIZE].copy_from_slice(&data[..HEADER_SIZE]);
+            &mut oversized[..]
+        } else {
+            if data.len() < len {
+                data.reserve_exact(len - data.len());
+                data.resize(len, 0);
+            }
+            &mut data[..len]
+        };
         self.file
             .read_exact_at(&mut data[HEADER_SIZE..records], HEADER_SIZE as u64)?;
         self.file
             .read_exact_at(&mut data[records..], IMAGE_OFFSET as u64)?;
         self.file.write_all_at(&[0; 4], 0)?;
         self.sequence = id;
-        let mut cap = xb_capture::parse(&data, epoch)?;
+        let mut cap = xb_capture::parse(data, epoch)?;
         if self.alpha_capacity == 0 && self.layer_capacity == 0 {
             cap.validate_live(self.pixmaps, self.raster, self.mask_capacity != 0)
                 .context("unexpected live resource")?;

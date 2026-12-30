@@ -13,9 +13,10 @@ pub use masks::MaskHistory;
 pub mod window;
 pub use codec::{
     APPLIED, FRAME, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
-    OP_ALPHA_GLYPH_DEF, OP_CREATE_LAYER, OP_DROP_LAYER, OP_GLYPH_RUN, OP_PREVIEW_PATCH,
-    OP_SET_SCENE, OP_UPDATE_LAYER, PREVIEW_FRAME, Packet, Reader, applied, check_frame_body_limit,
-    decode_frame, encode_frame, estimate_frame_body_bytes, estimate_op_body_bytes, parse_applied,
+    OP_ALPHA_GLYPH_DEF, OP_COPY_LAYER, OP_CREATE_LAYER, OP_DROP_LAYER, OP_GLYPH_RUN,
+    OP_PREVIEW_PATCH, OP_SET_SCENE, OP_UPDATE_LAYER, PREVIEW_FRAME, Packet, Reader, applied,
+    check_frame_body_limit, decode_frame, encode_frame, estimate_frame_body_bytes,
+    estimate_op_body_bytes, parse_applied,
 };
 
 pub const MAX_SIDE: u32 = 8192;
@@ -367,6 +368,12 @@ pub enum Op {
         layer: Handle,
         rect: Rect,
         data: Vec<u8>,
+    },
+    /// Move a rectangle within a live layer. A single operation reads its
+    /// own pre-image, including for overlapping source and destination.
+    CopyLayer {
+        layer: Handle,
+        blit: Blit,
     },
     /// Destroy a live compositing layer surface.
     DropLayer(Handle),

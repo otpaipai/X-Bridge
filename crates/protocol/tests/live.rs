@@ -965,3 +965,55 @@ fn preview_frame_is_stateless_isolated_and_rejects_non_preview_ops() {
         Err(Error::Unsupported)
     );
 }
+
+#[test]
+fn negotiated_lz4_blocks_are_bounded_exact_and_reliable_only() {
+    let mut scratch = LiveCodecScratch::new();
+    for width in [1025, 2049, 4095] {
+        let size = Size { w: width, h: 513 };
+        let mut bgra = vec![255; size.pixels().unwrap() * 4];
+        // Mix literal and compressible blocks, with a short tail.
+        let mut rnd = 23u32;
+        for v in &mut bgra[..1_048_576] {
+            rnd = rnd.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (rnd >> 24) as u8;
+        }
+        let f = Frame {
+            stamp: BASE,
+            base: BASE.frame - 1,
+            size,
+            ops: vec![Op::UpdateLayer {
+                layer: Handle {
+                    id: 3,
+                    generation: 8,
+                },
+                rect: size.full(),
+                data: bgra,
+            }],
+        };
+        scratch.set_lz4_blocks(false);
+        let old = encode_live_with_scratch(&f, false, Compression::Lz4, &mut scratch).unwrap();
+        assert_eq!(old.flags, 1);
+        scratch.set_lz4_blocks(true);
+        let pkt = encode_live_with_scratch(&f, false, Compression::Lz4, &mut scratch).unwrap();
+        assert_eq!(decode_live(&pkt).unwrap(), f);
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            assert_eq!(pkt.flags, 1 | LZ4_BLOCKS);
+            let mut bad = pkt.clone();
+            bad.flags = 2 | LZ4_BLOCKS;
+            assert!(decode_live(&bad).is_err());
+            bad.flags = pkt.flags;
+            bad.tag = PREVIEW_FRAME;
+            assert!(decode_preview_live_with_scratch(&bad, &mut scratch).is_err());
+            bad.tag = FRAME;
+            bad.body.push(0);
+            assert!(decode_live(&bad).is_err());
+            bad.body.truncate(pkt.body.len() - 1);
+            assert!(decode_live(&bad).is_err());
+            for len in [0, u32::MAX] {
+                bad.body[4..8].copy_from_slice(&len.to_le_bytes());
+                assert!(decode_live(&bad).is_err());
+            }
+        }
+    }
+}

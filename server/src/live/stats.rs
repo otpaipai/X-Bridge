@@ -152,6 +152,8 @@ impl Observer {
                             *area += blit.to.size.pixels()?;
                         }
                     }
+                    Op::CopyLayer { blit, .. } => copied += blit.to.size.pixels()?,
+                    Op::UpdateLayer { rect, .. } => patched += rect.size.pixels()?,
                     Op::Scroll(patch) => {
                         copied += patch.inherited();
                         patched += patch.rect().size.pixels()? - patch.inherited();

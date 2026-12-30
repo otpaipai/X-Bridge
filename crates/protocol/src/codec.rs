@@ -19,6 +19,7 @@ pub const OP_UPDATE_LAYER: u32 = 15;
 pub const OP_DROP_LAYER: u32 = 16;
 pub const OP_SET_SCENE: u32 = 17;
 pub const OP_PREVIEW_PATCH: u32 = 18;
+pub const OP_COPY_LAYER: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
@@ -296,6 +297,7 @@ pub fn estimate_op_body_bytes(op: &Op) -> Result<usize> {
                 .ok_or(Error::Limit)?
         }
         Op::CreateLayer { .. } => 17,
+        Op::CopyLayer { .. } => 24,
         Op::UpdateLayer { rect, data, .. } => {
             let bytes = rect.size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
             if data.len() != bytes {
@@ -672,6 +674,26 @@ pub(crate) fn encode_frame_options_into(
                     }
                     v.extend_from_slice(data);
                 }
+            }
+            Op::CopyLayer { layer, blit } => {
+                if f.base == 0 {
+                    return Err(Error::Sequence);
+                }
+                if layer.id == 0 || layer.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                op_header(v, OP_COPY_LAYER, *layer);
+                v.extend(
+                    i16::try_from(blit.sx)
+                        .map_err(|_| Error::Bounds)?
+                        .to_le_bytes(),
+                );
+                v.extend(
+                    i16::try_from(blit.sy)
+                        .map_err(|_| Error::Bounds)?
+                        .to_le_bytes(),
+                );
+                rect(v, blit.to)?;
             }
             Op::DropLayer(layer) => {
                 if layer.id == 0 || layer.generation == 0 {
@@ -1096,6 +1118,22 @@ pub(crate) fn decode_frame_body(
                     layer: dst,
                     rect,
                     data,
+                }
+            }
+            OP_COPY_LAYER => {
+                if base == 0 {
+                    return Err(Error::Sequence);
+                }
+                if dst.id == 0 || dst.generation == 0 {
+                    return Err(Error::Generation);
+                }
+                Op::CopyLayer {
+                    layer: dst,
+                    blit: Blit {
+                        sx: i32::from(r.i16()?),
+                        sy: i32::from(r.i16()?),
+                        to: r.rect()?,
+                    },
                 }
             }
             OP_DROP_LAYER => {

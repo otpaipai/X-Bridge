@@ -5,6 +5,7 @@ use super::{Band, DeltaStats, Plan, Surface};
 use xb_protocol::{Blit, Rect, Scroll, Size};
 
 const SHIFT: usize = 512;
+const LAYER_SHIFT: usize = 2048;
 const LINES: usize = 24;
 const ALTERNATIVES: usize = 4;
 const MIN_AREA: usize = 96 * 96;
@@ -38,13 +39,19 @@ struct View<'a> {
 impl View<'_> {
     // Look for a changed, non-flat run in each of a bounded number of
     // scanlines. A pattern with too many possible origins gets no vote.
-    fn vote(&self, vertical: bool) -> [(u8, i32); ALTERNATIVES] {
+    fn vote(&self, vertical: bool, wide: bool) -> [(u8, i32); ALTERNATIVES] {
         let (width, height, old_step, new_step) = if vertical {
             (self.h, self.w, self.stride, self.w)
         } else {
             (self.w, self.h, 1, 1)
         };
-        let mut votes = [0u8; SHIFT * 2 + 1];
+        let radius = if wide {
+            LAYER_SHIFT.min(width * 3 / 4)
+        } else {
+            SHIFT
+        };
+        let mut storage = [0u8; LAYER_SHIFT * 2 + 1];
+        let votes = &mut storage[..radius * 2 + 1];
         for i in 0..LINES {
             let line = (2 * i + 1) * height / (2 * LINES);
             let (old_offset, new_offset) = if vertical {
@@ -66,7 +73,7 @@ impl View<'_> {
             let pattern = &new[pos * new_step..];
             let mut hits = [0; 8];
             let mut n = 0;
-            for j in pos.saturating_sub(SHIFT)..(pos + SHIFT + 1).min(length) {
+            for j in pos.saturating_sub(radius)..(pos + radius + 1).min(length) {
                 let p = &old[j * old_step..];
                 if p[0] != pattern[0]
                     || p[old_step] != pattern[new_step]
@@ -78,7 +85,7 @@ impl View<'_> {
                     n = 0;
                     break;
                 }
-                hits[n] = j + SHIFT - pos;
+                hits[n] = j + radius - pos;
                 n += 1;
             }
             for &index in &hits[..n] {
@@ -86,12 +93,12 @@ impl View<'_> {
             }
         }
         let mut best = [(0, 0i32); ALTERNATIVES];
-        for (index, count) in votes.into_iter().enumerate() {
+        for (index, count) in votes.iter().copied().enumerate() {
             if count < 2 {
                 continue;
             }
-            let shift = index as i32 - SHIFT as i32;
-            if shift == 0 || shift.unsigned_abs() as usize * 5 > width * 2 {
+            let shift = index as i32 - radius as i32;
+            if shift == 0 || (!wide && shift.unsigned_abs() as usize * 5 > width * 2) {
                 continue;
             }
             let mut next = (count, shift);
@@ -134,9 +141,9 @@ impl View<'_> {
         self.rank_with(dx, dy, 1, 4)
     }
 
-    fn displacement(&self) -> Option<(i32, i32)> {
-        let horizontal = self.vote(false);
-        let vertical = self.vote(true);
+    fn displacement(&self, wide: bool) -> Option<(i32, i32)> {
+        let horizontal = self.vote(false, wide);
+        let vertical = self.vote(true, wide);
         if horizontal[0].0.max(vertical[0].0) < 3 {
             return None;
         }
@@ -800,6 +807,49 @@ pub(super) fn reuse_hint(
     Some((blits, patches))
 }
 
+/// Layers have their own coordinate space, stride and alpha. A repeated grid
+/// can nominate a false motion, so validate *all* four bytes before copying.
+/// Layer commands are sequential, unlike a multi-blit ROOT copy. Do not emit
+/// a plan that would require the receiver to snapshot a cycle.
+pub(super) fn layer_plan(
+    layer: &crate::Layer,
+    rect: Rect,
+    pixels: &[u8],
+    budget: usize,
+    stats: &mut DeltaStats,
+    previous: Option<(i32, i32)>,
+    remaining: &mut usize,
+) -> Option<Plan> {
+    let w = rect.size.w as usize;
+    let h = rect.size.h as usize;
+    if budget < 2 || w < 64 || h < 64 || w * h < MIN_AREA || stats.searches >= 8 {
+        return None;
+    }
+    stats.searches += 1;
+    let view = View {
+        old: layer.data[layer.at(rect.x, rect.y)..].as_chunks::<4>().0,
+        new: pixels.as_chunks::<4>().0,
+        stride: layer.info.size.w as usize,
+        w,
+        h,
+    };
+    let (dx, dy) = previous
+        .filter(|&(x, y)| view.rank_with(x, y, 1, 64) != 0)
+        .or_else(|| {
+            view.displacement(true)
+                .filter(|&(x, y)| view.rank(x, y) != 0)
+        })
+        .or_else(|| view.displacement_2d(remaining))?;
+    stats.candidates += 1;
+    let saved = stats.translated;
+    let (blits, bands) = rectangles(&view, rect, dx, dy, budget, stats, true)?;
+    if !crate::copy_in_order(&blits) {
+        stats.translated = saved;
+        return None;
+    }
+    Some(Plan::Areas(blits, bands))
+}
+
 fn plan_inner(
     surface: &Surface,
     rect: Rect,
@@ -825,7 +875,7 @@ fn plan_inner(
         h,
     };
     let mut counted = false;
-    if let Some((dx, dy)) = view.displacement() {
+    if let Some((dx, dy)) = view.displacement(false) {
         stats.candidates += 1;
         counted = true;
         let saved_translated = stats.translated;

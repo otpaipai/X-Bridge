@@ -14,6 +14,75 @@ const CODEC_MASK: u32 = 0b11;
 const ROW_DELTA: u32 = 4;
 pub const ZSTD_STREAM: u32 = 8;
 pub const ZSTD_STREAM_RESET: u32 = 16;
+pub const LZ4_BLOCKS: u32 = 32;
+
+// The raw frame length alone fixes both block count and output offsets.
+// No table of peer-supplied offsets, dictionary, or cross-frame state.
+const BLOCK_MIN: usize = 1024 * 1024;
+const MAX_BLOCKS: usize = 6;
+
+fn block_size(len: usize) -> Option<usize> {
+    let count = (len / BLOCK_MIN).min(MAX_BLOCKS);
+    (count >= 2).then(|| len.div_ceil(count))
+}
+
+fn pack_blocks(raw: &[u8], block: usize, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let bound = lz4_flex::block::get_maximum_output_size(block);
+    let count = raw.len().div_ceil(block);
+    if buf.len() < count * bound {
+        buf.resize(count * bound, 0);
+    }
+    let mut lengths = [0; MAX_BLOCKS];
+    std::thread::scope(|scope| {
+        for ((input, output), len) in raw
+            .chunks(block)
+            .zip(buf.chunks_mut(bound))
+            .zip(&mut lengths)
+        {
+            let compress = move || {
+                *len = lz4_flex::block::compress_into(input, output)
+                    .unwrap_or(input.len())
+                    .min(input.len());
+            };
+            scope.spawn(compress);
+        }
+    });
+    let n = 4 + 4 * count + lengths.iter().sum::<usize>();
+    if n >= raw.len() {
+        return None;
+    }
+    let mut body = Vec::with_capacity(n);
+    body.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    for ((input, output), len) in raw.chunks(block).zip(buf.chunks(bound)).zip(lengths) {
+        body.extend_from_slice(&(len as u32).to_le_bytes());
+        body.extend_from_slice(if len == input.len() {
+            input
+        } else {
+            &output[..len]
+        });
+    }
+    Some(body)
+}
+
+fn unpack_blocks(payload: &[u8], out: &mut [u8]) -> Result<()> {
+    let block = block_size(out.len()).ok_or(Error::Length)?;
+    let mut r = Reader::new(payload);
+    for dst in out.chunks_mut(block) {
+        let n = r.u32()? as usize;
+        if n == 0 || n > dst.len() {
+            return Err(Error::Length);
+        }
+        let data = r.take(n)?;
+        if n == dst.len() {
+            dst.copy_from_slice(data);
+        } else if lz4_flex::block::decompress_into(data, dst).map_err(|_| Error::Length)?
+            != dst.len()
+        {
+            return Err(Error::Length);
+        }
+    }
+    r.end()
+}
 const ZSTD_STREAM_WINDOW_LOG: u32 = 19; // 512 KiB bounded sliding window
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
@@ -397,11 +466,17 @@ pub struct LiveCodecScratch {
     zstd_stream_dec: Option<zstd_native::StreamDecoder>,
     stream_tier: Option<Compression>,
     dec_stream_ready: bool,
+    allow_lz4_blocks: bool,
 }
 
 impl LiveCodecScratch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Call only after negotiating the viewer's end-to-end capabilities.
+    pub fn set_lz4_blocks(&mut self, enabled: bool) {
+        self.allow_lz4_blocks = enabled;
     }
 
     pub fn clear(&mut self) {
@@ -507,6 +582,29 @@ fn encode_stateless_with_tag(
             stamp: frame.stamp,
             body: scratch.frame_buf.clone(),
         });
+    }
+    if compression == Compression::Lz4
+        && scratch.allow_lz4_blocks
+        && tag == super::codec::FRAME
+        && let Some(block) = block_size(raw_len)
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
+    {
+        return Ok(
+            match pack_blocks(&scratch.frame_buf, block, &mut scratch.compress_buf) {
+                Some(body) => Packet {
+                    tag,
+                    flags: LZ4 | LZ4_BLOCKS,
+                    stamp: frame.stamp,
+                    body,
+                },
+                None => Packet {
+                    tag,
+                    flags: 0,
+                    stamp: frame.stamp,
+                    body: scratch.frame_buf.clone(),
+                },
+            },
+        );
     }
     match compression {
         Compression::Lz4 => {
@@ -758,7 +856,7 @@ fn decode_with_tag(
         );
     }
     let allowed = if allow_stream {
-        CODEC_MASK | ROW_DELTA | ZSTD_STREAM | ZSTD_STREAM_RESET
+        CODEC_MASK | ROW_DELTA | ZSTD_STREAM | ZSTD_STREAM_RESET | LZ4_BLOCKS
     } else {
         CODEC_MASK | ROW_DELTA
     };
@@ -770,6 +868,7 @@ fn decode_with_tag(
     let stream = p.flags & ZSTD_STREAM != 0;
     let stream_reset = p.flags & ZSTD_STREAM_RESET != 0;
     if !matches!(codec, LZ4 | ZSTD)
+        || (p.flags & LZ4_BLOCKS != 0 && codec != LZ4)
         || (row_delta && codec != ZSTD)
         || (stream && codec != ZSTD)
         || (stream_reset && !stream)
@@ -801,6 +900,7 @@ fn decode_with_tag(
     }
     let out = &mut scratch.decode_buf[..len];
     match codec {
+        LZ4 if p.flags & LZ4_BLOCKS != 0 => unpack_blocks(payload, out)?,
         LZ4 => {
             let expanded =
                 lz4_flex::block::decompress_into(payload, out).map_err(|_| Error::Length)?;

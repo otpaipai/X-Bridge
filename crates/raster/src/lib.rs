@@ -425,6 +425,23 @@ struct Layer {
     data: Vec<u8>,
 }
 
+enum PatchTarget<'a> {
+    Root(&'a Surface),
+    Layer(&'a Layer),
+}
+
+fn move_pixels(data: &mut [u8], stride: usize, b: Blit) {
+    let src = b.sy as usize * stride + b.sx as usize * 4;
+    let dst = b.to.y as usize * stride + b.to.x as usize * 4;
+    let w = b.to.size.w as usize * 4;
+    let h = b.to.size.h as usize;
+    for i in 0..h {
+        let y = if b.to.y > b.sy { h - 1 - i } else { i };
+        let offset = y * stride;
+        data.copy_within(src + offset..src + offset + w, dst + offset);
+    }
+}
+
 impl Layer {
     fn new(info: LayerInfo) -> Result<Self> {
         let n = info.size.pixels()? * 4;
@@ -893,17 +910,8 @@ impl Surface {
     // Horizontal overlap is handled by memmove. Vertical overlap determines
     // row order. No temporary image is needed for a single translation.
     fn scroll(&mut self, b: Blit) {
-        let src = self.at(b.sx, b.sy);
-        let dst = self.at(b.to.x, b.to.y);
-        let w = b.to.size.w as usize * 4;
-        let h = b.to.size.h as usize;
         let stride = self.stride();
-        for i in 0..h {
-            let y = if b.to.y > b.sy { h - 1 - i } else { i };
-            let offset = y * stride;
-            self.data
-                .copy_within(src + offset..src + offset + w, dst + offset);
-        }
+        move_pixels(&mut self.data, stride, b);
     }
 
     // Preserve one source row before touching its destination. For
@@ -1743,6 +1751,17 @@ impl Desktop {
                     tx.layer_catalog.insert(layer.id, info);
                     created_layers.push(info);
                 }
+                Op::CopyLayer { layer, blit } => {
+                    let info = tx.lookup_layer(*layer)?;
+                    Rect {
+                        x: blit.sx,
+                        y: blit.sy,
+                        size: blit.to.size,
+                    }
+                    .checked(info.size)?;
+                    work += blit.to.checked(info.size)?;
+                    tx.touches_scene = true;
+                }
                 Op::UpdateLayer { layer, rect, data } => {
                     let info = tx.lookup_layer(*layer)?;
                     let n = rect.checked(info.size)?;
@@ -1848,7 +1867,7 @@ impl Desktop {
     fn apply_observing(
         &mut self,
         f: &Frame,
-        mut before_patch: impl FnMut(usize, &Surface, Rect, &[u8]),
+        mut before_patch: impl FnMut(usize, PatchTarget<'_>, Rect, &[u8]),
     ) -> Result<Stamp> {
         let mut tx = match self.validate(f) {
             Ok(tx) => tx,
@@ -1985,7 +2004,7 @@ impl Desktop {
                     Op::Patch { dst, rect, bgra } => {
                         let surface = self.surfaces.get_mut(&dst.id).unwrap();
                         if *dst == ROOT {
-                            before_patch(position, surface, *rect, bgra);
+                            before_patch(position, PatchTarget::Root(surface), *rect, bgra);
                             push_dirty(&mut frame_dirty, canvas, *rect);
                         }
                         surface.put(*rect, bgra)
@@ -2073,9 +2092,23 @@ impl Desktop {
                     Op::CreateLayer { layer, .. } => {
                         self.layers.insert(layer.id, created_layers.next().unwrap());
                     }
-                    Op::UpdateLayer { layer, rect, data } => {
+                    Op::UpdateLayer { layer, rect, .. }
+                    | Op::CopyLayer {
+                        layer,
+                        blit: Blit { to: rect, .. },
+                    } => {
                         let target = self.layers.get_mut(&layer.id).unwrap();
-                        target.put(*rect, data);
+                        match op {
+                            Op::UpdateLayer { data, .. } => {
+                                before_patch(position, PatchTarget::Layer(target), *rect, data);
+                                target.put(*rect, data);
+                            }
+                            Op::CopyLayer { blit, .. } => {
+                                let stride = target.stride();
+                                move_pixels(&mut target.data, stride, *blit);
+                            }
+                            _ => unreachable!(),
+                        }
                         if let Some((h, regions)) = self.layer_previews.get_mut(&layer.id)
                             && *h == *layer
                         {

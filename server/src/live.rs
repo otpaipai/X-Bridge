@@ -132,8 +132,7 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
     let mut resized = false;
     let mut known_geometry = false;
     let display = lease.display.as_ref().context("no live display")?;
-    let max_body = usize::try_from(wire.negotiated().max_body).unwrap_or(usize::MAX);
-    let mut renderer = Renderer::new(epoch, options, max_body)?;
+    let mut renderer = Renderer::new(epoch, options, wire.negotiated())?;
     let mut inputs = InputStream::new(epoch);
     let mut previous = Stamp { epoch, frame: 0 };
     let mut serial = 0;

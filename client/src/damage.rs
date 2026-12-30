@@ -352,7 +352,11 @@ impl Damage {
                     self.layers
                         .insert(layer.id, (layer.generation, *layer_size));
                 }
-                Op::UpdateLayer { layer, rect, .. } => {
+                Op::UpdateLayer { layer, rect, .. }
+                | Op::CopyLayer {
+                    layer,
+                    blit: xb_protocol::Blit { to: rect, .. },
+                } => {
                     if let Some(&(generation, layer_size)) = self.layers.get(&layer.id)
                         && generation == layer.generation
                     {
