@@ -14,11 +14,15 @@
 已配好双向证书的站点可以用下列命令连接。客户端默认端口为 14500。
 
 ```sh
+xb-client --auto host.example:14500 --ca ca.pem --cert client.pem --key client.key whoami
+xb-client --tls host.example:14500 --ca ca.pem --cert client.pem --key client.key list
 xb-client --quic host.example:14500 --ca ca.pem --cert client.pem --key client.key list
 xb-client --tls quic://host.example:14500 --ca ca.pem --cert client.pem --key client.key whoami
 ```
 
-Windows 启动器可在原生直连的地址栏强制指定 `quic://host.example:14500`。IPv6 地址带端口时写成 `quic://[::1]:14500`。集群节点可用 `--peer-node name=quic://host.example:14500` 指定对端传输。强制 QUIC 失败时不会自动改用 TCP。集群会话仍可按原有规则经网关路由。
+Windows 启动器默认自动探测，菜单为「高级设置 → 性能 → 原生传输协议」。命令行 `--auto` 或 `--tls auto://...` 启用同一策略。DNS 解析后，先在 500 ms 总预算内尝试每个地址族的第一个地址。UDP 无法创建或未取得握手响应时才用同一套 TLS 1.3 信任配置连接 TCP。收到 QUIC 握手参数后，正常完成 TLS 和 XBR2 握手。证书、指纹、协商或登录被拒绝时直接报错。只对选中的连接执行登录。已打开的会话不做在线协议迁移。命令行 `whoami` 的 `transport` 和查看器连接信息显示实际使用的通道。
+
+命令行 `--tls HOST` 与显式 `tcp://` 固定 TCP。Windows 启动器可在原生直连的地址栏强制指定 `quic://host.example:14500`。IPv6 地址带端口时写成 `quic://[::1]:14500`。集群节点可用 `--peer-node name=quic://host.example:14500` 指定对端传输。强制 QUIC 失败时不会自动改用 TCP。集群会话仍可按原有规则经网关路由。
 
 QUIC 使用 TLS 1.3 和 ALPN `xbr2`。两种传输共用 CA、设备证书、首次指纹确认与已知指纹校验，也共用登录和配对流程。禁用 0-RTT。在 `v1.1.0-preview` 中，外部 QUIC 跳点支持逐跳协商可选的**多流布局**（扩展位 `1 << 31`，不占用协议能力位）：
 
@@ -29,7 +33,7 @@ QUIC 使用 TLS 1.3 和 ALPN `xbr2`。两种传输共用 CA、设备证书、首
 
 外部多流连接终止在 `node` 或 `ingress`，后端通常是独立的 Unix 会话服务。网关在已校验对端身份的内部连接上使用可选的逐跳位 30 传递下游预览能力与正文上限。对于 TCP、旧版后端或未协商多流的查看器，渲染端维持可靠帧。认证节点间的 TCP 中转也能传递这一能力。若最终查看器仅支持可靠帧，即使节点间使用 QUIC 也只协商单流。
 
-会话服务把纯预览数据和相同帧戳的零操作标记分开发送。Unix 或 TCP 中转仍按字节流顺序转发，已经写入可靠跳点的字节无法撤回。网关在面向查看器的 QUIC 跳点上异步发送预览，保持配对标记的流，遇到下一帧、排空回执或断开时撤销过期流。可靠帧、输入、文件与最终无损补图不参与取消。内部能力位不改变 XBR2 基线或旧客户端的公开握手。
+会话服务把纯预览数据和相同帧戳的零操作标记分开发送。Unix 或 TCP 中转仍按字节流顺序转发，已经写入可靠跳点的字节无法撤回。网关在面向查看器的 QUIC 跳点上异步发送预览，保持配对标记的流，遇到下一帧、排空回执或断开时撤销过期流。可靠帧、输入、文件与最终无损补图不参与取消。预览可先于旧可靠帧到达，查看器会将可靠更新写入底图，只清除已被后续绘制覆盖的预览区域。迟于更新可靠帧到达的旧预览被丢弃。内部能力位不改变 XBR2 基线或旧客户端的公开握手。
 
 ## 本机验证
 

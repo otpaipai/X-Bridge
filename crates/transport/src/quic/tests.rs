@@ -429,6 +429,10 @@ async fn cancelled_preview_does_not_poison_and_uni_credit_is_one_way() -> Result
     let msg = frame(1024);
     wr.send(&msg).await?;
     assert_eq!(client.read(MAX_BODY).await?, msg);
+    // Quinn can batch replacement grants after a reset. Check the exact
+    // initial stream budget on a fresh connection, not a partially spent one.
+    let (mut client, server) = f.pair(true, false).await?;
+    let wr = server.writer();
     let mut held = Vec::new();
     for _ in 0..PREVIEWS {
         held.push(timeout(HANDSHAKE, connection(&server).open_uni()).await??);
@@ -1009,5 +1013,115 @@ async fn routed_quic_respects_the_final_viewer_transport() -> Result<()> {
             assert_eq!(wire.negotiated().features, xb_protocol::control::NEGOTIATE);
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_prefers_quic_and_explicit_tcp_uses_the_same_identity() -> Result<()> {
+    let f = Fixture::new(false).await?;
+    let mut ep = f.endpoint(false, true);
+    ep.auto = ep.tls.take();
+    assert!(ep.uses_auto());
+    let (client, _server) = tokio::try_join!(ep.connect(), f.accept(true, true))?;
+    assert!(client.is_quic());
+    for (scheme, quic) in [("auto", true), ("tcp", false), ("quic", true)] {
+        ep.tls = Some(format!("{scheme}://{}", f.listener.local_addr()?));
+        ep.auto = None;
+        assert_eq!(
+            ep.native_address().unwrap(),
+            f.listener.local_addr()?.to_string()
+        );
+        let (wire, _server) = tokio::try_join!(ep.connect(), f.accept(quic, true))?;
+        assert_eq!(wire.is_quic(), quic);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_falls_back_on_silent_udp_before_any_application_request() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = tcp.local_addr()?;
+    // Bind a UDP sink so ICMP cannot end the probe prematurely.
+    let sink = tokio::net::UdpSocket::bind(addr).await?;
+    let listener = f.gate.listen(tcp, QuicMode::Disabled)?;
+    let mut ep = f.endpoint(false, true);
+    ep.tls = None;
+    ep.auto = Some(addr.to_string());
+    let serve = async {
+        let mut buf = [0; 2048];
+        assert!(sink.recv_from(&mut buf).await?.0 > 0);
+        let (stream, _) = listener.accept().await?;
+        let (stream, route) = f.gate.accept(stream).await?;
+        assert!(route.is_some());
+        let mut wire = Wire::new(stream);
+        wire.accept_hello().await?;
+        Ok::<_, anyhow::Error>(wire)
+    };
+    let (mut client, mut server) = timeout(Duration::from_secs(2), async {
+        tokio::try_join!(ep.connect(), serve)
+    })
+    .await??;
+    assert!(!client.is_quic());
+    client.control(Control::WhoAmI).await?;
+    assert_eq!(server.recv().await?, Control::WhoAmI);
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_never_retries_untrusted_or_denied_quic_over_tcp() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let addr = format!("auto://{}", f.listener.local_addr()?);
+    for trust in [
+        ClientServerTrust::Prompt,
+        ClientServerTrust::Fingerprint(f.client.fingerprint.clone()),
+        ClientServerTrust::CaDer(f.client.cert_der.clone()),
+    ] {
+        let pin = !matches!(trust, ClientServerTrust::CaDer(_));
+        let (client, server) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                ClientEndpoint::connect_tls_custom(&addr, trust, None),
+                f.accept(true, false)
+            )
+        })
+        .await?;
+        let err = client.err().context("untrusted QUIC succeeded")?;
+        if pin {
+            assert!(
+                err.downcast_ref::<UntrustedServerCert>().is_some(),
+                "{err:?}"
+            );
+        }
+        assert!(server.is_err());
+    }
+    let reject = async {
+        let (incoming, _) = f.listener.accept().await?;
+        let (stream, _) = f.gate.accept(incoming).await?;
+        let mut wire = Wire::new(stream);
+        assert!(matches!(wire.recv().await?, Control::Hello(_)));
+        wire.control(Control::Denied(xb_protocol::control::Denial::Forbidden))
+            .await?;
+        Ok::<_, anyhow::Error>(wire)
+    };
+    let (client, server) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            ClientEndpoint::connect_tls_custom(&addr, ClientServerTrust::Tofu, None),
+            reject
+        )
+    })
+    .await?;
+    let _server = server?;
+    assert!(
+        client
+            .err()
+            .unwrap()
+            .downcast_ref::<crate::ProtocolFailure>()
+            .is_some()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), f.listener.accept())
+            .await
+            .is_err()
+    );
     Ok(())
 }

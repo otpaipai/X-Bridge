@@ -8,7 +8,8 @@ pub use quic::{NativeIncoming, NativeListener, NativeStream, QuicMode};
 pub mod portable;
 pub mod transfer;
 pub use endpoint::{
-    ClientEndpoint, ClientServerTrust, DynamicTlsGate, TlsGate, UntrustedServerCert,
+    ClientEndpoint, ClientServerTrust, DEFAULT_TLS_PORT, DynamicTlsGate, TlsGate,
+    UntrustedServerCert,
 };
 
 use anyhow::{Result, bail, ensure};

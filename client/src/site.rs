@@ -1,6 +1,6 @@
 //! Resolve local launcher preferences without storing login secrets in profiles.
 use crate::{
-    connection::{Connection, address, host_port, native_host_port},
+    connection::{Connection, NativeMode, address, host_port, native_host_port},
     profiles::{History, Profile, valid_id},
 };
 use anyhow::{Context, Result, ensure};
@@ -85,11 +85,9 @@ pub fn connection(
     } else {
         let (host, port) = native_host_port(&site.host)?;
         let target = address(host, port);
-        endpoint.tls = Some(if site.host.starts_with("quic://") {
-            format!("quic://{target}")
-        } else {
-            target
-        });
+        NativeMode::split(&site.host)
+            .0
+            .select(&mut endpoint, target);
         let dir = Path::new(&site.config);
         if mode == Login::Certificate {
             endpoint.ca = Some(dir.join("ca.pem"));
@@ -179,4 +177,38 @@ pub fn paired_profile(
         desktop_size: ssh.desktop_size,
         ..Profile::blank(false, native_dir)
     })
+}
+
+#[test]
+fn native_transport_preferences_keep_the_site_account_and_trust() -> Result<()> {
+    let mut site = Profile::blank(false, "");
+    site.host = "Desk".into();
+    site.user = "test".into();
+    site.server_fp = Some(format!("sha256:{}", "a".repeat(64)));
+    site.device_id = Some("b".repeat(64));
+    let mut history = History::default();
+    for (addr, mode) in [
+        ("Desk", NativeMode::Auto),
+        ("tcp://desk:14500", NativeMode::Tcp),
+        ("quic://desk", NativeMode::Quic),
+        ("auto://Desk:14500", NativeMode::Auto),
+    ] {
+        let mut other = site.clone();
+        other.host = addr.into();
+        assert!(other.matches(&site));
+        let conn = connection(&other, Login::Password, None, "test-only".into())?;
+        assert_eq!(conn.endpoint.uses_quic(), mode == NativeMode::Quic);
+        assert_eq!(conn.endpoint.uses_auto(), mode == NativeMode::Auto);
+        assert_eq!(conn.endpoint.server_fingerprint, site.server_fp);
+        history.remember(other);
+        assert_eq!(history.entries().len(), 1);
+    }
+    let mut unrelated = site.clone();
+    unrelated.host = "quic://desk:14501".into();
+    assert!(!unrelated.same_host(&site));
+    unrelated.host = "tcp://other".into();
+    assert!(!unrelated.same_host(&site));
+    let nested = "auto://quic://desk";
+    assert!(native_host_port(nested).is_err());
+    Ok(())
 }

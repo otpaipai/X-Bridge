@@ -34,6 +34,7 @@ def wine_replay(work, ep, auth):
 
     exe = WINDOWS_BIN / "xb-client.exe"
     with wine_display(work, work / "wine-x11.log") as env:
+        assert native(env, [exe, "--auto", ep, *auth, "whoami"], True)["transport"] == "quic"
         direct = [exe, "--quic", ep, *auth]
         item = native(env, [*direct, "create", "QUIC Wine"], True)
         result = native(env, [exe, "--tls", "quic://" + ep, *auth, "attach", item["id"],
@@ -75,6 +76,8 @@ def check(work):
                "--key", srv / "server.key", "--allow-client", srv / "client.pem") as ep:
         auth = ["--ca", client / "ca.pem", "--cert", client / "client.pem",
                 "--key", client / "client.key"]
+        assert cli("--auto", ep, *auth, "whoami")["transport"] == "quic"
+        assert cli("--tls", "tcp://" + ep, *auth, "whoami")["transport"] == "tcp"
         item = cli("--quic", ep, *auth, "create", "QUIC")
         assert cli("--tls", ep, *auth, "list")[0]["id"] == item["id"]
         result = cli("--tls", "quic://" + ep, *auth, "attach", item["id"],
@@ -88,6 +91,8 @@ def check(work):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.1", int(ep.rsplit(":", 1)[1])))
             assert isinstance(cli("--tls", ep, *auth, "list"), list)
+            assert cli("--auto", ep, *auth, "whoami")["transport"] == "tcp"
+            assert cli("--tls", "auto://" + ep, *auth, "whoami")["transport"] == "tcp"
     user = pwd.getpwuid(os.getuid()).pw_name
     secret = secrets.token_urlsafe(24) + "\n"
     password = work / "passwd"

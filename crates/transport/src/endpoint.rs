@@ -540,8 +540,11 @@ pub struct ClientEndpoint {
     #[arg(long)]
     pub file_mbps: Option<u16>,
     /// TLS host[:port] (default 14500). Use [IPv6]:port or quic://host[:port].
-    #[arg(long, group = "native", conflicts_with = "ssh", required_unless_present_any = ["ssh", "quic"])]
+    #[arg(long, group = "native", conflicts_with = "ssh", required_unless_present_any = ["ssh", "quic", "auto"])]
     pub tls: Option<String>,
+    /// Try QUIC first and use TCP/TLS if UDP is unavailable.
+    #[arg(long, group = "native", conflicts_with_all = ["ssh", "tls", "quic"], value_name = "HOST[:PORT]")]
+    pub auto: Option<String>,
     /// Connect over QUIC (UDP) with the same TLS credentials and no TCP fallback.
     #[arg(long, group = "native", conflicts_with_all = ["ssh", "tls"], value_name = "HOST[:PORT]")]
     pub quic: Option<String>,
@@ -573,8 +576,26 @@ pub struct ClientEndpoint {
 impl ClientEndpoint {
     /// Unqualified native address for matching saved peers. SSH has no native address.
     pub fn native_address(&self) -> Option<&str> {
-        let s = self.quic.as_deref().or(self.tls.as_deref())?.trim();
-        Some(s.strip_prefix("quic://").unwrap_or(s))
+        let s = self
+            .quic
+            .as_ref()
+            .or(self.auto.as_ref())
+            .or(self.tls.as_ref())?
+            .trim();
+        Some(
+            s.strip_prefix("quic://")
+                .or_else(|| s.strip_prefix("tcp://"))
+                .or_else(|| s.strip_prefix("auto://"))
+                .unwrap_or(s),
+        )
+    }
+
+    pub fn uses_auto(&self) -> bool {
+        self.auto.is_some()
+            || self
+                .tls
+                .as_deref()
+                .is_some_and(|s| s.trim().starts_with("auto://"))
     }
 
     pub fn uses_quic(&self) -> bool {
@@ -591,13 +612,21 @@ impl ClientEndpoint {
 
     /// Connect and also return `(Option<(server_fingerprint, server_cert_der)>)` for TLS links.
     pub async fn connect_with_server_info(&self) -> Result<(Wire, Option<(String, Vec<u8>)>)> {
-        if self.quic.is_some() {
+        if self.quic.is_some() || self.auto.is_some() {
             ensure!(
-                self.tls.is_none() && self.ssh.is_none(),
+                self.tls.is_none()
+                    && self.ssh.is_none()
+                    && !(self.quic.is_some() && self.auto.is_some()),
                 "choose one connection method"
             );
-            let address = self.native_address().context("missing QUIC address")?;
-            return self.native(&format!("quic://{address}")).await;
+            let (scheme, value) = match (&self.quic, &self.auto) {
+                (Some(s), None) => ("quic://", s.trim()),
+                (None, Some(s)) => ("auto://", s.trim()),
+                _ => bail!("choose one connection method"),
+            };
+            let address = value.strip_prefix(scheme).unwrap_or(value);
+            ensure!(!address.contains("://"), "conflicting native transport");
+            return self.native(&format!("{scheme}{address}")).await;
         }
         match (&self.tls, &self.ssh) {
             (Some(endpoint), None) => self.native(endpoint).await,
@@ -672,7 +701,12 @@ impl ClientEndpoint {
     ) -> Result<(Wire, String, Vec<u8>)> {
         let endpoint = endpoint.trim();
         let quic_host = endpoint.strip_prefix("quic://");
-        let (host, port) = parse_tls_endpoint(quic_host.unwrap_or(endpoint))?;
+        let auto_host = endpoint.strip_prefix("auto://");
+        let target = quic_host
+            .or(auto_host)
+            .or_else(|| endpoint.strip_prefix("tcp://"))
+            .unwrap_or(endpoint);
+        let (host, port) = parse_tls_endpoint(target)?;
         let name = ServerName::try_from(host.to_owned())?;
 
         let observed = Arc::new(Mutex::new(None));
@@ -740,9 +774,20 @@ impl ClientEndpoint {
         };
 
         let result = async {
-            if quic_host.is_some() {
-                let (stream, leaf) = quic::connect(host, port, config).await?;
-                return Ok((Wire::new(stream), leaf));
+            if quic_host.is_some() || auto_host.is_some() {
+                let auto = auto_host.is_some();
+                if let Some((stream, leaf)) =
+                    quic::connect(host, port, config.clone(), auto).await?
+                {
+                    return Ok((Wire::new(stream), leaf));
+                }
+                // Do not retry an identity decision, even if a local timeout
+                // and a verifier callback completed on the same scheduler tick.
+                ensure!(
+                    auto && rejected.lock().unwrap().is_none()
+                        && observed.lock().unwrap().is_none(),
+                    "QUIC identity check interrupted"
+                );
             }
             let socket = TcpStream::connect((host, port)).await?;
             configure_tcp(&socket)?;

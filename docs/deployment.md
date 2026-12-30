@@ -164,7 +164,13 @@ target/release/xb-server serve \
 
 **自适应窗口与拥塞控制**　从 `v1.0.0-preview`（`XBR2`）起，当客户端使用 3 至 8 帧流水时，BBR 风格 RTT 膨胀自适应窗口**默认开启**（保留 `--adaptive-window` 参数以兼容既有脚本）。服务端会按实际回执与 34 字节微秒时间戳临时调整在途帧数，客户端设置仍是上限。低带宽或高抖动下，边长 ≥ 128 px 的更新可先下发 `PreviewPatch` 半分辨率预览，并在 80 ms 后通过防饿死定时器无损收敛。大面积平移和斜向拖动可另试 `--scroll`，它会增加服务端的像素比较。
 
-**可选原生 QUIC 传输与 VirtualGL**　给 `xb-server serve`、`node` 或 `ingress` 追加 `--quic` 可在 `--listen` 同一地址端口额外启用 UDP QUIC（`ALPN = "xbr2"`，TLS 1.3，禁用 0-RTT），客户端支持 `--quic HOST[:PORT]`、`--tls quic://...`、Windows 启动器 `quic://` 地址及集群 `--peer-node NAME=quic://...`（详见 [QUIC 指南](../crates/transport/QUIC.md)）。`/etc/xbridge/profiles.d/*.conf` 支持 `opengl=auto|vgl|software` 按会话启用 VirtualGL GPU 加速或强制软件 GLX。
+**原生直连**　`xb-server serve --listen`、`node` 和 `ingress` 默认同端口接受 TCP/TLS 与 QUIC/UDP。UDP 绑定失败时记录警告，TCP 继续可用。`--no-quic` 仅启用 TCP，`--quic` 要求两种监听都成功。对外提供 QUIC 需要单独允许 UDP，网关默认使用 14500 端口。无需为只走 SSH 或 Unix 套接字的服务增加监听。
+
+Windows 启动器直接填主机名，默认先探测 QUIC。DNS 解析后最多等待 500 ms 获取 QUIC 握手参数，UDP 不通时用相同的身份与信任配置连接 TCP/TLS。收到握手参数后沿用正常握手时限。证书、指纹、协议或登录校验失败会报错。切换到 TCP 不会再发一次密码或二次验证码。可在「高级设置 → 性能 → 原生传输协议」选择仅 TCP 或仅 QUIC，也可直接输入 `tcp://`、`quic://` 或 `auto://` 地址。查看器「会话 → 连接信息」显示实际协议。选择影响新连接和重新拨号，已打开的连接保持现状。
+
+命令行使用 `xb-client --auto HOST[:PORT]` 自动探测，`--tls HOST[:PORT]` 固定 TCP，`--quic HOST[:PORT]` 固定 QUIC。`whoami` 返回 `transport`。网关与用户服务共同支持预览转发时，QUIC 能取消已过时的预览。旧后端保留可靠帧。集群还可显式指定 `--peer-node NAME=quic://...`。详见 [QUIC 指南](../crates/transport/QUIC.md)。
+
+**VirtualGL**　`/etc/xbridge/profiles.d/*.conf` 支持 `opengl=auto|vgl|software` 按会话启用 VirtualGL GPU 加速或强制软件 GLX。
 
 使用 `--profile eda` 或同时开启 `--idle-wake` 和 `--adaptive-window` 时，查看器可在左键拖动期间临时加快画面更新。客户端需使用 4–8 帧流水和默认 16 ms 采样间隔。服务端检测到窗口搬移或较大范围的像素平移，且传输有余量时，采样间隔可缩短到 8 ms。松手、停止移动或传输积压后恢复常规节奏。实际更新速度取决于应用绘制、链路和本机显示。此优化可用于启用或禁用 X Server Composite 扩展的桌面。
 
@@ -417,7 +423,7 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 历史 **`v1.1.0-preview`（`XBR2`）** 变更要点：新增 **`FEAT_V11_GRAPHICS_STREAM = 1 << 23`**（`0xffffff`）（同时纳入 `05a1676` / `f3a6caf` 的 Windows 与 RDP 启动器及 GDI/D3D11 修复）：
 - **`RedirectDrawAutomatic` 与顶层 `XBL1` 原生窗口层**：隐式 depth-32 及自动重定向的顶层 depth-24 子窗口纳入 `XBL1` GPU 层（`opaque = true` / `PictOpSrc` 语义一致），拖动零根画面读回，保持 `DoGetImage` / `ProcShmGetImage` 叠加读取兼容，并在回退或检测到外部合成器时无缝刷新并取消重定向。
-- **多流 QUIC 与临时 `PREVIEW_FRAME`（`tag = 4`）**：外部 QUIC 跳点逐跳协商（扩展位 `1 << 31`）Stream 0（`High` + 8 B 依赖序号）与 Stream 1（`Bulk` + 16 B 依赖序号与 `preview_floor`）；服务端经 `open_uni()`（`max_concurrent_uni_streams`：客户端 4，服务端 0）发送可 `RESET_STREAM(1)` 取消的纯预览 `tag = 4` 并配对零操作可靠 `FRAME` 标记；接收端以非续发 `Receipt` 的 `retired_preview` 戳水位过滤排空后残留预览（`APPLIED` 清空），客户端通过 `Desktop::apply_ephemeral_preview`、`preview_overlay`、`visible_revision` 缓存键与 `View::advance_or_preview` 实现无漂移即时预览。
+- **多流 QUIC 与临时 `PREVIEW_FRAME`（`tag = 4`）**：外部 QUIC 跳点逐跳协商（扩展位 `1 << 31`）Stream 0（`High` + 8 B 依赖序号）与 Stream 1（`Bulk` + 16 B 依赖序号与 `preview_floor`）；服务端经 `open_uni()`（`max_concurrent_uni_streams`：客户端 8，服务端 0）发送可 `RESET_STREAM(1)` 取消的纯预览 `tag = 4` 并配对零操作可靠 `FRAME` 标记；接收端以非续发 `Receipt` 的 `retired_preview` 戳水位过滤排空后残留预览（`APPLIED` 清空），客户端通过 `Desktop::apply_ephemeral_preview`、`preview_overlay`、`visible_revision` 缓存键与 `View::advance_or_preview` 实现无漂移即时预览。
 - **流式 Zstd、安全向量化与 LCD 亚像素字形**：可靠 Zstd 实时帧升级为 512 KiB（`window_log = 19`）流式窗口（`ZSTD_STREAM` / `ZSTD_STREAM_RESET`）；`crates/raster` 采用安全无 `unsafe` `[u8; 32]` 自动向量化块扫描微内核；`xserver` 新增 `xb_shm_put_image_fast` `64×64` `MIT-SHM` 脏瓦片预过滤；新增 XRender `A8R8G8B8` LCD 亚像素组件 Alpha 字形（`width | 0x80`）。
 - **Windows DXGI `Waitable SwapChain` 与启动器/GDI 增强**：D3D11 默认使用 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 与 `SetMaximumFrameLatency(1)`（严格 1:1 `WAIT_OBJECT_0` 令牌语义、`WAIT_TIMEOUT` 16 ms 重试、`ResizeBuffers` 保留标志、回退非 waitable，零静态 `d3d11` / `dxgi` / `d3dcompiler_47` PE 导入）；包含启动器多查看器并发释放、GDI 条带回读黑屏恢复与远端 RDP/VM 硬件 D3D11 探测。
 

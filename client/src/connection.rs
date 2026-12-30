@@ -113,8 +113,48 @@ pub fn address(host: &str, port: u16) -> String {
     }
 }
 
+/// A plain launcher address prefers QUIC. Explicit prefixes also persist
+/// the chosen transport in the existing per-site address field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeMode {
+    Auto,
+    Tcp,
+    Quic,
+}
+
+impl NativeMode {
+    pub fn split(value: &str) -> (Self, &str) {
+        if let Some(addr) = value.strip_prefix("tcp://") {
+            (Self::Tcp, addr)
+        } else if let Some(addr) = value.strip_prefix("quic://") {
+            (Self::Quic, addr)
+        } else {
+            (Self::Auto, value.strip_prefix("auto://").unwrap_or(value))
+        }
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::Tcp => "tcp://",
+            Self::Quic => "quic://",
+        }
+    }
+
+    pub fn select(self, endpoint: &mut ClientEndpoint, addr: String) {
+        endpoint.tls = None;
+        endpoint.auto = None;
+        endpoint.quic = None;
+        match self {
+            Self::Auto => endpoint.auto = Some(addr),
+            Self::Tcp => endpoint.tls = Some(addr),
+            Self::Quic => endpoint.quic = Some(addr),
+        }
+    }
+}
+
 pub(crate) fn native_host_port(value: &str) -> Result<(&str, u16)> {
-    host_port(value.strip_prefix("quic://").unwrap_or(value), 14500)
+    host_port(NativeMode::split(value).1, xb_transport::DEFAULT_TLS_PORT)
 }
 
 impl From<ClientEndpoint> for Connection {
@@ -286,12 +326,14 @@ impl Connection {
             {
                 // Only a local profile or an explicit CLI selection chooses
                 // the transport. Keep that selection across direct hops.
-                if direct.endpoint.uses_quic() {
-                    direct.endpoint.quic = Some(destination);
-                    direct.endpoint.tls = None;
+                let mode = if direct.endpoint.uses_quic() {
+                    NativeMode::Quic
+                } else if direct.endpoint.uses_auto() {
+                    NativeMode::Auto
                 } else {
-                    direct.endpoint.tls = Some(destination);
-                }
+                    NativeMode::Tcp
+                };
+                mode.select(&mut direct.endpoint, destination);
                 direct.endpoint.file_mbps = self.endpoint.file_mbps;
                 if target.is_some() {
                     direct.route(String::new(), target.clone());

@@ -205,6 +205,7 @@ struct Stats {
 }
 
 struct Shared {
+    quic: AtomicBool,
     session_id: Id,
     session_name: String,
     depth: u8,
@@ -513,11 +514,18 @@ impl Window {
             });
             (route, fp)
         } else {
-            let host = ep.endpoint.tls.as_deref().unwrap_or("TLS");
+            let host = ep.endpoint.native_address().unwrap_or("TLS");
+            let carrier = if self.shared.quic.load(Ordering::Relaxed) {
+                "QUIC · TLS 1.3"
+            } else if ep.endpoint.uses_auto() {
+                launcher::tr("TCP · TLS 1.3 (fallback)", "TCP · TLS 1.3（自动回退）")
+            } else {
+                "TCP · TLS 1.3"
+            };
             let fp = ep.endpoint.server_fingerprint.clone().unwrap_or_else(|| {
                 launcher::tr("Verified by CA certificate", "由 CA 证书校验").to_owned()
             });
-            (format!("TLS 1.3 · {host}"), fp)
+            (format!("{carrier} · {host}"), fp)
         };
 
         let active_codec = match (last_flags & 0b11, last_flags & 4 != 0) {
@@ -2580,6 +2588,7 @@ async fn stream_with_reconnect(
                         PostMessageW(window as HWND, BASELINE_READY, 0, 0);
                         PostMessageW(window as HWND, FRAME_READY, 0, 0);
                     }
+                    shared.quic.store(next_wire.is_quic(), Ordering::Relaxed);
                     wire = next_wire;
                     view = next_view;
                     reconnected = true;
@@ -2701,6 +2710,7 @@ pub fn open(
         resizing: Cell::new(false),
         pending: Cell::new(None),
         shared: Arc::new(Shared {
+            quic: AtomicBool::new(wire.is_quic()),
             session_id: id,
             session_name,
             depth,

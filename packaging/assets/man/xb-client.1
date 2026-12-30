@@ -13,8 +13,13 @@ multi-stream QUIC, or OpenSSH subsystem to manage sessions, paired devices,
 clipboard contents, and Inbox/Outbox file transfers.
 .SH CONNECTION OPTIONS
 .TP
+.BI \-\-auto " HOST[:PORT]"
+Probe QUIC for up to 500 ms after DNS resolution. If UDP is unavailable,
+connect over TCP with the same TLS credentials. Certificate, protocol and
+login rejections are final. The whoami command reports the active transport.
+.TP
 .BI \-\-tls " HOST[:PORT]"
-Connect over native TLS 1.3 (default port 14500). Supports
+Use TCP/TLS 1.3 for a plain address (default port 14500). Supports auto://, tcp://,
 .B [IPv6]:port
 and
 .B quic://host[:port]

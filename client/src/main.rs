@@ -451,8 +451,15 @@ async fn main() -> Result<()> {
             let state = connection::whoami(&mut wire)
                 .await?
                 .context("identity not supported")?;
+            let transport = if connection.endpoint.ssh.is_some() {
+                "ssh"
+            } else if wire.is_quic() {
+                "quic"
+            } else {
+                "tcp"
+            };
             output(
-                json!({"user":state.user,"authenticated":state.authenticated,
+                json!({"transport":transport,"user":state.user,"authenticated":state.authenticated,
                 "is_admin":state.is_admin,"paired_fingerprint":state.paired_fingerprint}),
             )?;
         }
@@ -689,6 +696,9 @@ mod tests {
     fn native_transport_is_explicit_and_shares_tls_login_options() {
         for (option, address, quic) in [
             ("--tls", "lab:14500", false),
+            ("--tls", "tcp://lab:14500", false),
+            ("--auto", "lab:14500", false),
+            ("--tls", "auto://lab:14500", false),
             ("--tls", "quic://lab:14500", true),
             ("--quic", "lab:14500", true),
         ] {
@@ -705,9 +715,13 @@ mod tests {
             .unwrap();
             assert_eq!(parsed.endpoint.native_address(), Some("lab:14500"));
             assert_eq!(parsed.endpoint.uses_quic(), quic);
+            assert_eq!(
+                parsed.endpoint.uses_auto(),
+                option == "--auto" || address.starts_with("auto://")
+            );
         }
         assert!(Options::try_parse_from(["xb-client", "--ssh", "lab", "list"]).is_ok());
-        for other in ["--ssh", "--tls"] {
+        for other in ["--ssh", "--tls", "--auto"] {
             assert!(
                 Options::try_parse_from(["xb-client", other, "lab", "--quic", "lab", "list"])
                     .is_err()

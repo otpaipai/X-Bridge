@@ -102,6 +102,12 @@ def run(work,env):
                         wait_for(lambda:check(host,6,6,False))
                         save('limited-zh')
 
+                        # Keep the authenticated site when changing its carrier.
+                        for index, prefix in [(1, 'tcp://'), (2, 'quic://'), (0, '')]:
+                            click(179,456)
+                            choose_submenu(7,index)
+                            wait_for(lambda:check(prefix+host,6,6,False))
+
                         # Collapse Advanced drawer (x=30..328, y=274..302 -> center 179,288)
                         click(179,288)
                         save('zh-customized-collapsed')
