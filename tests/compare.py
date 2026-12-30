@@ -57,7 +57,13 @@ def main():
     for name in ['restore-after-copy','fragmented','noise']:
         r = samples[name]
         require(r['delta']==r['lz4'] and r['both']==r['xeda'],name)
-    require(samples['noise']['xeda']==samples['noise']['lz4'], 'raw fallback')
+    # scene.c emits 703x431 opaque RGB noise. XEDA v3 keeps the noise
+    # literal but elides alpha, with a 4-byte length, header and tile tags.
+    noise = samples['noise']
+    w, h = 703, 431
+    tags = ((w+63)//64)*((h+63)//64)
+    require(noise['read']==w*h*4 and noise['lz4']==noise['read']+72, 'literal BGRA fallback')
+    require(noise['xeda']==noise['lz4']-w*h+4+14+tags, 'literal XEDA RGB tiles')
     for colors in [1,2,3,4,5,16,17,256]:
         r = samples[f'palette-{colors:03}']
         require(r['xeda'] < r['lz4'], r)

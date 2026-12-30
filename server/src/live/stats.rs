@@ -60,7 +60,7 @@ impl Log {
             .context("create capture statistics")?;
         writeln!(
             file,
-            "attachment,epoch,slot,flags,dirty,read_bytes,examined,accepted,rejected,accepted_area,rejected_area,{},capture_us,credits,window_limit,pending,pending_bytes,receipt_us,min_receipt_us,deferred,admission_wait_us,move_groups,phase_shift_us,plan_us,searches,candidates,translated,predicted,merge_tried,merge_pairs,merge_saved,merge_bounded,merge_clipped,merge_conflict,merge_missing,merge_unchanged,encode_us,frame,updated,wire_bytes,copied,restored,patched,draw_ops",
+            "attachment,epoch,slot,flags,dirty,read_bytes,examined,accepted,rejected,accepted_area,rejected_area,{},capture_us,credits,window_limit,pending,pending_bytes,receipt_us,min_receipt_us,deferred,admission_wait_us,move_groups,phase_shift_us,plan_us,searches,candidates,translated,predicted,merge_tried,merge_pairs,merge_saved,merge_bounded,merge_clipped,merge_conflict,merge_missing,merge_unchanged,encode_us,frame,updated,wire_bytes,copied,restored,patched,draw_ops,layer_patched",
             KEYS.join(",")
         )?;
         Ok(Arc::new(Self {
@@ -135,6 +135,7 @@ impl Observer {
     ) -> Result<()> {
         let encode_us = sample.done.elapsed().as_micros();
         let (mut copied, mut restored, mut patched, mut draw_ops) = (0, 0, 0, 0);
+        let mut layer_patched = 0;
         if let Some(frame) = frame {
             for op in &frame.ops {
                 match op {
@@ -153,7 +154,11 @@ impl Observer {
                         }
                     }
                     Op::CopyLayer { blit, .. } => copied += blit.to.size.pixels()?,
-                    Op::UpdateLayer { rect, .. } => patched += rect.size.pixels()?,
+                    Op::UpdateLayer { rect, .. } => {
+                        let pixels = rect.size.pixels()?;
+                        layer_patched += pixels;
+                        patched += pixels;
+                    }
                     Op::Scroll(patch) => {
                         copied += patch.inherited();
                         patched += patch.rect().size.pixels()? - patch.inherited();
@@ -172,7 +177,7 @@ impl Observer {
         let updated = u8::from(frame.is_some());
         writeln!(
             sample.line,
-            ",{encode_us},{number},{updated},{bytes},{copied},{restored},{patched},{draw_ops}"
+            ",{encode_us},{number},{updated},{bytes},{copied},{restored},{patched},{draw_ops},{layer_patched}"
         )?;
         self.log
             .file

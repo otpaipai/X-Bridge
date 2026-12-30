@@ -48,10 +48,12 @@ def drain_frame(conn,info):
     return drain_chunked(conn,lane,tag,chunk_len,flags,e,n,has_more,hdr_len,MAX_BODY)
 
 
-def baseline(conn,epoch,base=0):
+def baseline(conn,epoch,base=0,*,ack_delay=0):
     send(conn,32,epoch,base)
     n,info=frame_header(conn,epoch,base)
     drain_frame(conn,info)
+    if ack_delay:
+        time.sleep(ack_delay)
     send(conn,2,epoch,n)
     return n
 

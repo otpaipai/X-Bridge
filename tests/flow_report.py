@@ -19,7 +19,9 @@ from visible_report import analyze,report
 
 def verify(slots,run):
     depth=int(run['depth'])
-    adaptive=bool(run['adaptive'] and depth>2)
+    # Window feedback is automatic at depth >= 3. The separate CLI flag
+    # still controls drag sampling, not whether receipts are measured.
+    adaptive=depth>=3
     require(slots and slots[0]['flags']&1 and slots[0]['frame']==1 and
             len({s['attachment'] for s in slots})==1,'baseline')
     require(sum(s['updated'] for s in slots)==run['logged_frames'],'frame accounting')
@@ -58,8 +60,16 @@ def verify(slots,run):
         credits,limit,pending=s['credits'],s['window_limit'],s['pending']
         require(0<limit<=credits<=depth and pending<limit and i-offset>=pending,
                 ('bad admission',i))
-        require(s['pending_bytes']==sum(v['wire_bytes'] for v in slots[i-pending:i])
-                and s['pending_bytes']<512*1024,('pending byte suffix',i))
+        suffix=slots[i-pending:i]
+        size=s['pending_bytes']
+        require(size==sum(v['wire_bytes'] for v in suffix),('pending byte suffix',i))
+        require(not any(v['flags']&1 for v in suffix),('overlap with reset',i))
+        if size>=512*1024:
+            # Above the normal limit ONLY a single frame may still be
+            # outstanding. A capture may end up waiting again at enqueue.
+            require(adaptive and depth==credits==limit and
+                    (size==512*1024 or pending==1) and size<16*1024*1024,
+                    ('unexpected large-frame overlap',i,size,pending))
         require(s['deferred']<=15 and (s['deferred'] or not s['admission_wait_us']),'deferrals')
         require(s['min_receipt_us']<=s['receipt_us']<2000000,'invalid elapsed time')
         if not adaptive:
@@ -88,7 +98,7 @@ def collect(path):
             a,b=(begin,begin+1000000) if p['stage']=='transition' else (begin+1000000,begin+length)
             group=[s for s in slots if a<=s['publish_us']<b]
             require(group and all(s['credits']==int(run['depth']) for s in group),'window closed')
-            require(not run['adaptive'] or max(s['receipt_us'] for s in group)>0 or p['depth']<=2,
+            require(p['depth']<=2 or max(s['receipt_us'] for s in group)>0,
                     'missing receipt timing')
             caps=[s['window_limit'] for s in group]
             p.update(slots=len(group),cap_min=min(caps),cap_median=median(caps),cap_max=max(caps),

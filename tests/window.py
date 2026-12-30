@@ -59,7 +59,9 @@ def detach(conn,epoch,base):
 
 
 def blocked(conn,epoch,home,sink,noise):
-    base=baseline(conn,epoch)
+    # Model a slow path explicitly. A loopback baseline can legitimately
+    # enable the fast LAN two-frame overlap at this depth.
+    base=baseline(conn,epoch,ack_delay=.05)
     batch(conn,epoch,1,MOVE+SHIFT+button(8,True))
     require(line(sink)==b'P8' and state(home)[2]==1,'press')
     noise.stdin.write(b'n')

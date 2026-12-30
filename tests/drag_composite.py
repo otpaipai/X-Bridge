@@ -75,10 +75,19 @@ def drag(work, endpoint, sid, home, app, depth):
             # With #1 auto-layers active, Composite-redirected windows move as
             # zero-readback XBL1 SetScene layers (suppressing compWindowUpdateAutomatic);
             # otherwise fall back to asserting the legacy root-copy path.
-            layer_move = (not counts['composite_auto'] and counts['read_bytes'] == 0
-                          and counts['dirty'] == 0 and counts['patched'] == 0)
-            if layer_move:
-                print(depth, name, 'xbl1-layer', {k:counts[k] for k in ('read_bytes','dirty','patched','wire_bytes')}, flush=True)
+            if not counts['composite_auto']:
+                # Since CopyLayer, patched includes small layer-local repaints
+                # too. Require zero root patching and actual position changes.
+                layer_pixels = sum(r.get('layer_patched', 0) for r in rows)
+                require(counts['read_bytes']==counts['dirty']==0 and
+                        counts['patched']==layer_pixels, ('unexpected root update', name, counts))
+                if 'scene_moves' in samples[0]:
+                    moves = sum(s['scene_moves'] for s in samples[start:start+len(rows)])
+                    require(moves >= len(ROUTE), ('missing placement updates', moves))
+                require(layer_pixels < len(ROUTE)*width*height//100,
+                        ('window contents retransmitted', name, layer_pixels))
+                print(depth, name, 'xbl1-layer', {k:counts[k] for k in
+                      ('read_bytes','dirty','patched','wire_bytes')}, flush=True)
                 continue
             require(bool(counts['composite_auto']), 'wrong drawing path')
         else:
