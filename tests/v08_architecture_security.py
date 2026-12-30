@@ -55,6 +55,8 @@ FEATURES_V07 = 0xFFFF
 FEATURES_V08 = 0x1FFFF
 FEATURES_V09 = 0x3FFFF
 FEATURES_V10 = 0x7FFFFF
+FEATURES_V110 = 0xFFFFFF
+MAX_BODY_V110 = 72 * 1024 * 1024
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 
 TAG_FRAME = 1
@@ -260,6 +262,7 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
             (FEATURES_V08, MAX_BODY, '0.8.0'),
             (FEATURES_V09, MAX_BODY, '0.9.0'),
             (FEATURES_V10, MAX_BODY, '1.0.0'),
+            (FEATURES_V110, MAX_BODY_V110, '1.1.0'),
             (0x1FFE, MAX_BODY, '0.4.0'),
             (FEATURES ^ (1 << 22), MAX_BODY, VERSION),
         ]:
@@ -754,9 +757,9 @@ def test_p0_6_and_p1_6_active_terminate_and_multi_viewer_wake(work: Path) -> Non
 
 
 def test_p1_7_and_p1_12_budget_and_scaler() -> None:
-    # P1-7: Launch rebuilt probe Xvfb directly at 7680x2160 with -pixmaps / default 128 MiB budget.
+    # P1-7: Launch rebuilt probe Xvfb directly at 7680x2160 with -pixmaps / default 256 MiB budget.
     abi_h = (ROOT / 'xserver' / 'xb_abi_limits.h').read_text()
-    require('128U * 1024U * 1024U' in abi_h, 'xb_abi_limits.h missing 128 MiB budget')
+    require('256U * 1024U * 1024U' in abi_h, 'xb_abi_limits.h missing 256 MiB budget')
 
     with tempfile.TemporaryDirectory(prefix='xb-v08-7680-') as td:
         tmp = Path(td)
@@ -818,7 +821,7 @@ def main() -> int:
             ('P0-3 & P0-4 single-authority revocation & 02750/0640 store', lambda: test_p0_3_and_p0_4_device_revocation_and_shared_perms(work)),
             ('P1-3 & P1-2 PAM broker socket & LDAP UID >= 100000', lambda: test_p1_3_and_p1_2_pam_broker_and_activate_uid(work)),
             ('P0-6 & P1-6 active terminate ProfileCleanup & multi-viewer Wake', lambda: test_p0_6_and_p1_6_active_terminate_and_multi_viewer_wake(work)),
-            ('P1-7 & P1-12 7680x2160 128 MiB budget & viewport scaler', test_p1_7_and_p1_12_budget_and_scaler),
+            ('P1-7 & P1-12 7680x2160 256 MiB budget & viewport scaler', test_p1_7_and_p1_12_budget_and_scaler),
         ]
         for name, fn in tests:
             print(f'[RUN] {name} ...', flush=True)

@@ -3090,7 +3090,7 @@ mod tests {
         let (existing_idx, inserted) = dict.insert(1, 1, &[111])?;
         assert!(inserted && existing_idx == 0);
 
-        let defs: Vec<_> = (1..=3u32)
+        let defs: Vec<_> = (1..=7u32)
             .map(|id| LayerDef {
                 layer: Handle {
                     id,
@@ -3100,7 +3100,7 @@ mod tests {
                 opaque: true,
             })
             .collect();
-        let patches: Vec<_> = (1..=3u32)
+        let patches: Vec<_> = (1..=7u32)
             .map(|id| LayerPatch {
                 layer: Handle {
                     id,
@@ -3110,7 +3110,7 @@ mod tests {
                 bgra: layer_data.clone(),
             })
             .collect();
-        let scene: Vec<_> = (1..=3u32)
+        let scene: Vec<_> = (1..=7u32)
             .map(|id| LayerPlacement {
                 layer: Handle {
                     id,
@@ -3146,7 +3146,7 @@ mod tests {
                 y: 0,
             }],
         };
-        // 3 * 3840x2160 * 4 = 99,532,800 B (< 128 MiB layer budget, > 72 MiB MAX_BODY).
+        // 7 * 3840x2160 * 4 = 232,243,200 B (< 256 MiB layer budget, > 192 MiB MAX_BODY).
         let cap = phase2_capture(
             20,
             2,

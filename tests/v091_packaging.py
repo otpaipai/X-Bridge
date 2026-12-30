@@ -5,6 +5,7 @@ Runs quickly with zero network, root, systemd, or pre-existing dist/ inputs.
 """
 import ast
 from contextlib import redirect_stderr, redirect_stdout
+import gzip
 import importlib.machinery
 import importlib.util
 import io
@@ -673,6 +674,9 @@ def test_deb_sshd_dropin_and_install_hints() -> None:
                 'BUILD.txt': b'SOURCE_DATE_EPOCH=123\nsource sha256 ' + b'0' * 64 + b'\n',
                 'notices/cargo.txt': b'notice',
             }
+            for cmd in ('xb-server', 'xb-client', 'xb-restart-self', 'xb-replay'):
+                raw = (ROOT / 'packaging/assets/man' / f'{cmd}.1').read_text(encoding='utf-8')
+                entries[f'man/man1/{cmd}.1'] = raw.replace('@VERSION@', '1.1.1-preview').encode('utf-8')
             for name, data in entries.items():
                 member = tarfile.TarInfo('tiny/' + name)
                 member.size = len(data)
@@ -683,6 +687,11 @@ def test_deb_sshd_dropin_and_install_hints() -> None:
         assert not (deb_stage / 'etc/ssh/sshd_config.d/xbridge.conf').exists()
         assert (deb_stage / 'usr/share/xbridge/sshd_config.d/xbridge.conf').read_text(encoding='utf-8') == default_conf
         assert not (deb_stage / 'opt/xbridge/sshd_config.d/xbridge.conf').exists()
+        assert os.readlink(deb_stage / 'usr/bin/xb-restart-self') == '/opt/xbridge/xb-restart-self'
+        for cmd in ('xb-server', 'xb-client', 'xb-restart-self', 'xb-replay'):
+            gz = (deb_stage / 'usr/share/man/man1' / f'{cmd}.1.gz').read_bytes()
+            assert gz[4:8] == b'\0\0\0\0'
+            assert b'@VERSION@' not in gzip.decompress(gz)
 
         rpm_stage = root / 'rpm'
         deb.populate_stage(rpm_stage, tar, 'rpm')

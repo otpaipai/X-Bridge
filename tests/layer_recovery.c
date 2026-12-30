@@ -34,7 +34,7 @@ main(void)
     Display *d = XOpenDisplay(NULL);
     if (!d)
         return 1;
-    Window root = DefaultRootWindow(d), wins[17];
+    Window root = DefaultRootWindow(d), wins[33];
     int n = 0;
     for (int cmd; (cmd = getchar()) != EOF;) {
         switch (cmd) {
@@ -43,9 +43,9 @@ main(void)
             int wide = cmd == 'w';
             if (n)
                 return 2;
-            for (; n < (wide ? 3 : 17); n++) {
+            for (; n < (wide ? 4 : 33); n++) {
                 wins[n] = XCreateSimpleWindow(d, root, 10 + 34*n, 10,
-                    wide ? 3840 : 124, wide ? 2160 : 144, 0, 0, 0xb51220 + n*2300);
+                    wide ? 5120 : 124, wide ? 3168 : 144, 0, 0, 0xb51220 + n*2300);
                 XCompositeRedirectWindow(d, wins[n], 1); /* CompositeRedirectManual */
                 XMapWindow(d, wins[n]);
             }

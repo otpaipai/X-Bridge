@@ -1,0 +1,100 @@
+.TH XB-CLIENT 1 "2026-12-30" "X-Bridge @VERSION@" "User Commands"
+.SH NAME
+xb-client \- command-line client for X-Bridge remote desktops
+.SH SYNOPSIS
+.B xb-client
+.RI [ OPTIONS ]
+.I COMMAND
+.RI [ ARGS... ]
+.SH DESCRIPTION
+.B xb-client
+connects to an X-Bridge server or gateway over TLS 1.3 TCP, optional native
+multi-stream QUIC, or OpenSSH subsystem to manage sessions, paired devices,
+clipboard contents, and Inbox/Outbox file transfers.
+.SH CONNECTION OPTIONS
+.TP
+.BI \-\-tls " HOST[:PORT]"
+Connect over native TLS 1.3 (default port 14500). Supports
+.B [IPv6]:port
+and
+.B quic://host[:port]
+forms.
+.TP
+.BI \-\-quic " HOST[:PORT]"
+Connect directly over native multi-stream QUIC (UDP) with the same TLS
+credentials and no silent TCP fallback.
+.TP
+.BI \-\-ssh " TARGET"
+Connect through OpenSSH using the
+.B xbridge
+subsystem. May be combined with
+.B \-\-ssh-config
+or
+.B \-\-jump
+(ProxyJump).
+.TP
+.BI \-\-ssh-profile " PATH"
+Use a portable SSH profile with pinned host key and Ed25519 identity.
+.TP
+.B \-\-tofu
+Trust-on-first-use verification for the server TLS certificate when neither
+.B \-\-ca
+nor
+.B \-\-server-fingerprint
+is supplied.
+.TP
+.BI \-\-ca " PATH"
+Path to the trusted CA certificate.
+.TP
+.BI \-\-server-fingerprint " sha256:HEX"
+Expected server leaf certificate SHA-256 fingerprint.
+.TP
+.BI \-\-cert " PATH" "\fR, \fP" \-\-key " PATH"
+Client mTLS device certificate and private key.
+.TP
+.BI \-\-user " NAME" "\fR, \fP" \-\-password-stdin
+Authenticate with an account password read from one UTF-8 line on stdin (never
+passed on the command line).
+.TP
+.BI \-\-pair-cert-out " DIR"
+Generate and register a client mTLS device certificate during login. Without
+this option no local key is saved.
+.TP
+.BI \-\-file-mbps " N"
+Maximum file-transfer payload rate in Mbit/s for both directions (0 = unlimited).
+.TP
+.BI \-\-route-node " NODE"
+Route the connection to a named cluster node.
+.TP
+.BI \-\-target-user " USER"
+Select a desktop owner for administrator assistance.
+.SH COMMANDS
+.TP
+.BR list ", " cluster-list ", " catalog ", " info
+List sessions, cluster sessions with nodes/owners, available desktop profiles,
+or inspect one session.
+.TP
+.BR create ", " attach ", " resize ", " terminate ", " observe
+Create a desktop, attach and acknowledge verified frames, dynamically resize
+without restarting apps, terminate an idle session (epoch-checked), or run a
+live probe.
+.TP
+.BR whoami ", " pair-tls ", " devices ", " revoke-device
+Inspect the authenticated account and policy, register a TLS device over an
+existing authenticated link, list paired device certificates, or revoke one by
+SHA-256 fingerprint.
+.TP
+.BR clipboard-set ", " clipboard-get
+Write a UTF-8 file to the remote clipboard or save remote clipboard text.
+.TP
+.BR send ", " receive ", " files ", " rename ", " move ", " delete
+Transfer files or directories to Inbox/Outbox with checksum verification and
+resume support, browse Outbox directories, or manage items inside the exchange
+folders.
+.BR delete
+requires
+.BR \-\-yes .
+.SH SEE ALSO
+.BR xb-server (1),
+.BR xb-restart-self (1),
+.BR xb-replay (1)

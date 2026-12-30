@@ -2,7 +2,7 @@
 
 **English** · [中文](README.md)
 
-> **v1.1.0-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
+> **v1.1.1-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
 
 *Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
 
@@ -13,7 +13,7 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
 - A unified **TLS 1.3** native port (with opt-in native **QUIC**, `--quic` / `quic://`, `ALPN = "xbr2"`) and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
-- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), or `v1.0.0` (`0x7fffff`).** `v1.1.0-preview` bumps `XBR2` (`VERSION = 2`) `NEGOTIATE` to `0xffffff` (`FEAT_V11_GRAPHICS_STREAM = 1 << 23`); run matching `1.1.0` builds on clients, gateways, and servers. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
+- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.1.1-preview` bumps `XBR2` (`VERSION = 2`) `NEGOTIATE` to `0x1ffffff` (`FEAT_V111_LAYER_CAPACITY = 1 << 24`); run matching `1.1.1` builds on clients, gateways, and servers. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
 
 ## One-command installation
 
@@ -21,12 +21,12 @@ All Linux binaries are built against **glibc 2.28+**, so one set of binaries cov
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.1.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.0.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.0.preview-1_amd64.deb` |
-| Other Linux (portable) | `X-Bridge-1.1.0-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| Windows x64 | `X-Bridge-1.1.0-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.1.1.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.1.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.1.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.1.preview-1_amd64.deb` |
+| Other Linux (portable) | `X-Bridge-1.1.1-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-1.1.1-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
 
-On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.1.0.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
+On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.1.1.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
 
 SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.preview` to match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), while `.deb`/`.rpm` internal metadata retains `~preview` for proper package sorting. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
 
@@ -36,12 +36,11 @@ The packaged gateway and personal service default to Linux login through the ded
 
 For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. Installations and upgrades check SSSD mappings without changing them by default. With site approval, set `XBRIDGE_SSSD_AD=example.com` on the RPM command to add a missing mapping and restart an active SSSD in the same transaction. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权).
 
-## `v1.1.0-preview` highlights
+## `v1.1.1-preview` highlights
 
-- **`RedirectDrawAutomatic` & top-level `XBL1` native GPU layers**: implicit depth-32 and auto-redirected top-level depth-24 child windows are enrolled in `XBL1` (`opaque = true` / `PictOpSrc` parity), giving zero root readback on drags, `DoGetImage`/`ProcShmGetImage` overlay compatibility, and seamless flush & unredirect on fallback or external compositor takeover.
-- **Multi-stream QUIC & ephemeral `PREVIEW_FRAME` (`tag = 4`)**: hop-by-hop bit 31 negotiation splits Stream 0 (`High` + 8 B dep) and Stream 1 (`Bulk` + 16 B dep + `preview_floor`), plus server→client `open_uni()` (`max_concurrent_uni_streams`: client 4, server 0) with `RESET_STREAM(1)` cancellation and non-renewing `Receipt` drain watermark filtering stale buffered previews before `Resize`/`Detach`/`SetShadowAccess` replies. Pure previews split into `tag = 4` + paired zero-op `FRAME` marker, `Desktop::apply_ephemeral_preview` (`preview_overlay` + `visible_revision` cache invalidation), and `View::advance_or_preview`.
-- **Streaming Zstd, safe SIMD & LCD subpixel glyphs**: `ZSTD_STREAM` / `ZSTD_STREAM_RESET` (512 KiB `window_log = 19`), safe `[u8; 32]` auto-vectorized micro-kernels, `MIT-SHM` `64×64` dirty-tile filter (`xb_shm_put_image_fast`), and XRender `A8R8G8B8` LCD subpixel component-alpha glyphs (`width | 0x80`, `FEAT_V11_GRAPHICS_STREAM = 1 << 23`, `NEGOTIATE = 0xffffff`).
-- **Windows DXGI `Waitable SwapChain` & launcher/GDI fixes**: `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(1)` (strict 1:1 `WAIT_OBJECT_0` semaphore discipline, `WAIT_TIMEOUT` 16 ms retry, `ResizeBuffers` flag preservation, fallback to non-waitable, zero static `d3d11`/`dxgi`/`d3dcompiler_47` PE imports), plus the `05a1676`/`f3a6caf` Windows/RDP launcher release, GDI black-paint recovery, and D3D11 hardware probing. **Wire bump: `NEGOTIATE = 0xffffff` is not compatible with `1.0.0` (`0x7fffff`); upgrade all peers together.**
+- **Expanded `XBL1` layer & capture capacity (`FEAT_V111_LAYER_CAPACITY = 1 << 24`)**: raises `MAX_LAYERS` / `XB_MAX_COMPOSITE_LAYERS` from `16` to **`32`**, `MAX_LAYER_DROPS` from `64` to **`128`**, `MAX_CAPTURE_RESOURCES` / `XB_RESOURCE_BUDGET` from `128 MiB` to **`256 MiB`** (`MAX_RESOURCES = 272 MiB`), and `MAX_BODY` / `MAX_WIRE_BODY` from `72 MiB` to **`192 MiB`** so heavy multi-window and 4K / dual-4K `RESET` scenes stay on GPU layers. **Wire bump: `NEGOTIATE = 0x1ffffff` is not compatible with `1.1.0` (`0xffffff`) or `1.0.0` (`0x7fffff`); upgrade all peers together.**
+- **CLI ergonomics (`PATH` & `man1` manual pages)**: `.deb` / `.rpm` packages now expose `/usr/bin/xb-restart-self` directly on `$PATH` and install `xb-server(1)`, `xb-client(1)`, `xb-restart-self(1)`, and `xb-replay(1)` under `/usr/share/man/man1/` (portable tarballs include `man/man1/*.1`).
+- **Retains all `v1.1.0` capabilities**: `RedirectDrawAutomatic` top-level `XBL1` GPU layers, multi-stream QUIC & ephemeral `PREVIEW_FRAME` (`tag = 4`), 512 KiB streaming Zstd, safe SIMD kernels, `MIT-SHM` `64×64` dirty-tile filter, LCD subpixel glyphs, DXGI `Waitable SwapChain(latency=1)`, and launcher/GDI recovery (`05a1676` / `f3a6caf`).
 
 ## Enterprise and cluster features
 

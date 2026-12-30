@@ -5,7 +5,7 @@ X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可�
 对应源码请以本构建发布者随下载提供的源码及构建说明为准，用 BUILD.txt 核对版本。
 项目仓库 https://github.com/otpaipai/X-Bridge
 
-本版基于 XBR2 协议并新增 FEAT_V11_GRAPHICS_STREAM（NEGOTIATE = 0xffffff，不兼容 1.0.0 的 0x7fffff 与旧版 XBR1），请配套使用同一批 1.1.0 Linux 和 Windows 包（升级说明见 docs/deployment.md 第 5 节）。
+本版基于 XBR2 协议并新增 FEAT_V111_LAYER_CAPACITY（NEGOTIATE = 0x1ffffff，不兼容 1.1.0 的 0xffffff、1.0.0 的 0x7fffff 与旧版 XBR1；XBL1 上限 32 层 / 256 MiB，MAX_BODY = 192 MiB），请配套使用同一批 1.1.1 Linux 和 Windows 包（升级说明见 docs/deployment.md 第 5 节）。
 解压后启动 xb-viewer.exe。原生直连使用主机和端口（默认 14500），支持填写 quic://host.example:14500 启用可选多流原生 QUIC（ALPN xbr2，TLS 1.3，支持可取消单向临时 PREVIEW_FRAME）。
 xb-viewer.exe 采用动态加载的自适应 Direct3D 11 / DXGI GPU 呈现器（零静态 d3d11/dxgi/d3dcompiler_47 导入，启用 DXGI Waitable SwapChain / 最大帧延迟 1，支持硬件 XBL1 窗口层合成、1D 滤波 LUT 与 Present1 脏区呈现；软件环境自动回退 GDI）。
 支持直接输入账号口令登录：勾选“记住并配对此电脑”可在本机自动生成设备证书并完成配对（下次免密直连），

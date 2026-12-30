@@ -98,7 +98,7 @@ Win32 的输入与图形走同一条双向主连接。发送端只在写一条�
 | 默认 | 已知根画面的填充、整组有效的 CopyArea 和窗口位移 | 不确定的整组由当前像素替代 |
 | `--split` | 按同一份复制前源区域拆分有效与无效部分 | 限制额外矩形数量，碎片过多时保守补图 |
 | `--layers` | 加入本机窗口树，尝试恢复以前见过的背景 | 服务端和客户端各一屏。仅在当前补图逐字节相等后替换为 Copy。节省网络，仍需读回 |
-| `--pixmaps` | 从已显示区域构建离屏副本，在有效区域内平移和跨图复制 | 最多 128 个画布和 `XB_RESOURCE_BUDGET` = 128 MiB 图像（开启 `--layers` 时扣除一屏后饱和计算），服务端只维护身份和失效区域。命中可以跳过读回 |
+| `--pixmaps` | 从已显示区域构建离屏副本，在有效区域内平移和跨图复制 | 最多 128 个画布和 `XB_RESOURCE_BUDGET` = 256 MiB 图像（开启 `--layers` 时扣除一屏后饱和计算），服务端只维护身份和失效区域。命中可以跳过读回 |
 | `--raster` | 已约简的逻辑运算、可验证的单像素点和线，保留裁剪时的误差 | 不支持的混合请求整体补图，详见 [P5](benchmarks/p5.md) |
 | `--masks` | 可见核心字形和从完整补图证明的二色图案 | 帧内去重后按完整位图跨帧复用，历史字典最多 1024 项、16384 行。中文 XRender 结果按像素发送，早期帧内对照见 [P6](benchmarks/p6.md) |
 
@@ -161,7 +161,7 @@ Xpra 参考模块见[计划第 8 节](../PLAN.md#8-建议仓库结构与可复�
 ### Phase 2 / v1.1 原生图形：字形缓存与 `XBL1` 窗口层
 
 - **XRender 8-bit A8 与 LCD 亚像素字形缓存**：服务端与定制 `Xvfb` 提取 XRender 8 位灰度覆盖度字形，并在 `v1.1.0`（`FEAT_V11_GRAPHICS_STREAM`）新增 `A8R8G8B8` LCD 亚像素组件 Alpha 字形（`DefineAlphaGlyph` `width | 0x80`），经 `Op::DefineAlphaGlyph`（12）写入 4096 项字典（`MAX_ALPHA_GLYPHS = 4096`，单字形边长 `1..=64`），再以 `Op::GlyphRun`（13）携带紧包围盒裁剪框与字形位置列表下发。客户端与 `xb-replay` 使用精确的 Pixman `UN8` 舍入公式执行 `PictOpOver`，避免把重复出现的抗锯齿及次像素文字作为大块像素反复上传。
-- **Composite `RedirectDrawManual` 与 `RedirectDrawAutomatic` 原生 `XBL1` 窗口层**：当未检测到外部合成器接管时，Xvfb 将顶层 `RedirectDrawManual` `ARGB32` 窗口、隐式 depth-32 窗口以及自动重定向（`RedirectDrawAutomatic`）的顶层 depth-24 子窗口均纳入 `XBL1` 原生 GPU 层（depth-24 自动重定向层标记 `opaque = true`，与 `PictOpSrc` 语义一致），使用与根/捕获/缓存空间严格不相交的编号（`LAYER_ID_BASE = 193`，最多 `MAX_LAYERS = 16` 层），通过 `Op::CreateLayer`（14）、`Op::UpdateLayer`（15）、`Op::DropLayer`（16）和 `Op::SetScene`（17）驱动。窗口移动仅更新 `SetScene` 坐标与 `XShape` `borderSize` 裁剪矩形，**实现拖动零根画面读回**，同时保持 `DoGetImage` / `ProcShmGetImage` 叠加读取兼容性；变化唤醒（`ARM_WAKE = 64`）覆盖窗口层更新。外部合成器存在、超出 16 层或资源预算时无缝刷新（flush）并取消重定向，平滑回退到根画面路径。
+- **Composite `RedirectDrawManual` 与 `RedirectDrawAutomatic` 原生 `XBL1` 窗口层**：当未检测到外部合成器接管时，Xvfb 将顶层 `RedirectDrawManual` `ARGB32` 窗口、隐式 depth-32 窗口以及自动重定向（`RedirectDrawAutomatic`）的顶层 depth-24 子窗口均纳入 `XBL1` 原生 GPU 层（depth-24 自动重定向层标记 `opaque = true`，与 `PictOpSrc` 语义一致），使用与根/捕获/缓存空间严格不相交的编号（`LAYER_ID_BASE = 193`，最多 `MAX_LAYERS = 32` 层），通过 `Op::CreateLayer`（14）、`Op::UpdateLayer`（15）、`Op::DropLayer`（16）和 `Op::SetScene`（17）驱动。窗口移动仅更新 `SetScene` 坐标与 `XShape` `borderSize` 裁剪矩形，**实现拖动零根画面读回**，同时保持 `DoGetImage` / `ProcShmGetImage` 叠加读取兼容性；变化唤醒（`ARM_WAKE = 64`）覆盖窗口层更新。外部合成器存在、超出 32 层或资源预算时无缝刷新（flush）并取消重定向，平滑回退到根画面路径。
 
 ### Phase 3 / v1.1 能力：多流 QUIC、临时 `PREVIEW_FRAME`、流式 Zstd 与 VirtualGL
 
@@ -198,4 +198,4 @@ Xpra 参考模块见[计划第 8 节](../PLAN.md#8-建议仓库结构与可复�
 
 ## 能力边界
 
-实验探针限定小端、单屏、24 位真彩根屏幕（支持最多 16 个 `RedirectDrawManual` / `RedirectDrawAutomatic` `XBL1` 原生窗口层）、32 位存储。离线标记仅用于隔离测试。实时改尺寸仅限服务端预留范围。部分平面和 XOR 已在约简后的实色及线段子集验证；XRender 8-bit A8 及 `A8R8G8B8` LCD 亚像素组件 Alpha 字形已通过字典与 `GlyphRun` 精确复现（Pixman `UN8` 舍入）。`MIT-SHM` PutImage 通过 `xb_shm_put_image_fast` `64×64` 脏瓦片预过滤降低无效比对开销，复杂线型和任意非实色绘制仍主要依赖最终像素补图（拥塞时可先发 `PreviewPatch` / 临时 `PREVIEW_FRAME`，80 ms 后无损收敛）。GLX 硬件加速通过 `profiles.d` 的 `opengl=auto|vgl|software` 按需接入 VirtualGL。映射内存的任意直接修改、软件光标、同一扩展请求内部的混合读写和意外 X Server 重置尚无通用正确性证明。线上桌面必须先用经过核对的像素路径，再单独启用已验证的操作。隐藏内容、其他用户资源及未初始化的内存不能通过推测性图像读取进入网络。
+实验探针限定小端、单屏、24 位真彩根屏幕（支持最多 32 个 `RedirectDrawManual` / `RedirectDrawAutomatic` `XBL1` 原生窗口层）、32 位存储。离线标记仅用于隔离测试。实时改尺寸仅限服务端预留范围。部分平面和 XOR 已在约简后的实色及线段子集验证；XRender 8-bit A8 及 `A8R8G8B8` LCD 亚像素组件 Alpha 字形已通过字典与 `GlyphRun` 精确复现（Pixman `UN8` 舍入）。`MIT-SHM` PutImage 通过 `xb_shm_put_image_fast` `64×64` 脏瓦片预过滤降低无效比对开销，复杂线型和任意非实色绘制仍主要依赖最终像素补图（拥塞时可先发 `PreviewPatch` / 临时 `PREVIEW_FRAME`，80 ms 后无损收敛）。GLX 硬件加速通过 `profiles.d` 的 `opengl=auto|vgl|software` 按需接入 VirtualGL。映射内存的任意直接修改、软件光标、同一扩展请求内部的混合读写和意外 X Server 重置尚无通用正确性证明。线上桌面必须先用经过核对的像素路径，再单独启用已验证的操作。隐藏内容、其他用户资源及未初始化的内存不能通过推测性图像读取进入网络。

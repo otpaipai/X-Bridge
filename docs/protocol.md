@@ -31,7 +31,7 @@
 | 0 | 4 bytes | ASCII `XBR2` |
 | 4 | u16 | 协议版本 2（`VERSION = 2`） |
 | 6 | u16 | 消息类型 |
-| 8 | u32 | 长度字段：低 30 位为分片长度（编码上限 `MAX_BODY` = 72 MiB，握手后受双向 `neg.max_body = min(本端, 对端)` 约束），位 30 为 `WIRE_CHUNK_MORE`，位 31 为 `WIRE_LANE_BULK` |
+| 8 | u32 | 长度字段：低 30 位为分片长度（编码上限 `MAX_BODY` = 192 MiB，握手后受双向 `neg.max_body = min(本端, 对端)` 约束），位 30 为 `WIRE_CHUNK_MORE`，位 31 为 `WIRE_LANE_BULK` |
 | 12 | u32 | 标志，原始绘图消息为 0 |
 | 16 | u64 | 接入代次 epoch，绘图阶段非零 |
 | 24 | u64 | 帧号 frame，绘图阶段非零 |
@@ -124,7 +124,7 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 
 ### 能力协商
 
-基础能力集合已统一为 `MIN_COMPAT_FEATURES = NEGOTIATE = 0xffffff`（`v1.0.0` 为 `0x7fffff`，`v1.1.0` 新增 `FEAT_V11_GRAPHICS_STREAM = 1 << 23`；包含 `BASE_FEATURES = 0x1fff` 与下列全部扩展位，不再保留 v0.6–v0.9 局部能力子集兼容）：`0x01` 包含基础指令和无损实时帧，`0x02` 为 Logic、Line，`0x04` 为 DefineMask、Mask，`0x08` 为 XEDA，`0x10` 为光标，`0x20` 为附加通道，`0x40` 为动态尺寸，`0x80` 为独立输入消息，`0x100` 为有界流水发送，`0x200` 为无损 Scroll，`0x400` 为下载限速，`0x800` 为 Zstd 与可逆行内字节差分帧编码，`0x1000` 为跨帧掩码引用。可选能力位定义如下（`XBR2` 下全部为必选基线）：
+基础能力集合已统一为 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x1ffffff`（`v1.0.0` 为 `0x7fffff`，`v1.1.0` 为 `0xffffff`，`v1.1.1` 新增 `FEAT_V111_LAYER_CAPACITY = 1 << 24`；包含 `BASE_FEATURES = 0x1fff` 与下列全部扩展位，不再保留 v0.6–v0.9 局部能力子集兼容）：`0x01` 包含基础指令和无损实时帧，`0x02` 为 Logic、Line，`0x04` 为 DefineMask、Mask，`0x08` 为 XEDA，`0x10` 为光标，`0x20` 为附加通道，`0x40` 为动态尺寸，`0x80` 为独立输入消息，`0x100` 为有界流水发送，`0x200` 为无损 Scroll，`0x400` 为下载限速，`0x800` 为 Zstd 与可逆行内字节差分帧编码，`0x1000` 为跨帧掩码引用。可选能力位定义如下（`XBR2` 下全部为必选基线）：
 
 | 位 | 名称 | 引入版本 | 内容 |
 |---|---|---|---|
@@ -139,10 +139,11 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 | `0x200000` | `FEAT_FILE_RESUME` | 0.9.5 | 文件前缀校验与断点续传（66–71） |
 | `0x400000` | `FEAT_FILE_MANAGE` | 0.9.5 | 交换目录内的版本核对与单项操作（72–74） |
 | `0x800000` | `FEAT_V11_GRAPHICS_STREAM` | 1.1 | LCD 亚像素组件 Alpha 字形（`width | 0x80`）、512 KiB 流式 Zstd（`ZSTD_STREAM` / `ZSTD_STREAM_RESET`）与临时 `PREVIEW_FRAME`（`tag = 4`） |
+| `0x1000000` | `FEAT_V111_LAYER_CAPACITY` | 1.1.1 | `XBL1` 图层与捕获扩容：`MAX_LAYERS = 32`、`MAX_LAYER_DROPS = 128`、`MAX_CAPTURE_RESOURCES` / `XB_RESOURCE_BUDGET = 256 MiB`、`MAX_BODY = 192 MiB` |
 
 实现能力与服务端实际启用的优化开关分离。外部 QUIC 多流布局使用独立的逐跳位 31（`1 << 31`），不计入 `NEGOTIATE`。
 
-`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = NEGOTIATE = 0xffffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。`v1.0.0`（`0x7fffff`）与 `v1.1.0`（`0xffffff`）因缺失位 23 不会互通，升级时请同步更新客户端、网关与服务端。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
+`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x1ffffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。`v1.0.0`（`0x7fffff`）、`v1.1.0`（`0xffffff`）与 `v1.1.1`（`0x1ffffff`）因缺失位 23/24 不会互通，升级时请同步更新客户端、网关与服务端。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
 
 历史 `XBR1`（`0.9.x` 及更早版本）连接、`LegacyInput`、0.6.0/0.7.0 原样回显垫片以及 `connect_compatible` 重试逻辑已在 `XBR2` 中移除。旧版客户端收到 `Incompatible` 或因魔数不符断开连接，升级时请同步更新客户端、网关与服务端。
 
@@ -214,7 +215,7 @@ DLP 策略在服务端执行：禁止 s2c 时 Read 返回 Unsupported，Watch �
 
 ## 指令
 
-每条指令以 `tag, dst.id, dst.generation` 开头。根对象为 `(0,1)`。 capture 离屏表面使用 `1..129`，残余图像缓存槽使用 `129..193`（`MAX_SURFACES = 193`），Composite 原生窗口层使用独立编号空间 `LAYER_ID_BASE = 193` 起（与根、捕获和缓存严格不相交，最多 `MAX_LAYERS = 16` 层）。其余对象由服务端分配 ID 和递增代次。释放后允许重用 ID，同一重建基准内创建代次必须严格递增。恢复或重新接入时清空资源，旧对象不能跨基准复用。`rect` 是紧凑 8 字节 `x:i16,y:i16,w:u16,h:u16`。
+每条指令以 `tag, dst.id, dst.generation` 开头。根对象为 `(0,1)`。 capture 离屏表面使用 `1..129`，残余图像缓存槽使用 `129..193`（`MAX_SURFACES = 193`），Composite 原生窗口层使用独立编号空间 `LAYER_ID_BASE = 193` 起（与根、捕获和缓存严格不相交，最多 `MAX_LAYERS = 32` 层）。其余对象由服务端分配 ID 和递增代次。释放后允许重用 ID，同一重建基准内创建代次必须严格递增。恢复或重新接入时清空资源，旧对象不能跨基准复用。`rect` 是紧凑 8 字节 `x:i16,y:i16,w:u16,h:u16`。
 
 | tag | 名称 | 后续字段和语义 |
 |---:|---|---|
@@ -231,10 +232,10 @@ DLP 策略在服务端执行：禁止 s2c 时 Read 返回 Unsupported，Watch �
 | 11 | Scroll | 仅限根屏幕增量帧。`rect,dx:i32,dy:i32,key,len`，随后是原始 BGRA 或 XEDA v3 |
 | 12 | `DefineAlphaGlyph` | 仅限 `ROOT`。`index:u16, width:u8, height:u8` 及像素覆盖度。维护 4096 项字典（`MAX_ALPHA_GLYPHS = 4096`），单字形边长 1–64（`MAX_ALPHA_GLYPH_SIDE = 64`）。`width` 最高位 `0x80` 置位时（`v1.1.0` `FEAT_V11_GRAPHICS_STREAM`）表示 XRender `A8R8G8B8` LCD 亚像素组件 Alpha 字形（每像素 3/4 字节通道覆盖度），否则为 8-bit A8 灰度覆盖度 |
 | 13 | `GlyphRun` | `dst` 可为 `ROOT` 或窗口层。紧凑紧包围盒裁剪 `rect`, `fg:u32`（24 位 RGB）, `count:u16`（最多 `MAX_GLYPH_RUN = 4096`），后接 count 项 `index:u16, x:i16, y:i16`。逐字形按 Pixman `UN8` 舍入语义执行 `PictOpOver` |
-| 14 | `CreateLayer` | `dst` 为窗口层句柄（`id >= LAYER_ID_BASE = 193`），`w:u16, h:u16, opaque:u8`。创建最多 16 个（`MAX_LAYERS = 16`）`ARGB32` 窗口层 |
+| 14 | `CreateLayer` | `dst` 为窗口层句柄（`id >= LAYER_ID_BASE = 193`），`w:u16, h:u16, opaque:u8`。创建最多 32 个（`MAX_LAYERS = 32`）`ARGB32` 窗口层 |
 | 15 | `UpdateLayer` | `dst` 为窗口层句柄，紧凑 `rect`, `len:u32` 及原始预乘 ARGB32（`len == 0`）或 XEDA v3 字节（`len > 0`） |
 | 16 | `DropLayer` | 释放指定窗口层句柄及对应纹理资源 |
-| 17 | `SetScene` | 仅限 `ROOT`。`count:u16`（最多 16），后接各层 `LayerPlacement`（句柄、`x:i16, y:i16`、`opacity:u8`、`clip_count:u16` 最多 `MAX_SCENE_CLIPS = 64` 个 `ROOT` 坐标裁剪 `rect`）。按自底向上顺序合成，`XShape` 异形窗口由 `borderSize` 裁剪，窗口移动零根画面读回 |
+| 17 | `SetScene` | 仅限 `ROOT`。`count:u16`（最多 32），后接各层 `LayerPlacement`（句柄、`x:i16, y:i16`、`opacity:u8`、`clip_count:u16` 最多 `MAX_SCENE_CLIPS = 64` 个 `ROOT` 坐标裁剪 `rect`）。按自底向上顺序合成，`XShape` 异形窗口由 `borderSize` 裁剪，窗口移动零根画面读回 |
 | 18 | `PreviewPatch` | Phase 3 双层渐进帧。`dst` 可为 `ROOT` 或窗口层。紧凑 `rect`, `sample_w:u16, sample_h:u16`（须为 `ceil(w/2) × ceil(h/2)`）, `len:u32` 及原始或 XEDA v3 半分辨率像素。拥塞或高抖动下且边长 ≥ 128 px 时先发预览，80 ms 空闲后（防饿死定时器）自动下发精确无损 `Patch` 收敛 |
 
 [Scroll](../crates/protocol/src/scroll.rs) 在当前指令执行前取源。dx 和 dy 恰有一个非零，绝对值分别小于矩形宽和高。对矩形内每个目标像素 (x,y)，若 (x+dx,y+dy) 仍在该矩形内且解码像素等于本条指令的 24 位 RGB 标记色 key，就复制该源像素。其余像素全按字面写入，包含露出边缘上的标记色。整条指令共用同一快照，至少有一处真实引用。禁止 base=0、越界、非根目标、非不透明像素和高位非零的 key。
@@ -245,11 +246,11 @@ len=0 时载荷长度为 4×宽×高。len>0 时载荷恰为 len 个 XEDA v3 字
 
 [掩码字典](../crates/protocol/src/masks.rs)独立于离屏画布。每次完整重建时清空，下一写入槽归零。处理增量时，历史槽在整帧内保持只读。全部绘制成功后，双方按本帧实际传输的定义顺序入队。宽度和所有行逐位相同的已有条目保持原位。若加入新条目会超过 1024 个或 16384 行，先从最早写入的条目开始逐个淘汰，直到两项都能满足。新条目从队尾顺序写入，槽号到 1023 后回绕。命中不调整顺序。Idle 不入队，失效后必须用完整画面重建。
 
-[XEDA v3 编解码器](../crates/image-codec/src/lib.rs)（魔数 `b"XEDA\x03\x00"`）使用单遍融合 `64 × 64` 瓦片扫描器：带戳（stamp）256 色哈希调色板（`PALETTE_SLOTS = 1024`，免除每瓦片 4 KiB 清零）、Alpha 剥离 BGR（`ALPHA_NONE = 0x00`）/ 常量 Alpha（`ALPHA_CONST = 0x40`）/ 可变 Alpha 平面（`ALPHA_PLANE = 0x80`）、平滑度门控的 `PLANAR_RCT`（类型 `7`，`Y=G, U=B-G, V=R-G` 配 `None`/`Left`/`Up` 行预测）、`u64` 8 像素批处理位打包与解包，以及 `>= 512 × 512` 且瓦片数 `>= 16` 时的确定性 `std::thread::scope` 并行超瓦片（至多 8 线程）。所有 Patch、`UpdateLayer`、`PreviewPatch` 和 XEDA 展开字节合计不超过 `MAX_BODY`（72 MiB）。整帧仍可套一次 LZ4 或 Zstd。
+[XEDA v3 编解码器](../crates/image-codec/src/lib.rs)（魔数 `b"XEDA\x03\x00"`）使用单遍融合 `64 × 64` 瓦片扫描器：带戳（stamp）256 色哈希调色板（`PALETTE_SLOTS = 1024`，免除每瓦片 4 KiB 清零）、Alpha 剥离 BGR（`ALPHA_NONE = 0x00`）/ 常量 Alpha（`ALPHA_CONST = 0x40`）/ 可变 Alpha 平面（`ALPHA_PLANE = 0x80`）、平滑度门控的 `PLANAR_RCT`（类型 `7`，`Y=G, U=B-G, V=R-G` 配 `None`/`Left`/`Up` 行预测）、`u64` 8 像素批处理位打包与解包，以及 `>= 512 × 512` 且瓦片数 `>= 16` 时的确定性 `std::thread::scope` 并行超瓦片（至多 8 线程）。所有 Patch、`UpdateLayer`、`PreviewPatch` 和 XEDA 展开字节合计不超过 `MAX_BODY`（192 MiB）。整帧仍可套一次 LZ4 或 Zstd。
 
 Line 的主轴长度 M 为两增量绝对值的最大值，次轴长度 m 为较小者。每画一个点后，前进一格主轴并将误差加 2m。若结果大于等于零，再前进一格次轴并减 2M。方向由增量符号决定。初始误差来自 Xorg 光栅化位置，非退化线限制在 [−2M, −1]。画点数已经计入端点和裁剪。坐标增量绝对值至多 65535，点数为 1 至 min(M + 1, 8192)。首末点和整帧预算在写入前核对。折线交点和重复绘制不能合并。
 
-每帧最多 4096 项（`MAX_OPS`），Copy 按矩形个数计。单边最多 8192，根屏幕面积最多 `MAX_PIXELS` = 7680 × 2160 像素，离屏最多 192 个（其中捕获与窗口层使用 1 至 128、预算 `MAX_CAPTURE_RESOURCES` = 128 MiB，服务端可选的残余图像缓存使用 129 至 192、独立预算 `MAX_CACHE_RESOURCES` = 16 MiB），客户端离屏存活总量及单帧新建量各不超过 `MAX_RESOURCES` = 144 MiB。单帧绘制不超过 16 倍最大屏幕面积，多框同图快照最多一份最大屏幕。逐项检查后才执行。
+每帧最多 4096 项（`MAX_OPS`），Copy 按矩形个数计。单边最多 8192，根屏幕面积最多 `MAX_PIXELS` = 7680 × 2160 像素，离屏最多 192 个（其中捕获与窗口层使用 1 至 128、预算 `MAX_CAPTURE_RESOURCES` = 256 MiB，服务端可选的残余图像缓存使用 129 至 192、独立预算 `MAX_CACHE_RESOURCES` = 16 MiB），客户端离屏存活总量及单帧新建量各不超过 `MAX_RESOURCES` = 272 MiB。单帧绘制不超过 16 倍最大屏幕面积，多框同图快照最多一份最大屏幕。逐项检查后才执行。
 
 ## Linux 本地采集槽 XBC1
 
@@ -257,7 +258,7 @@ Line 的主轴长度 M 为两增量绝对值的最大值，次轴长度 m 为较
 
 实时端保留序号 0 作尺寸请求，第二个 u32 低 16 位为宽，高 16 位为高。仅在槽空闲时接受，返回同一尺寸值表示成功。背板和槽按管理员设置的容量分配，Xvfb 在原步幅内通过 RandR 改变可见根屏幕，应用仅看到当前模式。新尺寸迫使下一张图无损重建。
 
-C 侧与 Rust 共享的上限集中在 [xb_abi_limits.h](../xserver/xb_abi_limits.h)：`XB_MAX_SIDE` = 8192、`XB_MAX_PIXELS` = 7680 × 2160、`XB_MAX_OPS` = 4096、`XB_MAX_CAPTURE_SURFACES` = 129（含根）、`XB_RESOURCE_BUDGET` = 128 MiB，必须与 `crates/protocol/src/lib.rs` 中的同名常量保持一致。`--pixmaps` 的离屏预算为 `XB_RESOURCE_BUDGET`；同时开启 `--layers` 时先为背景缓存预留一屏（宽 × 高 × 4），剩余预算按饱和减法计算，屏幕过大时为 0 而不会下溢。
+C 侧与 Rust 共享的上限集中在 [xb_abi_limits.h](../xserver/xb_abi_limits.h)：`XB_MAX_SIDE` = 8192、`XB_MAX_PIXELS` = 7680 × 2160、`XB_MAX_OPS` = 4096、`XB_MAX_CAPTURE_SURFACES` = 129（含根）、`XB_RESOURCE_BUDGET` = 256 MiB、`XB_MAX_COMPOSITE_LAYERS` = 32，必须与 `crates/protocol/src/lib.rs` 中的同名常量保持一致。`--pixmaps` 的离屏预算为 `XB_RESOURCE_BUDGET`；同时开启 `--layers` 时先为背景缓存预留一屏（宽 × 高 × 4），剩余预算按饱和减法计算，屏幕过大时为 0 而不会下溢。
 
 单个槽含 128 字节首部、4096 × 48 字节记录区、最多一屏的原始像素和可选扩展。各扩展独立预留容量。有效补图之后依次紧排 XBG1 窗口树、字形掩码和 XBD1 诊断数据，缺省项占零字节。生产者在 DIX 线程同步完成最终局部读取，填好元数据后以 release 发布非零 ready。消费者核对序号及各段长度并复制有效内容，写零交还。忙时生产者不改动已发布内容，仅增加独立损失计数，下一次成功发布必须重建。生产者不等待网络确认。
 

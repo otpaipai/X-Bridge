@@ -156,10 +156,10 @@ fn c_abi_limits_header_matches_rust_protocol() {
         defs.get("XB_MAX_COMPOSITE_LAYERS").copied(),
         Some(xb_protocol::MAX_LAYERS as u64)
     );
-    // Sanity check 7680x2160 underlay leaves > 64 MiB for pixmaps in 128 MiB budget.
+    // Sanity check 7680x2160 underlay leaves > 192 MiB for pixmaps in 256 MiB budget.
     let underlay = MAX_PIXELS * 4;
-    assert_eq!(MAX_CAPTURE_RESOURCES, 128 * 1024 * 1024);
-    assert!(MAX_CAPTURE_RESOURCES - underlay > 64 * 1024 * 1024);
+    assert_eq!(MAX_CAPTURE_RESOURCES, 256 * 1024 * 1024);
+    assert!(MAX_CAPTURE_RESOURCES - underlay > 192 * 1024 * 1024);
 }
 
 #[test]

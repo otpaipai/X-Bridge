@@ -390,7 +390,7 @@ fn set_scene_leaves_root_untouched_zero_copy_when_empty_and_handles_overlapping_
 fn layer_limits_budget_generation_opaque_and_dangling_scene_reject_atomically() {
     let (mut d, _) = baseline([0, 0, 0, 255]);
 
-    // Create MAX_LAYERS (16) layers, then reject the 17th.
+    // Create MAX_LAYERS (32) layers, then reject the 33rd.
     let mut ops = Vec::new();
     for i in 0..MAX_LAYERS {
         ops.push(Op::CreateLayer {
@@ -531,14 +531,14 @@ fn layer_limits_budget_generation_opaque_and_dangling_scene_reject_atomically() 
                         id: 301,
                         generation: 101,
                     },
-                    size: Size { w: 4096, h: 4096 }, // +64 MiB = 126.5 MiB
+                    size: Size { w: 8192, h: 4096 }, // +128 MiB = 190.5 MiB
                 },
                 Op::Create {
                     dst: Handle {
                         id: 302,
                         generation: 102,
                     },
-                    size: Size { w: 4096, h: 2048 }, // +32 MiB = 158.5 MiB > MAX_RESOURCES (144 MiB)
+                    size: Size { w: 6144, h: 4096 }, // +96 MiB = 286.5 MiB > MAX_RESOURCES (272 MiB)
                 },
             ]
         )),

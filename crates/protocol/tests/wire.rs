@@ -826,30 +826,20 @@ fn estimate_frame_body_bytes_bounds_encoded_size_and_enforces_limit() {
     assert_eq!(check_frame_body_limit(&phase2, est2 - 1), Err(Error::Limit));
     assert!(MAX_BODY >= est2);
 
-    // Three 3840x2160 UpdateLayer ops exceed MAX_BODY (72 MiB) cleanly without overflow.
+    // Seven 3840x2160 UpdateLayer ops exceed MAX_BODY (192 MiB) cleanly without overflow.
     let big_rect = Size { w: 3840, h: 2160 }.full();
     let big_data = vec![0u8; 3840 * 2160 * 4];
     let oversized = Frame {
         stamp: Stamp { epoch: 2, frame: 3 },
         base: 2,
         size: Size { w: 3840, h: 2160 },
-        ops: vec![
-            Op::UpdateLayer {
+        ops: (0..7)
+            .map(|_| Op::UpdateLayer {
                 layer,
                 rect: big_rect,
                 data: big_data.clone(),
-            },
-            Op::UpdateLayer {
-                layer,
-                rect: big_rect,
-                data: big_data.clone(),
-            },
-            Op::UpdateLayer {
-                layer,
-                rect: big_rect,
-                data: big_data,
-            },
-        ],
+            })
+            .collect(),
     };
     assert!(estimate_frame_body_bytes(&oversized).unwrap() > MAX_BODY);
     assert_eq!(

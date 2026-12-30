@@ -318,23 +318,25 @@ static void resources(void)
     XFreePixmap(d, huge);
     barrier("over-budget");
 
-    /* Three 49 MiB objects in a 128 MiB budget, but little physical memory.
-     * A refreshed before C displaces B. B then comes back with a new id. */
-    Pixmap large[3];
-    for (int i=0; i<3; i++) {
-        large[i] = XCreatePixmap(d, root, 3584, 3584, 24);
-        fill(large[i], 0, 0, 113, 93, 0x145638 + i * 0x301020);
+    /* Five 56.25 MiB objects in a 256 MiB budget (4 fit = 225 MiB, 5th evicts).
+     * Refresh A before E displaces B. B then comes back and displaces C. */
+    Pixmap large[5];
+    for (int i=0; i<5; i++) {
+        large[i] = XCreatePixmap(d, root, 3840, 3840, 24);
+        fill(large[i], 0, 0, 113, 93, 0x145638 + i * 0x181014);
     }
-    copy(large[0], root, 0, 0, 113, 93, X, Y);
     copy(large[1], root, 0, 0, 113, 93, X+150, Y);
+    copy(large[2], root, 0, 0, 113, 93, X+450, Y);
+    copy(large[3], root, 0, 0, 113, 93, X+600, Y);
+    copy(large[0], root, 0, 0, 113, 93, X, Y);
     barrier("budget-a-b");
     copy(large[0], root, 0, 0, 113, 93, X, Y);
-    copy(large[2], root, 0, 0, 113, 93, X+300, Y);
+    copy(large[4], root, 0, 0, 113, 93, X+300, Y);
     barrier("evict-b");
     copy(large[0], root, 0, 0, 113, 93, X, Y);
     copy(large[1], root, 0, 0, 113, 93, X+150, Y);
     barrier("return-b");
-    for (int i=0; i<3; ++i)
+    for (int i=0; i<5; ++i)
         XFreePixmap(d, large[i]);
     barrier("budget-released");
 
@@ -799,16 +801,16 @@ int main(int argc, char **argv)
         barrier("work-overflow");
         copy(root, root, 0, 0, 50, 50, 32, 12);
         barrier("after-overflow");
-        /* Hit the 128 MiB transaction allocation limit exactly, then
+        /* Hit the 256 MiB transaction allocation limit exactly, then
          * exceed it. Only one 16 MiB object is alive at any time. */
-        for (unsigned count = 8; count <= 9; ++count) {
+        for (unsigned count = 16; count <= 17; ++count) {
             for (unsigned i = 0; i < count; ++i) {
                 Pixmap p=XCreatePixmap(d,root,2048,2048,24);
                 fill(p,0,0,12,12,random32() >> 8);
                 XFreePixmap(d,p);
             }
             fill(root,1,1,10,10,0xcad123 + count);
-            barrier(count == 8 ? "allocation-limit" : "allocation-overflow");
+            barrier(count == 16 ? "allocation-limit" : "allocation-overflow");
         }
         fill(root,5,7,20,20,0xedacba);
         barrier("after-allocation");

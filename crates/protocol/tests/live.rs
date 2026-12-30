@@ -158,10 +158,11 @@ fn indexed_patch_roundtrips_and_has_a_cumulative_expansion_bound() {
         tile.extend([0, 0, 0, 0]);
     }
     hostile.body.truncate(8);
-    for i in [size.w, size.h, 5] {
+    // 13 * (2048 * 2048 * 4) = 208 MiB > MAX_BODY (192 MiB).
+    for i in [size.w, size.h, 13] {
         hostile.body.extend(i.to_le_bytes());
     }
-    for _ in 0..5 {
+    for _ in 0..13 {
         for i in [10u32, 0, 1] {
             hostile.body.extend(i.to_le_bytes());
         }

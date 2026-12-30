@@ -77,7 +77,7 @@ TAG = dict(
     PAYLOADDIGEST=5092, PAYLOADDIGESTALGO=5093,
 )
 SHA256_ALGO = 8
-RPMFILE_CONFIG, RPMFILE_NOREPLACE = 1, 16
+RPMFILE_CONFIG, RPMFILE_DOC, RPMFILE_NOREPLACE = 1, 2, 16
 CONFIG_FLAGS = RPMFILE_CONFIG | RPMFILE_NOREPLACE  # 17
 SENSE_LESS, SENSE_GREATER, SENSE_EQUAL = 2, 4, 8
 SENSE_GE = SENSE_GREATER | SENSE_EQUAL
@@ -219,7 +219,12 @@ def collect_files(stage: Path, epoch: int) -> list[dict]:
     for f in files:
         f['mtime'] = epoch
         f['path'] = '/' + f['name']
-        f['flags'] = CONFIG_FLAGS if f['path'].startswith('/etc/') and stat.S_ISREG(f['mode']) else 0
+        if f['path'].startswith('/etc/') and stat.S_ISREG(f['mode']):
+            f['flags'] = CONFIG_FLAGS
+        elif f['path'].startswith(('/usr/share/doc/', '/usr/share/man/')) and stat.S_ISREG(f['mode']):
+            f['flags'] = RPMFILE_DOC
+        else:
+            f['flags'] = 0
     files.sort(key=lambda f: f['path'])
     return files
 

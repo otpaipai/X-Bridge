@@ -301,11 +301,20 @@ fn bounds_and_work_are_checked_before_allocating() {
             Err(Error::Bounds)
         );
     }
-    let huge = Op::Create {
-        dst: P,
-        size: Size { w: 8192, h: 8192 },
-    };
-    assert_eq!(d.clone().apply(&frame(2, vec![huge])), Err(Error::Limit));
+    let huge = vec![
+        Op::Create {
+            dst: P,
+            size: Size { w: 8192, h: 8192 },
+        },
+        Op::Create {
+            dst: Handle {
+                id: 2,
+                generation: 3,
+            },
+            size: Size { w: 4096, h: 2048 },
+        },
+    ];
+    assert_eq!(d.clone().apply(&frame(2, huge)), Err(Error::Limit));
     let patch = Op::Patch {
         dst: ROOT,
         rect: rect(0, 0, 1, 1),

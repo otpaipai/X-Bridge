@@ -2,6 +2,7 @@
 """Verify the current release's archives and installed trees. Use versions.py for older releases."""
 from pathlib import Path
 import argparse
+import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -98,8 +99,20 @@ def verify_installation(root,linux):
         require('XBRIDGE_PASSWORD_AUTH=pam' in config.splitlines() and
                 '--password-auth "${XBRIDGE_PASSWORD_AUTH:-pam}"' in wrapper and
                 '--pam-check-devices' in wrapper, ('system PAM defaults',role))
-    for name in ('xb-server','xb-client','xb-replay'):
+    for name in ('xb-server','xb-client','xb-replay','xb-restart-self'):
         require(os.readlink(root/'usr/bin'/name)==f'/opt/xbridge/{name}',('command symlink',root,name))
+    groff=shutil.which('groff')
+    for cmd in ('xb-server','xb-client','xb-restart-self','xb-replay'):
+        man_gz=root/'usr/share/man/man1'/f'{cmd}.1.gz'
+        require(man_gz.is_file() and (man_gz.stat().st_mode & 0o777)==0o644,('man page mode',root,cmd))
+        raw_gz=man_gz.read_bytes()
+        require(raw_gz[4:8]==b'\0\0\0\0',('non-deterministic man gzip mtime',root,cmd))
+        man_bytes=gzip.decompress(raw_gz)
+        require(man_bytes==(opt/'man/man1'/f'{cmd}.1').read_bytes(),('man page mismatch',root,cmd))
+        require(b'@VERSION@' not in man_bytes,('unsubstituted @VERSION@ in man page',cmd))
+        if groff:
+            chk=sp.run([groff,'-man','-Tutf8','-ww','-z'],input=man_bytes,capture_output=True,timeout=10)
+            require(chk.returncode==0 and not chk.stderr,('groff warning',cmd,chk.stderr.decode('utf-8','replace')))
     units=root/'usr/lib/systemd/system'
     require(not (units/'xbridge-ingress.service').exists(),'static ingress example installed as a unit')
     require((units/'xbridge-session@.service').read_bytes()==(opt/'systemd/xbridge-session@.service').read_bytes(),

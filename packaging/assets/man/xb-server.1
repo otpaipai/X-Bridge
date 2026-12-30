@@ -1,0 +1,112 @@
+.TH XB-SERVER 1 "2026-12-30" "X-Bridge @VERSION@" "User Commands"
+.SH NAME
+xb-server \- lossless X11 remote desktop server and gateway for X-Bridge
+.SH SYNOPSIS
+.B xb-server
+.I COMMAND
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B xb-server
+manages persistent, lossless X11 desktop sessions backed by the custom capture
+.B Xvfb
+renderer and the
+.B XBR2
+wire protocol (TLS 1.3 TCP, optional multi-stream QUIC over UDP, and OpenSSH
+subsystem).
+.SH COMMANDS
+.TP
+.B serve
+Run a single-user session daemon. Opens only a private Unix domain socket unless
+.B \-\-listen
+is specified.
+.TP
+.B node
+Run a multi-user / multi-node HPC cluster gateway with privilege-separated PAM
+authentication and Mode 1 administrator shadow/assist support.
+.TP
+.B ingress
+Route authenticated native connections to existing user services.
+.TP
+.B gateway
+Fixed stdio entry point invoked by the OpenSSH
+.B xbridge
+subsystem.
+.TP
+.B init-tls
+Create a private server and client certificate set using local OpenSSL.
+.TP
+.B check-desktop
+Resolve the selected desktop session profile without starting a service or
+running scripts.
+.TP
+.B passwd
+Set or update an account password in a private PBKDF2 password file.
+.TP
+.B devices
+List or revoke paired client TLS device certificates.
+.TP
+.B list
+List active sessions directly on the local server over its Unix socket.
+.TP
+.B create
+Create a background desktop session directly on the local server.
+.TP
+.BR kill " [alias: " terminate "]"
+Terminate an idle session directly on the local server by ID, prefix, or name.
+.SH COMMON OPTIONS
+.TP
+.BI \-\-listen " ADDR:PORT"
+Bind a native TLS 1.3 listener (default gateway port is 14500).
+.TP
+.B \-\-quic
+Also listen on the same UDP port for native multi-stream QUIC (ALPN
+.BR xbr2 ).
+.TP
+.B \-\-auto-tls
+Generate or reuse a server TLS certificate automatically when no manual CA/key
+is configured.
+.TP
+.B \-\-profile eda
+Enable the recommended EDA profile (including semantic capture, scrolling
+heuristics, masks, and XBL1 layers).
+.TP
+.BI \-\-clipboard-policy " POLICY"
+Set cleanroom clipboard DLP policy:
+.BR bidirectional ", " c2s-only ", " s2c-only ", or " off .
+.TP
+.BI \-\-file-policy " POLICY"
+Set cleanroom file-transfer DLP policy:
+.BR bidirectional ", " upload-only ", " download-only ", or " off .
+.TP
+.BI \-\-audit-log " TARGET"
+Write SIEM JSON audit events with SHA-256 digests to
+.BR stderr ", " off ", or a file path."
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version and exit.
+.SH FILES
+.TP
+.I /etc/xbridge/node.env
+Environment configuration for the system multi-user gateway
+.BR xbridge-node.service .
+.TP
+.I /etc/xbridge/user.env
+Environment configuration for personal
+.B xbridge.service
+and system-managed
+.B xbridge-session@.service
+instances.
+.TP
+.I /etc/xbridge/profiles.d/*.conf
+Administrator-defined desktop profiles (for example
+.I light-eda.conf
+and
+.B opengl=auto|vgl|software
+VirtualGL settings).
+.SH SEE ALSO
+.BR xb-client (1),
+.BR xb-restart-self (1),
+.BR xb-replay (1)

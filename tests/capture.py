@@ -43,7 +43,7 @@ class Slot:
         self.masks=masks
         self.layers=layers
         # Optional XBA1 + XBL1 body and metadata, matching xb_abi_limits.h.
-        extra = (1024 + 128 * 1024 + 256) * 1024 if layers else 0
+        extra = (1024 + 256 * 1024 + 256) * 1024 if layers else 0
         os.ftruncate(self.fd, IMAGE_OFFSET + SCREEN + (MAX_TREE if tree else 0)
                      + (MAX_MASK_BYTES if masks else 0) + extra)
         fcntl.fcntl(self.fd, fcntl.F_ADD_SEALS,

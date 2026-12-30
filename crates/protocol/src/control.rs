@@ -50,6 +50,9 @@ pub const FEAT_FILE_MANAGE: u32 = 1 << 22;
 /// ephemeral `PREVIEW_FRAME` (`tag = 4`). Bit 31 remains reserved for
 /// hop-by-hop QUIC multi-stream framing.
 pub const FEAT_V11_GRAPHICS_STREAM: u32 = 1 << 23;
+/// v1.1.1 expanded XBL1 layer & capture capacity: MAX_LAYERS = 32,
+/// MAX_CAPTURE_RESOURCES = 256 MiB, MAX_BODY = 192 MiB.
+pub const FEAT_V111_LAYER_CAPACITY: u32 = 1 << 24;
 /// Control tag for `Control::QueryDesktop`.
 pub const TAG_QUERY_DESKTOP: u16 = 104;
 /// Full XBR2 feature bitset advertised by this build.
@@ -64,7 +67,8 @@ pub const NEGOTIATE: u32 = BASE_FEATURES
     | FEAT_FILE_TREE
     | FEAT_FILE_RESUME
     | FEAT_FILE_MANAGE
-    | FEAT_V11_GRAPHICS_STREAM;
+    | FEAT_V11_GRAPHICS_STREAM
+    | FEAT_V111_LAYER_CAPACITY;
 /// Minimum required peer feature mask in clean-slate XBR2 (unified with `NEGOTIATE`).
 pub const MIN_COMPAT_FEATURES: u32 = NEGOTIATE;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
@@ -2359,7 +2363,7 @@ mod tests {
     #[test]
     fn requirements_negotiate_requires_unified_xbr2_baseline() {
         let current = Requirements::local();
-        assert_eq!(current.features, 0xffffff);
+        assert_eq!(current.features, 0x1ff_ffff);
         assert_eq!(MIN_COMPAT_FEATURES, NEGOTIATE);
         assert_eq!(
             current.negotiate(&current),
@@ -2369,7 +2373,7 @@ mod tests {
             })
         );
         let with_future_bit = Requirements {
-            features: NEGOTIATE | (1 << 24),
+            features: NEGOTIATE | (1 << 25),
             max_body: 36 * 1024 * 1024,
             version: "2.0.0".into(),
         };
@@ -2386,7 +2390,13 @@ mod tests {
             version: "1.0.0".into(),
         };
         assert_eq!(current.negotiate(&v100), None);
-        for bit in 0..24u32 {
+        let v110 = Requirements {
+            features: 0xffffff,
+            max_body: 72 * 1024 * 1024,
+            version: "1.1.0".into(),
+        };
+        assert_eq!(current.negotiate(&v110), None);
+        for bit in 0..25u32 {
             let missing = Requirements {
                 features: NEGOTIATE ^ (1 << bit),
                 ..current.clone()

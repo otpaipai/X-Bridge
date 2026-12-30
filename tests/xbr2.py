@@ -10,7 +10,7 @@ Matches `crates/protocol/src/{lib,codec,control,window}.rs` and
   `WIRE_LANE_BULK = 1 << 31`, bulk tags: `FRAME` (1) and `48..=63 | 66..=74`)
 - 34-byte `window::Receipt` body (`<QBBQQQ`)
 - Compact `Rect` (`<hhHH`) and `Blit` origin (`<hh`)
-- Unified `MIN_COMPAT_FEATURES = NEGOTIATE = 0xFFFFFF`
+- Unified `MIN_COMPAT_FEATURES = NEGOTIATE = 0x1FFFFFF`
 """
 from dataclasses import dataclass
 import struct
@@ -26,7 +26,7 @@ RECEIPT = struct.Struct('<QBBQQQ')
 RECT = struct.Struct('<hhHH')
 BLIT_ORIGIN = struct.Struct('<hh')
 
-MAX_BODY = 72 * 1024 * 1024
+MAX_BODY = 192 * 1024 * 1024
 MAX_CONTROL = 65536
 WIRE_CHUNK_SIZE = 48 * 1024
 WIRE_CHUNK_MORE = 1 << 30
@@ -40,7 +40,7 @@ TAG_OPEN = 64
 TAG_RECEIPT = 65
 
 BASE_FEATURES = 0x1FFF
-NEGOTIATE = 0xFFFFFF
+NEGOTIATE = 0x1FFFFFF
 MIN_COMPAT_FEATURES = NEGOTIATE
 
 ROOT_HANDLE = (0, 1)

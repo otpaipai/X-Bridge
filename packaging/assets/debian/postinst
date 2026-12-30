@@ -62,7 +62,7 @@ if [ "$1" = "configure" ]; then
         if [ -n "${2:-}" ]; then
             active_units=$(systemctl list-units --plain --no-legend --state=active 'xbridge-session@*.service' 2>/dev/null | awk '{printf "%s%s", (NR>1 ? " " : ""), $1}')
             if [ -n "$active_units" ]; then
-                echo "xbridge: preserved running user session daemon(s) ($active_units); existing desktops stay alive and will pick up the new binary on next session daemon restart." >&2
+                echo "xbridge: preserved running user session daemon(s) ($active_units); existing desktops stay alive and will pick up the new binary on next session daemon restart (owners can run xb-restart-self from SSH after logging out)." >&2
             fi
         fi
         if systemctl is-active --quiet ssh.service 2>/dev/null; then

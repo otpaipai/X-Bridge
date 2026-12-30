@@ -69,19 +69,20 @@ def check():
             store(slot.addr, 0, 3)
 
         step('.', 0, True)
-        step('w', 1, True)  # Three partially visible 4K windows exceed 72 MiB.
+        step('w', 1, True)  # Four partially visible 5120x3168 windows exceed 192 MiB.
         step('.', 1)
         step('m', 1, pixels=True)
-        step('x', 2, True, defs=1)
+        step('x', 2, True, defs=2)
+        step('x', 2, defs=0)  # Hidden window remains covered by wins[1].
         step('x', 2, defs=1)  # Older window was fully hidden during re-entry.
         step('s', 1, True)  # 65 disjoint clips exceed the per-layer budget.
         step('.', 1)
         step('u', 2, True, defs=1)
         step('x', 2)
-        step('n', 1, True)  # Seventeen manual redirects force software composition.
+        step('n', 1, True)  # Thirty-three manual redirects force software composition.
         step('g', 1, pixels=True)
         step('.', 1)
-        step('x', 2, True, defs=16)
+        step('x', 2, True, defs=32)
         step('m', 2)
         step('.', 0)
         app.stdin.write(b'q')

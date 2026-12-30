@@ -23,7 +23,7 @@ pub const MAX_PIXELS: usize = 7680 * 2160;
 pub const MAX_OPS: usize = 4096;
 pub const MAX_CAPTURE_SURFACES: usize = 129;
 pub const MAX_SURFACES: usize = 193;
-pub const MAX_CAPTURE_RESOURCES: usize = 128 * 1024 * 1024;
+pub const MAX_CAPTURE_RESOURCES: usize = 256 * 1024 * 1024;
 pub const MAX_CACHE_RESOURCES: usize = 16 * 1024 * 1024;
 pub const MAX_RESOURCES: usize = MAX_CAPTURE_RESOURCES + MAX_CACHE_RESOURCES;
 pub const MAX_WORK: usize = MAX_PIXELS * 16;
@@ -32,7 +32,7 @@ pub const MAX_MASK_ROWS: usize = 16 * 1024;
 pub const MAX_ALPHA_GLYPHS: usize = 4096;
 pub const MAX_ALPHA_GLYPH_SIDE: u8 = 64;
 pub const MAX_GLYPH_RUN: usize = 4096;
-pub const MAX_LAYERS: usize = 16;
+pub const MAX_LAYERS: usize = 32;
 pub const MAX_SCENE_CLIPS: usize = 64;
 /// Wire handle ID base keeping Composite layers strictly disjoint from
 /// `ROOT` (0), capture surfaces (`1..129`), and cache slots (`129..193`).

@@ -1,0 +1,42 @@
+.TH XB-RESTART-SELF 1 "2026-12-30" "X-Bridge @VERSION@" "User Commands"
+.SH NAME
+xb-restart-self \- restart your own idle, system-managed X-Bridge session daemon
+.SH SYNOPSIS
+.B xb-restart-self
+.RB [ \-\-check ]
+.RB [ \-h | \-\-help ]
+.SH DESCRIPTION
+.B xb-restart-self
+safely restarts only the calling user's own system-managed
+.BI xbridge-session@ UID .service
+after an in-place package upgrade, so newly started desktops pick up the
+updated binaries without administrator intervention.
+.PP
+Run it from an independent SSH terminal after saving all work and logging out
+of every desktop (including disconnected desktops). The command does not accept
+a target UID and never restarts the node gateway, PAM broker, or SSSD.
+.PP
+Before asking the daemon to exit,
+.B xb-restart-self
+verifies that the caller is an ordinary non-root user, that the system
+on-demand activator socket is available, that the session list is empty (checked
+twice), and that the main daemon PID belongs to the caller. After shutdown it
+triggers socket reactivation and confirms a new daemon PID.
+.PP
+For personal services started outside the system gateway, save work and run:
+.IP
+.B systemctl \-\-user restart xbridge.service
+.SH OPTIONS
+.TP
+.B \-\-check
+Perform read-only eligibility checks without stopping or starting the service.
+.TP
+.BR \-h ", " \-\-help
+Show a brief usage message and exit.
+.SH EXIT STATUS
+Exits 0 when the check passes or the daemon restarts cleanly, and non-zero with
+a diagnostic message on stderr if any safety check fails.
+.SH SEE ALSO
+.BR xb-server (1),
+.BR xb-client (1),
+.BR systemctl (1)

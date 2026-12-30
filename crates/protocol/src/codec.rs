@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 
 pub const HEADER: usize = 32;
 pub const MICRO_HEADER: usize = 12;
-pub const MAX_BODY: usize = 72 * 1024 * 1024;
+pub const MAX_BODY: usize = 192 * 1024 * 1024;
 pub const MAGIC: &[u8; 4] = b"XBR2";
 pub const MICRO_MAGIC: &[u8; 2] = b"XM";
 pub const FRAME: u16 = 1;

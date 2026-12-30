@@ -19,7 +19,7 @@ OUT=ROOT/'dist'
 TARGET=ROOT/'build/package-target'
 WIN='x86_64-pc-windows-gnu'
 LINUX='x86_64-unknown-linux-gnu'
-DEFAULT_VERSION='1.1.0'
+DEFAULT_VERSION='1.1.1'
 COMPAT_BIN=ROOT/'build/compat/bin'
 LINUX_COMPAT_SUFFIX='-linux-glibc2.28-x64'
 LINUX_LEGACY_SUFFIX='-ubuntu-26.04-x64'
@@ -173,6 +173,9 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch):
             entries['xserver/'+name]=(ROOT/'xserver'/name).read_bytes()
         for name in ('xbridge-ingress.service','xbridge-session@.service'):
             entries['systemd/'+name]=(ROOT/'packaging/assets/systemd/system'/name).read_bytes()
+        for name in ('xb-server','xb-client','xb-restart-self','xb-replay'):
+            raw=(ROOT/'packaging/assets/man'/f'{name}.1').read_text(encoding='utf-8')
+            entries[f'man/man1/{name}.1']=raw.replace('@VERSION@',f'{VERSION}-preview').encode('utf-8')
     documentation(entries)
     sources=[ROOT/'Cargo.toml',ROOT/'Cargo.lock']
     for base in ['client','server','crates','xserver']:

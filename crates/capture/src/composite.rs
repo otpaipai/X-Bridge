@@ -2,13 +2,15 @@
 //! Maps 1:1 onto `DropLayer` / `CreateLayer` / `UpdateLayer` / `SetScene`
 //! without modifying `xb_protocol::Op`.
 use std::collections::{BTreeMap, BTreeSet};
-use xb_protocol::{Error, Handle, MAX_CAPTURE_RESOURCES, MAX_OPS, Reader, Rect, Result, Size};
+use xb_protocol::{
+    Error, Handle, MAX_CAPTURE_RESOURCES, MAX_LAYERS, MAX_OPS, Reader, Rect, Result, Size,
+};
 
 pub const TAG: u32 = u32::from_le_bytes(*b"XBL1");
-pub const MAX_COMPOSITE_LAYERS: usize = 16;
+pub const MAX_COMPOSITE_LAYERS: usize = MAX_LAYERS;
 pub const MAX_LAYER_META_BYTES: usize = 256 * 1024;
 pub const MAX_LAYER_SECTION_BYTES: usize = MAX_CAPTURE_RESOURCES + MAX_LAYER_META_BYTES;
-pub const MAX_LAYER_DROPS: usize = 64;
+pub const MAX_LAYER_DROPS: usize = 128;
 pub const MAX_LAYER_CLIPS: usize = 256;
 pub const MAX_TOTAL_LAYER_CLIPS: usize = 4096;
 pub const LAYER_FLAG_FALLBACK: u32 = 1;

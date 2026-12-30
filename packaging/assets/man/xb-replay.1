@@ -1,0 +1,35 @@
+.TH XB-REPLAY 1 "2026-12-30" "X-Bridge @VERSION@" "User Commands"
+.SH NAME
+xb-replay \- offline X-Bridge capture trace replayer and verifier
+.SH SYNOPSIS
+.B xb-replay
+.I CASE-DIR
+.I MODE
+.br
+.B xb-replay compare
+.I CASE-DIR
+.I MODE
+.br
+.B xb-replay
+.I REPRO.XBR
+.SH DESCRIPTION
+.B xb-replay
+replays recorded X-Bridge capture traces offline, checks bit-exact pixel
+equivalence against reference snapshots, measures encoded byte counts, and
+validates single-frame reproducer files.
+.SH MODES
+Supported replay modes for
+.I CASE-DIR
+are:
+.BR probe ", " pixels ", " split ", " flat ", " layers ", " pixmaps ", "
+.BR raster ", " masks ", " unified ", and " faults .
+.SH EXAMPLES
+.TP
+Verify a recorded suite in pixel mode:
+.B xb-replay build/traces/suite pixels
+.TP
+Compare codec output for a trace directory:
+.B xb-replay compare build/traces/text masks
+.SH SEE ALSO
+.BR xb-server (1),
+.BR xb-client (1)

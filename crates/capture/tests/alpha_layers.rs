@@ -507,24 +507,31 @@ fn adversarial_xbl1_limits_and_bounds_rejected() {
         ),
         1,
     );
-    // > 16 layers
-    let many_defs: Vec<_> = (1..=17u32).map(|id| (id, id + 1, 1, 1, 1)).collect();
-    let many_scene: Vec<_> = (1..=17u32)
+    // > 32 layers
+    let many_defs: Vec<_> = (1..=33u32).map(|id| (id, id + 1, 1, 1, 1)).collect();
+    let many_scene: Vec<_> = (1..=33u32)
         .map(|id| (id, id + 1, 0, 0, 1, 1, 255, 1, &[][..]))
         .collect();
-    check_bad(&encode_xbl1(&[], &many_defs, &many_scene, &[]), 17);
-    // budget overflow (two 8192x2049 layers = > 128 MiB)
+    check_bad(&encode_xbl1(&[], &many_defs, &many_scene, &[]), 33);
+    // budget overflow (four 8192x2049 layers = > 256 MiB)
     check_bad(
         &encode_xbl1(
             &[],
-            &[(1, 2, 8192, 2049, 0), (2, 3, 8192, 2049, 0)],
+            &[
+                (1, 2, 8192, 2049, 0),
+                (2, 3, 8192, 2049, 0),
+                (3, 4, 8192, 2049, 0),
+                (4, 5, 8192, 2049, 0),
+            ],
             &[
                 (1, 2, 0, 0, 8192, 2049, 255, 0, &[]),
                 (2, 3, 0, 0, 8192, 2049, 255, 0, &[]),
+                (3, 4, 0, 0, 8192, 2049, 255, 0, &[]),
+                (4, 5, 0, 0, 8192, 2049, 255, 0, &[]),
             ],
             &[],
         ),
-        2,
+        4,
     );
     // patch wrong generation / out of bounds / missing layer
     check_bad(

@@ -8,6 +8,7 @@ standalone files under packaging/assets/.
 """
 from pathlib import Path
 import argparse
+import gzip
 import hashlib
 import math
 import os
@@ -21,7 +22,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
-DEFAULT_VERSION = '1.1.0'
+DEFAULT_VERSION = '1.1.1'
 DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
 
 # Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).
@@ -171,8 +172,17 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
 
     usr_bin = stage / 'usr/bin'
     usr_bin.mkdir(parents=True, exist_ok=True, mode=0o755)
-    for prog in ('xb-server', 'xb-client', 'xb-replay'):
+    for prog in ('xb-server', 'xb-client', 'xb-replay', 'xb-restart-self'):
         (usr_bin / prog).symlink_to(f'/opt/xbridge/{prog}')
+
+    man_dir = stage / 'usr/share/man/man1'
+    man_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    for cmd in ('xb-server', 'xb-client', 'xb-restart-self', 'xb-replay'):
+        man_src = opt / f'man/man1/{cmd}.1'
+        if man_src.is_file():
+            man_gz = man_dir / f'{cmd}.1.gz'
+            man_gz.write_bytes(gzip.compress(man_src.read_bytes(), compresslevel=9, mtime=0))
+            man_gz.chmod(0o644)
 
     # Standalone configuration files from packaging/assets/config/. RHEL-family PAM
     # stacks use system-auth/password-auth, Debian-family ones common-*.

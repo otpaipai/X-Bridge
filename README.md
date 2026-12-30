@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **中文**
 
-> **v1.1.0-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面（`XBR2` 协议）
+> **v1.1.1-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面（`XBR2` 协议）
 
 ## 核心价值
 
@@ -11,7 +11,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
 - 统一的 **TLS 1.3** 原生端口（可选原生 **QUIC**，`--quic` / `quic://`，`ALPN = "xbr2"`）与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
-- **不兼容 RFB（VNC）、Xpra、历史 `XBR1`（`0.9.x` 及更早）或 `v1.0.0`（`0x7fffff`）能力基线**：`v1.1.0-preview` 在 **`XBR2`**（`VERSION = 2`）上将 `NEGOTIATE` 提升至 `0xffffff`（新增 `FEAT_V11_GRAPHICS_STREAM = 1 << 23`），两端与网关请配套使用 `1.1.0` 构建（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
+- **不兼容 RFB（VNC）、Xpra、历史 `XBR1`（`0.9.x` 及更早）、`v1.0.0`（`0x7fffff`）或 `v1.1.0`（`0xffffff`）能力基线**：`v1.1.1-preview` 在 **`XBR2`**（`VERSION = 2`）上将 `NEGOTIATE` 提升至 `0x1ffffff`（新增 `FEAT_V111_LAYER_CAPACITY = 1 << 24`），两端与网关请配套使用 `1.1.1` 构建（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
@@ -19,12 +19,12 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.1.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.0.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.0.preview-1_amd64.deb` |
-| 其他 Linux（便携） | `X-Bridge-1.1.0-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| Windows x64 | `X-Bridge-1.1.0-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.1.1.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.1.preview-1.el8.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.1.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.1.preview-1_amd64.deb` |
+| 其他 Linux（便携） | `X-Bridge-1.1.1-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| Windows x64 | `X-Bridge-1.1.1-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
 
-Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_1.1.0.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
+Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_1.1.1.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
 
 SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.preview`（与 GitHub Release 下载名完全一致，可直接 `sha256sum -c SHA256SUMS` 校验），包内 Debian/RPM 元数据保留 `~preview` 以保证正确排序。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
 
@@ -34,12 +34,11 @@ SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.pr
 
 AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装或升级时默认只读检查 SSSD 的 PAM 服务映射。经站点批准，管理员可在 RPM 安装命令中设置 `XBRIDGE_SSSD_AD=域名`，一次补齐缺失映射并重启运行中的 SSSD。详见[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)。
 
-## `v1.1.0-preview` 亮点
+## `v1.1.1-preview` 亮点
 
-- **`RedirectDrawAutomatic` 与顶层 `XBL1` 原生 GPU 层**：隐式 depth-32 及自动重定向的顶层 depth-24 子窗口纳入 `XBL1`（`opaque = true` / `PictOpSrc` 语义一致），拖动零根画面读回，保持 `DoGetImage`/`ProcShmGetImage` 叠加兼容，回退或检测到外部合成器时无缝刷新并取消重定向。
-- **多流 QUIC 与临时 `PREVIEW_FRAME`（`tag = 4`）**：外部 QUIC 跳点逐跳协商（扩展位 `1 << 31`）Stream 0（`High` + 8 B 依赖）与 Stream 1（`Bulk` + 16 B 依赖与 `preview_floor`）；服务端 `open_uni()`（`max_concurrent_uni_streams`：客户端 4，服务端 0）配合 `RESET_STREAM(1)` 取消与非续发 `Receipt` 排空水位（过滤 `Resize`/`Detach`/`SetShadowAccess` 前的陈旧预览）；纯预览 `tag = 4` + 零操作配对 `FRAME` 标记、`Desktop::apply_ephemeral_preview`（`preview_overlay` + `visible_revision` 缓存键）与 `View::advance_or_preview`。
-- **流式 Zstd、安全向量化与 LCD 亚像素字形**：`ZSTD_STREAM` / `ZSTD_STREAM_RESET`（512 KiB `window_log = 19`）、安全无 `unsafe` `[u8; 32]` 自动向量化块扫描微内核、`MIT-SHM` `64×64` 脏瓦片预过滤（`xb_shm_put_image_fast`）以及 XRender `A8R8G8B8` LCD 亚像素组件 Alpha 字形（`width | 0x80`，`FEAT_V11_GRAPHICS_STREAM = 1 << 23`，`NEGOTIATE = 0xffffff`）。
-- **Windows DXGI `Waitable SwapChain` 与启动器/GDI 修复**：`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(1)`（严格 1:1 `WAIT_OBJECT_0` 令牌语义、`WAIT_TIMEOUT` 16 ms 重试、`ResizeBuffers` 保留标志、回退非 waitable，零静态 `d3d11`/`dxgi`/`d3dcompiler_47` PE 导入），并纳入 `05a1676`/`f3a6caf` 启动器多查看器释放、GDI 条带回读恢复与 RDP/VM 硬件 D3D11 探测。**协议提示：`NEGOTIATE = 0xffffff` 与 `1.0.0`（`0x7fffff`）不互通，请配套升级。**
+- **`XBL1` 图层与资源预算扩容（`FEAT_V111_LAYER_CAPACITY = 1 << 24`）**：`MAX_LAYERS` / `XB_MAX_COMPOSITE_LAYERS` 由 `16` 提升至 **`32`**，`MAX_LAYER_DROPS` 由 `64` 提升至 **`128`**，离屏捕获与窗口层总预算（`MAX_CAPTURE_RESOURCES` / `XB_RESOURCE_BUDGET`）由 `128 MiB` 提升至 **`256 MiB`**（`MAX_RESOURCES = 272 MiB`），单帧正文上限（`MAX_BODY` / `MAX_WIRE_BODY`）由 `72 MiB` 提升至 **`192 MiB`**，支撑重度多窗口与 4K / 双 4K 首帧 `RESET` 不断层。**协议提示：`NEGOTIATE = 0x1ffffff` 与 `1.1.0`（`0xffffff`）及 `1.0.0`（`0x7fffff`）不互通，请配套升级。**
+- **终端易用性（`PATH` 与 `man1` 手册页）**：`.deb` / `.rpm` 新增 `/usr/bin/xb-restart-self` 软链接（终端直接运行 `xb-restart-self --check`），并向 `/usr/share/man/man1/` 注册 `xb-server(1)`、`xb-client(1)`、`xb-restart-self(1)` 与 `xb-replay(1)` 手册页（便携包附带 `man/man1/*.1`）。
+- **继承 `v1.1.0` 全部特性**：`RedirectDrawAutomatic` 顶层 `XBL1` GPU 图层、多流 QUIC 与临时 `PREVIEW_FRAME`（`tag = 4`）、512 KiB 流式 Zstd、安全向量化微内核、`MIT-SHM` `64×64` 脏瓦片预过滤、LCD 亚像素字形、DXGI `Waitable SwapChain(latency=1)` 及启动器/GDI 黑块修复（`05a1676` / `f3a6caf`）。
 
 ## 企业与集群功能
 

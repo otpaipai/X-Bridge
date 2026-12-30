@@ -33,7 +33,7 @@ if [ -d /run/systemd/system ]; then
         done
         active_units=$(systemctl list-units --plain --no-legend --state=active 'xbridge-session@*.service' 2>/dev/null | awk '{printf "%s%s", (NR>1 ? " " : ""), $1}')
         if [ -n "$active_units" ]; then
-            echo "xbridge: preserved running user session daemon(s) ($active_units); existing desktops stay alive. After logging out of all desktops, each owner can run /opt/xbridge/xb-restart-self from SSH." >&2
+            echo "xbridge: preserved running user session daemon(s) ($active_units); existing desktops stay alive. After logging out of all desktops, each owner can run xb-restart-self from SSH." >&2
         fi
     fi
     for svc in sshd.service ssh.service; do
