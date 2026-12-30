@@ -3,7 +3,7 @@
 pub mod cert;
 mod endpoint;
 mod quic;
-pub use quic::{NativeIncoming, NativeListener, NativeStream};
+pub use quic::{NativeIncoming, NativeListener, NativeStream, QuicMode};
 #[cfg(feature = "portable-ssh")]
 pub mod portable;
 pub mod transfer;
@@ -39,6 +39,17 @@ const WIRE_LEN_MASK: u32 = !(WIRE_CHUNK_MORE | WIRE_LANE_BULK);
 
 /// Unreliable overlay. Never advances the reliable frame base or earns credit.
 pub const PREVIEW_FRAME_TAG: u16 = xb_protocol::PREVIEW_FRAME;
+
+// Hop-local only. A gateway owning an actual multi-stream downlink can
+// consume a separate preview + marker from its trusted session service.
+const RELAY_PREVIEW: u32 = 1 << 30;
+const _: () = assert!(RELAY_PREVIEW & (NEGOTIATE | quic::MULTISTREAM) == 0);
+
+#[derive(Clone, Copy)]
+pub struct RelayOffer {
+    max_body: u32,
+    previews: bool,
+}
 
 /// Bulk includes frames, file messages and single-stream preview overlays.
 /// Keeping all messages of a single channel on one lane preserves strict FIFO order.
@@ -442,6 +453,7 @@ struct WriterInner {
     max_body: AtomicUsize,
     gate: StdMutex<Gate>,
     quic: bool,
+    relay_preview: AtomicBool,
     lanes: OnceLock<quic::Tx>,
 }
 
@@ -611,9 +623,9 @@ impl Writer {
         Ok(())
     }
 
-    /// True when this writer supports independent out-of-band QUIC preview uni-streams.
+    /// True on a multi-stream connection or a negotiated feed to such a gateway.
     pub fn supports_ephemeral_preview(&self) -> bool {
-        self.0.lanes.get().is_some()
+        self.0.lanes.get().is_some() || self.0.relay_preview.load(Ordering::Acquire)
     }
 
     /// Cancel any in-flight ephemeral preview uni-stream (e.g. when a window
@@ -622,6 +634,27 @@ impl Writer {
         if let Some(tx) = self.0.lanes.get() {
             tx.preview.cancel();
         }
+    }
+
+    /// Downstream half of a relay. The marker can arrive before or after
+    /// its preview. Never await UDP flow control while forwarding tag 4.
+    pub async fn forward(&self, p: &Packet) -> Result<()> {
+        if let Some(tx) = self.0.lanes.get() {
+            match p.tag {
+                PREVIEW_FRAME_TAG => {
+                    self.check_send(p)?;
+                    tx.preview.start(p)?;
+                    return Ok(());
+                }
+                xb_protocol::FRAME => {
+                    self.check_send(p)?;
+                    let floor = tx.preview.relay_floor(p.stamp);
+                    return self.send_reliable(p, floor).await;
+                }
+                _ => {}
+            }
+        }
+        self.send(p).await
     }
 
     /// Send an ephemeral `PREVIEW_FRAME` paired with a reliable `FRAME` (such
@@ -685,8 +718,8 @@ impl Writer {
     }
 
     pub async fn send(&self, p: &Packet) -> Result<()> {
-        // Relays use the ordinary packet API. Do not turn an ephemeral
-        // downstream overlay into a reliable QUIC packet on the next hop.
+        // Standalone overlays stay off the reliable QUIC lanes. Relays
+        // must use forward() to preserve a matching marker's stream.
         if p.tag == PREVIEW_FRAME_TAG {
             self.send_ephemeral_preview(p).await?;
             return Ok(());
@@ -807,6 +840,7 @@ impl Wire {
                 poisoned: AtomicBool::new(false),
                 max_body: AtomicUsize::new(MAX_BODY),
                 quic: conn.is_some(),
+                relay_preview: AtomicBool::new(false),
                 lanes: OnceLock::new(),
                 gate: StdMutex::new(Gate {
                     outbound: Some(Outbound { stream: writer }),
@@ -832,7 +866,11 @@ impl Wire {
     }
 
     fn apply_negotiated(&mut self, mut neg: Negotiated) {
-        neg.features &= !quic::MULTISTREAM;
+        self.writer
+            .0
+            .relay_preview
+            .store(neg.has(RELAY_PREVIEW), Ordering::Release);
+        neg.features &= !(quic::MULTISTREAM | RELAY_PREVIEW);
         let max_body = (neg.max_body as usize).min(MAX_BODY);
         self.negotiated = Some(neg);
         self.incoming.max_body = max_body;
@@ -841,6 +879,13 @@ impl Wire {
     /// The established carrier, including single-stream QUIC before lane negotiation.
     pub fn is_quic(&self) -> bool {
         self.writer.0.quic
+    }
+
+    pub fn relay_offer(&self) -> RelayOffer {
+        RelayOffer {
+            max_body: self.negotiated().max_body,
+            previews: self.writer.supports_ephemeral_preview(),
+        }
     }
 
     pub fn negotiated(&self) -> Negotiated {
@@ -877,6 +922,13 @@ impl Wire {
                 .await
         };
         self.incoming.failed = result.is_err();
+        if let Ok(p) = &result
+            && p.tag == xb_protocol::window::RECEIPT
+            && let Some(tx) = self.writer.0.lanes.get()
+            && xb_protocol::window::Receipt::parse(p).is_ok_and(|ack| !ack.renew)
+        {
+            tx.preview.retire(p.stamp);
+        }
         result
     }
     pub async fn control(&mut self, m: Control) -> Result<()> {
@@ -915,7 +967,22 @@ impl Wire {
     }
 
     pub async fn hello(&mut self) -> Result<()> {
-        let local = self.requirements();
+        self.hello_for_relay(None).await
+    }
+
+    pub async fn hello_for_relay(&mut self, downstream: Option<RelayOffer>) -> Result<()> {
+        let mut local = self.requirements();
+        if let Some(offer) = downstream {
+            local.max_body = local.max_body.min(offer.max_body);
+            if offer.previews {
+                local.features |= RELAY_PREVIEW;
+            } else {
+                // Even an older peer will split pure previews for a QUIC
+                // multi-stream caller. Keep reliable images if the final
+                // viewer uses TCP or a single-stream QUIC connection.
+                local.features &= !quic::MULTISTREAM;
+            }
+        }
         let response = timeout(HANDSHAKE, self.request(Control::Hello(local.clone()))).await??;
         match response {
             Control::Welcome(peer) => {
@@ -936,23 +1003,33 @@ impl Wire {
         }
     }
     pub async fn accept_hello(&mut self) -> Result<()> {
+        self.accept_relay_hello(false).await
+    }
+
+    /// Only the service's credential-checked gateway socket and an identified
+    /// upstream gateway may request split previews on a reliable byte stream.
+    pub async fn accept_relay_hello(&mut self, from_gateway: bool) -> Result<()> {
         let Control::Hello(peer) = timeout(HANDSHAKE, self.recv()).await?? else {
             bail!("expected X-Bridge hello")
         };
-        self.welcome(self.requirements(), peer).await
+        let mut local = self.requirements();
+        if from_gateway {
+            local.features |= RELAY_PREVIEW;
+        }
+        self.welcome(local, peer).await
     }
 
     /// Transparent ingress keeps the backend's version and body budget, but
     /// negotiates the optional QUIC stream layout only on the external hop.
     pub async fn relay_hello(&mut self, backend: &mut Wire) -> Result<()> {
-        if self.conn.is_none() {
-            return Ok(());
-        }
         let Control::Hello(peer) = timeout(HANDSHAKE, self.recv()).await?? else {
             bail!("expected X-Bridge hello")
         };
         let mut offer = peer.clone();
-        offer.features &= !quic::MULTISTREAM;
+        offer.features &= !(quic::MULTISTREAM | RELAY_PREVIEW);
+        if self.conn.is_some() && peer.features & quic::MULTISTREAM != 0 {
+            offer.features |= RELAY_PREVIEW;
+        }
         offer.max_body = offer.max_body.min(MAX_BODY as u32);
         backend.control(Control::Hello(offer.clone())).await?;
         let reply = timeout(HANDSHAKE, backend.read(MAX_CONTROL)).await??;
@@ -964,7 +1041,10 @@ impl Wire {
             bail!("invalid backend welcome")
         };
         backend.apply_negotiated(neg);
-        local.features |= quic::MULTISTREAM;
+        local.features &= !(quic::MULTISTREAM | RELAY_PREVIEW);
+        if self.conn.is_some() {
+            local.features |= quic::MULTISTREAM;
+        }
         local.max_body = neg.max_body;
         self.welcome(local, peer).await
     }

@@ -23,9 +23,8 @@ use xb_transport::{HANDSHAKE, NativeStream, TlsGate, Wire};
 pub struct Options {
     #[arg(long)]
     listen: SocketAddr,
-    /// Also accept QUIC on the same UDP address and port as --listen.
-    #[arg(long, requires = "listen")]
-    quic: bool,
+    #[command(flatten)]
+    pub transport: crate::cli::NativeOptions,
     #[arg(long)]
     ca: PathBuf,
     #[arg(long)]
@@ -121,7 +120,8 @@ async fn relay(stream: NativeStream, target: Backend) -> Result<()> {
 
 pub async fn run(args: Options) -> Result<()> {
     let gate = gate(&args)?;
-    let listener = gate.listen(TcpListener::bind(args.listen).await?, args.quic)?;
+    let listener = gate.listen(TcpListener::bind(args.listen).await?, args.transport.mode())?;
+    crate::cli::NativeOptions::report(&listener)?;
     println!("ready tls={}", listener.local_addr()?);
     std::io::stdout().flush()?;
     let handshakes = Arc::new(Semaphore::new(16));

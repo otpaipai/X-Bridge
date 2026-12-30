@@ -61,9 +61,8 @@ use xb_transport::{
 pub struct Options {
     #[arg(long)]
     pub listen: SocketAddr,
-    /// Also accept QUIC on the same UDP address and port as --listen.
-    #[arg(long, requires = "listen")]
-    pub quic: bool,
+    #[command(flatten)]
+    pub transport: crate::cli::NativeOptions,
     /// Automatically generate/load server TLS credentials under --tls-dir.
     #[arg(long)]
     pub auto_tls: bool,
@@ -544,7 +543,8 @@ pub async fn run(args: Options) -> Result<()> {
         },
     )?;
 
-    let listener = gate.listen(TcpListener::bind(args.listen).await?, args.quic)?;
+    let listener = gate.listen(TcpListener::bind(args.listen).await?, args.transport.mode())?;
+    crate::cli::NativeOptions::report(&listener)?;
     let local_addr = listener.local_addr()?;
     if let Some(pub_out) = &args.public_cert_out {
         if let Some(parent) = pub_out.parent() {
@@ -649,7 +649,11 @@ pub async fn run(args: Options) -> Result<()> {
 }
 
 impl NodeGateway {
-    async fn connect_user_backend(&self, acct: &NssAccount) -> Result<Wire> {
+    async fn connect_user_backend(
+        &self,
+        acct: &NssAccount,
+        downstream: Option<xb_transport::RelayOffer>,
+    ) -> Result<Wire> {
         let addr = ingress::address(acct.uid, &acct.channel)?;
         let socket = timeout(HANDSHAKE, UnixStream::connect(&addr))
             .await
@@ -665,7 +669,7 @@ impl NodeGateway {
             "unexpected backend UID on user socket"
         );
         let mut wire = Wire::new(socket);
-        wire.hello().await?;
+        wire.hello_for_relay(downstream).await?;
         Ok(wire)
     }
 
@@ -726,8 +730,12 @@ impl NodeGateway {
         bail!("no user backend activator configured")
     }
 
-    async fn connect_or_activate_own_backend(&self, caller: &NssAccount) -> Result<Wire> {
-        match self.connect_user_backend(caller).await {
+    async fn connect_or_activate_own_backend(
+        &self,
+        caller: &NssAccount,
+        downstream: Option<xb_transport::RelayOffer>,
+    ) -> Result<Wire> {
+        match self.connect_user_backend(caller, downstream).await {
             Ok(wire) => return Ok(wire),
             Err(first_err) if is_incompatible(&first_err) => {
                 eprintln!(
@@ -747,7 +755,7 @@ impl NodeGateway {
         }
         let guard = self.activation_lock(caller.uid);
         let _locked = guard.lock().await;
-        match self.connect_user_backend(caller).await {
+        match self.connect_user_backend(caller, downstream).await {
             Ok(wire) => return Ok(wire),
             Err(err) if is_incompatible(&err) => {
                 return Err(
@@ -763,7 +771,7 @@ impl NodeGateway {
         self.trigger_user_activation(caller).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         loop {
-            match self.connect_user_backend(caller).await {
+            match self.connect_user_backend(caller, downstream).await {
                 Ok(wire) => return Ok(wire),
                 Err(last_err) if is_incompatible(&last_err) => {
                     return Err(
@@ -796,7 +804,7 @@ impl NodeGateway {
         .await?;
         if let Err(direct_err) = direct {
             let mut backend = self
-                .connect_or_activate_own_backend(acct)
+                .connect_or_activate_own_backend(acct, None)
                 .await
                 .with_context(|| format!("device store unavailable ({direct_err:#})"))?;
             let resp = backend.request(Control::PairDevice(pair.clone())).await;
@@ -836,7 +844,7 @@ impl NodeGateway {
         //    Unlike xbridge-node (running as unprivileged User=xbridge-node), the user's
         //    own backend daemon runs as `acct.uid` and CAN read 0700 NFS
         //    `$HOME/.config/xbridge/cluster/nodes` directly without EACCES.
-        if let Ok(mut backend) = self.connect_user_backend(acct).await {
+        if let Ok(mut backend) = self.connect_user_backend(acct, None).await {
             let resp = backend
                 .request(Control::ListCluster { all_users: false })
                 .await;
@@ -891,7 +899,11 @@ impl NodeGateway {
         peer_ip: IpAddr,
         initial: Option<(TlsPeerIdentity, String)>,
     ) -> Result<()> {
-        wire.accept_hello().await?;
+        wire.accept_relay_hello(matches!(
+            initial,
+            Some((TlsPeerIdentity::TrustedGateway, _))
+        ))
+        .await?;
         let peer_str = peer_ip.to_string();
 
         if let Some((TlsPeerIdentity::TrustedGateway, _)) = initial {
@@ -1324,6 +1336,7 @@ impl NodeGateway {
             session: None,
         };
         let mut own_backend: Option<Wire> = None;
+        let downstream = Some(wire.relay_offer());
 
         for request_index in 0..96 {
             let msg = match wire.recv().await {
@@ -1368,7 +1381,9 @@ impl NodeGateway {
                 }
                 Control::QueryPolicy => {
                     if own_backend.is_none()
-                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                        && let Ok(b) = self
+                            .connect_or_activate_own_backend(&caller, downstream)
+                            .await
                     {
                         own_backend = Some(b);
                     }
@@ -1415,7 +1430,9 @@ impl NodeGateway {
                 }
                 Control::ListDevices => {
                     if own_backend.is_none()
-                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                        && let Ok(b) = self
+                            .connect_or_activate_own_backend(&caller, downstream)
+                            .await
                     {
                         own_backend = Some(b);
                     }
@@ -1442,7 +1459,9 @@ impl NodeGateway {
                 Control::RevokeDevice(target) => {
                     let mut revoked = BTreeSet::new();
                     if own_backend.is_none()
-                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                        && let Ok(b) = self
+                            .connect_or_activate_own_backend(&caller, downstream)
+                            .await
                     {
                         own_backend = Some(b);
                     }
@@ -1543,7 +1562,9 @@ impl NodeGateway {
                 }
                 Control::ListCatalog => {
                     if own_backend.is_none()
-                        && let Ok(b) = self.connect_or_activate_own_backend(&caller).await
+                        && let Ok(b) = self
+                            .connect_or_activate_own_backend(&caller, downstream)
+                            .await
                     {
                         own_backend = Some(b);
                     }
@@ -1595,9 +1616,11 @@ impl NodeGateway {
 
                     if is_local_node {
                         let backend_res = if cross_user {
-                            self.connect_user_backend(&target_acct).await
+                            self.connect_user_backend(&target_acct, Some(wire.relay_offer()))
+                                .await
                         } else {
-                            self.connect_or_activate_own_backend(&target_acct).await
+                            self.connect_or_activate_own_backend(&target_acct, downstream)
+                                .await
                         };
                         let backend = match backend_res {
                             Ok(b) => b,
@@ -1645,8 +1668,13 @@ impl NodeGateway {
                             .as_ref()
                             .map(|(c, k)| (c.as_path(), k.as_path()));
                         let has_gw_cert = client_id.is_some();
-                        let Ok((mut peer_wire, _, _)) =
-                            ClientEndpoint::connect_tls_custom(&peer_ep, trust, client_id).await
+                        let Ok(mut peer_wire) = ClientEndpoint::connect_relay(
+                            &peer_ep,
+                            trust,
+                            client_id,
+                            wire.relay_offer(),
+                        )
+                        .await
                         else {
                             wire.control(Control::Denied(Denial::Unavailable)).await?;
                             continue;
@@ -1688,7 +1716,10 @@ impl NodeGateway {
                 }
                 other => {
                     if own_backend.is_none() {
-                        match self.connect_or_activate_own_backend(&caller).await {
+                        match self
+                            .connect_or_activate_own_backend(&caller, downstream)
+                            .await
+                        {
                             Ok(b) => own_backend = Some(b),
                             Err(e) => {
                                 let reason = as_denial(&e).unwrap_or(Denial::Unavailable);
@@ -1875,7 +1906,10 @@ impl NodeGateway {
             wire.control(Control::Denied(denied)).await?;
             return Ok(());
         }
-        let Ok(backend) = self.connect_user_backend(&target_acct).await else {
+        let Ok(backend) = self
+            .connect_user_backend(&target_acct, Some(wire.relay_offer()))
+            .await
+        else {
             wire.control(Control::Denied(Denial::Unavailable)).await?;
             return Ok(());
         };

@@ -559,7 +559,10 @@ async fn relayed_hello_limits_all_three_streams_and_keeps_quic_local() -> Result
         let Control::Hello(hello) = service.recv().await? else {
             anyhow::bail!("expected Hello")
         };
-        assert_eq!(hello.features, xb_protocol::control::NEGOTIATE);
+        assert_eq!(
+            hello.features,
+            xb_protocol::control::NEGOTIATE | crate::RELAY_PREVIEW
+        );
         service
             .control(Control::Welcome(Requirements {
                 max_body: cap as u32,
@@ -845,6 +848,166 @@ async fn retiring_previews_preserves_renewed_and_newer_stamps() -> Result<()> {
         }
         assert!(server.writer().send_ephemeral_preview(&p).await?);
         assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, p);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_listener_preserves_tcp_when_udp_is_busy() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let bind = || TcpListener::bind("127.0.0.1:0");
+    let tcp = bind().await?;
+    let addr = tcp.local_addr()?;
+    let busy = std::net::UdpSocket::bind(addr)?;
+    let listener = f.gate.listen(tcp, QuicMode::default())?;
+    assert!(!listener.quic_enabled());
+    let (socket, (_, peer)) = tokio::try_join!(
+        async { Ok::<_, anyhow::Error>(tokio::net::TcpStream::connect(addr).await?) },
+        listener.accept()
+    )?;
+    assert_eq!(peer, socket.local_addr()?);
+    drop(listener);
+    assert!(
+        f.gate
+            .listen(TcpListener::bind(addr).await?, QuicMode::Required)
+            .is_err()
+    );
+    drop(busy);
+    let tcp_only = f.gate.listen(bind().await?, QuicMode::Disabled)?;
+    assert!(!tcp_only.quic_enabled());
+    let _free = std::net::UdpSocket::bind(tcp_only.local_addr()?)?;
+    assert!(
+        f.gate
+            .listen(bind().await?, QuicMode::default())?
+            .quic_enabled()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_preview_needs_both_quic_and_relay_support() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    for (quic, trusted) in [(true, true), (true, false), (false, true)] {
+        let (_client, front) = f.pair(quic, false).await?;
+        let (a, b) = tokio::io::duplex(1024);
+        let (mut relay, mut service) = (Wire::new(a), Wire::new(b));
+        let mut downstream = front.relay_offer();
+        downstream.max_body = 4 * 1024 * 1024;
+        tokio::try_join!(
+            relay.hello_for_relay(Some(downstream)),
+            service.accept_relay_hello(trusted)
+        )?;
+        for hop in [&relay, &service] {
+            assert_eq!(hop.writer().supports_ephemeral_preview(), quic && trusted);
+            assert_eq!(hop.negotiated().max_body, downstream.max_body);
+            assert_eq!(hop.negotiated().features, xb_protocol::control::NEGOTIATE);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_preserves_paired_preview_until_replacement_or_drain() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    for drain in [false, true] {
+        let (mut client, mut front) = f.pair(true, false).await?;
+        let (a, b) = tokio::io::duplex(4096);
+        let (mut backend, mut service) = (Wire::new(a), Wire::new(b));
+        tokio::try_join!(
+            backend.hello_for_relay(Some(front.relay_offer())),
+            service.accept_relay_hello(true)
+        )?;
+        let wr = front.writer();
+        let app = service.writer();
+        let mut big = preview(768 * 1024);
+        let mut marker = frame(20);
+        big.stamp.frame = 2;
+        marker.stamp = big.stamp;
+        // Hold the QUIC stream unread, even as the Unix socket drains.
+        let (opened, ()) = timeout(HANDSHAKE, async {
+            tokio::try_join!(app.send_paired_preview(&big, &marker), async {
+                for _ in 0..2 {
+                    let pkt = backend.read(MAX_BODY).await?;
+                    wr.forward(&pkt).await?;
+                    if pkt.tag == PREVIEW_FRAME_TAG {
+                        // The peer's preview lane overtook an earlier FRAME.
+                        wr.forward(&frame(16)).await?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await??;
+        assert!(opened);
+        let mut uni = timeout(HANDSHAKE, connection(&client).accept_uni()).await??;
+        assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, frame(16));
+        assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, marker);
+        assert!(
+            timeout(Duration::from_millis(20), uni.received_reset())
+                .await
+                .is_err()
+        );
+        if drain {
+            let ack = Receipt::new(marker.stamp, 1, true, false).encode()?;
+            client.send(&ack).await?;
+            assert_eq!(front.read(MAX_BODY).await?, ack);
+        } else {
+            let mut next = frame(128);
+            next.stamp.frame = marker.stamp.frame + 1;
+            wr.forward(&next).await?;
+            assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, next);
+        }
+        assert_eq!(
+            timeout(HANDSHAKE, uni.received_reset()).await??,
+            Some(1u32.into())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_supports_marker_first_delivery() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    let (mut client, front) = f.pair(true, false).await?;
+    let wr = front.writer();
+    let marker = frame(20);
+    let pv = preview(96);
+    wr.forward(&marker).await?;
+    assert_eq!(client.read(MAX_BODY).await?, marker);
+    wr.forward(&pv).await?;
+    assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, pv);
+    Ok(())
+}
+
+#[tokio::test]
+async fn routed_quic_respects_the_final_viewer_transport() -> Result<()> {
+    let f = Fixture::new(true).await?;
+    for quic in [true, false] {
+        let (_client, front) = f.pair(quic, false).await?;
+        let endpoint = format!("quic://{}", f.listener.local_addr()?);
+        let peer = async {
+            let (incoming, _) = f.listener.accept().await?;
+            let (stream, _) = f.gate.accept(incoming).await?;
+            let mut wire = Wire::new(stream);
+            wire.accept_relay_hello(true).await?;
+            Ok::<_, anyhow::Error>(wire)
+        };
+        let cert = f.dir.join("client.pem");
+        let key = f.dir.join("client.key");
+        let (routed, peer) = tokio::try_join!(
+            ClientEndpoint::connect_relay(
+                &endpoint,
+                ClientServerTrust::Fingerprint(f.server.fingerprint.clone()),
+                Some((&cert, &key)),
+                front.relay_offer(),
+            ),
+            peer
+        )?;
+        for wire in [routed, peer] {
+            assert!(wire.is_quic());
+            assert_eq!(wire.writer().supports_ephemeral_preview(), quic);
+            assert_eq!(wire.negotiated().features, xb_protocol::control::NEGOTIATE);
+        }
     }
     Ok(())
 }

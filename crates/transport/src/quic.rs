@@ -46,7 +46,10 @@ fn client_endpoint(bind: SocketAddr) -> io::Result<Endpoint> {
 }
 
 // Keep flow-control credit for High even when Bulk and all previews stall.
-const PREVIEWS: u32 = 4;
+// A spent stream slot is returned only after a round trip. Give each
+// outstanding frame one grant, even when older streams are being reset.
+// The receiver still assembles a single overlay, and the server grants zero.
+const PREVIEWS: u32 = xb_protocol::window::MAX_DEPTH as u32;
 const STREAM_WINDOW: u32 = (WIRE_CHUNK_SIZE * 8) as u32;
 
 fn transport(server: bool) -> Arc<TransportConfig> {
@@ -62,7 +65,27 @@ fn transport(server: bool) -> Arc<TransportConfig> {
     Arc::new(config)
 }
 
-/// TCP is always available. An opted-in UDP socket uses the *bound* TCP
+/// UDP policy for a native listener. The default keeps TCP available on
+/// machines where the matching UDP port is already in use or unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuicMode {
+    #[default]
+    Auto,
+    Required,
+    Disabled,
+}
+
+impl From<bool> for QuicMode {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Required
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// TCP is always available. The UDP socket uses the *bound* TCP
 /// address, even for a request for an ephemeral port.
 pub struct NativeListener {
     tcp: TcpListener,
@@ -70,8 +93,8 @@ pub struct NativeListener {
 }
 
 impl NativeListener {
-    pub(crate) fn new(tcp: TcpListener, tls: &TlsAcceptor, quic: bool) -> Result<Self> {
-        let udp = if quic {
+    pub(crate) fn new(tcp: TcpListener, tls: &TlsAcceptor, quic: QuicMode) -> Result<Self> {
+        let udp = if quic != QuicMode::Disabled {
             let addr = tcp.local_addr()?;
             let mut config = (**tls.config()).clone();
             config.alpn_protocols = vec![ALPN.to_vec()];
@@ -81,13 +104,26 @@ impl NativeListener {
             let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
             server.transport_config(transport(true));
             server.migration(false);
-            let ep = Endpoint::server(server, addr)
-                .with_context(|| format!("bind QUIC UDP listener at {addr}"))?;
-            Some((ep, tls.config().clone()))
+            match Endpoint::server(server, addr) {
+                Ok(ep) => Some((ep, tls.config().clone())),
+                Err(e) if quic == QuicMode::Auto => {
+                    eprintln!(
+                        "warning: QUIC UDP unavailable at {addr}: {e}; TCP/TLS remains active"
+                    );
+                    None
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("bind QUIC UDP listener at {addr}"));
+                }
+            }
         } else {
             None
         };
         Ok(Self { tcp, udp })
+    }
+
+    pub fn quic_enabled(&self) -> bool {
+        self.udp.is_some()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

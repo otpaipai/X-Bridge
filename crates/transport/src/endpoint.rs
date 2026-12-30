@@ -336,8 +336,12 @@ impl<R: Clone> TlsGate<R> {
     }
 
     /// Wrap a bound TCP listener, optionally adding QUIC on its UDP port.
-    pub fn listen(&self, tcp: tokio::net::TcpListener, quic: bool) -> Result<NativeListener> {
-        NativeListener::new(tcp, &self.acceptor, quic)
+    pub fn listen(
+        &self,
+        tcp: tokio::net::TcpListener,
+        quic: impl Into<super::QuicMode>,
+    ) -> Result<NativeListener> {
+        NativeListener::new(tcp, &self.acceptor, quic.into())
     }
 
     pub async fn accept(&self, stream: impl Into<NativeIncoming>) -> Result<(NativeStream, R)> {
@@ -504,8 +508,12 @@ impl<R: Clone + Send + Sync + 'static> DynamicTlsGate<R> {
     }
 
     /// Wrap a bound TCP listener, optionally adding QUIC on its UDP port.
-    pub fn listen(&self, tcp: tokio::net::TcpListener, quic: bool) -> Result<NativeListener> {
-        NativeListener::new(tcp, &self.acceptor, quic)
+    pub fn listen(
+        &self,
+        tcp: tokio::net::TcpListener,
+        quic: impl Into<super::QuicMode>,
+    ) -> Result<NativeListener> {
+        NativeListener::new(tcp, &self.acceptor, quic.into())
     }
 
     pub async fn accept(
@@ -627,6 +635,20 @@ impl ClientEndpoint {
             "X-Bridge negotiation failed (client {}). Check access and use matching packages",
             env!("CARGO_PKG_VERSION")
         )
+    }
+
+    /// The authenticated node-to-node leg carries the final client's limits.
+    pub async fn connect_relay(
+        endpoint: &str,
+        trust: ClientServerTrust,
+        client_identity: Option<(&Path, &Path)>,
+        downstream: RelayOffer,
+    ) -> Result<Wire> {
+        let (mut wire, _, _) = timeout(HANDSHAKE, Self::dial_tls(endpoint, trust, client_identity))
+            .await
+            .context("gateway connection timeout")??;
+        wire.hello_for_relay(Some(downstream)).await?;
+        Ok(wire)
     }
 
     /// Programmatic TLS connection helper for GUI/CLI TOFU, password login, and P2P node hops.

@@ -7,6 +7,7 @@ from pathlib import Path
 import pwd
 import secrets
 import select
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -45,7 +46,7 @@ def wine_replay(work, ep, auth):
 @contextmanager
 def serve(work, *options):
     cmd = [SERVER, "serve", "--socket", work / "service.sock",
-           "--listen", "127.0.0.1:0", "--quic", "--trace", SUITE / "probe",
+           "--listen", "127.0.0.1:0", "--trace", SUITE / "probe",
            "--cluster-dir", work / "cluster", "--owner-home", work, *options]
     with sp.Popen(cmd, stdout=sp.PIPE, text=True) as srv:
         try:
@@ -82,12 +83,17 @@ def check(work):
         print("Static mTLS, TCP co-listener, QUIC attach with invalidation", result)
         if os.environ.get("XB_QUIC_WINE") == "1":
             wine_replay(work, ep, auth)
+    with serve(work, "--no-quic", "--ca", srv / "ca.pem", "--cert", srv / "server.pem",
+               "--key", srv / "server.key", "--allow-client", srv / "client.pem") as ep:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", int(ep.rsplit(":", 1)[1])))
+            assert isinstance(cli("--tls", ep, *auth, "list"), list)
     user = pwd.getpwuid(os.getuid()).pw_name
     secret = secrets.token_urlsafe(24) + "\n"
     password = work / "passwd"
     run(SERVER, "passwd", "--file", password, "--user", user, "--stdin", password=secret)
     device = work / "paired"
-    with serve(work, "--auto-tls", "--tls-dir", work / "tls", "--authorized-dir", work / "allowed",
+    with serve(work, "--quic", "--auto-tls", "--tls-dir", work / "tls", "--authorized-dir", work / "allowed",
                "--password-auth", "passwd", "--passwd-file", password) as ep:
         identified = cli("--quic", ep, "--tofu", "--user", user, "--password-stdin",
                          "--pair-cert-out", device, "whoami", password=secret)
