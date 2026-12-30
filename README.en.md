@@ -12,7 +12,7 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
-- Native listeners use **TCP/TLS 1.3** and **[QUIC/UDP](crates/transport/QUIC.md)** on the same port by default. TCP stays available if UDP cannot bind. Both transports and the **SSH** subsystem share sessions.
+- Native listeners use **TCP/TLS 1.3** and **[QUIC/UDP](crates/transport/QUIC.md)** on the same port by default. The Windows launcher tries QUIC first and falls back to TCP when UDP is unavailable. Both transports and the **SSH** subsystem share sessions. The earlier 1.1.2 preview packages still require explicit QUIC opt-in.
 - **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.1.2-preview` keeps the `XBR2` (`VERSION = 2`) `NEGOTIATE` mask at `0x1ffffff` (wire-compatible with `v1.1.1`, adding the dedicated RHEL / CentOS 7.9 build). When upgrading from `1.1.0` or earlier, update clients, gateways, and servers together. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
 
 ## One-command installation

@@ -1,5 +1,7 @@
 # XBR2 的原生双监听与 QUIC 传输
 
+> 已有的 1.1.2 预览包仍需给服务端原生监听追加 `--quic`，客户端使用 `quic://` 或 `--quic`。本文的默认双监听、自动探测和网关预览转发适用于后续源码构建。更新网关后，已运行的旧版用户服务仍会使用可靠帧，直到该服务也完成升级。
+
 `xb-server serve --listen`、`node` 和 `ingress` 默认在同一地址和端口监听 TCP/TLS 1.3 和 QUIC/UDP。没有指定 `--listen` 的单用户 Unix 服务不对外开端口。指定端口 0 时，UDP 复用 TCP 取得的实际端口。
 
 | 服务端选项 | UDP 绑定失败时的行为 |
@@ -8,7 +10,7 @@
 | `--quic` | 要求两种传输都可用，失败就退出 |
 | `--no-quic` | 只开启 TCP，不尝试 UDP |
 
-`ready tls=...` 仍是 TCP 就绪行。日志 `QUIC listening on udp://...` 表示 UDP 也已绑定。跨主机使用 QUIC 需单独允许对应的 UDP 流量，默认网关端口为 14500。安装程序不改变防火墙规则。
+`ready tls=...` 仍是 TCP 就绪行。日志 `QUIC listening on udp://...` 表示 UDP 也已绑定。跨主机使用 QUIC 需单独允许对应的 UDP 流量，默认网关端口为 14500。安装程序不改变防火墙规则。使用 firewalld 时，可在网关对应的区域核对 `14500/tcp` 和 `14500/udp` 是否都已放行。
 系统网关可将上述选项之一加入 `/etc/xbridge/node.env` 中的 `XBRIDGE_NODE_EXTRA_ARGS`。个人实例使用 `XBRIDGE_EXTRA_ARGS`，只在开启原生监听时设置。
 
 已配好双向证书的站点可以用下列命令连接。客户端默认端口为 14500。
