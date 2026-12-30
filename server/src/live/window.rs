@@ -30,6 +30,7 @@ use xb_transport::Wire;
 
 const HIGH_WATER: usize = 512 * 1024;
 const LAN_HIGH_WATER: usize = 4 * 1024 * 1024;
+const LAN_HARD_WATER: usize = 16 * 1024 * 1024;
 const LAN_LARGE_INFLIGHT: usize = 2;
 const LAN_MIN_BPS: u64 = 20_000_000;
 const LAN_MAX_RTT_US: u64 = 10_000;
@@ -244,6 +245,22 @@ impl Queue {
         budget.clamp(MIN_SOFT_WATER, cap)
     }
 
+    /// Byte budget for admitting the next frame. When exactly one frame is in
+    /// flight on a proven fast low-latency LAN, allow one bounded overlapping
+    /// frame up to `clamp(bps / 4, 4 MiB, 16 MiB)` so 4–6+ MB lossless pan/zoom
+    /// frames overlap capture/encode with wire/replay without serializing or
+    /// queuing more than two frames.
+    fn admission_water(&self) -> usize {
+        let base = self.soft_high_water();
+        if self.inflight.len() == 1
+            && let Some((bps, _)) = self.lan_fast_path()
+        {
+            let giant = (bps / 4).clamp(LAN_HIGH_WATER as u64, LAN_HARD_WATER as u64) as usize;
+            return base.max(giant);
+        }
+        base
+    }
+
     fn inflight_cap(&self) -> usize {
         if self.bytes > HIGH_WATER {
             self.limit().min(LAN_LARGE_INFLIGHT)
@@ -264,7 +281,7 @@ impl Queue {
 
     fn available(&self) -> bool {
         self.inflight.len() < self.inflight_cap()
-            && self.bytes < self.soft_high_water()
+            && self.bytes < self.admission_water()
             && !self.inflight.back().is_some_and(|f| f.reset)
     }
 
@@ -275,7 +292,7 @@ impl Queue {
         } else if self.inflight.len() >= self.inflight_cap() {
             mask |= 2;
         }
-        if self.bytes >= self.soft_high_water() {
+        if self.bytes >= self.admission_water() {
             mask |= 4;
         }
         if self.inflight.back().is_some_and(|f| f.reset) {
@@ -322,7 +339,7 @@ impl Queue {
         // must always make progress, even when it exceeds the soft budget.
         // When crossing HIGH_WATER on a fast LAN, allow at most LAN_LARGE_INFLIGHT
         // overlapping frames so capture/encode hides wire/replay without runaway lag.
-        let water = self.soft_high_water();
+        let water = self.admission_water();
         let large_overlap = self.bytes.saturating_add(flight.bytes) > HIGH_WATER
             && self.inflight.len() >= LAN_LARGE_INFLIGHT;
         if !self.available()
@@ -1079,10 +1096,62 @@ mod tests {
         assert!(!q.available());
 
         // Oversized single frame exceeding LAN_HIGH_WATER still makes progress on an empty queue.
+        // On a proven fast LAN (200 MB/s / 1 ms RTT), allow strictly one overlapping frame up to
+        // LAN_HARD_WATER (16 MiB), never on a draining/congested/high-RTT queue.
         let mut q = Queue::new(config, BASE, 10);
         q.feedback = Some(Feedback::new(config));
         q.rate = Some(rate_with(200_000_000, 1_000));
         assert!(q.enqueue(flight(2, LAN_HIGH_WATER + 1)).unwrap());
+        assert!(q.available());
+        q.draining = true;
+        assert!(!q.available());
+        q.draining = false;
+        assert!(q.available());
+
+        // 6.1 MB giant pan/zoom frames overlap strictly 2-deep on fast LAN (100 MB/s / 1 ms),
+        // stay capped at LAN_HARD_WATER (16 MiB), and serialize when bandwidth drops to 20 MB/s.
+        let mut q = Queue::new(config, BASE, 10);
+        q.feedback = Some(Feedback::new(config));
+        q.rate = Some(rate_with(100_000_000, 1_000));
+        let giant = 6_100_000;
+        assert!(q.enqueue(flight(2, giant)).unwrap());
+        assert!(q.available());
+        assert!(q.enqueue(flight(3, giant)).unwrap());
+        assert!(!q.available());
+        assert_eq!(q.blocked() & (2 | 4), 2 | 4);
+        assert!(!q.enqueue(flight(4, 32 * 1024)).unwrap());
+
+        // Exceeding LAN_HARD_WATER (16 MiB) on the second frame still serializes.
+        let mut q = Queue::new(config, BASE, 10);
+        q.feedback = Some(Feedback::new(config));
+        q.rate = Some(rate_with(200_000_000, 1_000));
+        assert!(q.enqueue(flight(2, 10 * 1024 * 1024)).unwrap());
+        assert!(q.available());
+        assert!(!q.enqueue(flight(3, 7 * 1024 * 1024)).unwrap());
+
+        // At 20 MB/s (160 Mbps), bps / 4 = 5 MB < 6.1 MB so giant frames still serialize.
+        let mut q = Queue::new(config, BASE, 10);
+        q.feedback = Some(Feedback::new(config));
+        q.rate = Some(rate_with(20_000_000, 1_000));
+        assert!(q.enqueue(flight(2, giant)).unwrap());
+        assert!(!q.available());
+        assert_eq!(q.blocked() & 4, 4);
+
+        // On high-RTT WAN or congested feedback, giant frames never overlap.
+        let mut q = Queue::new(config, BASE, 10);
+        q.feedback = Some(Feedback::new(config));
+        q.rate = Some(rate_with(100_000_000, 30_000));
+        assert!(q.enqueue(flight(2, giant)).unwrap());
+        assert!(!q.available());
+        q.rate = Some(rate_with(100_000_000, 1_000));
+        q.feedback.as_mut().unwrap().limit = 5;
+        assert!(!q.available());
+
+        // Single frame exceeding LAN_HARD_WATER still makes progress on an empty queue and blocks.
+        let mut q = Queue::new(config, BASE, 10);
+        q.feedback = Some(Feedback::new(config));
+        q.rate = Some(rate_with(200_000_000, 1_000));
+        assert!(q.enqueue(flight(2, LAN_HARD_WATER + 1)).unwrap());
         assert!(!q.available());
         assert_eq!(q.blocked() & 4, 4);
     }
