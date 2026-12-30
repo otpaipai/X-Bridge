@@ -98,20 +98,25 @@ impl Log {
         let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         writeln!(
             out,
-            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels,presenter"
+            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels,presenter,decompress_us,xeda_us,body_us,xeda_tiles,lz4_parallel"
         )?;
         for event in &s.events {
             match event {
                 Event::Frame(t) => writeln!(
                     out,
-                    "frame,{},{},{},{},{},{},{},0,",
+                    "frame,{},{},{},{},{},{},{},0,,{},{},{},{},{}",
                     t.frame,
                     t.bytes,
                     at(t.start),
                     at(t.received),
                     at(t.decoded),
                     at(t.applied),
-                    at(t.acknowledged)
+                    at(t.acknowledged),
+                    t.decompress_us,
+                    t.xeda_us,
+                    t.body_us,
+                    t.xeda_tiles,
+                    u8::from(t.lz4_parallel),
                 )?,
                 &Event::Draw {
                     frame,
@@ -122,7 +127,7 @@ impl Log {
                     presenter,
                 } => writeln!(
                     out,
-                    "{},{frame},0,{},0,0,0,{},{source_pixels},{}",
+                    "{},{frame},0,{},0,0,0,{},{source_pixels},{},0,0,0,0,0",
                     if drawn { "paint" } else { "clipped" },
                     at(begin),
                     at(end),
@@ -134,7 +139,7 @@ impl Log {
             }
         }
         if s.skipped != 0 {
-            writeln!(out, "overflow,0,{},0,0,0,0,0,0,", s.skipped)?;
+            writeln!(out, "overflow,0,{},0,0,0,0,0,0,,0,0,0,0,0", s.skipped)?;
         }
         out.flush()?;
         Ok(())
@@ -170,6 +175,11 @@ mod tests {
             decoded: t0 + Duration::from_micros(30),
             applied: t0 + Duration::from_micros(40),
             acknowledged: t0 + Duration::from_micros(50),
+            decompress_us: 4,
+            xeda_us: 3,
+            body_us: 5,
+            xeda_tiles: 12,
+            lz4_parallel: true,
         }));
         log.draw(
             7,
@@ -192,13 +202,14 @@ mod tests {
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels,presenter"
+            "event,frame,bytes,begin_us,read_us,decoded_us,applied_us,end_us,source_pixels,presenter,decompress_us,xeda_us,body_us,xeda_tiles,lz4_parallel"
         );
-        assert_eq!(lines[1], "frame,7,1234,10,20,30,40,50,0,");
+        assert_eq!(lines[1], "frame,7,1234,10,20,30,40,50,0,,4,3,5,12,1");
         assert!(
-            lines[2].starts_with("paint,7,0,60,0,0,0,") && lines[2].ends_with(",2073600,d3d11")
+            lines[2].starts_with("paint,7,0,60,0,0,0,")
+                && lines[2].ends_with(",2073600,d3d11,0,0,0,0,0")
         );
-        assert_eq!(lines[3], "overflow,0,1,0,0,0,0,0,0,");
+        assert_eq!(lines[3], "overflow,0,1,0,0,0,0,0,0,,0,0,0,0,0");
         assert_eq!(lines.len(), 4);
     }
 

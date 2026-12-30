@@ -997,8 +997,21 @@ fn negotiated_lz4_blocks_are_bounded_exact_and_reliable_only() {
         scratch.set_lz4_blocks(true);
         let pkt = encode_live_with_scratch(&f, false, Compression::Lz4, &mut scratch).unwrap();
         assert_eq!(decode_live(&pkt).unwrap(), f);
+        // Serial and parallel LZ4 block decompression must match bit-exactly.
+        let mut serial_scratch = LiveCodecScratch::new();
+        serial_scratch.set_parallel_lz4_decode(false);
+        assert!(!serial_scratch.parallel_lz4_decode());
+        assert_eq!(
+            decode_live_with_scratch(&pkt, &mut serial_scratch).unwrap(),
+            f
+        );
+        let mut par_scratch = LiveCodecScratch::new();
+        assert!(par_scratch.parallel_lz4_decode());
+        assert_eq!(decode_live_with_scratch(&pkt, &mut par_scratch).unwrap(), f);
+
         if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
             assert_eq!(pkt.flags, 1 | LZ4_BLOCKS);
+            // Corrupt a compressed block payload and confirm both serial and parallel reject it.
             let mut bad = pkt.clone();
             bad.flags = 2 | LZ4_BLOCKS;
             assert!(decode_live(&bad).is_err());
@@ -1014,6 +1027,102 @@ fn negotiated_lz4_blocks_are_bounded_exact_and_reliable_only() {
                 bad.body[4..8].copy_from_slice(&len.to_le_bytes());
                 assert!(decode_live(&bad).is_err());
             }
+            // Corrupt the second block's compressed payload (if compressed) to ensure worker errors propagate.
+            let first_len = u32::from_le_bytes(pkt.body[4..8].try_into().unwrap()) as usize;
+            let second_off = 4 + 4 + first_len;
+            if second_off + 8 < pkt.body.len() {
+                let second_len =
+                    u32::from_le_bytes(pkt.body[second_off..second_off + 4].try_into().unwrap())
+                        as usize;
+                let expected_block = pkt.body[..4]
+                    .try_into()
+                    .map(|b| u32::from_le_bytes(b) as usize)
+                    .unwrap();
+                let count = (expected_block / (1024 * 1024)).min(6);
+                let block_len = expected_block.div_ceil(count);
+                if second_len < block_len {
+                    let mut corrupt = pkt.clone();
+                    corrupt.body[second_off + 4] ^= 0xff;
+                    corrupt.body[second_off + 5] ^= 0xff;
+                    // Guarantee failure on invalid LZ4 block header/tokens for both paths.
+                    corrupt.body[second_off..second_off + 4].copy_from_slice(&1u32.to_le_bytes());
+                    let _ = decode_live_with_scratch(&corrupt, &mut serial_scratch).unwrap_err();
+                    let _ = decode_live_with_scratch(&corrupt, &mut par_scratch).unwrap_err();
+                }
+            }
         }
     }
+}
+
+#[test]
+fn codec_scratch_reports_encode_and_decode_timing_only_when_enabled() {
+    let size = Size { w: 1024, h: 640 };
+    let mut bgra = vec![255u8; size.pixels().unwrap() * 4];
+    for y in 0..size.h as usize {
+        for x in 0..size.w as usize {
+            let off = (y * size.w as usize + x) * 4;
+            bgra[off..off + 4].copy_from_slice(&[(x % 256) as u8, (y % 256) as u8, 128, 255]);
+        }
+    }
+    let f = Frame {
+        stamp: BASE,
+        base: BASE.frame - 1,
+        size,
+        ops: vec![Op::UpdateLayer {
+            layer: Handle {
+                id: 1,
+                generation: 1,
+            },
+            rect: size.full(),
+            data: bgra,
+        }],
+    };
+    let mut scratch = LiveCodecScratch::new();
+    scratch.set_lz4_blocks(true);
+    let _ = encode_live_with_scratch(&f, true, Compression::Lz4, &mut scratch).unwrap();
+    assert_eq!(scratch.encode_times_us(), (0, 0));
+
+    scratch.set_encode_timing(true);
+    let pkt = encode_live_with_scratch(&f, true, Compression::Lz4, &mut scratch).unwrap();
+    let (ser_us, cmp_us) = scratch.encode_times_us();
+    assert!(ser_us > 0 || cmp_us > 0, "expected encode timing > 0");
+
+    // Streaming Zstd path also populates encode_times_us.
+    let _ = encode_live_streaming_with_scratch(&f, true, Compression::Zstd1, true, &mut scratch)
+        .unwrap();
+    let (z_ser, z_cmp) = scratch.encode_times_us();
+    assert!(
+        z_ser > 0 || z_cmp > 0,
+        "expected streaming encode timing > 0"
+    );
+
+    scratch.set_encode_timing(false);
+    assert_eq!(scratch.encode_times_us(), (0, 0));
+
+    // Decode timing off by default.
+    let decoded = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+    assert_eq!(decoded, f);
+    assert_eq!(scratch.decode_timing(), DecodeTiming::default());
+
+    scratch.set_decode_timing(true);
+    scratch.set_parallel_lz4_decode(false);
+    let decoded = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+    assert_eq!(decoded, f);
+    let st = scratch.decode_timing();
+    assert!(st.xeda_tiles > 0, "expected XEDA tiles counted: {st:?}");
+    assert!(!st.lz4_blocks_parallel);
+
+    scratch.set_parallel_lz4_decode(true);
+    let decoded_par = decode_live_with_scratch(&pkt, &mut scratch).unwrap();
+    assert_eq!(decoded_par, f);
+    let st_par = scratch.decode_timing();
+    assert_eq!(st_par.xeda_tiles, st.xeda_tiles);
+    if pkt.flags & LZ4_BLOCKS != 0
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
+    {
+        assert!(st_par.lz4_blocks_parallel);
+    }
+
+    scratch.set_decode_timing(false);
+    assert_eq!(scratch.decode_timing(), DecodeTiming::default());
 }

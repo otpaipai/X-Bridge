@@ -60,6 +60,11 @@ pub struct FrameTiming {
     pub decoded: Instant,
     pub applied: Instant,
     pub acknowledged: Instant,
+    pub decompress_us: u64,
+    pub xeda_us: u64,
+    pub body_us: u64,
+    pub xeda_tiles: u32,
+    pub lz4_parallel: bool,
 }
 
 fn wall_us() -> u64 {
@@ -106,6 +111,11 @@ pub struct View {
 }
 
 impl View {
+    /// Override bounded parallel decompression for negotiated `LZ4_BLOCKS` frames.
+    pub fn set_parallel_lz4_decode(&mut self, enabled: bool) {
+        self.codec_scratch.set_parallel_lz4_decode(enabled);
+    }
+
     pub async fn authorize(&self, wire: &mut Wire) -> Result<Ticket> {
         ensure!(
             self.shadow_access.is_none(),
@@ -169,6 +179,11 @@ impl View {
             s.id == id && s.live,
             "this session is not an interactive desktop"
         );
+        let mut codec_scratch = LiveCodecScratch::new();
+        if std::env::var_os("XB_LZ4_PARALLEL_DECODE").as_deref() == Some(std::ffi::OsStr::new("0"))
+        {
+            codec_scratch.set_parallel_lz4_decode(false);
+        }
         let desktop = Desktop::new(s.epoch)?;
         Ok(Self {
             damage: None,
@@ -194,7 +209,7 @@ impl View {
             last_flags: 0,
             last_preview_frame: 0,
             rate: RateEstimator::default(),
-            codec_scratch: LiveCodecScratch::new(),
+            codec_scratch,
             cursor: None,
             assist: AssistNotice::default(),
             shadow_access: access,
@@ -529,8 +544,10 @@ impl View {
             return Ok(AdvanceEvent::Idle);
         }
         let received = self.measure.then(Instant::now);
+        self.codec_scratch.set_decode_timing(self.measure);
         let frame = decode_live_with_scratch(&p, &mut self.codec_scratch)?;
         let decoded = self.measure.then(Instant::now);
+        let decode_detail = self.measure.then(|| self.codec_scratch.decode_timing());
         ensure!(
             frame.stamp.epoch == self.session.epoch
                 && (frame.size == self.session.size
@@ -602,8 +619,8 @@ impl View {
             client_apply_us,
         )
         .await?;
-        if let (Some(start), Some(received), Some(decoded), Some(applied)) =
-            (start, received, decoded, replayed)
+        if let (Some(start), Some(received), Some(decoded), Some(applied), Some(detail)) =
+            (start, received, decoded, replayed, decode_detail)
         {
             self.timing = Some(FrameTiming {
                 frame: self.base.frame,
@@ -613,6 +630,11 @@ impl View {
                 decoded,
                 applied,
                 acknowledged: Instant::now(),
+                decompress_us: detail.decompress_us,
+                xeda_us: detail.xeda_us,
+                body_us: detail.body_us,
+                xeda_tiles: detail.xeda_tiles,
+                lz4_parallel: detail.lz4_blocks_parallel,
             });
         }
         self.frames += 1;

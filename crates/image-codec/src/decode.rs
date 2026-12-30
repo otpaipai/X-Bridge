@@ -38,17 +38,65 @@ struct TileSpan {
     palette_count: usize,
 }
 
+/// Optional per-scratch decoding statistics (disabled by default for zero overhead).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeStats {
+    pub calls: u32,
+    pub tiles: u32,
+    pub solid: u32,
+    pub mono: u32,
+    pub two: u32,
+    pub four: u32,
+    pub byte: u32,
+    pub raw: u32,
+    pub planar_rct: u32,
+    pub decode_us: u64,
+}
+
+impl DecodeStats {
+    fn record_tiles(&mut self, spans: &[TileSpan]) {
+        self.tiles = self.tiles.saturating_add(spans.len() as u32);
+        for span in spans {
+            match span.tag & KIND_MASK {
+                SOLID => self.solid = self.solid.saturating_add(1),
+                MONO => self.mono = self.mono.saturating_add(1),
+                TWO => self.two = self.two.saturating_add(1),
+                FOUR => self.four = self.four.saturating_add(1),
+                BYTE => self.byte = self.byte.saturating_add(1),
+                RAW => self.raw = self.raw.saturating_add(1),
+                PLANAR_RCT => self.planar_rct = self.planar_rct.saturating_add(1),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Reusable scratch buffer for [`decode_into_with_scratch`].
 /// Stores validated tile spans from the pre-scan pass so decoding repeated
 /// frames avoids reallocating metadata vectors.
 #[derive(Default)]
 pub struct DecoderScratch {
     tiles: Vec<TileSpan>,
+    timing: bool,
+    stats: DecodeStats,
 }
 
 impl DecoderScratch {
     pub fn new() -> Self {
-        Self { tiles: Vec::new() }
+        Self::default()
+    }
+
+    /// Enable or disable accumulating tile-kind counts and wall-clock decode time.
+    pub fn set_timing(&mut self, enabled: bool) {
+        self.timing = enabled;
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = DecodeStats::default();
+    }
+
+    pub fn stats(&self) -> DecodeStats {
+        self.stats
     }
 }
 
@@ -68,11 +116,20 @@ pub fn decode_with_scratch(
     data: &[u8],
     scratch: &mut DecoderScratch,
 ) -> Result<Vec<u8>> {
+    let start = scratch.timing.then(std::time::Instant::now);
     let g = Geometry::new(width, height)?;
     validate_frame_header(g, data)?;
     prescan_tiles(g, data, &mut scratch.tiles)?;
     let mut bytes = vec![0; g.count() * 4];
     decode_prescanned(g, data, &scratch.tiles, &mut bytes)?;
+    if let Some(t0) = start {
+        scratch.stats.calls = scratch.stats.calls.saturating_add(1);
+        scratch.stats.record_tiles(&scratch.tiles);
+        scratch.stats.decode_us = scratch
+            .stats
+            .decode_us
+            .saturating_add(t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+    }
     Ok(bytes)
 }
 
@@ -91,6 +148,7 @@ pub fn decode_into_with_scratch(
     dst: &mut [u8],
     scratch: &mut DecoderScratch,
 ) -> Result<()> {
+    let start = scratch.timing.then(std::time::Instant::now);
     let g = Geometry::new(width, height)?;
     let expected = g.count() * 4;
     if dst.len() != expected {
@@ -98,7 +156,16 @@ pub fn decode_into_with_scratch(
     }
     validate_frame_header(g, data)?;
     prescan_tiles(g, data, &mut scratch.tiles)?;
-    decode_prescanned(g, data, &scratch.tiles, dst)
+    decode_prescanned(g, data, &scratch.tiles, dst)?;
+    if let Some(t0) = start {
+        scratch.stats.calls = scratch.stats.calls.saturating_add(1);
+        scratch.stats.record_tiles(&scratch.tiles);
+        scratch.stats.decode_us = scratch
+            .stats
+            .decode_us
+            .saturating_add(t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+    }
+    Ok(())
 }
 
 fn validate_frame_header(g: Geometry, data: &[u8]) -> Result<()> {
@@ -620,5 +687,44 @@ fn decode_planar_rct(
         prev_y[..tile.w].copy_from_slice(ys);
         prev_u[..tile.w].copy_from_slice(us);
         prev_v[..tile.w].copy_from_slice(vs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_stats_off_by_default_and_counts_tiles_when_enabled() {
+        let (w, h) = (128u32, 64u32);
+        let mut bgra = vec![255u8; (w * h * 4) as usize];
+        // Left tile: solid color. Right tile: 2-color stripe (MONO).
+        for y in 0..h as usize {
+            for x in 64..w as usize {
+                let off = (y * w as usize + x) * 4;
+                if (x + y) % 2 == 0 {
+                    bgra[off..off + 4].copy_from_slice(&[10, 20, 30, 255]);
+                } else {
+                    bgra[off..off + 4].copy_from_slice(&[200, 150, 100, 255]);
+                }
+            }
+        }
+        let encoded = encode(w, h, &bgra).unwrap().expect("should compress");
+        let mut out = vec![0u8; bgra.len()];
+        let mut scratch = DecoderScratch::new();
+        decode_into_with_scratch(w, h, &encoded, &mut out, &mut scratch).unwrap();
+        assert_eq!(out, bgra);
+        assert_eq!(scratch.stats(), DecodeStats::default());
+
+        scratch.set_timing(true);
+        decode_into_with_scratch(w, h, &encoded, &mut out, &mut scratch).unwrap();
+        let st = scratch.stats();
+        assert_eq!(st.calls, 1);
+        assert_eq!(st.tiles, 2);
+        assert_eq!(st.solid, 1);
+        assert_eq!(st.mono, 1);
+
+        scratch.reset_stats();
+        assert_eq!(scratch.stats(), DecodeStats::default());
     }
 }

@@ -72,24 +72,87 @@ fn pack_blocks(raw: &[u8], block: usize, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(body)
 }
 
-fn unpack_blocks(payload: &[u8], out: &mut [u8]) -> Result<()> {
+fn unpack_one_block(data: &[u8], dst: &mut [u8]) -> Result<()> {
+    if data.len() == dst.len() {
+        dst.copy_from_slice(data);
+        Ok(())
+    } else if lz4_flex::block::decompress_into(data, dst).map_err(|_| Error::Length)? != dst.len() {
+        Err(Error::Length)
+    } else {
+        Ok(())
+    }
+}
+
+/// Pre-validates every block header, length bound, and trailing byte before
+/// touching `out` or spawning bounded worker threads. Returns `true` when
+/// multi-threaded decompression ran.
+fn unpack_blocks(payload: &[u8], out: &mut [u8], parallel: bool) -> Result<bool> {
     let block = block_size(out.len()).ok_or(Error::Length)?;
+    let mut spans: [&[u8]; MAX_BLOCKS] = [&[]; MAX_BLOCKS];
+    let mut count = 0usize;
     let mut r = Reader::new(payload);
-    for dst in out.chunks_mut(block) {
+    for dst in out.chunks(block) {
         let n = r.u32()? as usize;
         if n == 0 || n > dst.len() {
             return Err(Error::Length);
         }
-        let data = r.take(n)?;
-        if n == dst.len() {
-            dst.copy_from_slice(data);
-        } else if lz4_flex::block::decompress_into(data, dst).map_err(|_| Error::Length)?
-            != dst.len()
-        {
-            return Err(Error::Length);
-        }
+        spans[count] = r.take(n)?;
+        count += 1;
     }
-    r.end()
+    r.end()?;
+
+    let active = &spans[..count];
+    let workers = if parallel && count >= 2 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(count)
+            .min(MAX_BLOCKS)
+    } else {
+        1
+    };
+    if workers < 2 {
+        for (dst, &data) in out.chunks_mut(block).zip(active) {
+            unpack_one_block(data, dst)?;
+        }
+        return Ok(false);
+    }
+
+    let queue = std::sync::Mutex::new(
+        out.chunks_mut(block)
+            .zip(active.iter().copied())
+            .rev()
+            .collect::<Vec<_>>(),
+    );
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let spawned = std::sync::atomic::AtomicBool::new(false);
+    let drain = || {
+        while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+            let item = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some((dst, data)) = item else {
+                break;
+            };
+            if unpack_one_block(data, dst).is_err() {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let drain_ref = &drain;
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, drain_ref)
+                .is_ok()
+            {
+                spawned.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        drain();
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Error::Length);
+    }
+    Ok(spawned.load(std::sync::atomic::Ordering::Relaxed))
 }
 const ZSTD_STREAM_WINDOW_LOG: u32 = 19; // 512 KiB bounded sliding window
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -455,6 +518,24 @@ fn should_row_delta(frame: &Frame) -> bool {
     sampled_channels >= 96 && smooth_channels > flat_channels + sampled_channels / 16
 }
 
+/// Per-frame client decode timing breakdown (populated only when
+/// `LiveCodecScratch::set_decode_timing(true)` is enabled).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeTiming {
+    pub decompress_us: u64,
+    pub xeda_us: u64,
+    pub body_us: u64,
+    pub xeda_tiles: u32,
+    pub lz4_blocks_parallel: bool,
+}
+
+#[inline]
+fn elapsed_us(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, |t| {
+        t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+    })
+}
+
 /// Reusable buffers, image-codec scratch arenas, and Zstd contexts for live
 /// frame encoding and decoding.
 #[derive(Default)]
@@ -475,6 +556,11 @@ pub struct LiveCodecScratch {
     stream_tier: Option<Compression>,
     dec_stream_ready: bool,
     allow_lz4_blocks: bool,
+    serial_lz4_decode: bool,
+    encode_timing: bool,
+    last_encode_times_us: (u64, u64),
+    decode_timing: bool,
+    last_decode_timing: DecodeTiming,
 }
 
 impl LiveCodecScratch {
@@ -485,6 +571,45 @@ impl LiveCodecScratch {
     /// Call only after negotiating the viewer's end-to-end capabilities.
     pub fn set_lz4_blocks(&mut self, enabled: bool) {
         self.allow_lz4_blocks = enabled;
+    }
+
+    /// Toggle bounded parallel decompression of negotiated `LZ4_BLOCKS` frames.
+    /// Enabled by default for A/B comparison and constrained-core testing.
+    pub fn set_parallel_lz4_decode(&mut self, enabled: bool) {
+        self.serial_lz4_decode = !enabled;
+    }
+
+    pub fn parallel_lz4_decode(&self) -> bool {
+        !self.serial_lz4_decode
+    }
+
+    /// Enable or disable per-encode `(serialize_image_us, outer_compress_us)` timing.
+    pub fn set_encode_timing(&mut self, enabled: bool) {
+        self.encode_timing = enabled;
+        if !enabled {
+            self.last_encode_times_us = (0, 0);
+        }
+    }
+
+    /// Returns `(serialize_image_us, outer_compress_us)` from the most recent encode call.
+    pub fn encode_times_us(&self) -> (u64, u64) {
+        self.last_encode_times_us
+    }
+
+    /// Enable or disable per-decode outer-decompression / XEDA / body timing.
+    pub fn set_decode_timing(&mut self, enabled: bool) {
+        self.decode_timing = enabled;
+        if !enabled {
+            self.last_decode_timing = DecodeTiming::default();
+            if let Some(dec) = self.image_dec.as_mut() {
+                dec.set_timing(false);
+            }
+        }
+    }
+
+    /// Returns the timing breakdown from the most recent decode call.
+    pub fn decode_timing(&self) -> DecodeTiming {
+        self.last_decode_timing
     }
 
     pub fn clear(&mut self) {
@@ -563,6 +688,7 @@ fn encode_stateless_with_tag(
     compression: Compression,
     scratch: &mut LiveCodecScratch,
 ) -> Result<Packet> {
+    let ser_t0 = scratch.encode_timing.then(std::time::Instant::now);
     let want_delta = compression != Compression::Lz4 && should_row_delta(frame);
     let used_delta = super::codec::encode_frame_options_into(
         frame,
@@ -584,6 +710,9 @@ fn encode_stateless_with_tag(
                 &mut scratch.tile_buf,
             )?;
         }
+        if scratch.encode_timing {
+            scratch.last_encode_times_us = (elapsed_us(ser_t0), 0);
+        }
         return Ok(Packet {
             tag,
             flags: 0,
@@ -591,28 +720,32 @@ fn encode_stateless_with_tag(
             body: scratch.frame_buf.clone(),
         });
     }
+    let mut ser_us = elapsed_us(ser_t0);
+    let cmp_t0 = scratch.encode_timing.then(std::time::Instant::now);
     if compression == Compression::Lz4
         && scratch.allow_lz4_blocks
         && tag == super::codec::FRAME
         && let Some(block) = block_size(raw_len)
         && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
     {
-        return Ok(
-            match pack_blocks(&scratch.frame_buf, block, &mut scratch.compress_buf) {
-                Some(body) => Packet {
-                    tag,
-                    flags: LZ4 | LZ4_BLOCKS,
-                    stamp: frame.stamp,
-                    body,
-                },
-                None => Packet {
-                    tag,
-                    flags: 0,
-                    stamp: frame.stamp,
-                    body: scratch.frame_buf.clone(),
-                },
+        let pkt = match pack_blocks(&scratch.frame_buf, block, &mut scratch.compress_buf) {
+            Some(body) => Packet {
+                tag,
+                flags: LZ4 | LZ4_BLOCKS,
+                stamp: frame.stamp,
+                body,
             },
-        );
+            None => Packet {
+                tag,
+                flags: 0,
+                stamp: frame.stamp,
+                body: scratch.frame_buf.clone(),
+            },
+        };
+        if scratch.encode_timing {
+            scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+        }
+        return Ok(pkt);
     }
     match compression {
         Compression::Lz4 => {
@@ -625,6 +758,9 @@ fn encode_stateless_with_tag(
                 lz4_flex::block::compress_into(&scratch.frame_buf, &mut scratch.compress_buf[4..])
                 && 4 + written < raw_len
             {
+                if scratch.encode_timing {
+                    scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+                }
                 return Ok(Packet {
                     tag,
                     flags: LZ4,
@@ -650,6 +786,9 @@ fn encode_stateless_with_tag(
                 enc.compress_to_slice(&scratch.frame_buf, &mut scratch.compress_buf[4..])
                 && 4 + written < raw_len
             {
+                if scratch.encode_timing {
+                    scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+                }
                 return Ok(Packet {
                     tag,
                     flags: ZSTD | if used_delta { ROW_DELTA } else { 0 },
@@ -658,6 +797,8 @@ fn encode_stateless_with_tag(
                 });
             } else if used_delta {
                 // Never emit ROW_DELTA without a shrinking compressed frame.
+                let cmp_us = elapsed_us(cmp_t0);
+                let re_t0 = scratch.encode_timing.then(std::time::Instant::now);
                 super::codec::encode_frame_options_into(
                     frame,
                     xeda,
@@ -666,8 +807,21 @@ fn encode_stateless_with_tag(
                     &mut scratch.image_enc,
                     &mut scratch.tile_buf,
                 )?;
+                if scratch.encode_timing {
+                    ser_us = ser_us.saturating_add(elapsed_us(re_t0));
+                    scratch.last_encode_times_us = (ser_us, cmp_us);
+                }
+                return Ok(Packet {
+                    tag,
+                    flags: 0,
+                    stamp: frame.stamp,
+                    body: scratch.frame_buf.clone(),
+                });
             }
         }
+    }
+    if scratch.encode_timing {
+        scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
     }
     Ok(Packet {
         tag,
@@ -706,6 +860,7 @@ pub fn encode_live_streaming_with_scratch(
         scratch.stream_tier = None;
         return encode_stateless_with_tag(super::codec::FRAME, frame, xeda, compression, scratch);
     }
+    let ser_t0 = scratch.encode_timing.then(std::time::Instant::now);
     let want_delta = should_row_delta(frame);
     let used_delta = super::codec::encode_frame_options_into(
         frame,
@@ -728,6 +883,9 @@ pub fn encode_live_streaming_with_scratch(
                 &mut scratch.tile_buf,
             )?;
         }
+        if scratch.encode_timing {
+            scratch.last_encode_times_us = (elapsed_us(ser_t0), 0);
+        }
         return Ok(Packet {
             tag: super::codec::FRAME,
             flags: 0,
@@ -735,6 +893,8 @@ pub fn encode_live_streaming_with_scratch(
             body: scratch.frame_buf.clone(),
         });
     }
+    let mut ser_us = elapsed_us(ser_t0);
+    let cmp_t0 = scratch.encode_timing.then(std::time::Instant::now);
 
     let need_reset = reset_stream || frame.base == 0 || scratch.stream_tier != Some(compression);
     let enc = if compression == Compression::Zstd4 {
@@ -787,6 +947,9 @@ pub fn encode_live_streaming_with_scratch(
         if used_delta {
             flags |= ROW_DELTA;
         }
+        if scratch.encode_timing {
+            scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
+        }
         return Ok(Packet {
             tag: super::codec::FRAME,
             flags,
@@ -799,7 +962,9 @@ pub fn encode_live_streaming_with_scratch(
     // Zstd frame emits ZSTD_STREAM_RESET and stays synchronized with the decoder.
     enc.reset();
     scratch.stream_tier = None;
+    let cmp_us = elapsed_us(cmp_t0);
     if used_delta {
+        let re_t0 = scratch.encode_timing.then(std::time::Instant::now);
         super::codec::encode_frame_options_into(
             frame,
             xeda,
@@ -808,6 +973,12 @@ pub fn encode_live_streaming_with_scratch(
             &mut scratch.image_enc,
             &mut scratch.tile_buf,
         )?;
+        if scratch.encode_timing {
+            ser_us = ser_us.saturating_add(elapsed_us(re_t0));
+        }
+    }
+    if scratch.encode_timing {
+        scratch.last_encode_times_us = (ser_us, cmp_us);
     }
     Ok(Packet {
         tag: super::codec::FRAME,
@@ -856,14 +1027,36 @@ fn decode_with_tag(
     if p.tag != expected_tag {
         return Err(Error::Unsupported);
     }
+    if scratch.decode_timing {
+        let dec = scratch
+            .image_dec
+            .get_or_insert_with(xb_image_codec::DecoderScratch::new);
+        dec.set_timing(true);
+        dec.reset_stats();
+    }
     if p.flags == 0 {
-        return super::codec::decode_frame_body(
+        let body_t0 = scratch.decode_timing.then(std::time::Instant::now);
+        let frame = super::codec::decode_frame_body(
             p.stamp,
             &p.body,
             false,
             &mut scratch.image_dec,
             &mut scratch.image_pool,
-        );
+        )?;
+        if scratch.decode_timing {
+            let xeda = scratch
+                .image_dec
+                .as_ref()
+                .map(xb_image_codec::DecoderScratch::stats);
+            scratch.last_decode_timing = DecodeTiming {
+                decompress_us: 0,
+                xeda_us: xeda.map_or(0, |s| s.decode_us),
+                body_us: elapsed_us(body_t0),
+                xeda_tiles: xeda.map_or(0, |s| s.tiles),
+                lz4_blocks_parallel: false,
+            };
+        }
+        return Ok(frame);
     }
     let allowed = if allow_stream {
         CODEC_MASK | ROW_DELTA | ZSTD_STREAM | ZSTD_STREAM_RESET | LZ4_BLOCKS
@@ -909,8 +1102,12 @@ fn decode_with_tag(
         scratch.decode_buf.resize(len, 0);
     }
     let out = &mut scratch.decode_buf[..len];
+    let decomp_t0 = scratch.decode_timing.then(std::time::Instant::now);
+    let mut lz4_blocks_parallel = false;
     match codec {
-        LZ4 if p.flags & LZ4_BLOCKS != 0 => unpack_blocks(payload, out)?,
+        LZ4 if p.flags & LZ4_BLOCKS != 0 => {
+            lz4_blocks_parallel = unpack_blocks(payload, out, !scratch.serial_lz4_decode)?;
+        }
         LZ4 => {
             let expanded =
                 lz4_flex::block::decompress_into(payload, out).map_err(|_| Error::Length)?;
@@ -979,13 +1176,29 @@ fn decode_with_tag(
         }
         _ => unreachable!(),
     }
-    super::codec::decode_frame_body(
+    let decompress_us = elapsed_us(decomp_t0);
+    let body_t0 = scratch.decode_timing.then(std::time::Instant::now);
+    let frame = super::codec::decode_frame_body(
         p.stamp,
         out,
         row_delta,
         &mut scratch.image_dec,
         &mut scratch.image_pool,
-    )
+    )?;
+    if scratch.decode_timing {
+        let xeda = scratch
+            .image_dec
+            .as_ref()
+            .map(xb_image_codec::DecoderScratch::stats);
+        scratch.last_decode_timing = DecodeTiming {
+            decompress_us,
+            xeda_us: xeda.map_or(0, |s| s.decode_us),
+            body_us: elapsed_us(body_t0),
+            xeda_tiles: xeda.map_or(0, |s| s.tiles),
+            lz4_blocks_parallel,
+        };
+    }
+    Ok(frame)
 }
 
 pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> Result<Frame> {

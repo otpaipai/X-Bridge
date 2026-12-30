@@ -10,7 +10,7 @@ mod decode;
 mod encode;
 
 pub use decode::{
-    DecoderScratch, decode, decode_into, decode_into_with_scratch, decode_with_scratch,
+    DecodeStats, DecoderScratch, decode, decode_into, decode_into_with_scratch, decode_with_scratch,
 };
 pub use encode::{EncoderScratch, encode, encode_into, encode_with_scratch};
 
