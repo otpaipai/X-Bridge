@@ -838,6 +838,11 @@ impl Wire {
         self.incoming.max_body = max_body;
         self.writer.0.max_body.store(max_body, Ordering::Release);
     }
+    /// The established carrier, including single-stream QUIC before lane negotiation.
+    pub fn is_quic(&self) -> bool {
+        self.writer.0.quic
+    }
+
     pub fn negotiated(&self) -> Negotiated {
         self.negotiated.unwrap_or(Negotiated {
             features: NEGOTIATE,
