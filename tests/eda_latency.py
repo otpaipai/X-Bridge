@@ -110,6 +110,74 @@ def summarize(slots, decoded, painted):
     return result
 
 
+def transport_summary(slots, transport_rows, marks=None):
+    sent = {s['frame']: s for s in slots if s['updated']}
+    admits, writtens, acks = {}, {}, {}
+    for row in transport_rows:
+        f = row['frame']
+        if not f:
+            continue
+        ev = row['event']
+        if ev == 'admit' and row['changed']:
+            admits.setdefault(f, row)
+        elif ev == 'written' and f in admits:
+            writtens.setdefault(f, row)
+        elif ev == 'ack' and f in admits:
+            acks.setdefault(f, row)
+    server_wait, write_dur, ack_after, client_proc = [], [], [], []
+    for frame, s in sorted(sent.items()):
+        a, w, k = admits.get(frame), writtens.get(frame), acks.get(frame)
+        if not (a and w and k):
+            continue
+        server_wait.append(a['mono_us'] - s['readback_end_us'])
+        write_dur.append(w['mono_us'] - a['mono_us'])
+        ack_after.append(k['mono_us'] - w['mono_us'])
+        client_proc.append(k['client_process_us'])
+    out = dict(
+        paired_frames=len(server_wait),
+        server_wait_us=samples(server_wait),
+        write_us=samples(write_dur),
+        ack_after_write_us=samples(ack_after),
+        client_process_us=samples(client_proc),
+    )
+    if marks is not None:
+        spikes = []
+        for idx, a_ts, b_ts in marks:
+            dur = b_ts - a_ts
+            if dur <= 200_000:
+                continue
+            frames = []
+            for s in slots:
+                if not s['updated']:
+                    continue
+                pub = s['publish_us']
+                if a_ts <= pub <= b_ts:
+                    f = s['frame']
+                    ad, wr, ak = admits.get(f), writtens.get(f), acks.get(f)
+                    frames.append(dict(
+                        frame=f,
+                        publish_rel_us=pub - a_ts,
+                        readback_rel_us=s['readback_end_us'] - a_ts,
+                        admit_rel_us=ad['mono_us'] - a_ts if ad else None,
+                        written_rel_us=wr['mono_us'] - a_ts if wr else None,
+                        ack_rel_us=ak['mono_us'] - a_ts if ak else None,
+                        capture_us=s['capture_us'],
+                        plan_us=s['plan_us'],
+                        encode_us=s['encode_us'],
+                        wire_bytes=s['wire_bytes'],
+                        pending=ad['pending'] if ad else None,
+                        client_process_us=ak['client_process_us'] if ak else None,
+                    ))
+            spikes.append(dict(
+                key=idx,
+                duration_us=dur,
+                no_publish=not frames,
+                frames=frames,
+            ))
+        out['spikes'] = spikes
+    return out
+
+
 def analyze(path, strict=False):
     slots = rows(path/'capture.csv')
     decoded, painted = pair(slots, rows(path/'view.csv'), strict)
@@ -126,6 +194,7 @@ def analyze(path, strict=False):
         summary['submitted'] = len(ops)
         summary['xsync_us'] = samples(int(r[4])-int(r[3]) for r in ops)
         result[data.stem] = summary
+    marks = None
     if (path/'timing.csv').exists():
         with (path/'timing.csv').open() as f:
             marks = [tuple(map(int, row)) for row in csv.reader(f)]
@@ -134,6 +203,11 @@ def analyze(path, strict=False):
         require(sum(v['submitted'] for k, v in result.items() if k.startswith('test-k-')) == len(marks),
                 'key marker count mismatch')
         result['key_visible_us'] = samples(b-a for _, a, b in marks)
+    sidecar = path/'capture-transport.csv'
+    if sidecar.exists():
+        tr = transport_summary(slots, rows(sidecar), marks)
+        result['spikes'] = tr.pop('spikes', [])
+        result['transport'] = tr
     return result
 
 

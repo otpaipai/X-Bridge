@@ -1214,6 +1214,7 @@ struct RenderCore {
 pub(super) struct Renderer {
     pub wake: Option<Wake>,
     has_stats: bool,
+    transport: Option<stats::Transport>,
     last_size: Option<xb_protocol::Size>,
     convergence_deadline: Option<Instant>,
     rate: Option<Arc<Mutex<RateEstimator>>>,
@@ -1229,6 +1230,7 @@ impl Renderer {
         let rate = Some(Arc::new(Mutex::new(RateEstimator::default())));
         let has_stats = options.stats.is_some();
         let mut core = RenderCore::new(epoch, options, rate.clone())?;
+        let transport = core.stats.as_ref().map(stats::Observer::transport);
         core.max_body = (neg.max_body as usize).min(MAX_BODY);
         core.layer_copy = neg.has(xb_protocol::control::FEAT_LAYER_COPY);
         core.codec_scratch.set_encode_timing(has_stats);
@@ -1238,11 +1240,16 @@ impl Renderer {
         Ok(Self {
             wake: None,
             has_stats,
+            transport,
             last_size: None,
             convergence_deadline: None,
             rate,
             worker,
         })
+    }
+
+    pub(super) fn transport(&self) -> Option<stats::Transport> {
+        self.transport.clone()
     }
 
     pub(super) fn convergence_deadline(&self) -> Option<Instant> {

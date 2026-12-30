@@ -486,6 +486,7 @@ impl Stream {
         let activity = Activity::default();
         let writer = wire.writer();
         let stats = renderer.has_stats();
+        let transport = renderer.transport();
         let mut assist_watch = lease.hub.subscribe_assist();
         // Clear initial unseen flag so only subsequent changes wake early.
         let _ = assist_watch.borrow_and_update();
@@ -615,10 +616,37 @@ impl Stream {
                 } else {
                     quiet.saturating_add(1)
                 };
-                while !queue.lock().unwrap().enqueue(flight)? {
-                    wake.notified().await;
+                if let Some(tr) = &transport {
+                    let wait_start = Instant::now();
+                    let (pending, pending_bytes) = loop {
+                        let admitted = {
+                            let mut q = queue.lock().unwrap();
+                            q.enqueue(flight)?.then_some((q.inflight.len(), q.bytes))
+                        };
+                        if let Some(state) = admitted {
+                            break state;
+                        }
+                        wake.notified().await;
+                    };
+                    let wait_us = wait_start.elapsed().as_micros() as u64;
+                    tr.admit(
+                        flight.stamp,
+                        flight.changed,
+                        flight.reset,
+                        flight.bytes,
+                        pending,
+                        pending_bytes,
+                        wait_us,
+                    );
+                } else {
+                    while !queue.lock().unwrap().enqueue(flight)? {
+                        wake.notified().await;
+                    }
                 }
                 update.send(&writer).await?;
+                if let Some(tr) = &transport {
+                    tr.written(flight.stamp);
+                }
             }
         };
         let confirm = async {
@@ -633,14 +661,25 @@ impl Stream {
                         }
                     };
                 let ack = Receipt::parse(&msg)?;
-                let mut q = queue.lock().unwrap();
-                q.acknowledge(ack)?;
-                wake.notify_one();
-                if q.draining {
-                    activity.ready.notify_one();
+                let done = {
+                    let mut q = queue.lock().unwrap();
+                    q.acknowledge(ack)?;
+                    wake.notify_one();
+                    if q.draining {
+                        activity.ready.notify_one();
+                    }
+                    (q.credits == 0).then_some((q.confirmed, q.serial))
+                };
+                if let Some(tr) = &transport {
+                    let client_process_us = if ack.client_recv_us != 0 {
+                        ack.client_apply_us.saturating_sub(ack.client_recv_us)
+                    } else {
+                        0
+                    };
+                    tr.ack(ack.stamp, ack.applied, client_process_us);
                 }
-                if q.credits == 0 {
-                    return Ok(Some((q.confirmed, q.serial)));
+                if let Some(result) = done {
+                    return Ok(Some(result));
                 }
             }
         };

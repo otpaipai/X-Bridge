@@ -15,8 +15,32 @@ use std::{
     time::Instant,
 };
 use xb_capture::{Capture, metrics::KEYS};
-use xb_protocol::{Frame, MAX_MASKS, Op, ROOT, live::Compression};
+use xb_protocol::{Frame, MAX_MASKS, Op, ROOT, Stamp, live::Compression};
 use xb_raster::DeltaStats;
+
+const TRANSPORT_HEADER: &str = "event,attachment,epoch,frame,mono_us,changed,reset,bytes,pending,pending_bytes,wait_us,applied,client_process_us";
+
+/// Monotonic timestamp in microseconds, sharing the clock domain of Xvfb
+/// `XBD1` metrics (`publish_us`, `readback_end_us`) and `tests/eda_replay.c`.
+pub(super) fn monotonic_us() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nsecs = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000).saturating_add(nsecs / 1_000)
+}
+
+fn transport_path(capture_path: &Path) -> std::path::PathBuf {
+    let stem = capture_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("capture");
+    let name = format!("{stem}-transport.csv");
+    match capture_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
+        _ => std::path::PathBuf::from(name),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Costs {
@@ -69,12 +93,83 @@ pub(super) struct Application {
 
 pub struct Log {
     file: Mutex<File>,
+    transport: Mutex<File>,
     next: AtomicU64,
 }
 
 pub struct Observer {
     log: Arc<Log>,
     number: u64,
+}
+
+/// Cloneable sidecar writer sharing `capture.csv`'s attachment number.
+/// `pending` and `pending_bytes` on `admit` reflect queue state immediately
+/// after admission.
+#[derive(Clone)]
+pub(super) struct Transport {
+    log: Arc<Log>,
+    number: u64,
+}
+
+impl Transport {
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit(
+        &self,
+        stamp: Stamp,
+        changed: bool,
+        reset: bool,
+        bytes: usize,
+        pending: usize,
+        pending_bytes: usize,
+        wait_us: u64,
+    ) {
+        let now = monotonic_us();
+        let line = format!(
+            "admit,{},{},{},{now},{},{},{bytes},{pending},{pending_bytes},{wait_us},0,0\n",
+            self.number,
+            stamp.epoch,
+            stamp.frame,
+            u8::from(changed),
+            u8::from(reset),
+        );
+        let _ = self
+            .log
+            .transport
+            .lock()
+            .unwrap()
+            .write_all(line.as_bytes());
+    }
+
+    pub fn written(&self, stamp: Stamp) {
+        let now = monotonic_us();
+        let line = format!(
+            "written,{},{},{},{now},0,0,0,0,0,0,0,0\n",
+            self.number, stamp.epoch, stamp.frame,
+        );
+        let _ = self
+            .log
+            .transport
+            .lock()
+            .unwrap()
+            .write_all(line.as_bytes());
+    }
+
+    pub fn ack(&self, stamp: Stamp, applied: bool, client_process_us: u64) {
+        let now = monotonic_us();
+        let line = format!(
+            "ack,{},{},{},{now},0,0,0,0,0,0,{},{client_process_us}\n",
+            self.number,
+            stamp.epoch,
+            stamp.frame,
+            u8::from(applied),
+        );
+        let _ = self
+            .log
+            .transport
+            .lock()
+            .unwrap()
+            .write_all(line.as_bytes());
+    }
 }
 
 // Elapsed microseconds in a single blocking task. These are local service
@@ -106,8 +201,17 @@ impl Log {
             file,
             ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes,captures,underlay_tested,underlay_restored,scenes,mask_defs,mask_draws,mask_history_draws,alpha_defs,alpha_glyphs"
         )?;
+        let sidecar = transport_path(path);
+        let mut transport = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&sidecar)
+            .with_context(|| format!("create transport statistics {}", sidecar.display()))?;
+        writeln!(transport, "{TRANSPORT_HEADER}")?;
         Ok(Arc::new(Self {
             file: Mutex::new(file),
+            transport: Mutex::new(transport),
             next: AtomicU64::new(1),
         }))
     }
@@ -121,6 +225,12 @@ impl Log {
 }
 
 impl Observer {
+    pub(super) fn transport(&self) -> Transport {
+        Transport {
+            log: self.log.clone(),
+            number: self.number,
+        }
+    }
     pub fn sampled(&self, capture: &Capture, start: Instant, flow: Flow) -> Result<Sample> {
         let elapsed = start.elapsed();
         let c = capture.coverage;
@@ -316,6 +426,54 @@ impl Sample {
             moves.unchanged
         )?;
         self.done = Instant::now();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_sidecar_writes_aligned_columns() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "xb-stats-test-{}-{}",
+            std::process::id(),
+            monotonic_us()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let cap_path = dir.join("capture.csv");
+        let sidecar_path = dir.join("capture-transport.csv");
+        let log = Log::create(&cap_path)?;
+        let obs = log.attach();
+        let tr = obs.transport();
+        let stamp = Stamp { epoch: 7, frame: 3 };
+        tr.admit(stamp, true, false, 1234, 2, 2048, 55);
+        tr.written(stamp);
+        tr.ack(stamp, true, 420);
+        drop(tr);
+        drop(obs);
+        drop(log);
+
+        let text = std::fs::read_to_string(&sidecar_path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], TRANSPORT_HEADER);
+        let cols = lines[0].split(',').count();
+        for (idx, row) in lines[1..].iter().enumerate() {
+            assert_eq!(
+                row.split(',').count(),
+                cols,
+                "row {idx} column count mismatch: {row}"
+            );
+        }
+        assert!(lines[1].starts_with("admit,1,7,3,"));
+        assert!(lines[1].ends_with(",1,0,1234,2,2048,55,0,0"));
+        assert!(lines[2].starts_with("written,1,7,3,"));
+        assert!(lines[3].starts_with("ack,1,7,3,"));
+        assert!(lines[3].ends_with(",1,420"));
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
