@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 import subprocess as sp
 import tarfile
+import time
 import tomllib
 import zipfile
 
@@ -203,6 +204,12 @@ def linux_suffix(compat,el7=False):
     return LINUX_COMPAT_SUFFIX if compat else LINUX_LEGACY_SUFFIX
 
 
+def zip_date_time(epoch):
+    # DOS/ZIP timestamps start at 1980-01-01 00:00:00; derive UTC deterministically from SOURCE_DATE_EPOCH.
+    t=time.gmtime(max(int(epoch),315532800))
+    return (t.tm_year,t.tm_mon,t.tm_mday,t.tm_hour,t.tm_min,t.tm_sec)
+
+
 def bundle(platform,bin_dir=None,out_dir=None,win_dir=None,*,epoch,el7=False):
     windows=platform==WIN
     target_out=Path(out_dir) if out_dir is not None else OUT
@@ -211,9 +218,10 @@ def bundle(platform,bin_dir=None,out_dir=None,win_dir=None,*,epoch,el7=False):
     path=target_out/(folder+('.zip' if windows else '.tar.gz'))
     content={folder+'/'+name:data for name,data in files(platform,bin_dir,win_dir,epoch=epoch,el7=el7).items()}
     if windows:
+        zdt=zip_date_time(epoch)
         with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=8) as z:
             for name,data in sorted(content.items()):
-                info=zipfile.ZipInfo(name,date_time=(2026,12,24,0,0,0))
+                info=zipfile.ZipInfo(name,date_time=zdt)
                 info.compress_type=zipfile.ZIP_DEFLATED
                 z.writestr(info,data)
         with zipfile.ZipFile(path) as z:

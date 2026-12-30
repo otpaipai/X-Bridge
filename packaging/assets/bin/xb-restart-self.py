@@ -33,9 +33,20 @@ def state(unit):
 
 
 def check_idle(sock):
-    raw = subprocess.check_output([SERVER, 'list', '--socket', sock, '--json'], timeout=8)
+    try:
+        raw = subprocess.check_output([SERVER, 'list', '--socket', sock, '--json'],
+                                      stderr=subprocess.PIPE, timeout=8)
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or b'').decode('utf-8', 'replace')
+        if 'version mismatch' in err or 'Incompatible' in err or 'incompatible' in err:
+            raise Refused(
+                'Running session daemon uses an older incompatible protocol and cannot be queried. '
+                'Save work if possible, or run xb-restart-self --force to close old desktops and restart.'
+            )
+        raise
     require(json.loads(raw.decode('utf-8')) == [],
-            'Desktops still exist, including disconnected ones. Save your work and log out of each desktop first.')
+            'Desktops still exist, including disconnected ones. Save your work and log out of each desktop first '
+            '(or pass --force to close all desktops and restart).')
 
 
 def verify_process(pid, uid, sock):
@@ -58,7 +69,7 @@ def activate(uid):
     require(reply == b'OK', 'Activation failed: ' + reply.decode('utf-8', 'replace'))
 
 
-def stop_idle(unit, pid, uid, sock):
+def stop_idle(unit, pid, uid, sock, force=False):
     # Pin the process on newer kernels. EL8's Python 3.6 has no pidfd API.
     fd = None
     if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
@@ -69,7 +80,8 @@ def stop_idle(unit, pid, uid, sock):
                 raise
     try:
         require(state(unit) == ('active', pid), 'Service changed during preflight. Retry.')
-        check_idle(sock)
+        if not force:
+            check_idle(sock)
         verify_process(pid, uid, sock)
         if fd is None:
             os.kill(pid, signal.SIGTERM)
@@ -80,7 +92,7 @@ def stop_idle(unit, pid, uid, sock):
             os.close(fd)
 
 
-def restart(check_only):
+def restart(check_only, force=False):
     uid = os.getuid()
     require(uid == os.geteuid() and 1000 <= uid < 4294967295 and uid != 65534,
             'Run as your own regular desktop account, without sudo.')
@@ -92,13 +104,17 @@ def restart(check_only):
     status, pid = state(unit)
     require(status == 'active', '{} is {}. Connect normally to start it on demand.'.format(unit, status))
     verify_process(pid, uid, sock)
-    check_idle(sock)
-    print('{} is idle (PID {}).'.format(unit, pid), flush=True)
+    if force:
+        print('Forcing restart of {} (PID {}); closing any existing desktops under this account.'.format(unit, pid),
+              flush=True)
+    else:
+        check_idle(sock)
+        print('{} is idle (PID {}).'.format(unit, pid), flush=True)
     if check_only:
         return
     # Confirm that on-demand start works before stopping the current process.
     activate(uid)
-    stop_idle(unit, pid, uid, sock)
+    stop_idle(unit, pid, uid, sock, force=force)
     deadline = time.monotonic() + 35
     while True:
         status, current = state(unit)
@@ -118,8 +134,12 @@ def restart(check_only):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--check', action='store_true', help='check only, do not stop or start anything')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--check', action='store_true', help='check only, do not stop or start anything')
+    group.add_argument('--force', action='store_true',
+                       help='close all existing desktops under your account (including across incompatible protocol upgrades) and restart your session daemon')
     try:
-        restart(parser.parse_args().check)
+        parsed = parser.parse_args()
+        restart(parsed.check, parsed.force)
     except (OSError, Refused, ValueError, subprocess.SubprocessError) as exc:
         sys.exit('xb-restart-self: {}'.format(exc))
