@@ -270,6 +270,22 @@ fn enforce_block_budget(retain: bool, block_bufs: &mut [Vec<u8>; MAX_BLOCKS]) {
     }
 }
 
+fn enforce_lz4_scratch_budget(
+    retain: bool,
+    dec_in: &mut Vec<u8>,
+    block_bufs: &mut [Vec<u8>; MAX_BLOCKS],
+) {
+    enforce_block_budget(retain, block_bufs);
+    if !retain
+        || dec_in
+            .capacity()
+            .saturating_add(total_block_cap(block_bufs))
+            > MAX_RETAINED_BLOCK_BYTES
+    {
+        *dec_in = Vec::new();
+    }
+}
+
 fn pack_blocks(
     raw: &mut Vec<u8>,
     block: usize,
@@ -521,15 +537,7 @@ fn unpack_blocks(
                     dst.copy_from_slice(&block_bufs[i][..dst.len()]);
                 }
             }
-            enforce_block_budget(retain, block_bufs);
-            if !retain
-                || dec_in
-                    .capacity()
-                    .saturating_add(total_block_cap(block_bufs))
-                    > MAX_RETAINED_BLOCK_BYTES
-            {
-                *dec_in = Vec::new();
-            }
+            enforce_lz4_scratch_budget(retain, dec_in, block_bufs);
             if !all_ok {
                 return Err(Error::Length);
             }
@@ -1202,6 +1210,7 @@ fn encode_stateless_with_tag(
                 0u8,
             ),
         };
+        enforce_lz4_scratch_budget(true, &mut scratch.lz4_dec_in, &mut scratch.lz4_block_bufs);
         if scratch.encode_timing {
             scratch.last_encode_times_us = (ser_us, elapsed_us(cmp_t0));
             scratch.last_encode_meta = (raw_len, blocks);
@@ -2052,6 +2061,8 @@ mod tests {
         let mut out = vec![0xabu8; total];
         let mut dec_in = Vec::new();
         let mut bufs: [Vec<u8>; MAX_BLOCKS] = std::array::from_fn(|_| Vec::new());
+        let can_pool = std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
+            && lz4_worker_pool().workers >= 1;
         let err = unpack_blocks(
             &payload,
             &mut out,
@@ -2062,10 +2073,12 @@ mod tests {
             &mut bufs,
         );
         assert_eq!(err.unwrap_err(), Error::Length);
-        assert!(
-            out.iter().all(|&b| b == 0xab),
-            "pooled unpack must not mutate out when a later block decompresses short"
-        );
+        if can_pool {
+            assert!(
+                out.iter().all(|&b| b == 0xab),
+                "pooled unpack must not mutate out when a later block decompresses short"
+            );
+        }
         assert_eq!(total_block_cap(&bufs), 0);
         assert_eq!(dec_in.capacity(), 0);
 
@@ -2081,7 +2094,7 @@ mod tests {
         assert!(total_block_cap(&bufs) <= MAX_RETAINED_BLOCK_BYTES);
 
         let mut out_22 = vec![0u8; raw_22.len()];
-        let _ = unpack_blocks(
+        let ran_par = unpack_blocks(
             &body_22[4..],
             &mut out_22,
             false,
@@ -2091,6 +2104,9 @@ mod tests {
             &mut bufs,
         )
         .unwrap();
+        if can_pool {
+            assert!(ran_par, "expected valid 22 MiB frame to use pooled decode");
+        }
         assert_eq!(out_22, raw_22);
         assert!(
             dec_in.capacity().saturating_add(total_block_cap(&bufs)) <= MAX_RETAINED_BLOCK_BYTES
@@ -2122,5 +2138,72 @@ mod tests {
         .unwrap();
         assert_eq!(total_block_cap(&bufs), 0);
         assert_eq!(dec_in.capacity(), 0);
+    }
+
+    #[test]
+    fn mixed_decode_then_encode_enforces_combined_lz4_scratch_budget() {
+        let _test_guard = TEST_LZ4_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scratch = LiveCodecScratch::new();
+        scratch.set_lz4_blocks(true);
+        scratch.set_parallel_lz4_decode(true);
+
+        // Decode a 2048x1536 UpdateLayer (~10 MiB pseudo-random + white tail).
+        let dec_size = Size { w: 2048, h: 1536 };
+        let mut dec_bgra = vec![255u8; dec_size.pixels().unwrap() * 4];
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        for b in &mut dec_bgra[..10 * 1024 * 1024] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 24) as u8;
+        }
+        let f_dec = Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size: dec_size,
+            ops: vec![Op::UpdateLayer {
+                layer: Handle {
+                    id: 1,
+                    generation: 1,
+                },
+                rect: dec_size.full(),
+                data: dec_bgra,
+            }],
+        };
+        let mut enc_only = LiveCodecScratch::new();
+        enc_only.set_lz4_blocks(true);
+        let pkt_dec =
+            encode_live_with_scratch(&f_dec, false, Compression::Lz4, &mut enc_only).unwrap();
+        assert_eq!(
+            decode_live_with_scratch(&pkt_dec, &mut scratch).unwrap(),
+            f_dec
+        );
+
+        // Reuse the same scratch to encode a 2560x2560 white UpdateLayer.
+        let enc_size = Size { w: 2560, h: 2560 };
+        let f_enc = Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 0,
+            size: enc_size,
+            ops: vec![Op::UpdateLayer {
+                layer: Handle {
+                    id: 1,
+                    generation: 2,
+                },
+                rect: enc_size.full(),
+                data: vec![255u8; enc_size.pixels().unwrap() * 4],
+            }],
+        };
+        let pkt_enc =
+            encode_live_with_scratch(&f_enc, false, Compression::Lz4, &mut scratch).unwrap();
+        assert_eq!(decode_live(&pkt_enc).unwrap(), f_enc);
+        let combined = scratch
+            .lz4_dec_in
+            .capacity()
+            .saturating_add(total_block_cap(&scratch.lz4_block_bufs));
+        assert!(
+            combined <= MAX_RETAINED_BLOCK_BYTES,
+            "combined LZ4 scratch capacity {combined} exceeded {MAX_RETAINED_BLOCK_BYTES}"
+        );
     }
 }

@@ -1337,9 +1337,9 @@ fn lz4_fine_blocks_threshold_pool_equivalence_and_rejections() {
 }
 
 #[test]
-fn lz4_blocks_oversized_33mib_frame_roundtrips_without_retaining() {
+fn lz4_blocks_oversized_bound_frame_roundtrips_without_retaining() {
     let size = Size { w: 3840, h: 2160 };
-    let bgra = vec![255u8; size.pixels().unwrap() * 4]; // 33,177,600 B (> 32 MiB)
+    let bgra = vec![255u8; size.pixels().unwrap() * 4]; // 33,177,600 B (31.64 MiB raw; 6 * bound > 32 MiB)
     let f = Frame {
         stamp: Stamp { epoch: 1, frame: 1 },
         base: 0,
@@ -1359,6 +1359,9 @@ fn lz4_blocks_oversized_33mib_frame_roundtrips_without_retaining() {
 
     let pkt_pool = encode_live_with_scratch(&f, false, Compression::Lz4, &mut enc_pool).unwrap();
     let pkt_scope = encode_live_with_scratch(&f, false, Compression::Lz4, &mut enc_scope).unwrap();
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+        assert_eq!(pkt_pool.flags, 1 | LZ4_BLOCKS);
+    }
     assert_eq!(pkt_pool.flags, pkt_scope.flags);
     assert_eq!(pkt_pool.body, pkt_scope.body);
 
