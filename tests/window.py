@@ -17,7 +17,7 @@ from desktop import source,desktop_ready,state,terminal,windows,xenv
 from duplex import frame_header,drain_frame,baseline,batch,button,MOVE,SHIFT,UP,available
 from grab import line
 from links import CLIENT,SERVER,certificates,cli,require,service,tls
-from xbr2 import MAX_BODY,pack_receipt,recv_packet
+from xbr2 import MAX_BODY,RAW_OR_LZ4_FLAGS,pack_receipt,recv_packet
 
 
 def grant(conn,epoch,base,depth=4,tick=16):
@@ -44,7 +44,7 @@ def consume(conn,epoch,previous,stats=None,cursors=None):
         if tag==33:
             require(not body and flags==0 and n==previous,'wrong idle')
         else:
-            require(tag==1 and n==previous+1 and flags<=1 and len(body)>0,(tag,n,flags))
+            require(tag==1 and n==previous+1 and flags in RAW_OR_LZ4_FLAGS and len(body)>0,(tag,n,flags))
         return n
     raise AssertionError('no response')
 

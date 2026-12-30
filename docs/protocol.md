@@ -94,6 +94,8 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 
 实时类型 1 的标志低两位选择整帧无损压缩：0 为未压缩，1 为 LZ4 原始块，2 为单个 RFC 8878 Zstandard 帧；两种压缩都在原始帧正文前加 u32 展开长度，且只有编码后严格更小时使用。标志位 4（`ROW_DELTA`，仅与 Zstd 组合为标志 6）表示帧内所有宽至少 4、至少 1024 字节的原始 tag 5 补图已按行执行可逆水平通道字节差分。`v1.1.0-preview` 新增流式 Zstd 标志位 `ZSTD_STREAM = 8` 与 `ZSTD_STREAM_RESET = 16`（有界 512 KiB 滑动窗口 `window_log = 19`）：首帧、重置、`base = 0`、窗口/档位变化或发生回退时携带 `ZSTD | ZSTD_STREAM | ZSTD_STREAM_RESET` 重置上下文，后续连续帧以 `EndOp::Flush` 携带 `ZSTD | ZSTD_STREAM` 跨帧复用窗口词典。接收端先核对类型、标志、单帧边界、上限和展开长度，再按固定预算解码并还原差分，实际长度必须相等。普通 Poll 的图像提交后回复 Applied。依赖失效时请求完整新基准。
 
+双方协商 `FEAT_LZ4_BLOCKS` 后，可靠帧可以使用 `LZ4 | LZ4_BLOCKS = 0x21`。开头的 `u32` 仍是展开总长度 N。令 K = min(6, floor(N / 1 MiB))，要求 K ≥ 2。每块展开长度为 ceil(N / K)，末块取剩余长度。顺序写入各块的 `u32` 载荷长度和载荷。长度等于块展开长度表示原始字节，更短表示独立的 LZ4 块。拒绝零长度、超长、截断、展开长度不符和尾随数据。各块不共享字典，临时预览不使用此格式。
+
 ### 身份、集群、设备与策略消息（80–103）
 
 这些类型属于下文列出的可选能力位。发送 MFA / DLP 消息前，双方都会检查协商结果是否含 `FEAT_MFA_DLP`。首部 epoch/frame 无特别说明时为 0。字符串、证书（DER 至多 4096 字节）、口令（至多 256 字节）等长度限制见 `control.rs`。
@@ -124,7 +126,7 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 
 ### 能力协商
 
-基础能力集合已统一为 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x1ffffff`（`v1.0.0` 为 `0x7fffff`，`v1.1.0` 为 `0xffffff`，`v1.1.1` 新增 `FEAT_V111_LAYER_CAPACITY = 1 << 24`；包含 `BASE_FEATURES = 0x1fff` 与下列全部扩展位，不再保留 v0.6–v0.9 局部能力子集兼容）：`0x01` 包含基础指令和无损实时帧，`0x02` 为 Logic、Line，`0x04` 为 DefineMask、Mask，`0x08` 为 XEDA，`0x10` 为光标，`0x20` 为附加通道，`0x40` 为动态尺寸，`0x80` 为独立输入消息，`0x100` 为有界流水发送，`0x200` 为无损 Scroll，`0x400` 为下载限速，`0x800` 为 Zstd 与可逆行内字节差分帧编码，`0x1000` 为跨帧掩码引用。可选能力位定义如下（`XBR2` 下全部为必选基线）：
+基础能力集合已统一为 `MIN_COMPAT_FEATURES = 0x1ffffff`（`v1.0.0` 为 `0x7fffff`，`v1.1.0` 为 `0xffffff`，`v1.1.1` 新增 `FEAT_V111_LAYER_CAPACITY = 1 << 24`；包含 `BASE_FEATURES = 0x1fff` 与下表中截至位 24 的扩展位，不再保留 v0.6–v0.9 局部能力子集兼容）：`0x01` 包含基础指令和无损实时帧，`0x02` 为 Logic、Line，`0x04` 为 DefineMask、Mask，`0x08` 为 XEDA，`0x10` 为光标，`0x20` 为附加通道，`0x40` 为动态尺寸，`0x80` 为独立输入消息，`0x100` 为有界流水发送，`0x200` 为无损 Scroll，`0x400` 为下载限速，`0x800` 为 Zstd 与可逆行内字节差分帧编码，`0x1000` 为跨帧掩码引用。新端声明 `NEGOTIATE = 0x7ffffff`，其中位 25 和位 26 可以分别协商。
 
 | 位 | 名称 | 引入版本 | 内容 |
 |---|---|---|---|
@@ -140,10 +142,12 @@ Win32 默认用类型 46，图形 Poll 为空。输入序号与图形帧号独�
 | `0x400000` | `FEAT_FILE_MANAGE` | 0.9.5 | 交换目录内的版本核对与单项操作（72–74） |
 | `0x800000` | `FEAT_V11_GRAPHICS_STREAM` | 1.1 | LCD 亚像素组件 Alpha 字形（`width | 0x80`）、512 KiB 流式 Zstd（`ZSTD_STREAM` / `ZSTD_STREAM_RESET`）与临时 `PREVIEW_FRAME`（`tag = 4`） |
 | `0x1000000` | `FEAT_V111_LAYER_CAPACITY` | 1.1.1 | `XBL1` 图层与捕获扩容：`MAX_LAYERS = 32`、`MAX_LAYER_DROPS = 128`、`MAX_CAPTURE_RESOURCES` / `XB_RESOURCE_BUDGET = 256 MiB`、`MAX_BODY = 192 MiB` |
+| `0x2000000` | `FEAT_LAYER_COPY` | 可选 | 同一图层内的无损平移（op 19） |
+| `0x4000000` | `FEAT_LZ4_BLOCKS` | 可选 | 独立分块 LZ4（可靠帧标志 `0x21`） |
 
 实现能力与服务端实际启用的优化开关分离。外部 QUIC 多流布局使用独立的逐跳位 31（`1 << 31`），不计入 `NEGOTIATE`。
 
-`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = NEGOTIATE = 0x1ffffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。`v1.0.0`（`0x7fffff`）、`v1.1.0`（`0xffffff`）与 `v1.1.1`（`0x1ffffff`）因缺失位 23/24 不会互通，升级时请同步更新客户端、网关与服务端。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
+`XBR2` 握手要求双方均携带完整的 `MIN_COMPAT_FEATURES = 0x1ffffff` 且最大正文不小于 4 MiB，否则服务端返回 `Incompatible`（正文为服务端自身的三项）并结束连接。`v1.0.0` 和 `v1.1.0` 缺少位 23 或 24。原有 `v1.1.1` 和 `v1.1.2` 端满足基线，缺少可选位时继续使用 `UpdateLayer` 或单块 LZ4。网关向后端转发握手时会传递前一跳协商的能力和正文上限。协商成功时，生效能力为 `local & peer`，生效正文上限 `effective_max_body = min(local, peer)` 在连接读写双向同时生效（写入端及握手前克隆出的 writer 均受约束）。常规校验不比较版本文本；版本以 ASCII 数字开头，限定为 ASCII 字母、数字、点、加号及连字符。
 
 历史 `XBR1`（`0.9.x` 及更早版本）连接、`LegacyInput`、0.6.0/0.7.0 原样回显垫片以及 `connect_compatible` 重试逻辑已在 `XBR2` 中移除。旧版客户端收到 `Incompatible` 或因魔数不符断开连接，升级时请同步更新客户端、网关与服务端。
 
@@ -237,6 +241,9 @@ DLP 策略在服务端执行：禁止 s2c 时 Read 返回 Unsupported，Watch �
 | 16 | `DropLayer` | 释放指定窗口层句柄及对应纹理资源 |
 | 17 | `SetScene` | 仅限 `ROOT`。`count:u16`（最多 32），后接各层 `LayerPlacement`（句柄、`x:i16, y:i16`、`opacity:u8`、`clip_count:u16` 最多 `MAX_SCENE_CLIPS = 64` 个 `ROOT` 坐标裁剪 `rect`）。按自底向上顺序合成，`XShape` 异形窗口由 `borderSize` 裁剪，窗口移动零根画面读回 |
 | 18 | `PreviewPatch` | Phase 3 双层渐进帧。`dst` 可为 `ROOT` 或窗口层。紧凑 `rect`, `sample_w:u16, sample_h:u16`（须为 `ceil(w/2) × ceil(h/2)`）, `len:u32` 及原始或 XEDA v3 半分辨率像素。拥塞或高抖动下且边长 ≥ 128 px 时先发预览，80 ms 空闲后（防饿死定时器）自动下发精确无损 `Patch` 收敛 |
+| 19 | `CopyLayer` | `dst` 为非零图层句柄，后接 `sx:i16, sy:i16` 与目标紧凑 `rect`。仅用于协商了 `FEAT_LAYER_COPY` 的增量帧。 |
+
+`CopyLayer` 读取该条指令执行前同一代图层的像素，源与目标尺寸相同，均须在图层内。允许重叠，结果等同先对源区取快照再复制。发送端逐字节核对四通道，并检查多条拷贝之间的读写顺序。无法复用的区域仍用 `UpdateLayer` 精确补齐。整窗移动仍沿用 `SetScene`。
 
 [Scroll](../crates/protocol/src/scroll.rs) 在当前指令执行前取源。dx 和 dy 恰有一个非零，绝对值分别小于矩形宽和高。对矩形内每个目标像素 (x,y)，若 (x+dx,y+dy) 仍在该矩形内且解码像素等于本条指令的 24 位 RGB 标记色 key，就复制该源像素。其余像素全按字面写入，包含露出边缘上的标记色。整条指令共用同一快照，至少有一处真实引用。禁止 base=0、越界、非根目标、非不透明像素和高位非零的 key。
 

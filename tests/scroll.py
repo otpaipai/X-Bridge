@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Automatic X Composite, lateral and vertical motion, overlay and zoom fallback."""
 import argparse
+import os
 import csv
 from itertools import groupby
 from pathlib import Path
@@ -42,16 +43,21 @@ def attach(work,home,log,sid,endpoint,epoch,mode,route):
     windows=[captures[7+i*6:7+(i+1)*6] for i in range(10)]
     pan=capture_stats.totals(sum(windows[:8],[]))
     zoom=capture_stats.totals(sum(windows[8:],[]))
-    require(pan['composite_auto']>=8*AREA and pan['read_bytes']>=8*AREA*4,'automatic Composite')
+    native = os.getenv('XB_LAYERS', '1') == '1'
+    if native:
+        require(pan['composite_auto']==0 and pan['read_bytes']==0,
+                ('unexpected root readback during layer pan',pan))
+    else:
+        require(pan['composite_auto']>=8*AREA and pan['read_bytes']>=8*AREA*4,'automatic Composite')
     require(not pan['restored'] and not zoom['translated'],'unexpected cache or zoom match')
     require(state(home)[2:]==(0,0),'held input')
     if mode=='scroll':
-        require(pan['translated']>6*AREA and pan['patched']<2*AREA,'insufficient exact reuse')
+        require(pan['translated']>6*AREA and pan['patched']<2*AREA,('insufficient exact reuse',pan))
         require(all(sum(r['translated'] for r in rows)>AREA*.75 for rows in windows[:8]),
-                'missing direction')
+                ('missing direction',[sum(r['translated'] for r in rows) for rows in windows[:8]]))
     else:
         require(not pan['translated'] and pan['patched']>=8*AREA,'baseline')
-    print(mode,route,'pan',*(f'{k}={pan[k]}' for k in
+    print('xbl1' if native else 'root',mode,route,'pan',*(f'{k}={pan[k]}' for k in
           ('composite_auto','translated','copied','patched','plan_us','encode_us')),
           'bytes',pan['wire_bytes'],
           'zoom pixels',zoom['patched'],flush=True)

@@ -49,7 +49,7 @@ def trial(work,route,endpoint,sid,home,action,path):
           'idle':[]}[action]
     r=cli(endpoint,'observe',sid,'--ticks','92','--interval-ms','18','--paced',
           '--inputs',work/'move','--timings',log,*opts,timeout=120)
-    require(r['resets']==1 and r['copies']>0 and state(home)[2:]==(0,0),r)
+    require(r['resets']==1 and (r['copies'] or r.get('scene_moves')) and state(home)[2:]==(0,0),r)
     with log.open() as f:
         ticks=[{k:int(v) for k,v in row.items()} for row in csv.DictReader(f)]
     require(len(ticks)==92,'timing data')
@@ -61,15 +61,16 @@ def trial(work,route,endpoint,sid,home,action,path):
             destination=home/'X-Bridge/Inbox'/path.name
         require(filecmp.cmp(path,destination,shallow=False),'file differs')
         require(not (destination.stat().st_mode & 0o077), 'file permissions')
-        require(any(row['copied'] for row in overlap),
-                ('no window copy during transfer',route,action,size,
+        require(any(row['copied'] or row.get('scene_moves') for row in overlap),
+                ('no window movement during transfer',route,action,size,
                  r.get('file_elapsed_us'),len(overlap)))
     intervals=[row['applied_us']-row['start_us'] for row in active]
     result=dict(route=route,action=action,epoch=r['epoch'],file_bytes=r.get('file_bytes',0),
                 file_us=r.get('file_elapsed_us',0),moves=len(active),in_progress=len(overlap),
                 poll_p50_us=percentile(intervals,.5),poll_p90_us=percentile(intervals,.9),
                 poll_p99_us=percentile(intervals,.99),copies=r['copies'],
-                overlapping_copies=sum(row['copied']>0 for row in overlap))
+                overlapping_copies=sum(row['copied']>0 for row in overlap),
+                overlapping_scene_moves=sum(row.get('scene_moves',0) for row in overlap))
     print(result,flush=True)
     return result
 

@@ -10,7 +10,7 @@ Matches `crates/protocol/src/{lib,codec,control,window}.rs` and
   `WIRE_LANE_BULK = 1 << 31`, bulk tags: `FRAME` (1) and `48..=63 | 66..=74`)
 - 34-byte `window::Receipt` body (`<QBBQQQ`)
 - Compact `Rect` (`<hhHH`) and `Blit` origin (`<hh`)
-- Unified `MIN_COMPAT_FEATURES = NEGOTIATE = 0x1FFFFFF`
+- Required `MIN_COMPAT_FEATURES = 0x1FFFFFF` plus optional layer copies and LZ4 blocks
 """
 from dataclasses import dataclass
 import struct
@@ -40,8 +40,11 @@ TAG_OPEN = 64
 TAG_RECEIPT = 65
 
 BASE_FEATURES = 0x1FFF
-NEGOTIATE = 0x1FFFFFF
-MIN_COMPAT_FEATURES = NEGOTIATE
+MIN_COMPAT_FEATURES = 0x1FFFFFF
+FEAT_LAYER_COPY = 1 << 25
+FEAT_LZ4_BLOCKS = 1 << 26
+RAW_OR_LZ4_FLAGS = (0, 1, 1 | 0x20)
+NEGOTIATE = MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS
 
 ROOT_HANDLE = (0, 1)
 OP_ALPHA_GLYPH_DEF = 12
@@ -50,6 +53,7 @@ OP_CREATE_LAYER = 14
 OP_UPDATE_LAYER = 15
 OP_DROP_LAYER = 16
 OP_SET_SCENE = 17
+OP_COPY_LAYER = 19
 
 _OP_HDR = struct.Struct('<III')
 _GLYPH_DEF = struct.Struct('<HBB')
@@ -90,6 +94,10 @@ def pack_op_update_layer(
 ) -> bytes:
     enc_len = len(data) if compressed else 0
     return _OP_HDR.pack(OP_UPDATE_LAYER, *layer) + pack_rect(*rect) + _U32.pack(enc_len) + data
+
+
+def pack_op_copy_layer(layer, origin, rect) -> bytes:
+    return _OP_HDR.pack(OP_COPY_LAYER, *layer) + pack_blit_origin(*origin) + pack_rect(*rect)
 
 
 def pack_op_drop_layer(layer: tuple[int, int]) -> bytes:
@@ -149,6 +157,11 @@ def decode_phase2_op(buf: bytes | bytearray | memoryview, offset: int = 0) -> tu
         if len(data) != n:
             raise ValueError('truncated update_layer payload')
         return {'op': 'update_layer', 'layer': dst, 'rect': rect, 'compressed': enc_len != 0, 'data': data}, pos + n
+    if tag == OP_COPY_LAYER:
+        origin = unpack_blit_origin(mv, pos)
+        pos += BLIT_ORIGIN.size
+        rect = unpack_rect(mv, pos)
+        return {'op': 'copy_layer', 'layer': dst, 'origin': origin, 'rect': rect}, pos + RECT.size
     if tag == OP_DROP_LAYER:
         return {'op': 'drop_layer', 'layer': dst}, pos
     if tag == OP_SET_SCENE:

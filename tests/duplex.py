@@ -19,7 +19,7 @@ from capture import BUILD,process,on_termination
 from desktop import source,desktop_ready,state,terminal,windows,xenv
 from grab import line
 from links import certificates,cli,require,service,tls
-from xbr2 import MAX_BODY,drain_chunked,read_chunk_header,recv_exact
+from xbr2 import MAX_BODY,RAW_OR_LZ4_FLAGS,drain_chunked,read_chunk_header,recv_exact
 
 
 def exact(conn,count):
@@ -38,7 +38,7 @@ def frame_header(conn,epoch,base):
             cursor_body,_=drain_chunked(conn,lane,tag,chunk_len,flags,e,n,has_more,hdr_len,65544)
             require(cursor_body<=65544,'cursor')
             continue
-        require(tag==1 and n>base and flags<=1 and (chunk_len>0 or has_more),(tag,n,flags,chunk_len,has_more))
+        require(tag==1 and n>base and flags in RAW_OR_LZ4_FLAGS and (chunk_len>0 or has_more),(tag,n,flags,chunk_len,has_more))
         return n,(lane,tag,chunk_len,flags,e,n,has_more,hdr_len)
     raise AssertionError('missing frame')
 

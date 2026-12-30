@@ -180,7 +180,10 @@ def execute(work,profiles,pixels,options=()):
             require(cli(direct,'list')[0]['id']==sid,'not same registry')
             moved=observe(work,direct,sid,40,drag(x,y),snapshot=True,interval=35)
             results.append(moved)
-            require((moved['copies']==0)==pixels,('unexpected move result',moved))
+            # A redirected top-level can move via SetScene with no ROOT blit.
+            # Only a changed position for the same generation counts.
+            moved_pixels = moved['copies'] or moved.get('scene_moves', 0)
+            require((moved_pixels == 0) == pixels, ('unexpected move result',moved))
             require(terminal(windows(home))[0]==original,'replaced terminal')
             require(state(home)[2:]==(0,0),'button not released')
             crash_with_held_input(work,native,sid,home)

@@ -43,7 +43,7 @@ from capture import BUILD, ROOT, process
 from desktop import source, xenv
 from links import CLIENT, SERVER, certificates, require
 from xbr2 import (
-    HEADER, MAGIC, MAX_BODY, NEGOTIATE as FEATURES, VERSION as PROTO_VERSION,
+    HEADER, MAGIC, MAX_BODY, MIN_COMPAT_FEATURES, NEGOTIATE as FEATURES, VERSION as PROTO_VERSION,
     recv_exact as _xbr2_recv_exact, recv_packet, send_packet,
 )
 
@@ -239,8 +239,11 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
     with process([str(SERVER), 'serve', '--socket', str(sock), *source(profiles)], stdout=sp.PIPE, stderr=sp.PIPE, text=True) as srv:
         wait_socket(sock, proc=srv)
 
-        # Unified XBR2 baseline (0xFFFFFF) succeeds for any max_body >= 4 MiB.
+        # Both optional graphics features are independent of the mandatory baseline.
         for feat, mbody, ver in [
+            (MIN_COMPAT_FEATURES, MAX_BODY, VERSION),
+            (MIN_COMPAT_FEATURES | 1 << 25, MAX_BODY, VERSION),
+            (MIN_COMPAT_FEATURES | 1 << 26, MAX_BODY, VERSION),
             (FEATURES, MAX_BODY, VERSION),
             (FEATURES, 4 * 1024 * 1024, VERSION),
         ]:

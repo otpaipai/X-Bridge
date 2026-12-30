@@ -26,8 +26,10 @@ build/drag_probe: tests/drag_probe.c
 	$(CC) -std=c11 $(CFLAGS) $< -o $@ $$(pkg-config --cflags --libs x11 xtst)
 
 .PHONY: drag-visible drag-merge drag-composite drag-repaint
+# Exercise root Copy and Underlay even on automatic-redirect desktops.
+# drag-composite covers native layer placement on the same workload.
 drag-merge: all windows build/inspect_x11 build/drag_probe
-	$(PYTHON) tests/drag_visible.py --body --graphics split --merge-moves --require-merge --idle-wake --audit --period-ms 8 --seconds 3 --warm 1
+	XB_LAYERS=0 $(PYTHON) tests/drag_visible.py --body --graphics split --merge-moves --require-merge --idle-wake --audit --period-ms 8 --seconds 3 --warm 1
 
 drag-visible: all windows build/inspect_x11 build/drag_probe
 	$(PYTHON) tests/drag_visible.py
@@ -228,7 +230,7 @@ window-cases: suite
 	$(PYTHON) tests/windows.py
 
 drag-check: all build/inspect_x11
-	$(PYTHON) tests/drag.py --quick --audit --modes pixels probe split layers
+	XB_LAYERS=0 $(PYTHON) tests/drag.py --quick --audit --modes pixels probe split layers
 
 drag-benchmark: all build/inspect_x11
 	$(PYTHON) tests/drag.py --rounds 5 --modes pixels probe split layers
@@ -241,15 +243,17 @@ resource-cases: window-cases
 	for scenario in suite windows; do $(RUST_TARGET)/xb-replay "build/traces/$$scenario" pixmaps >"build/$$scenario-pixmaps.log" || exit 1; done
 	$(PYTHON) tests/resources.py
 
+# These fixtures measure root pixmap promotion and its accounting.
 pan-check: all
-	$(PYTHON) tests/panning.py
+	XB_LAYERS=0 $(PYTHON) tests/panning.py
 
 .PHONY: capture-stats scroll-check
 capture-stats: all build/inspect_x11
-	$(PYTHON) tests/capture_stats.py
+	XB_LAYERS=0 $(PYTHON) tests/capture_stats.py
 
 scroll-check: all build/inspect_x11 build/scroll
-	$(PYTHON) tests/scroll.py
+	XB_LAYERS=0 $(PYTHON) tests/scroll.py
+	XB_LAYERS=1 $(PYTHON) tests/scroll.py
 
 .PHONY: raster-cases desktop-raster
 raster-cases: window-cases

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check X11 reduced operations, clipping, endpoint choices and fallbacks."""
 from summarize import BUILD, read, require, write_csv
+from xbr2 import MICRO_HEADER
 
 
 def main():
@@ -30,8 +31,10 @@ def main():
     require(cases['eight-octants']['line']==512,'lost line batch')
     require(cases['twice-xor']['changed']==0 and cases['twice-xor']['line']==8,
             'duplicate XOR was coalesced')
+    # XBR2 micro-header, 20-byte frame prefix, 12-byte op header, eight u32s.
+    line_wire = MICRO_HEADER.size + 20 + 12 + 8 * 4
     require(cases['clipped-edge']['line_pixels']==1372 and
-            cases['clipped-edge']['raster_wire']==96,'clipped slope')
+            cases['clipped-edge']['raster_wire']==line_wire,'clipped slope')
     require(cases['closed-xor']['line']==4 and cases['rectangle']['line']==4,'closure')
     require(cases['polygon']['fill']>0 and cases['polygon']['raster_read']==0,'span capture')
     require(cases['disjoint-clip']['line']==2 and cases['partial-occlusion']['line']==3,'clip')
