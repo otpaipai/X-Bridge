@@ -2,7 +2,14 @@
 
 [构建](../README.md) · [接入记录](benchmarks/p2.md) · [交互验证](benchmarks/p8.md) · [协议](protocol.md)
 
-建议先用测试账号及回环监听。以普通用户操作，需要管理员权限的步骤标出了 `sudo`。示例假定当前路径为源码根目录。0.9.0 起 Linux 程序统一按 glibc 2.28 构建（`packaging/build_compat.sh`），目标为 Ubuntu 20.04+、Debian 10+、RHEL / Rocky / AlmaLinux 8 与 9、SLES 15；开发验证仍在 Ubuntu 26.04 上进行，其他发行版请在本地核对 Xorg、桌面和库版本（运行 `check-runtime.sh`）。
+建议先用测试账号及回环监听。以普通用户操作，需要管理员权限的步骤标出了 `sudo`。示例假定当前路径为源码根目录。0.9.0 起通用 Linux 程序统一按 glibc 2.28 构建（`packaging/build_compat.sh`），目标为 Ubuntu 20.04+、Debian 10+、RHEL / Rocky / AlmaLinux 8 与 9、SLES 15；1.1.2 起另提供 **RHEL / CentOS 7.9 专用构建**（`packaging/build_compat.sh --el7`，`glibc 2.17`、`systemd 219`，产物为 `X-Bridge-<ver>-preview-linux-rhel7.9-x64.tar.gz` 与 `xbridge-<ver>.preview-1.el7_9.x86_64.rpm`）。开发验证仍在 Ubuntu 26.04 上进行，其他发行版请在本地核对 Xorg、桌面和库版本（运行 `check-runtime.sh`）。
+
+### RHEL / CentOS 7.9 专用版说明
+
+* **系统与认证**：针对 RHEL / CentOS `7.9`（`glibc 2.17`、内核 `3.10.0-693+`、`rpm 4.11.3`、`systemd 219`）。`.el7_9.x86_64.rpm` 不包含弱依赖 `Recommends` 标签，仅依赖 EL7.9 基础源中原生存在的运行库（`libXfont2`、`libxkbfile`、`libxshmfence`、`libdrm`、`mesa-libGL`、`mesa-dri-drivers`、`pixman` 等）。
+* **运行模式**：`systemd 219` 不支持用户级 `systemctl --user` 服务，因此在 EL7.9 上请使用**系统网关模式**（`sudo yum install ./xbridge-<ver>.preview-1.el7_9.x86_64.rpm && sudo systemctl enable --now xbridge-node`）或**免 root 便携 / 独立命令行模式**（`xb-server serve`）。
+* **SSH 与 TLS**：RHEL 7.9 自带 OpenSSH 7.4 不加载 `/etc/ssh/sshd_config.d/*.conf`；如需 SSH 传输，请管理员在 `/etc/ssh/sshd_config` 全局段（首个 `Match` 前）手工添加一行 `Subsystem xbridge /opt/xbridge/xb-gateway`，执行 `sudo sshd -t && sudo systemctl reload sshd`。由于 EL7.9 的 OpenSSL 为 1.0.2k，请使用纯 Rust 的 `--auto-tls` 自举配对流程（`init-tls` 仍需要 OpenSSL 1.1.1+）。
+* **Locale 与桌面**：EL7.9 不包含 `C.UTF-8`，包装脚本与服务端在未设置 `LANG` 时会自动回退到 `en_US.UTF-8`。默认可选 GNOME Classic、KDE 或 `xterm`，启用 EPEL 后也可使用 MATE / XFCE。
 
 ## 安装 DEB 或 RPM 后先选一个入口
 

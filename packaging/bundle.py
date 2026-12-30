@@ -19,9 +19,11 @@ OUT=ROOT/'dist'
 TARGET=ROOT/'build/package-target'
 WIN='x86_64-pc-windows-gnu'
 LINUX='x86_64-unknown-linux-gnu'
-DEFAULT_VERSION='1.1.1'
+DEFAULT_VERSION='1.1.2'
 COMPAT_BIN=ROOT/'build/compat/bin'
+EL7_COMPAT_BIN=ROOT/'build/compat-el7/bin'
 LINUX_COMPAT_SUFFIX='-linux-glibc2.28-x64'
+LINUX_EL7_SUFFIX='-linux-rhel7.9-x64'
 LINUX_LEGACY_SUFFIX='-ubuntu-26.04-x64'
 
 
@@ -131,8 +133,8 @@ def notices(platform):
     return ('\n'.join(output)+'\n').encode()
 
 
-def files(platform,bin_dir=None,win_dir=None,*,epoch):
-    """bin_dir selects the glibc 2.28 compat binaries from packaging/build_compat.sh."""
+def files(platform,bin_dir=None,win_dir=None,*,epoch,el7=False):
+    """bin_dir selects the glibc 2.28 (or glibc 2.17 with el7=True) compat binaries."""
     windows=platform==WIN
     suffix='.exe' if windows else ''
     release=(Path(win_dir) if win_dir is not None else TARGET/platform/'release') if windows else TARGET/'release'
@@ -171,8 +173,9 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch):
         entries['notices/Xorg-Ubuntu.txt']=Path('/usr/share/doc/xorg-server-source/copyright').read_bytes()
         for name in ('NOTICE','hooks.patch','xb_abi_limits.h','xb_capture.c','xb_capture.h','build.sh'):
             entries['xserver/'+name]=(ROOT/'xserver'/name).read_bytes()
+        systemd_dir='el7' if el7 else 'system'
         for name in ('xbridge-ingress.service','xbridge-session@.service'):
-            entries['systemd/'+name]=(ROOT/'packaging/assets/systemd/system'/name).read_bytes()
+            entries['systemd/'+name]=(ROOT/'packaging/assets/systemd'/systemd_dir/name).read_bytes()
         for name in ('xb-server','xb-client','xb-restart-self','xb-replay'):
             raw=(ROOT/'packaging/assets/man'/f'{name}.1').read_text(encoding='utf-8')
             entries[f'man/man1/{name}.1']=raw.replace('@VERSION@',f'{VERSION}-preview').encode('utf-8')
@@ -182,7 +185,7 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch):
         sources.extend(p for p in (ROOT/base).rglob('*') if p.is_file())
     fingerprint=sha(''.join(f'{sha(p.read_bytes())}  {p.relative_to(ROOT)}\n'
                             for p in sorted(sources)).encode())
-    target=platform+(' glibc-2.28-compat' if compat else '')
+    target=platform+(' glibc-2.17-rhel7.9' if (compat and el7) else (' glibc-2.28-compat' if compat else ''))
     entries['BUILD.txt']=(f'X-Bridge {VERSION} preview\n{target}\n'+command('rustc','--version')+
                           '\n'+command('cargo','--version')+f'\nSOURCE_DATE_EPOCH={epoch}\nsource sha256 '+fingerprint+'\n').encode()
     entries['SHA256SUMS']=''.join(f'{sha(entries[n])}  {n}\n' for n in sorted(entries)).encode()
@@ -194,17 +197,19 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch):
     return entries
 
 
-def linux_suffix(compat):
+def linux_suffix(compat,el7=False):
+    if compat and el7:
+        return LINUX_EL7_SUFFIX
     return LINUX_COMPAT_SUFFIX if compat else LINUX_LEGACY_SUFFIX
 
 
-def bundle(platform,bin_dir=None,out_dir=None,win_dir=None,*,epoch):
+def bundle(platform,bin_dir=None,out_dir=None,win_dir=None,*,epoch,el7=False):
     windows=platform==WIN
     target_out=Path(out_dir) if out_dir is not None else OUT
     target_out.mkdir(parents=True,exist_ok=True)
-    folder=PREFIX+('-windows-x64' if windows else linux_suffix(bin_dir is not None))
+    folder=PREFIX+('-windows-x64' if windows else linux_suffix(bin_dir is not None,el7=el7))
     path=target_out/(folder+('.zip' if windows else '.tar.gz'))
-    content={folder+'/'+name:data for name,data in files(platform,bin_dir,win_dir,epoch=epoch).items()}
+    content={folder+'/'+name:data for name,data in files(platform,bin_dir,win_dir,epoch=epoch,el7=el7).items()}
     if windows:
         with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=8) as z:
             for name,data in sorted(content.items()):
@@ -235,12 +240,14 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compat',action='store_true',
                         help='pack the glibc 2.28 binaries from build/compat/bin (packaging/build_compat.sh)')
+    parser.add_argument('--el7',action='store_true',
+                        help='pack the RHEL 7.9 glibc 2.17 binaries from build/compat-el7/bin (packaging/build_compat.sh --el7)')
     parser.add_argument('--bin-dir',type=Path,help='directory with Xvfb, xb-server, xb-client, xb-pam-auth, xb-replay (implies --compat)')
     parser.add_argument('--win-dir',type=Path,help='directory with xb-client.exe, xb-replay.exe, xb-viewer.exe')
     parser.add_argument('--out-dir',type=Path,help='output directory (default dist/)')
     parser.add_argument('--linux-only',action='store_true',help='skip the Windows archive')
     args=parser.parse_args()
-    bin_dir=args.bin_dir or (COMPAT_BIN if args.compat else None)
+    bin_dir=args.bin_dir or (EL7_COMPAT_BIN if args.el7 else (COMPAT_BIN if args.compat else None))
     target_out=args.out_dir or OUT
     os.umask(0o022)
     target_out.mkdir(parents=True,exist_ok=True)
@@ -248,6 +255,6 @@ if __name__=='__main__':
     paths=[]
     if not args.linux_only:
         paths.append(bundle(WIN,out_dir=target_out,win_dir=args.win_dir,epoch=epoch))
-    paths.append(bundle(LINUX,bin_dir,out_dir=target_out,epoch=epoch))
+    paths.append(bundle(LINUX,bin_dir,out_dir=target_out,epoch=epoch,el7=args.el7))
     # A Linux-only run must not replace the paired-release checksum list.
     (target_out/('SHA256SUMS.linux' if args.linux_only else 'SHA256SUMS')).write_text(''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in paths))

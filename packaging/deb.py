@@ -22,7 +22,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
-DEFAULT_VERSION = '1.1.1'
+DEFAULT_VERSION = '1.1.2'
 DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
 
 # Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).
@@ -45,6 +45,7 @@ RECOMMENDS = (
     'openssl', 'openssh-server', 'numactl',
 )
 COMPAT_TAR_SUFFIX = '-linux-glibc2.28-x64'
+EL7_TAR_SUFFIX = '-linux-rhel7.9-x64'
 LEGACY_TAR_SUFFIX = '-ubuntu-26.04-x64'
 
 
@@ -100,6 +101,7 @@ DEB_VERSION = f'{VERSION}~preview-1'
 DEB_NAME = asset_filename_for(DEB_VERSION)
 LINUX_TAR = OUT / f'X-Bridge-{VERSION}-preview{LEGACY_TAR_SUFFIX}.tar.gz'
 COMPAT_TAR = OUT / f'X-Bridge-{VERSION}-preview{COMPAT_TAR_SUFFIX}.tar.gz'
+EL7_TAR = OUT / f'X-Bridge-{VERSION}-preview{EL7_TAR_SUFFIX}.tar.gz'
 
 
 def copy_asset(src: Path, dest: Path, mode: int) -> None:
@@ -186,7 +188,7 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
 
     # Standalone configuration files from packaging/assets/config/. RHEL-family PAM
     # stacks use system-auth/password-auth, Debian-family ones common-*.
-    pam_suffix = '.rpm' if flavor == 'rpm' else ''
+    pam_suffix = '.rpm' if flavor in ('rpm', 'rpm-el7') else ''
     configs = [
         (f'pam.d/xbridge{pam_suffix}', 'etc/pam.d/xbridge'),
         (f'pam.d/xbridge-session{pam_suffix}', 'etc/pam.d/xbridge-session'),
@@ -208,14 +210,23 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
         copy_asset(ASSETS / 'config' / src_rel, stage / dst_rel, 0o644)
 
     # Standalone systemd units from packaging/assets/systemd/
-    units = (
-        ('user/xbridge.service', 'usr/lib/systemd/user/xbridge.service'),
-        ('system/xbridge-activate.socket', 'usr/lib/systemd/system/xbridge-activate.socket'),
-        ('system/xbridge-activate.service', 'usr/lib/systemd/system/xbridge-activate.service'),
-        ('system/xbridge-pam.service', 'usr/lib/systemd/system/xbridge-pam.service'),
-        ('system/xbridge-node.service', 'usr/lib/systemd/system/xbridge-node.service'),
-        ('system/xbridge-session@.service', 'usr/lib/systemd/system/xbridge-session@.service'),
-    )
+    if flavor == 'rpm-el7':
+        units = (
+            ('system/xbridge-activate.socket', 'usr/lib/systemd/system/xbridge-activate.socket'),
+            ('system/xbridge-activate.service', 'usr/lib/systemd/system/xbridge-activate.service'),
+            ('el7/xbridge-pam.service', 'usr/lib/systemd/system/xbridge-pam.service'),
+            ('el7/xbridge-node.service', 'usr/lib/systemd/system/xbridge-node.service'),
+            ('el7/xbridge-session@.service', 'usr/lib/systemd/system/xbridge-session@.service'),
+        )
+    else:
+        units = (
+            ('user/xbridge.service', 'usr/lib/systemd/user/xbridge.service'),
+            ('system/xbridge-activate.socket', 'usr/lib/systemd/system/xbridge-activate.socket'),
+            ('system/xbridge-activate.service', 'usr/lib/systemd/system/xbridge-activate.service'),
+            ('system/xbridge-pam.service', 'usr/lib/systemd/system/xbridge-pam.service'),
+            ('system/xbridge-node.service', 'usr/lib/systemd/system/xbridge-node.service'),
+            ('system/xbridge-session@.service', 'usr/lib/systemd/system/xbridge-session@.service'),
+        )
     for src_rel, dst_rel in units:
         copy_asset(ASSETS / 'systemd' / src_rel, stage / dst_rel, 0o644)
 
@@ -232,11 +243,16 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
     return epoch
 
 
-def ensure_linux_tar(tar_path: Path, rebuild: bool, compat: bool, bin_dir: Path | None) -> None:
+def ensure_linux_tar(tar_path: Path, rebuild: bool, compat: bool, bin_dir: Path | None, el7: bool = False) -> None:
     if rebuild or not tar_path.is_file():
-        if compat or bin_dir is not None:
+        if el7 or compat or bin_dir is not None:
             cmd = [sys.executable, str(ROOT / 'packaging/bundle.py'), '--linux-only']
-            cmd += ['--bin-dir', str(bin_dir)] if bin_dir is not None else ['--compat']
+            if el7:
+                cmd += ['--el7']
+            if bin_dir is not None:
+                cmd += ['--bin-dir', str(bin_dir)]
+            elif not el7:
+                cmd += ['--compat']
             sp.run(cmd, cwd=ROOT, check=True)
         else:
             sp.run(['bash', str(ROOT / 'packaging/build.sh')], cwd=ROOT, check=True)

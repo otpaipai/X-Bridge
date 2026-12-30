@@ -17,12 +17,14 @@ from pathlib import Path
 import pwd
 import select
 import socket
+import stat
 import struct
 import subprocess as sp
 import sys
 from typing import Optional, Tuple
 
 AUTH_ROOT = Path('/var/lib/xbridge-auth')
+STATE_ROOT = Path('/var/lib')
 FORBIDDEN_UIDS = frozenset((65534, 4294967295))
 FORBIDDEN_ACCOUNTS = frozenset(('root', 'nobody', 'xbridge-node'))
 
@@ -46,6 +48,23 @@ def ensure_user_auth_dir(target_uid: int, node_gid: int) -> Path:
     os.chown(user_auth, target_uid, node_gid)
     os.chmod(user_auth, 0o2750)
     return user_auth
+
+
+def ensure_user_state_dir(target_uid: int, user_gid: int, root: Path = STATE_ROOT) -> Path:
+    state_dir = root / f'xbridge-{target_uid}'
+    try:
+        st = os.lstat(str(state_dir))
+    except FileNotFoundError:
+        state_dir.mkdir(mode=0o700)
+        os.chown(str(state_dir), target_uid, user_gid)
+        os.chmod(str(state_dir), 0o700)
+        return state_dir
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f'unsafe non-directory {state_dir}')
+    if st.st_uid != target_uid:
+        raise RuntimeError(f'unexpected owner on {state_dir}')
+    os.chmod(str(state_dir), 0o700)
+    return state_dir
 
 
 def handle_conn(conn: socket.socket, node_uid: int, node_gid: int) -> None:
@@ -76,6 +95,7 @@ def handle_conn(conn: socket.socket, node_uid: int, node_gid: int) -> None:
         return
 
     ensure_user_auth_dir(target_uid, node_gid)
+    ensure_user_state_dir(target_uid, pw.pw_gid)
 
     res = sp.run(
         ['/usr/bin/systemctl', 'start', f'xbridge-session@{target_uid}.service'],

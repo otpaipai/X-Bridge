@@ -1,0 +1,31 @@
+[Unit]
+Description=X-Bridge Multi-User & HPC Cluster TLS Gateway
+After=network-online.target xbridge-activate.socket xbridge-pam.service
+Wants=network-online.target xbridge-activate.socket xbridge-pam.service
+
+[Service]
+Type=notify
+TimeoutStartSec=30s
+User=xbridge-node
+Group=xbridge-node
+UMask=0077
+RuntimeDirectory=xbridge-node
+RuntimeDirectoryMode=0755
+Environment=XB_PAM_SOCKET=/run/xbridge-pam/pam.sock
+EnvironmentFile=-/etc/xbridge/node.env
+ExecStart=/opt/xbridge/xb-node-serve
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=full
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=xbridge-node
+SyslogFacility=authpriv
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

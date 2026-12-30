@@ -20,11 +20,11 @@ variant=${1:-both}
 case "$variant" in
     stock|probe) variants=("$variant");;
     both) variants=(stock probe);;
-    probe-compat)
-        : "${XB_COMPAT_SYSROOT:?use tests/build_compat.sh for the compatibility probe}"
+    probe-compat|probe-el7)
+        : "${XB_COMPAT_SYSROOT:?use packaging/build_compat.sh for the compatibility probe}"
         opts+=(-Dsha1=libmd)
-        variants=(probe-compat);;
-    *) echo "usage: $0 [stock|probe|both|probe-compat]" >&2; exit 2;;
+        variants=("$variant");;
+    *) echo "usage: $0 [stock|probe|both|probe-compat|probe-el7]" >&2; exit 2;;
 esac
 for v in "${variants[@]}"; do
     root=build/xserver/$v
@@ -36,7 +36,7 @@ for v in "${variants[@]}"; do
         tar -xf "$archive" --strip-components=1 -C "$tmp"
         mv -T "$tmp" "$src"
     fi
-    if [[ "$v" == probe || "$v" == probe-compat ]]; then
+    if [[ "$v" == probe || "$v" == probe-compat || "$v" == probe-el7 ]]; then
         if ! cmp -s xserver/hooks.patch "$root/patch.applied"; then
             # Regenerate only the locally patched sources from the pinned archive.
             tar -xf "$archive" --strip-components=1 -C "$src"

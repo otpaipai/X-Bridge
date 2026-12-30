@@ -125,6 +125,8 @@ def test_github_safe_preview_filenames_and_defaults() -> None:
     assert deb.DEB_VERSION == f'{ver}~preview-1'
     assert '~' not in rpm.RPM_NAME and rpm.RPM_NAME == f'xbridge-{ver}.preview-1.el8.x86_64.rpm'
     assert rpm.VERSION == f'{ver}~preview' and rpm.EVR == f'{ver}~preview-1.el8'
+    assert '~' not in rpm.RPM_NAME_EL7 and rpm.RPM_NAME_EL7 == f'xbridge-{ver}.preview-1.el7_9.x86_64.rpm'
+    assert rpm.EVR_EL7 == f'{ver}~preview-1.el7_9'
 
     # Default compat mode on both .deb and .rpm builders (#06).
     assert 'compat: bool = True' in (ROOT / 'packaging/deb.py').read_text(encoding='utf-8')
@@ -298,8 +300,8 @@ def test_restart_self() -> None:
 
 
 def test_sssd_install_check() -> None:
-    """Exercise both scriptlets without systemd or a host SSSD installation."""
-    for rel in ('debian/postinst', 'rpm/postin.sh'):
+    """Exercise all scriptlets without systemd or a host SSSD installation."""
+    for rel in ('debian/postinst', 'rpm/postin.sh', 'rpm/postin.el7.sh'):
         script = (ROOT / 'packaging/assets' / rel).read_text()
         marker = '# SSSD preflight' if rel.startswith('rpm/') else '# Read-only SSSD preflight'
         section = script.split(marker, 1)[1].split('# End SSSD preflight', 1)[0]
@@ -381,17 +383,17 @@ def test_sssd_ad_policy() -> None:
             assert len(service_calls) == len(ctl)
             return output.getvalue()
 
-        show = 'show --property=ActiveState --value'
-        active = (show, 0, b'active\n', False)
+        show = 'show --property=ActiveState'
+        active = (show, 0, b'ActiveState=active\n', False)
         restart = ('restart', 0, b'', True)
         ready = ('is-active --quiet', 0, b'', True)
         restore = (('restart', 0, b'', False), ('is-active --quiet', 0, b'', False))
         assert 'restarted and active' in run('install', checks=(0, 0), ctl=(active, restart, ready))
         assert 'Both PAM services' in run('install', domain='hpc.test')
         run('remove')
-        assert 'next SSSD start' in run('install', checks=(0, 0), ctl=((show, 0, b'inactive', False),))
+        assert 'next SSSD start' in run('install', checks=(0, 0), ctl=((show, 0, b'ActiveState=inactive', False),))
         run('remove')
-        run('install', checks=(0,), ctl=((show, 0, b'failed', False),), fail='stable state')
+        run('install', checks=(0,), ctl=((show, 0, b'ActiveState=failed', False),), fail='stable state')
         run('install', checks=(0, 1), ctl=(active,), fail='validation failed')
         failure = ('restart', 1, b'', True)
         for failed in ((failure,), (restart, ('is-active --quiet', 3, b'', True))):
@@ -910,6 +912,82 @@ def test_installed_manifest_and_epoch() -> None:
             sp.run(['sha256sum', '--quiet', '-c', 'SHA256SUMS'], cwd=opt, check=True)
 
 
+def test_el7_rpm_and_activator_state_dir() -> None:
+    """RHEL 7.9 (glibc 2.17, systemd 219, rpm 4.11) invariants and locale fallback."""
+    act_path = ROOT / 'packaging/assets/bin/xb-activate-daemon.py'
+    _assert_python36_ast(act_path.read_text(encoding='utf-8'), str(act_path))
+    act_mod = load_module('xb_activate_daemon_el7_test', act_path)
+    rpm_mod = load_module('xbridge_rpm_el7_test', ROOT / 'packaging/rpm.py')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        state_root = root / 'var-lib'
+        state_root.mkdir()
+        uid = os.getuid()
+        gid = os.getgid()
+        created = act_mod.ensure_user_state_dir(uid, gid, root=state_root)
+        assert created == state_root / f'xbridge-{uid}'
+        assert created.is_dir() and stat.S_IMODE(created.stat().st_mode) == 0o700
+        # Calling again on existing dir owned by user succeeds and enforces 0700.
+        created.chmod(0o755)
+        act_mod.ensure_user_state_dir(uid, gid, root=state_root)
+        assert stat.S_IMODE(created.stat().st_mode) == 0o700
+        # Symlink must be refused.
+        evil_target = root / 'evil'
+        evil_target.mkdir()
+        bad_link = state_root / 'xbridge-100999'
+        bad_link.symlink_to(evil_target)
+        try:
+            act_mod.ensure_user_state_dir(100999, gid, root=state_root)
+        except RuntimeError as exc:
+            assert 'unsafe non-directory' in str(exc), exc
+        else:
+            raise AssertionError('ensure_user_state_dir must reject symlinks')
+
+        # Build and verify a synthetic .el7_9.x86_64.rpm.
+        tar = root / f'X-Bridge-{rpm_mod.deb.VERSION}-preview-linux-rhel7.9-x64.tar.gz'
+        stem = tar.name.removesuffix('.tar.gz')
+        with tarfile.open(tar, 'w:gz') as archive:
+            entries = {
+                'BUILD.txt': b'SOURCE_DATE_EPOCH=123\nsource sha256 ' + b'0' * 64 + b'\n',
+                'notices/cargo.txt': b'notice',
+                'LICENSE': (ROOT / 'LICENSE').read_bytes(),
+                'COMMERCIAL.md': (ROOT / 'COMMERCIAL.md').read_bytes(),
+                'systemd/xbridge-session@.service': (ROOT / 'packaging/assets/systemd/el7/xbridge-session@.service').read_bytes(),
+            }
+            for name, data in entries.items():
+                member = tarfile.TarInfo(f'{stem}/{name}')
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        rpm_out = rpm_mod.build_rpm(linux_tar=tar, out_dir=root / 'out', epoch=123, el7=True)
+        assert rpm_out.name == rpm_mod.RPM_NAME_EL7
+        extract_dir = root / 'extracted'
+        assert rpm_mod.verify_rpm(rpm_out, extract_to=extract_dir) == 123
+        assert not (extract_dir / 'usr/lib/systemd/user/xbridge.service').exists()
+        for unit in ('xbridge-node.service', 'xbridge-pam.service', 'xbridge-session@.service'):
+            text = (extract_dir / 'usr/lib/systemd/system' / unit).read_text(encoding='utf-8')
+            for bad in ('StateDirectory', 'ProtectSystem=strict', 'ReadWritePaths'):
+                assert bad not in text, (unit, bad)
+
+        # Verify xb-session-serve /etc/locale.conf parsing and en_US.UTF-8 fallback.
+        serve_src = (ROOT / 'packaging/assets/bin/xb-session-serve').read_text(encoding='utf-8')
+        snippet = serve_src[:serve_src.index('parse_user_env()')]
+        loc_conf = root / 'locale.conf'
+        loc_conf.write_text('LANG="ja_JP.UTF-8"\n', encoding='utf-8')
+        probe_set = (
+            snippet
+            .replace('/etc/default/locale', str(root / 'no-default-locale'))
+            .replace('/etc/locale.conf', str(loc_conf))
+            .replace('/usr/lib/locale', str(root / 'no-locale-dir'))
+            + '\nprintf "%s" "$LANG"\n'
+        )
+        got = sp.check_output(['bash', '-c', probe_set], text=True)
+        assert got == 'ja_JP.UTF-8', got
+        loc_conf.write_text('# unset LANG\n', encoding='utf-8')
+        got_fallback = sp.check_output(['bash', '-c', probe_set], text=True)
+        assert got_fallback == 'en_US.UTF-8', got_fallback
+
+
 def main() -> int:
     test_python36_activator_compat()
     test_node_env_examples_parse_safely()
@@ -923,7 +1001,8 @@ def main() -> int:
     test_personal_port_conflict_and_own_service()
     test_deb_sshd_dropin_and_install_hints()
     test_installed_manifest_and_epoch()
-    print('Packaging tests passed (Python 3.6, node.env, filenames, staging, minimal desktops, port conflicts, sshd drop-in, manifests, epoch)')
+    test_el7_rpm_and_activator_state_dir()
+    print('Packaging tests passed (Python 3.6, node.env, filenames, staging, minimal desktops, port conflicts, sshd drop-in, manifests, epoch, el7.9)')
     return 0
 
 

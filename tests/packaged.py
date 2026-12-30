@@ -308,6 +308,63 @@ def verify_rpm_package(dist,work,linux_archive,extracted_linux):
         sp.run([system_rpm,'-K','--nosignature',str(candidate)],check=True,capture_output=True,timeout=30)
 
 
+EL7_ALLOWED_NEEDED={
+    'libc.so.6','libm.so.6','libpthread.so.0','libdl.so.2','ld-linux-x86-64.so.2',
+    'libpixman-1.so.0','libxkbfile.so.1','libXfont2.so.2','libxshmfence.so.1',
+    'libXau.so.6','libXdmcp.so.6','libdrm.so.2','libGL.so.1',
+}
+
+
+def verify_el7_binaries(target):
+    deb_mod=load_deb_module()
+    for name in ('Xvfb','xb-server','xb-client','xb-pam-auth','xb-replay'):
+        path=target/name
+        out=sp.check_output(['readelf','--version-info',str(path)],text=True,timeout=30)
+        versions=re.findall(r'Name: GLIBC_([0-9.]+)',out)
+        require(versions,f'{name}: no GLIBC version info')
+        newest=max(versions,key=lambda v:tuple(int(x) for x in v.split('.')))
+        require(tuple(int(x) for x in newest.split('.'))<=(2,17),f'EL7 {name} needs GLIBC_{newest}')
+        needed=set(deb_mod.xvfb_needed(path))
+        extra=needed-EL7_ALLOWED_NEEDED
+        require(not extra,f'EL7 {name} has non-EL7.9 NEEDED libraries: {sorted(extra)}')
+
+
+def verify_el7_rpm_package(dist,work,el7_archive,extracted_el7):
+    """Validate the dedicated RHEL 7.9 .el7_9.x86_64.rpm and verify deterministic rebuild."""
+    rpm_mod=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
+    candidate=dist/rpm_mod.RPM_NAME_EL7
+    require(candidate.is_file(),f'missing {candidate} in {dist} (refusing to reuse stale package)')
+    root=work/'rpm-el7-root'
+    epoch=rpm_mod.verify_rpm(candidate,extract_to=root)
+    require(verify_installation(root,extracted_el7)==epoch,'EL7 RPM build time differs from BUILD.txt')
+    require(not (root/'usr/lib/systemd/user/xbridge.service').exists(),
+            'EL7 RPM must not ship systemd --user unit')
+    for unit_name in ('xbridge-node.service','xbridge-pam.service','xbridge-session@.service'):
+        text=(root/'usr/lib/systemd/system'/unit_name).read_text(encoding='utf-8')
+        for bad in ('StateDirectory','ProtectSystem=strict','ReadWritePaths'):
+            require(bad not in text,f'EL7 {unit_name} must not contain {bad}')
+    for name in ('xbridge','xbridge-session'):
+        text=(root/'etc/pam.d'/name).read_text()
+        rules=[' '.join(line.split()) for line in text.splitlines() if line and not line.startswith('#')]
+        expected=['account required pam_nologin.so', 'account include password-auth']
+        expected=(['auth substack password-auth'] + expected if name=='xbridge'
+                  else expected + ['session include system-auth'])
+        require(rules==expected, f'unexpected remote PAM rules in EL7 {name}: {rules}')
+    rebuilt=rpm_mod.build_rpm(linux_tar=el7_archive,out_dir=work/'rebuilt-rpm-el7',epoch=epoch,el7=True)
+    require(candidate.read_bytes()==rebuilt.read_bytes(),'.el7_9.rpm differs from its deterministic rebuild')
+    require(rpm_mod.RPM_NAME_EL7=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el7_9.x86_64.rpm',
+            'unexpected .el7_9.rpm name')
+    data=candidate.read_bytes()
+    _,_,end=rpm_mod.parse_header(data,96,rpm_mod.REGION_SIG)
+    tags,_raw,_=rpm_mod.parse_header(data,end+(-end % 8),rpm_mod.REGION_IMMUTABLE)
+    require(tags[rpm_mod.TAG['RELEASE']]==rpm_mod.RELEASE_EL7,'unexpected EL7 RPM release in header')
+    require(rpm_mod.TAG['RECOMMENDNAME'] not in tags,'EL7 RPM must omit Recommends')
+    system_rpm=shutil.which('rpm')
+    if system_rpm:
+        sp.run([system_rpm,'--nosignature','-qpl',str(candidate)],check=True,capture_output=True,timeout=30)
+        sp.run([system_rpm,'-K','--nosignature',str(candidate)],check=True,capture_output=True,timeout=30)
+
+
 def verify(directory):
     entries=(directory/'SHA256SUMS').read_text().splitlines()
     names=set()
@@ -335,7 +392,9 @@ def main():
     rpm=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
     expected={(deb.LINUX_TAR if args.native else deb.COMPAT_TAR).name,
               f'X-Bridge-{deb.VERSION}-preview-windows-x64.zip'}
-    packages=set() if args.native else {deb.DEB_NAME,rpm.RPM_NAME}
+    if not args.native:
+        expected.add(deb.EL7_TAR.name)
+    packages=set() if args.native else {deb.DEB_NAME,rpm.RPM_NAME,rpm.RPM_NAME_EL7}
     require(names==expected|packages,('unexpected release manifest',names,expected|packages))
     names=expected
     with tempfile.TemporaryDirectory(dir=BUILD,prefix='archives-') as folder:
@@ -344,7 +403,9 @@ def main():
         builds=set()
         linux_archive=None
         linux_target=None
-        for name in names:
+        el7_archive=None
+        el7_target=None
+        for name in sorted(names):
             archive=dist/name
             if name.endswith('.zip'):
                 with zipfile.ZipFile(archive) as z:
@@ -358,9 +419,14 @@ def main():
                 with tarfile.open(archive) as a:
                     a.extractall(work,filter='data')
                 target=work/name.removesuffix('.tar.gz')
-                linux_archive=archive
-                linux_target=target
-                env['XBRIDGE_TEST_LINUX']=str(target)
+                if name==deb.EL7_TAR.name:
+                    el7_archive=archive
+                    el7_target=target
+                    verify_el7_binaries(target)
+                else:
+                    linux_archive=archive
+                    linux_target=target
+                    env['XBRIDGE_TEST_LINUX']=str(target)
                 for program in ['xb-server','xb-client']:
                     version=sp.check_output([target/program,'--version'],text=True,timeout=3,cwd=work)
                     require(version.strip()==f'{program} {deb.VERSION}',('binary version mismatch',version))
@@ -379,6 +445,8 @@ def main():
             deb.build_deb(linux_tar=linux_archive,out_dir=dist,compat=False,source_date_epoch=epoch)
             rpm.build_rpm(linux_tar=linux_archive,out_dir=dist,compat=False,epoch=epoch)
         verify_deb_package(dist,work,linux_archive,linux_target)
+        if not args.native:
+            verify_el7_rpm_package(dist,work,el7_archive,el7_target)
         cases=[('launcher.py',180)]
         if args.full:
             cases.extend([('auxiliary.py',100),('duplex.py',100),('exchange_viewer.py',280),
@@ -413,6 +481,10 @@ def main():
                 test+=['--live']
             print('package verification',name,flush=True)
             sp.run(test,check=True,env=env,cwd=work,timeout=deadline)
+        if el7_target is not None:
+            el7_env=dict(env,XBRIDGE_TEST_LINUX=str(el7_target))
+            print('package verification launcher.py (rhel7.9 glibc 2.17)',flush=True)
+            sp.run([sys.executable,ROOT/'tests/launcher.py'],check=True,env=el7_env,cwd=work,timeout=180)
         print('packaged Linux server, Xvfb, Windows GUI and checksum checks passed')
 
 

@@ -64,12 +64,20 @@ UNAUTHORIZED = 7
 CLIP = {'bidirectional': 0, 'c2s-only': 1, 's2c-only': 2, 'off': 3}
 FILES = {'bidirectional': 0, 'upload-only': 1, 'download-only': 2, 'off': 3}
 COMPAT_BIN = ROOT / 'build' / 'compat' / 'bin'
+EL7_COMPAT_BIN = ROOT / 'build' / 'compat-el7' / 'bin'
 DIST = ROOT / 'dist'
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 DEB = DIST / f'xbridge_{VERSION}.preview-1_amd64.deb'
 RPM = DIST / f'xbridge-{VERSION}.preview-1.el8.x86_64.rpm'
+RPM_EL7 = DIST / f'xbridge-{VERSION}.preview-1.el7_9.x86_64.rpm'
 TARBALL = DIST / f'X-Bridge-{VERSION}-preview-linux-glibc2.28-x64.tar.gz'
+TARBALL_EL7 = DIST / f'X-Bridge-{VERSION}-preview-linux-rhel7.9-x64.tar.gz'
 WINZIP = DIST / f'X-Bridge-{VERSION}-preview-windows-x64.zip'
+EL7_ALLOWED_NEEDED = {
+    'libc.so.6', 'libm.so.6', 'libpthread.so.0', 'libdl.so.2', 'ld-linux-x86-64.so.2',
+    'libpixman-1.so.0', 'libxkbfile.so.1', 'libXfont2.so.2', 'libxshmfence.so.1',
+    'libXau.so.6', 'libXdmcp.so.6', 'libdrm.so.2', 'libGL.so.1',
+}
 
 
 def log(*args):
@@ -171,29 +179,49 @@ def test_item1_packaging(work: Path) -> None:
             scripts += 1
     require(scripts >= 3, ('expected POSTIN/PREUN/POSTUN scriptlets', scripts))
     log(f'  .rpm: --verify OK, cpio payload extracted, {scripts} scriptlets pass sh -n')
+    # Dedicated RHEL 7.9 (glibc 2.17) binaries and .el7_9.x86_64.rpm
+    for name in programs:
+        path = EL7_COMPAT_BIN / name
+        require(path.is_file(), f'missing EL7 compat binary {path}')
+        newest = newest_glibc(path)
+        require(tuple(int(x) for x in newest.split('.')) <= (2, 17), f'EL7 {name} needs GLIBC_{newest}')
+        require(home not in path.read_bytes(), f'builder $HOME leaked into EL7 {name}')
+        dyn = sp.check_output(['readelf', '-d', str(path)], text=True, timeout=30)
+        el7_needed = set(re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', dyn))
+        extra = el7_needed - EL7_ALLOWED_NEEDED
+        require(not extra, f'EL7 {name} has unexpected NEEDED libraries: {sorted(extra)}')
+        log(f'  EL7 {name}: GLIBC_{newest}, no $HOME leak, NEEDED OK')
+    require(RPM_EL7.is_file(), f'missing {RPM_EL7}')
+    sp.run(['python3', str(ROOT / 'packaging/rpm.py'), '--verify', str(RPM_EL7)], check=True, timeout=120)
+
     # Repack from just the shipped Linux archive. A different checkout time
     # or an unrelated caller environment must not supply the original epoch.
     env = os.environ.copy()
     env.pop('SOURCE_DATE_EPOCH', None)
     out = work / 'rebuilt'
-    for package in (DEB, RPM):
+    for package, tar_in, extra_args in (
+        (DEB, TARBALL, []),
+        (RPM, TARBALL, []),
+        (RPM_EL7, TARBALL_EL7, ['--el7']),
+    ):
         script = ROOT / 'packaging' / (package.suffix[1:] + '.py')
-        sp.run(['python3', str(script), '--linux-tar', str(TARBALL), '--out-dir', str(out)],
+        sp.run(['python3', str(script), *extra_args, '--linux-tar', str(tar_in), '--out-dir', str(out)],
                check=True, timeout=300, env=env)
         require((out / package.name).read_bytes() == package.read_bytes(),
                 f'{package.name} differs from its deterministic rebuild')
         log(f'  {package.name}: byte-identical rebuild from Linux archive')
 
-    # 4-entry release checksum list
+    # 6-entry release checksum list
     lines = (DIST / 'SHA256SUMS').read_text().splitlines()
     listed = {}
     for line in lines:
         digest, name = line.split('  ', 1)
         listed[name] = digest
-    require(set(listed) == {TARBALL.name, WINZIP.name, DEB.name, RPM.name}, ('dist/SHA256SUMS entries', listed))
+    expected_entries = {TARBALL.name, TARBALL_EL7.name, WINZIP.name, DEB.name, RPM.name, RPM_EL7.name}
+    require(set(listed) == expected_entries, ('dist/SHA256SUMS entries', listed))
     for name, digest in listed.items():
         require(hashlib.sha256((DIST / name).read_bytes()).hexdigest() == digest, f'{name} checksum mismatch')
-    log('  dist/SHA256SUMS covers all 4 deliverables')
+    log('  dist/SHA256SUMS covers all 6 deliverables')
 
 
 # --------------------------------------------------------------------------

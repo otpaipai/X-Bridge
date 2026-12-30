@@ -18,6 +18,7 @@ pub use numa::{NumaMode, NumaPolicy};
 pub use seed::sweep_orphan_profiles;
 #[cfg(test)]
 pub(crate) use supervisor::ProfileCleanup;
+pub(crate) use supervisor::fallback_utf8_locale;
 pub use wake::Wake;
 
 use catalog::LaunchTarget;

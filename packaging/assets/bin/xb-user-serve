@@ -1,11 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 uid=$(id -u)
+parse_locale_conf() {
+    local file="$1" count=0 line val sq="'" dq='"' cr=$'\r'
+    local re="^[[:space:]]*(export[[:space:]]+)?LANG=([A-Za-z0-9._@-]+|${dq}[A-Za-z0-9._@-]+${dq}|${sq}[A-Za-z0-9._@-]+${sq})[[:space:]]*(#.*)?$"
+    [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        count=$((count + 1))
+        (( count <= 64 )) || break
+        line="${line:0:256}"
+        line="${line%"$cr"}"
+        if [[ "$line" =~ $re ]]; then
+            val="${BASH_REMATCH[2]}"
+            val="${val#"$dq"}"
+            val="${val%"$dq"}"
+            val="${val#"$sq"}"
+            val="${val%"$sq"}"
+            LANG="$val"
+        fi
+    done < "$file" || true
+}
+
 if [[ -r /etc/default/locale ]]; then
     # shellcheck disable=SC1091
     source /etc/default/locale || true
-    export LANG="${LANG:-C.UTF-8}"
+elif [[ -r /etc/locale.conf ]]; then
+    parse_locale_conf /etc/locale.conf
 fi
+if [[ -z "${LANG:-}" ]]; then
+    if [[ -e /usr/lib/locale/C.UTF-8 || -e /usr/lib/locale/C.utf8 ]]; then
+        LANG="C.UTF-8"
+    else
+        LANG="en_US.UTF-8"
+    fi
+fi
+export LANG
 if [[ -r /etc/xbridge/user.env ]]; then
     # shellcheck disable=SC1091
     source /etc/xbridge/user.env

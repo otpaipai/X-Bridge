@@ -1283,7 +1283,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         let lang = std::env::var("LANG")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "C.UTF-8".to_owned());
+            .unwrap_or_else(|| display::fallback_utf8_locale().to_owned());
         Some(RealUser {
             user: owner_user.clone(),
             home: owner_home.clone(),

@@ -210,7 +210,8 @@ def change(snippets, fd, name, remove, activate=False):
         validate()
         restart = False
         if activate:
-            state = systemctl('show', '--property=ActiveState', '--value')
+            raw = systemctl('show', '--property=ActiveState')
+            state = raw[len(b'ActiveState='):] if raw.startswith(b'ActiveState=') else raw
             if state not in (b'active', b'inactive'):
                 raise PolicyError('SSSD is not in a stable state. No policy change.')
             restart = state == b'active'

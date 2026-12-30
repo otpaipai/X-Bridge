@@ -35,10 +35,13 @@ NAME = 'xbridge'
 VERSION = f'{deb.VERSION}~preview'
 RELEASE = '1.el8'
 EVR = f'{VERSION}-{RELEASE}'
+RELEASE_EL7 = '1.el7_9'
+EVR_EL7 = f'{VERSION}-{RELEASE_EL7}'
 ARCH = 'x86_64'
 # Keep `~preview` inside RPM header VERSION/EVR for proper sorting while using
 # `.preview` in the filename so GitHub Release downloads match SHA256SUMS verbatim.
 RPM_NAME = f"{NAME}-{EVR.replace('~', '.')}.{ARCH}.rpm"
+RPM_NAME_EL7 = f"{NAME}-{EVR_EL7.replace('~', '.')}.{ARCH}.rpm"
 SUMMARY = 'Lossless X11 remote desktop server and client for EDA and HPC'
 DESCRIPTION = (
     'X-Bridge provides a persistent, lossless X11 remote desktop optimized for CAD/EDA and\n'
@@ -47,6 +50,14 @@ DESCRIPTION = (
     'on-demand per-user session activation, device certificate pairing and administrator\n'
     'shadow co-viewing) and command line tools. Binaries require glibc 2.28 or newer.\n'
     'The XFCE desktop is recommended, not required.'
+)
+DESCRIPTION_EL7 = (
+    'X-Bridge (RHEL / CentOS 7.9 edition) provides a persistent, lossless X11 remote desktop\n'
+    'optimized for CAD/EDA and multi-node HPC environments. It ships the custom capture Xvfb,\n'
+    'xb-server (automatic TLS bootstrap, Linux PAM / NIS / LDAP login through the isolated\n'
+    'xbridge-pam.service, on-demand per-user session activation, device certificate pairing and\n'
+    'administrator shadow co-viewing) and command line tools. Binaries target glibc 2.17 and\n'
+    'systemd 219 on RHEL / CentOS 7.9.'
 )
 # Public distribution only. A separate commercial agreement is not an RPM grant.
 LICENSE = ('AGPL-3.0-only AND Adobe-Display-PostScript AND Apache-2.0 AND BSD-2-Clause '
@@ -123,6 +134,41 @@ REQUIRES = [
 ]
 RECOMMENDS = ['xfce4-session', 'xfwm4', 'xfce4-panel', 'xfce4-terminal', 'xterm']
 PROVIDES = [(NAME, SENSE_EQUAL, EVR), (f'{NAME}({ARCH.replace("_", "-")})', SENSE_EQUAL, EVR)]
+# Dedicated RHEL / CentOS 7.9 (rpm 4.11.3, glibc 2.17, systemd 219) dependencies.
+# Omit weak dependencies (Recommends) and EL8-only libraries (libzstd, libbrotlidec, setpriv).
+REQUIRES_EL7 = [
+    ('rpmlib(CompressedFileNames)', RPMLIB_LE, '3.0.4-1'),
+    ('rpmlib(FileDigests)', RPMLIB_LE, '4.6.0-1'),
+    ('rpmlib(PayloadFilesHavePrefix)', RPMLIB_LE, '4.0-1'),
+    ('rpmlib(TildeInVersions)', RPMLIB_LE, '4.10.0-1'),
+    ('/bin/sh', SENSE_INTERP | SENSE_POST | SENSE_PREUN | SENSE_POSTUN, ''),
+    ('/bin/bash', 0, ''),
+    ('/usr/bin/python3', 0, ''),
+    ('/usr/bin/dbus-run-session', 0, ''),
+    ('glibc', SENSE_GE, '2.17'),
+    ('pam', 0, ''),
+    ('shadow-utils', SENSE_PRE | SENSE_POST, ''),
+    ('systemd', SENSE_POST | SENSE_PREUN | SENSE_POSTUN, ''),
+    ('openssh-clients', 0, ''),
+    ('xorg-x11-xauth', 0, ''),
+    ('xorg-x11-xkb-utils', 0, ''),
+    ('xorg-x11-server-utils', 0, ''),
+    ('xkeyboard-config', 0, ''),
+    ('libXfont2', 0, ''),
+    ('libxkbfile', 0, ''),
+    ('libxshmfence', 0, ''),
+    ('libdrm', 0, ''),
+    ('mesa-libGL', 0, ''),
+    ('mesa-dri-drivers', 0, ''),
+    ('pixman', 0, ''),
+    ('libXau', 0, ''),
+    ('libXdmcp', 0, ''),
+    ('freetype', 0, ''),
+    ('libfontenc', 0, ''),
+    ('bzip2-libs', 0, ''),
+    ('libpng', 0, ''),
+]
+PROVIDES_EL7 = [(NAME, SENSE_EQUAL, EVR_EL7), (f'{NAME}({ARCH.replace("_", "-")})', SENSE_EQUAL, EVR_EL7)]
 
 
 def sha256(data: bytes) -> str:
@@ -258,18 +304,30 @@ def file_tags(h: Header, files: list[dict]) -> None:
     h.add(TAG['FILEDIGESTALGO'], T_INT32, [SHA256_ALGO])
 
 
-def build_rpm_bytes(stage: Path, epoch: int) -> bytes:
+def build_rpm_bytes(stage: Path, epoch: int, *, el7: bool = False) -> bytes:
     files = collect_files(stage, epoch)
     cpio = cpio_newc(files)
     payload = gzip.compress(cpio, compresslevel=9, mtime=0)
+
+    release = RELEASE_EL7 if el7 else RELEASE
+    evr = EVR_EL7 if el7 else EVR
+    description = DESCRIPTION_EL7 if el7 else DESCRIPTION
+    provides = PROVIDES_EL7 if el7 else PROVIDES
+    requires = REQUIRES_EL7 if el7 else REQUIRES
+    rpmversion = '4.11.3' if el7 else '4.14.3'
+    scripts = (
+        {'POSTIN': 'postin.el7.sh', 'PREUN': 'preun.el7.sh', 'POSTUN': 'postun.sh'}
+        if el7
+        else {'POSTIN': 'postin.sh', 'PREUN': 'preun.sh', 'POSTUN': 'postun.sh'}
+    )
 
     h = Header()
     h.add(TAG['I18NTABLE'], T_STRARRAY, ['C'])
     h.add(TAG['NAME'], T_STRING, NAME)
     h.add(TAG['VERSION'], T_STRING, VERSION)
-    h.add(TAG['RELEASE'], T_STRING, RELEASE)
+    h.add(TAG['RELEASE'], T_STRING, release)
     h.add(TAG['SUMMARY'], T_I18N, SUMMARY)
-    h.add(TAG['DESCRIPTION'], T_I18N, DESCRIPTION)
+    h.add(TAG['DESCRIPTION'], T_I18N, description)
     h.add(TAG['BUILDTIME'], T_INT32, [epoch])
     h.add(TAG['BUILDHOST'], T_STRING, 'xbridge-build')
     h.add(TAG['SIZE'], T_INT32, [sum(len(f['data']) for f in files if stat.S_ISREG(f['mode']))])
@@ -281,26 +339,26 @@ def build_rpm_bytes(stage: Path, epoch: int) -> bytes:
     h.add(TAG['GROUP'], T_I18N, 'Applications/System')
     h.add(TAG['OS'], T_STRING, 'linux')
     h.add(TAG['ARCH'], T_STRING, ARCH)
-    scripts = {'POSTIN': 'postin.sh', 'PREUN': 'preun.sh', 'POSTUN': 'postun.sh'}
     for tag, filename in scripts.items():
         h.add(TAG[tag], T_STRING, (ASSETS / 'rpm' / filename).read_text())
         h.add(TAG[tag + 'PROG'], T_STRING, '/bin/sh')
-    h.add(TAG['SOURCERPM'], T_STRING, f'{NAME}-{EVR}.src.rpm')
-    h.add(TAG['RPMVERSION'], T_STRING, '4.14.3')
+    h.add(TAG['SOURCERPM'], T_STRING, f'{NAME}-{evr}.src.rpm')
+    h.add(TAG['RPMVERSION'], T_STRING, rpmversion)
     h.add(TAG['PAYLOADFORMAT'], T_STRING, 'cpio')
     h.add(TAG['PAYLOADCOMPRESSOR'], T_STRING, 'gzip')
     h.add(TAG['PAYLOADFLAGS'], T_STRING, '9')
     h.add(TAG['PAYLOADDIGEST'], T_STRARRAY, [sha256(payload)])
     h.add(TAG['PAYLOADDIGESTALGO'], T_INT32, [SHA256_ALGO])
-    h.add(TAG['PROVIDENAME'], T_STRARRAY, [p[0] for p in PROVIDES])
-    h.add(TAG['PROVIDEFLAGS'], T_INT32, [p[1] for p in PROVIDES])
-    h.add(TAG['PROVIDEVERSION'], T_STRARRAY, [p[2] for p in PROVIDES])
-    h.add(TAG['REQUIRENAME'], T_STRARRAY, [r[0] for r in REQUIRES])
-    h.add(TAG['REQUIREFLAGS'], T_INT32, [r[1] for r in REQUIRES])
-    h.add(TAG['REQUIREVERSION'], T_STRARRAY, [r[2] for r in REQUIRES])
-    h.add(TAG['RECOMMENDNAME'], T_STRARRAY, RECOMMENDS)
-    h.add(TAG['RECOMMENDFLAGS'], T_INT32, [0] * len(RECOMMENDS))
-    h.add(TAG['RECOMMENDVERSION'], T_STRARRAY, [''] * len(RECOMMENDS))
+    h.add(TAG['PROVIDENAME'], T_STRARRAY, [p[0] for p in provides])
+    h.add(TAG['PROVIDEFLAGS'], T_INT32, [p[1] for p in provides])
+    h.add(TAG['PROVIDEVERSION'], T_STRARRAY, [p[2] for p in provides])
+    h.add(TAG['REQUIRENAME'], T_STRARRAY, [r[0] for r in requires])
+    h.add(TAG['REQUIREFLAGS'], T_INT32, [r[1] for r in requires])
+    h.add(TAG['REQUIREVERSION'], T_STRARRAY, [r[2] for r in requires])
+    if not el7:
+        h.add(TAG['RECOMMENDNAME'], T_STRARRAY, RECOMMENDS)
+        h.add(TAG['RECOMMENDFLAGS'], T_INT32, [0] * len(RECOMMENDS))
+        h.add(TAG['RECOMMENDVERSION'], T_STRARRAY, [''] * len(RECOMMENDS))
     file_tags(h, files)
     header = h.build(REGION_IMMUTABLE)
 
@@ -314,27 +372,29 @@ def build_rpm_bytes(stage: Path, epoch: int) -> bytes:
     sigblob = sig.build(REGION_SIG)
     sigblob += b'\0' * (-len(sigblob) % 8)
 
-    name = f'{NAME}-{EVR}'.encode()
+    name = f'{NAME}-{evr}'.encode()
     lead = struct.pack('>IBBhh66shh16s', LEAD_MAGIC, 3, 0, 0, 1, name, 1, 5, b'')
     assert len(lead) == 96
     return lead + sigblob + header + payload
 
 
-def build_rpm(linux_tar=None, out_dir=None, compat=True, bin_dir=None, epoch=None) -> Path:
-    compat = compat or bin_dir is not None
-    tar_path = linux_tar or (deb.COMPAT_TAR if compat else deb.LINUX_TAR)
+def build_rpm(linux_tar=None, out_dir=None, compat=True, bin_dir=None, epoch=None, *, el7: bool = False) -> Path:
+    compat = compat or bin_dir is not None or el7
+    tar_path = linux_tar or (deb.EL7_TAR if el7 else (deb.COMPAT_TAR if compat else deb.LINUX_TAR))
     if linux_tar is None:
-        deb.ensure_linux_tar(tar_path, False, compat, bin_dir)
+        deb.ensure_linux_tar(tar_path, False, compat, bin_dir, el7=el7)
     elif not tar_path.is_file():
         raise FileNotFoundError(f'Missing Linux bundle {tar_path}')
+    flavor = 'rpm-el7' if el7 else 'rpm'
+    rpm_name = RPM_NAME_EL7 if el7 else RPM_NAME
     with tempfile.TemporaryDirectory(prefix='xbridge-rpm-') as tmp:
         stage = Path(tmp) / 'pkg'
         stage.mkdir(mode=0o755)
-        epoch = deb.populate_stage(stage, tar_path, 'rpm', epoch)
-        data = build_rpm_bytes(stage, epoch)
+        epoch = deb.populate_stage(stage, tar_path, flavor, epoch)
+        data = build_rpm_bytes(stage, epoch, el7=el7)
     target = Path(out_dir or OUT)
     target.mkdir(parents=True, exist_ok=True)
-    out = target / RPM_NAME
+    out = target / rpm_name
     out.write_bytes(data)
     print(f'{out} ({len(data)} bytes) sha256={sha256(data)}')
     return out
@@ -423,21 +483,38 @@ def verify_rpm(path: Path, *, extract_to: Path | None = None) -> int:
     for key, value in expect.items():
         check(tags.get(TAG[key]) == value, f'{key} should be {value!r}, got {tags.get(TAG[key])!r}')
     check(tags[TAG['VERSION']] == VERSION, f'VERSION {tags[TAG["VERSION"]]!r}')
-    check(tags[TAG['RELEASE']].endswith('.el8'), 'RELEASE must end with .el8')
+    release = tags[TAG['RELEASE']]
+    is_el7 = release.endswith('.el7_9')
+    check(is_el7 or release.endswith('.el8'), f'RELEASE must end with .el8 or .el7_9, got {release!r}')
     for key in ('SUMMARY', 'DESCRIPTION', 'LICENSE', 'GROUP'):
         check(tags.get(TAG[key]), f'missing {key}')
     names = tags[TAG['REQUIRENAME']]
-    for needed in ('glibc', 'pam', 'shadow-utils', 'systemd', 'openssh-clients', 'xorg-x11-xauth',
-                   'xorg-x11-xkb-utils', 'xorg-x11-server-utils', 'xkeyboard-config', 'libXfont2',
-                   'mesa-libGL', 'mesa-dri-drivers', 'pixman', 'libXau', 'libXdmcp', 'freetype',
-                   'libfontenc', 'libzstd', 'bzip2-libs', 'libpng', '/bin/sh', '/usr/bin/dbus-run-session'):
-        check(needed in names, f'missing Requires: {needed}')
-    glibc = names.index('glibc')
-    check(tags[TAG['REQUIREFLAGS']][glibc] == SENSE_GE and tags[TAG['REQUIREVERSION']][glibc] == '2.28',
-          'glibc requirement must be >= 2.28')
+    if is_el7:
+        for needed in ('glibc', 'pam', 'shadow-utils', 'systemd', 'openssh-clients', 'xorg-x11-xauth',
+                       'xorg-x11-xkb-utils', 'xorg-x11-server-utils', 'xkeyboard-config', 'libXfont2',
+                       'libxkbfile', 'libxshmfence', 'libdrm', 'mesa-libGL', 'mesa-dri-drivers',
+                       'pixman', 'libXau', 'libXdmcp', 'freetype', 'libfontenc', 'bzip2-libs', 'libpng',
+                       '/bin/sh', '/bin/bash', '/usr/bin/python3', '/usr/bin/dbus-run-session'):
+            check(needed in names, f'missing EL7 Requires: {needed}')
+        for forbidden in ('libzstd', 'libbrotlidec.so.1()(64bit)', '/usr/bin/setpriv'):
+            check(forbidden not in names, f'EL7 RPM must not require {forbidden}')
+        glibc = names.index('glibc')
+        check(tags[TAG['REQUIREFLAGS']][glibc] == SENSE_GE and tags[TAG['REQUIREVERSION']][glibc] == '2.17',
+              'EL7 glibc requirement must be >= 2.17')
+        check(TAG['RECOMMENDNAME'] not in tags and TAG['RECOMMENDFLAGS'] not in tags and TAG['RECOMMENDVERSION'] not in tags,
+              'EL7 RPM must not contain weak dependency Recommends tags')
+    else:
+        for needed in ('glibc', 'pam', 'shadow-utils', 'systemd', 'openssh-clients', 'xorg-x11-xauth',
+                       'xorg-x11-xkb-utils', 'xorg-x11-server-utils', 'xkeyboard-config', 'libXfont2',
+                       'mesa-libGL', 'mesa-dri-drivers', 'pixman', 'libXau', 'libXdmcp', 'freetype',
+                       'libfontenc', 'libzstd', 'bzip2-libs', 'libpng', '/bin/sh', '/usr/bin/dbus-run-session'):
+            check(needed in names, f'missing Requires: {needed}')
+        glibc = names.index('glibc')
+        check(tags[TAG['REQUIREFLAGS']][glibc] == SENSE_GE and tags[TAG['REQUIREVERSION']][glibc] == '2.28',
+              'glibc requirement must be >= 2.28')
+        check(set(RECOMMENDS) <= set(tags[TAG['RECOMMENDNAME']]), 'missing Recommends')
     check(len(names) == len(tags[TAG['REQUIREFLAGS']]) == len(tags[TAG['REQUIREVERSION']]),
           'Requires arrays differ in length')
-    check(set(RECOMMENDS) <= set(tags[TAG['RECOMMENDNAME']]), 'missing Recommends')
 
     # File table consistency, ordering and flags.
     base, dirs, idx = tags[TAG['BASENAMES']], tags[TAG['DIRNAMES']], tags[TAG['DIRINDEXES']]
@@ -463,6 +540,9 @@ def verify_rpm(path: Path, *, extract_to: Path | None = None) -> int:
         check((digests[i] != '') == regular, f'{p} digest presence mismatch')
         check((links[i] != '') == stat.S_ISLNK(modes[i]), f'{p} link target mismatch')
     check(config_count > 0, 'no %config files found')
+    if is_el7:
+        check('/usr/lib/systemd/user/xbridge.service' not in paths,
+              'EL7 RPM must not install systemd --user xbridge.service')
 
     # Scriptlets must be valid shell.
     with tempfile.TemporaryDirectory(prefix='xbridge-rpm-verify-') as tmp:
@@ -499,8 +579,14 @@ def verify_rpm(path: Path, *, extract_to: Path | None = None) -> int:
                       f'{p} executable bit mismatch')
             else:
                 check(target.is_dir(), f'{p} is not a directory')
+        if is_el7:
+            for unit_name in ('xbridge-node.service', 'xbridge-pam.service', 'xbridge-session@.service'):
+                unit_text = (out / 'usr/lib/systemd/system' / unit_name).read_text(encoding='utf-8')
+                for bad in ('StateDirectory', 'ProtectSystem=strict', 'ReadWritePaths'):
+                    check(bad not in unit_text, f'EL7 {unit_name} must not contain {bad}')
+    rec_count = len(tags.get(TAG['RECOMMENDNAME'], []))
     print(f'{Path(path).name}: OK ({n} files, {config_count} config, '
-          f'{len(names)} requires, {len(tags[TAG["RECOMMENDNAME"]])} recommends)')
+          f'{len(names)} requires, {rec_count} recommends)')
     return tags[TAG['BUILDTIME']][0]
 
 
@@ -508,6 +594,7 @@ def main() -> None:
     os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--compat', action='store_true', help='package build/compat/bin glibc 2.28 (default)')
+    parser.add_argument('--el7', action='store_true', help='package dedicated RHEL 7.9 (glibc 2.17, systemd 219) .el7_9.x86_64.rpm')
     parser.add_argument('--native', action='store_true', help='package the native host-glibc Linux bundle')
     parser.add_argument('--bin-dir', type=Path, help='package binaries from this directory (implies --compat)')
     parser.add_argument('--linux-tar', type=Path, help='use an existing Linux bundle archive')
@@ -520,10 +607,10 @@ def main() -> None:
         except VerifyError as exc:
             sys.exit(f'{args.verify}: INVALID: {exc}')
         return
-    if args.native and (args.compat or args.bin_dir is not None):
-        parser.error('--native cannot be combined with --compat or --bin-dir')
+    if args.native and (args.compat or args.el7 or args.bin_dir is not None):
+        parser.error('--native cannot be combined with --compat, --el7 or --bin-dir')
     use_compat = not args.native
-    out = build_rpm(args.linux_tar, args.out_dir, use_compat, args.bin_dir)
+    out = build_rpm(args.linux_tar, args.out_dir, use_compat, args.bin_dir, el7=args.el7)
     verify_rpm(out)
 
 

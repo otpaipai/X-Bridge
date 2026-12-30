@@ -191,6 +191,10 @@ case "${1:-}" in
     --basic) echo "basic runtime check passed. Desktop selection was not checked." ;;
     --personal)
         [[ -x ./xb-user-serve ]] || { echo "Personal service requires the DEB or RPM package." >&2; exit 1; }
+        if [[ $PWD == /opt/xbridge && ! -f /usr/lib/systemd/user/xbridge.service ]]; then
+            echo "Personal systemd --user service is not supported on RHEL 7 (systemd 219). Use the system gateway (sudo systemctl enable --now xbridge-node) or standalone xb-server serve." >&2
+            exit 1
+        fi
         ./xb-user-serve --check
         echo "Ready to start with systemctl --user enable --now xbridge" ;;
     *)

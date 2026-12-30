@@ -209,6 +209,23 @@ impl Drop for X11SocketCleanup {
     }
 }
 
+pub(crate) fn resolve_fallback_utf8_locale(locale_root: &Path) -> &'static str {
+    if locale_root.join("C.UTF-8").exists() || locale_root.join("C.utf8").exists() {
+        "C.UTF-8"
+    } else if locale_root.join("en_US.utf8").exists()
+        || locale_root.join("en_US.UTF-8").exists()
+        || locale_root.join("locale-archive").exists()
+    {
+        "en_US.UTF-8"
+    } else {
+        "C"
+    }
+}
+
+pub(crate) fn fallback_utf8_locale() -> &'static str {
+    resolve_fallback_utf8_locale(Path::new("/usr/lib/locale"))
+}
+
 pub(super) fn command(
     program: &Path,
     session_dir: &Path,
@@ -263,7 +280,7 @@ pub(super) fn command(
         cmd.current_dir(session_dir)
             .env("HOME", session_dir)
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
+            .env("LANG", fallback_utf8_locale())
             .env("SHELL", "/bin/bash")
             .env("XDG_DATA_DIRS", &xdg_data_dirs)
             .env("XDG_CONFIG_DIRS", session_dir.join(".config-defaults"))
@@ -527,6 +544,20 @@ mod tests {
             "profile dir was removed before Group exited"
         );
         assert!(!profile.exists(), "ProfileCleanup did not remove dir");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_utf8_locale_prefers_c_utf8_then_en_us() {
+        let root = temp_test_dir("locale-fallback");
+        assert_eq!(resolve_fallback_utf8_locale(&root), "C");
+
+        fs::write(root.join("locale-archive"), b"").unwrap();
+        assert_eq!(resolve_fallback_utf8_locale(&root), "en_US.UTF-8");
+
+        fs::create_dir(root.join("C.utf8")).unwrap();
+        assert_eq!(resolve_fallback_utf8_locale(&root), "C.UTF-8");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
