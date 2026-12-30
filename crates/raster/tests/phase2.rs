@@ -1136,3 +1136,40 @@ fn ephemeral_preview_overlay_causes_zero_divergence_when_dropped_or_overwritten(
         dropped.composited_bgra().unwrap().1
     );
 }
+
+#[test]
+fn future_preview_survives_an_older_reliable_draw_but_not_its_repair() {
+    let (mut desktop, _) = baseline([0, 0, 0, 255]);
+    let preview = frame(
+        3,
+        vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect: SIZE.full(),
+            sample_size: Size { w: 6, h: 5 },
+            data: [3, 0, 0, 255].repeat(30),
+        }],
+    );
+    let paint = |n| {
+        frame(
+            n,
+            vec![Op::Fill {
+                dst: ROOT,
+                rect: SIZE.full(),
+                rgb: n as u32,
+            }],
+        )
+    };
+    desktop.apply_ephemeral_preview(&preview).unwrap();
+    assert_eq!(px(desktop.composited_bgra().unwrap().1, 0, 0)[0], 3);
+    // Stream 1 was delayed. Its frame 2 is the source for the newer preview.
+    desktop.apply(&paint(2)).unwrap();
+    assert_eq!(px(desktop.composited_bgra().unwrap().1, 0, 0)[0], 3);
+    desktop.apply(&frame(3, vec![])).unwrap();
+    assert_eq!(px(desktop.composited_bgra().unwrap().1, 0, 0)[0], 3);
+    desktop.apply(&paint(4)).unwrap();
+    assert!(!desktop.has_preview_overlay());
+    assert_eq!(px(desktop.composited_bgra().unwrap().1, 0, 0)[0], 4);
+    // The old overlay must not undo convergence if it arrives after the repair.
+    desktop.apply_ephemeral_preview(&preview).unwrap();
+    assert!(!desktop.has_preview_overlay());
+}

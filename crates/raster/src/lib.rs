@@ -325,6 +325,9 @@ fn apply_glyph_run<'a>(
 
 #[derive(Debug, Clone)]
 struct PreviewRegion {
+    // Reliable draws through this base predate the preview even when
+    // their QUIC stream arrives later. Crops must retain the same fence.
+    base: u64,
     rect: Rect,
     bgra: Vec<u8>,
 }
@@ -343,6 +346,7 @@ impl PreviewRegion {
             bgra.extend_from_slice(&self.bgra[off..off + w_bytes]);
         }
         Self {
+            base: self.base,
             rect: bounds_to_rect(sub).expect("non-empty remainder"),
             bgra,
         }
@@ -351,10 +355,14 @@ impl PreviewRegion {
 
 /// Remove every pixel inside `cut` from `regions`, splitting any partially
 /// overlapped region into up to 4 disjoint remainder strips.
-fn subtract_preview_rect(regions: &mut Vec<PreviewRegion>, cut: Rect) {
+fn subtract_preview_rect(regions: &mut Vec<PreviewRegion>, cut: Rect, reliable: Option<u64>) {
     let cb = rect_to_bounds(cut);
     let mut i = 0;
     while i < regions.len() {
+        if reliable.is_some_and(|frame| frame <= regions[i].base) {
+            i += 1;
+            continue;
+        }
         let rb = rect_to_bounds(regions[i].rect);
         let Some(hit) = intersect_bounds(rb, cb) else {
             i += 1;
@@ -399,7 +407,7 @@ fn blit_preview_regions(dst: &mut [u8], canvas: Size, regions: &[PreviewRegion],
     }
 }
 
-fn upsample_to_region(rect: Rect, sample_size: Size, data: &[u8]) -> PreviewRegion {
+fn upsample_to_region(rect: Rect, sample_size: Size, data: &[u8], base: u64) -> PreviewRegion {
     let local = Rect {
         x: 0,
         y: 0,
@@ -409,7 +417,7 @@ fn upsample_to_region(rect: Rect, sample_size: Size, data: &[u8]) -> PreviewRegi
     let rh = rect.size.h as usize;
     let mut bgra = vec![0u8; rw * rh * 4];
     upsample_2x2_nearest(&mut bgra, rw * 4, local, sample_size, data);
-    PreviewRegion { rect, bgra }
+    PreviewRegion { rect, bgra, base }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1241,6 +1249,12 @@ impl Desktop {
         let Some(root) = self.surfaces.get(&0) else {
             return Ok(());
         };
+        if frame.stamp.epoch != self.stamp.epoch
+            || (frame.stamp.frame != 0 && frame.stamp.frame < self.stamp.frame)
+        {
+            return Ok(());
+        }
+        let base = frame.base.min(frame.stamp.frame.saturating_sub(1));
         let canvas = root.info.size;
         let mut updated = false;
         for op in &frame.ops {
@@ -1275,8 +1289,8 @@ impl Desktop {
                 if !is_opaque(data.as_chunks::<4>().0) {
                     return Err(Error::Pixels);
                 }
-                let region = upsample_to_region(*rect, *sample_size, data);
-                subtract_preview_rect(&mut self.preview_overlay, *rect);
+                let region = upsample_to_region(*rect, *sample_size, data, base);
+                subtract_preview_rect(&mut self.preview_overlay, *rect, None);
                 self.preview_overlay.push(region);
                 if self.composited_valid {
                     push_dirty(&mut self.cache_dirty, canvas, *rect);
@@ -1297,7 +1311,7 @@ impl Desktop {
                     return Err(Error::Pixels);
                 }
                 let layer_size = layer.info.size;
-                let region = upsample_to_region(*rect, *sample_size, data);
+                let region = upsample_to_region(*rect, *sample_size, data, base);
                 let entry = self
                     .layer_previews
                     .entry(dst.id)
@@ -1306,7 +1320,7 @@ impl Desktop {
                     entry.0 = *dst;
                     entry.1.clear();
                 }
-                subtract_preview_rect(&mut entry.1, *rect);
+                subtract_preview_rect(&mut entry.1, *rect, None);
                 entry.1.push(region);
                 if self.composited_valid {
                     push_layer_dirty(
@@ -2054,7 +2068,7 @@ impl Desktop {
                             if let Some((h, regions)) = self.layer_previews.get_mut(&dst.id)
                                 && *h == *dst
                             {
-                                subtract_preview_rect(regions, *clip);
+                                subtract_preview_rect(regions, *clip, Some(f.stamp.frame));
                                 if regions.is_empty() {
                                     self.layer_previews.remove(&dst.id);
                                 }
@@ -2079,7 +2093,7 @@ impl Desktop {
                         if let Some((h, regions)) = self.layer_previews.get_mut(&layer.id)
                             && *h == *layer
                         {
-                            subtract_preview_rect(regions, *rect);
+                            subtract_preview_rect(regions, *rect, Some(f.stamp.frame));
                             if regions.is_empty() {
                                 self.layer_previews.remove(&layer.id);
                             }
@@ -2130,7 +2144,7 @@ impl Desktop {
                             if let Some((h, regions)) = self.layer_previews.get_mut(&dst.id)
                                 && *h == *dst
                             {
-                                subtract_preview_rect(regions, *rect);
+                                subtract_preview_rect(regions, *rect, Some(f.stamp.frame));
                                 if regions.is_empty() {
                                     self.layer_previews.remove(&dst.id);
                                 }
@@ -2150,7 +2164,7 @@ impl Desktop {
             }
             if !self.preview_overlay.is_empty() {
                 for &r in &frame_dirty {
-                    subtract_preview_rect(&mut self.preview_overlay, r);
+                    subtract_preview_rect(&mut self.preview_overlay, r, Some(f.stamp.frame));
                 }
             }
             if let Some(old_scene) = old_scene_snapshot {
