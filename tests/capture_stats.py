@@ -14,13 +14,16 @@ from panning import pan
 AREAS = ('from_root','from_pixmap','from_move')
 REASONS = ('used','no_source','bad_gc','cold','invalidated','outside_source')
 LEARNS = ('learn_saved','cancel_root','cancel_pixmap')
+PREVIEW = ('preview_ops', 'preview_pixels', 'preview_data_bytes', 'preview_packet_bytes', 'repair_ops')
 ACCUMULATE = ('examined','accepted','rejected','accepted_area','rejected_area',
               'copy_calls',*AREAS,*REASONS,'learn_queued',*LEARNS,
               'damage_copy','damage_put','damage_extension','damage_clear','damage_draw',
               'damage_text','damage_window','damage_internal','damage_other','damage_pixmap',
               'fill_root','fill_rejected','composite_auto','draw_ops','dirty','read_bytes','capture_us',
               'plan_us','searches','candidates','translated','predicted','encode_us',
-              'copied','restored','patched','wire_bytes')
+              'copied','restored','patched','wire_bytes','layer_copied','layer_read_bytes',
+              'serialize_image_us','outer_compress_us','cache_lookups','cache_hits',
+              'cache_stores','cache_evictions','cache_saved_raw_bytes',*PREVIEW)
 
 
 def read(path, epoch, client):
@@ -45,6 +48,15 @@ def read(path, epoch, client):
         require(r['predicted']<=r['translated']<=r['copied'] and r['candidates']<=r['searches']<=8,
                 ('translation accounting',i))
         require(r['wire_bytes']>=c['bytes'], ('packet accounting',i))
+        require(r['layer_read_bytes'] % 4 == 0 and r['layer_patched'] <= r['patched']
+                and r['layer_copied'] <= r['copied'], ('layer accounting', i))
+        require(r['cache_hits'] + r['cache_stores'] + r['cache_skip_budget'] == r['cache_lookups']
+                and bool(r['cache_hits']) == bool(r['cache_saved_raw_bytes'])
+                and r['cache_peak_bytes'] <= 16*1024*1024, ('cache accounting', i))
+        require(r['serialize_image_us'] + r['outer_compress_us'] <= r['encode_us']
+                and bool(r['compression_tier']) == bool(r['updated']), ('encode stages', i))
+        require(r['client_process_us'] < 5_000_000 and r['applied_frame'] <= r['frame'],
+                ('receipt sample', i))
     return rows
 
 
@@ -58,7 +70,7 @@ def check(work,mode):
     certificates(work)
     log = work/'production.csv'
     args = ['--xvfb',BUILD/'xserver/probe/Xvfb','--profiles',profiles,
-            '--audit','--capture-stats',log,'--'+mode]
+            '--audit','--capture-stats',log,'--strict-lossless','--'+mode]
     with service(work,source=args) as (_,port):
         endpoint = tls(work,port)
         sid = cli(endpoint,'create','Statistics')['id']
@@ -77,6 +89,7 @@ def check(work,mode):
                     client = [{k:int(v) for k,v in row.items()} for row in csv.DictReader(f)]
                 rows = read(log,epoch,client)
                 coverage = totals(rows)
+                require(not any(coverage[k] for k in PREVIEW), 'preview in strict lossless mode')
                 require(coverage['from_pixmap']>=12*640*420,'missing pixmap measurements')
                 if mode=='pixmaps':
                     require(coverage['cold']>=640*420 and coverage['learn_saved']>=640*420

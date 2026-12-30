@@ -18,6 +18,11 @@ const MAX_CACHE_PATCH_BYTES: usize = 4 * 1024 * 1024; // <= 1M px per single ent
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
+    pub skipped_size: usize,
+    pub skipped_uniform: usize,
+    pub skipped_budget: usize,
+    pub reset_entries: usize,
+    pub peak_bytes: usize,
     pub lookups: usize,
     pub hits: usize,
     pub stores: usize,
@@ -197,11 +202,13 @@ impl ResidualCache {
             }) {
                 return Err(Error::Reset);
             }
+            stats.reset_entries = self.slots.iter().flatten().count();
             self.reset();
             if frame.ops.len() == 1 {
                 return Ok(stats);
             }
         }
+        stats.peak_bytes = self.cache_total;
         let ops_start = usize::from(frame.base == 0);
 
         // Pre-scan inbound handle/generation invariants, frame budgets, and peak
@@ -602,9 +609,14 @@ impl ResidualCache {
                     rect,
                     bgra,
                 } => {
-                    if !(MIN_CACHE_PATCH_BYTES..=MAX_CACHE_PATCH_BYTES).contains(&bgra.len())
-                        || is_uniform(&bgra)
-                    {
+                    let eligible_size =
+                        (MIN_CACHE_PATCH_BYTES..=MAX_CACHE_PATCH_BYTES).contains(&bgra.len());
+                    if !eligible_size || is_uniform(&bgra) {
+                        if eligible_size {
+                            stats.skipped_uniform += 1;
+                        } else {
+                            stats.skipped_size += 1;
+                        }
                         out.push(Op::Patch {
                             dst: ROOT,
                             rect,
@@ -687,6 +699,7 @@ impl ResidualCache {
                             bgra: snapshot,
                         });
                         self.cache_total += bytes;
+                        stats.peak_bytes = stats.peak_bytes.max(self.cache_total);
                         total_ops += evict_plan.len() + 2;
                         total_work += pixels;
                         total_allocated += bytes;
@@ -705,6 +718,7 @@ impl ResidualCache {
                             }],
                         });
                     } else {
+                        stats.skipped_budget += 1;
                         out.push(Op::Patch {
                             dst: ROOT,
                             rect,
@@ -962,6 +976,7 @@ mod tests {
             let s = cache.plan(&mut f)?;
             assert_eq!(s.stores, 1);
             assert_eq!(s.evictions, usize::from(i >= 64));
+            assert_eq!(s.peak_bytes, (usize::from(i) + 1).min(64) * 32 * 32 * 4);
             client.apply(&f)?;
         }
         assert_eq!(oracle.image(), client.image());
@@ -992,7 +1007,9 @@ mod tests {
             ops: vec![textured_patch(0, 0, 256, 256, 7)],
         };
         oracle.apply(&reset2)?;
-        cache.plan(&mut reset2)?;
+        let invalidated = cache.plan(&mut reset2)?;
+        assert_eq!(invalidated.reset_entries, 64);
+        assert_eq!(invalidated.peak_bytes, 0);
         client.apply(&reset2)?;
         let mut post_reset = Frame {
             stamp: Stamp {

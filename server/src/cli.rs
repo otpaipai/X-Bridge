@@ -265,6 +265,9 @@ pub struct Serve {
     /// Frame lossless compression policy: 'lz4', 'zstd1', 'zstd4', or 'auto' (rate-based).
     #[arg(long)]
     pub compression: Option<live::CompressionMode>,
+    /// Forbid temporary downsampled previews on all live connections, including EDA.
+    #[arg(long, requires = "xvfb")]
+    pub strict_lossless: bool,
     /// Test only. Grab the isolated X server and compare every tick to GetImage.
     #[arg(long, requires = "xvfb")]
     pub audit: bool,

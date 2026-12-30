@@ -113,6 +113,7 @@ static Bool raster_ops;
 static Bool with_masks;
 static Bool with_alpha_glyphs;
 static Bool with_layers;
+static Bool fast_layer_read;
 static unsigned mask_rows, mask_count;
 static uint32_t mask_data[MAX_MASK_ROWS];
 /* Frame-local XBA1 alpha glyph staging buffers. */
@@ -3099,6 +3100,35 @@ set_layer_fallback_headers(uint32_t layer_flags)
     slot->reserved[14] = layer_flags;
 }
 
+/* Xvfb's redirected pixmaps are CPU-backed. Fold plane masking and the
+ * opaque alpha byte into the one unavoidable copy to the XBL1 slot. The
+ * section can be unaligned after glyph data, so use memcpy for word access.
+ * Caller has checked the rectangle against the live pixmap dimensions. */
+static Bool
+read_opaque_layer(const Layer *layer, const BoxRec *box, unsigned char *out)
+{
+    PixmapPtr pix = layer->pix;
+    if (!fast_layer_read || !layer->opaque || !pix->devPrivate.ptr ||
+        pix->drawable.bitsPerPixel != 32 ||
+        (pix->drawable.depth != 24 && pix->drawable.depth != 32) ||
+        pix->devKind < (int)pix->drawable.width * 4 || (pix->devKind & 3))
+        return FALSE;
+    size_t stride = (size_t)pix->devKind;
+    size_t row_bytes = (size_t)(box->x2 - box->x1) * 4U;
+    const unsigned char *base = pix->devPrivate.ptr;
+    for (int y = box->y1; y < box->y2; ++y) {
+        const unsigned char *src = base + (size_t)y * stride + (size_t)box->x1 * 4U;
+        for (size_t off = 0; off < row_bytes; off += 4) {
+            uint32_t pixel;
+            memcpy(&pixel, src + off, sizeof(pixel));
+            pixel |= 0xff000000U;
+            memcpy(out + off, &pixel, sizeof(pixel));
+        }
+        out += row_bytes;
+    }
+    return TRUE;
+}
+
 static Bool
 build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
                      uint32_t *out_bytes, uint32_t *out_count)
@@ -3353,12 +3383,14 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
             put_u32_le(p + 16U, (uint32_t)pw);
             put_u32_le(p + 20U, (uint32_t)ph);
             unsigned char *img = p + 24U;
-            unsigned long pm = L->opaque ? RGB : 0xffffffffUL;
-            screen->GetImage(&L->pix->drawable, b->x1, b->y1, pw, ph,
-                             ZPixmap, pm, (char *)img);
-            if (L->opaque) {
-                for (size_t off = 3; off < pix_bytes; off += 4)
-                    img[off] = 0xff;
+            if (!read_opaque_layer(L, b, img)) {
+                unsigned long pm = L->opaque ? RGB : 0xffffffffUL;
+                screen->GetImage(&L->pix->drawable, b->x1, b->y1, pw, ph,
+                                 ZPixmap, pm, (char *)img);
+                if (L->opaque) {
+                    for (size_t off = 3; off < pix_bytes; off += 4)
+                        img[off] = 0xff;
+                }
             }
             p += 24U + pix_bytes;
             ++patch_count;
@@ -3973,6 +4005,7 @@ xb_init(void)
     with_masks = capture && getenv("XB_MASKS") != NULL;
     with_alpha_glyphs = capture && getenv("XB_ALPHA_GLYPHS") != NULL;
     with_layers = capture && getenv("XB_LAYERS") != NULL;
+    fast_layer_read = with_layers && getenv("XB_FAST_LAYER_READ") != NULL;
     if ((with_layers || with_tree) && generation == 1)
         generation = 2;
     root_only = !visible_pixmaps && (with_tree || raster_ops || with_masks ||

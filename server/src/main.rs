@@ -1496,7 +1496,8 @@ async fn serve(mut args: Serve) -> Result<()> {
             args.adaptive_window,
             args.merge_moves,
             args.capture_stats.as_deref(),
-        )?,
+        )?
+        .with_strict_lossless(args.strict_lossless),
         owner_user,
         authorized_dir,
         extra_authorized_dir,

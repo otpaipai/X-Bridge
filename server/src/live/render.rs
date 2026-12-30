@@ -93,7 +93,7 @@ impl Update {
         }
     }
 
-    fn packet_wire_bytes(p: &Packet) -> usize {
+    pub(super) fn packet_wire_bytes(p: &Packet) -> usize {
         if !is_bulk_tag(p.tag) && p.can_use_micro_header() {
             MICRO_HEADER + p.body.len()
         } else if p.body.is_empty() {
@@ -167,6 +167,7 @@ impl std::str::FromStr for CompressionMode {
 
 #[derive(Clone)]
 pub struct RenderOptions {
+    strict_lossless: bool,
     delta: bool,
     scroll: bool,
     xeda: bool,
@@ -178,6 +179,11 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
+    pub fn with_strict_lossless(mut self, enabled: bool) -> Self {
+        self.strict_lossless = enabled;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         delta: bool,
@@ -190,6 +196,7 @@ impl RenderOptions {
         stats: Option<&Path>,
     ) -> Result<Self> {
         Ok(Self {
+            strict_lossless: false,
             delta: delta || scroll,
             scroll,
             xeda,
@@ -1156,26 +1163,11 @@ pub(crate) fn convert_phase2_capture(
     {
         return Ok(Phase2Convert::Fallback);
     }
-    match capture.validate_phase2(alpha_enabled, layers_enabled) {
-        Ok(()) => {}
-        Err(Error::Limit) => return Ok(Phase2Convert::Fallback),
-        Err(e) => return Err(e.into()),
-    }
-    let body_limit = max_body.min(MAX_BODY);
-    match capture.estimate_protocol_body_bytes(alpha_dict) {
-        Ok(bytes) if bytes <= body_limit => {}
-        Ok(_) | Err(Error::Limit) => {
-            return Ok(if capture.layers.is_some() {
-                Phase2Convert::Overflow(Box::new(capture))
-            } else {
-                Phase2Convert::Fallback
-            });
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let scene_meta = capture.scene.take();
-    match capture.into_protocol_frame(alpha_dict) {
-        Ok(frame) => Ok(Phase2Convert::Ready {
+    use xb_capture::BoundedFrame;
+    match capture.into_bounded_frame(alpha_dict, alpha_enabled, layers_enabled, max_body) {
+        Ok(BoundedFrame::Overflow(cap)) if cap.layers.is_some() => Ok(Phase2Convert::Overflow(cap)),
+        Ok(BoundedFrame::Overflow(_)) => Ok(Phase2Convert::Fallback),
+        Ok(BoundedFrame::Ready(frame, scene_meta)) => Ok(Phase2Convert::Ready {
             frame,
             has_phase2: true,
             scene_meta,
@@ -1188,6 +1180,8 @@ pub(crate) fn convert_phase2_capture(
 
 struct RenderCore {
     stats: Option<stats::Observer>,
+    strict_lossless: bool,
+    costs: stats::Costs,
     last_cursor: Option<CursorShape>,
     last_assist: AssistNotice,
     last_mirror_gen: u64,
@@ -1237,6 +1231,7 @@ impl Renderer {
         let mut core = RenderCore::new(epoch, options, rate.clone())?;
         core.max_body = (neg.max_body as usize).min(MAX_BODY);
         core.layer_copy = neg.has(xb_protocol::control::FEAT_LAYER_COPY);
+        core.codec_scratch.set_encode_timing(has_stats);
         core.codec_scratch
             .set_lz4_blocks(neg.has(xb_protocol::control::FEAT_LZ4_BLOCKS));
         let worker = RenderWorker::spawn(format!("xb-render-{epoch}"), core)?;
@@ -1324,6 +1319,8 @@ impl RenderCore {
     ) -> Result<Self> {
         Ok(Self {
             stats: options.stats.as_ref().map(stats::Log::attach),
+            strict_lossless: options.strict_lossless,
+            costs: stats::Costs::default(),
             last_cursor: None,
             last_assist: AssistNotice::default(),
             last_mirror_gen: 0,
@@ -1354,17 +1351,21 @@ impl RenderCore {
         })
     }
 
-    fn active_compression(&self) -> Compression {
-        match self.compression {
+    fn active_compression(&mut self) -> Compression {
+        let rate = (self.compression == CompressionMode::Auto || self.stats.is_some())
+            .then(|| self.rate.as_ref().and_then(|t| t.lock().ok()))
+            .flatten();
+        let tier = match self.compression {
             CompressionMode::Lz4 => Compression::Lz4,
             CompressionMode::Zstd1 => Compression::Zstd1,
             CompressionMode::Zstd4 => Compression::Zstd4,
-            CompressionMode::Auto => self
-                .rate
-                .as_ref()
-                .and_then(|t| t.lock().ok().map(|r| r.select()))
-                .unwrap_or(Compression::Lz4),
+            CompressionMode::Auto => rate.as_ref().map_or(Compression::Lz4, |r| r.select()),
+        };
+        if self.stats.is_some() {
+            self.costs.tier = Some(tier);
+            self.costs.rate = rate.as_ref().and_then(|r| r.estimated_bytes_per_sec());
         }
+        tier
     }
 
     fn encode_reliable_frame(&mut self, frame: &Frame) -> Result<Packet> {
@@ -1379,14 +1380,27 @@ impl RenderCore {
         );
         if res.is_err() {
             self.stream_reset_pending = true;
+        } else {
+            self.record_encode_times();
         }
         res.map_err(Into::into)
     }
 
+    // A split preview and its reliable marker are two encodes for one sample.
+    fn record_encode_times(&mut self) {
+        if self.stats.is_some() {
+            let (serialize, compress) = self.codec_scratch.encode_times_us();
+            self.costs.serialize_us += serialize;
+            self.costs.compress_us += compress;
+        }
+    }
+
     pub(super) fn encode_ephemeral_preview(&mut self, frame: &Frame) -> Result<Packet> {
         let tier = self.active_compression();
-        encode_preview_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)
-            .map_err(Into::into)
+        let packet =
+            encode_preview_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)?;
+        self.record_encode_times();
+        Ok(packet)
     }
 
     fn encode_update_packets(
@@ -1427,6 +1441,7 @@ impl RenderCore {
         sample: Sample,
         stop: &AtomicBool,
     ) -> Result<RenderReply> {
+        self.costs = stats::Costs::default();
         let started = self.stats.as_ref().map(|_| Instant::now());
         let need_shadow_init = lease_for_sample.hub.total_viewers() > 1 && self.shadow.is_none();
         if need_shadow_init {
@@ -1743,12 +1758,7 @@ impl RenderCore {
                 motion: fallback_cap.move_groups != 0 || delta.translated >= 96 * 96,
             };
             if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
-                log.finish(
-                    s,
-                    planned.as_ref(),
-                    update.image.stamp.frame,
-                    update.bytes(),
-                )?;
+                log.finish(s, planned.as_ref(), &update, &self.costs)?;
             }
             return Ok(RenderReply {
                 update,
@@ -1814,12 +1824,7 @@ impl RenderCore {
             motion: move_groups != 0 || delta.translated >= 96 * 96,
         };
         if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
-            log.finish(
-                s,
-                planned.as_ref(),
-                update.image.stamp.frame,
-                update.bytes(),
-            )?;
+            log.finish(s, planned.as_ref(), &update, &self.costs)?;
         }
         Ok(RenderReply {
             update,
@@ -2078,7 +2083,7 @@ impl RenderCore {
                 }
                 self.sequence = n;
                 if let Some(cache) = &mut self.image_cache {
-                    cache.plan(&mut frame)?;
+                    self.costs.cache = cache.plan(&mut frame)?;
                 }
                 if frame.base == 0 {
                     self.last_emitted_scene.clear();
@@ -2123,7 +2128,21 @@ impl RenderCore {
             "empty initial screen"
         );
         if changed {
+            // This option is immutable for the whole attachment. Starting at
+            // the planner keeps both reliable and ephemeral paths exact and
+            // never creates repair debt, even with continuous churn.
+            if self.strict_lossless {
+                ensure!(
+                    !frame
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::PreviewPatch { .. })),
+                    "unexpected preview in strict lossless source"
+                );
+                return Ok((Some(frame), delta));
+            }
             let signal = self.preview.observe_frame(now, base_signal);
+            let before = frame.ops.len();
             if !self.preview.apply_to_frame(
                 &mut frame,
                 signal,
@@ -2148,7 +2167,7 @@ impl RenderCore {
                 };
                 check_frame_body_limit(&baseline, self.max_body)?;
                 if let Some(cache) = &mut self.image_cache {
-                    cache.plan(&mut baseline)?;
+                    self.costs.cache = cache.plan(&mut baseline)?;
                 }
                 if let Some(history) = &mut self.masks {
                     *history = MaskHistory::default();
@@ -2171,6 +2190,7 @@ impl RenderCore {
                 self.preview
                     .append_due_convergence_ops(shadow, &mut frame, now, self.max_body)?;
             }
+            self.costs.repairs = frame.ops.len() - before;
             return Ok((Some(frame), delta));
         }
         if !resized
@@ -2199,6 +2219,7 @@ impl RenderCore {
                     layer.advance_convergence(&conv)?;
                 }
                 self.sequence = n;
+                self.costs.repairs = conv.ops.len();
                 return Ok((Some(conv), delta));
             }
         }
@@ -3607,6 +3628,84 @@ mod tests {
         actual.apply(&decoded)?;
         assert_eq!(actual.layer_data(layer_h), Some(bgra.as_slice()));
         assert_eq!(actual, oracle);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_lossless_never_downgrades_or_owes_a_repair() -> Result<()> {
+        let size = Size { w: 256, h: 160 };
+        let options = RenderOptions::new(
+            true,
+            true,
+            true,
+            false,
+            CompressionMode::Auto,
+            true,
+            false,
+            None,
+        )?
+        .with_strict_lossless(true);
+        for split in [false, true] {
+            let mut server = RenderCore::new(30, &options, None)?;
+            let mut peer = Desktop::new(30)?;
+            let mut stamp = Stamp {
+                epoch: 30,
+                frame: 0,
+            };
+            let start = Instant::now();
+            for i in 0..8u8 {
+                let bgra = [i, 10, 40, 255].repeat(size.pixels()?);
+                let mut ops = vec![Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: bgra.clone(),
+                }];
+                if i % 2 == 1 {
+                    ops.insert(
+                        0,
+                        Op::Fill {
+                            dst: ROOT,
+                            rect: size.full(),
+                            rgb: 0x030201,
+                        },
+                    );
+                }
+                let cap = phase2_capture(
+                    30,
+                    stamp.frame + 1,
+                    stamp.frame,
+                    size,
+                    ops,
+                    vec![],
+                    vec![],
+                    None,
+                    0,
+                );
+                let (frame, _) = server.plan_at(
+                    cap,
+                    None,
+                    stamp,
+                    false,
+                    progressive::PreviewSignal {
+                        congested: true,
+                        high_churn: true,
+                    },
+                    start + Duration::from_millis(u64::from(i) * 16),
+                )?;
+                let frame = frame.context("missing change")?;
+                assert!(
+                    !frame
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::PreviewPatch { .. }))
+                );
+                assert!(server.encode_update_packets(&frame, split)?.0.is_none());
+                assert!(server.preview.convergence_deadline().is_none());
+                peer.apply(&frame)?;
+                assert_eq!(peer.image().unwrap().1, bgra);
+                stamp = frame.stamp;
+            }
+        }
         Ok(())
     }
 

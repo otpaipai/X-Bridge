@@ -38,6 +38,13 @@ pub struct Capture {
     pub layer_flags: u32,
 }
 
+/// The caller needs the original unmodified capture for exact overflow
+/// recovery. No dictionary changes are committed on this path.
+pub enum BoundedFrame {
+    Ready(Frame, Option<scene::Scene>),
+    Overflow(Box<Capture>),
+}
+
 impl Capture {
     /// The live source must never include pixels or drawing colors addressed
     /// to hidden resources. A replica can only be populated by local copies
@@ -363,6 +370,32 @@ impl Capture {
             return Ok(self.frame);
         }
         self.validate_phase2(true, true)?;
+        self.convert_validated(alpha_dict)
+    }
+
+    /// Validate, preflight and translate without scanning every opaque layer
+    /// twice. Validation must precede the size check, including on overflow.
+    pub fn into_bounded_frame(
+        mut self,
+        alpha_dict: &mut alpha::AlphaGlyphDict,
+        alpha_enabled: bool,
+        layers_enabled: bool,
+        max_body: usize,
+    ) -> Result<BoundedFrame> {
+        self.validate_phase2(alpha_enabled, layers_enabled)?;
+        match self.estimate_protocol_body_bytes(alpha_dict) {
+            Ok(bytes) if bytes <= max_body.min(MAX_BODY) => {}
+            Ok(_) | Err(Error::Limit) => return Ok(BoundedFrame::Overflow(Box::new(self))),
+            Err(e) => return Err(e),
+        }
+        let scene = self.scene.take();
+        Ok(BoundedFrame::Ready(
+            self.convert_validated(alpha_dict)?,
+            scene,
+        ))
+    }
+
+    fn convert_validated(self, alpha_dict: &mut alpha::AlphaGlyphDict) -> Result<Frame> {
         let Self {
             frame,
             alpha_glyphs,

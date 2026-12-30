@@ -170,6 +170,7 @@ struct Flight {
 }
 
 struct Queue {
+    applied: super::stats::Application,
     // Credits include issued responses and those still to be sampled.
     credits: usize,
     period_ms: u64,
@@ -187,6 +188,7 @@ struct Queue {
 impl Queue {
     fn new(window: Window, confirmed: Stamp, serial: u64) -> Self {
         Self {
+            applied: super::stats::Application::default(),
             credits: window.depth as usize,
             period_ms: u64::from(window.period_ms),
             confirmed,
@@ -308,6 +310,7 @@ impl Queue {
     }
 
     fn status(&self, flow: &mut Flow) {
+        flow.applied = self.applied;
         flow.credits = self.credits;
         flow.limit = self.limit();
         flow.pending = self.inflight.len();
@@ -378,6 +381,20 @@ impl Queue {
             self.invalid = true;
         }
         let now = Instant::now();
+        if next.changed {
+            self.applied = if ack.applied
+                && ack.client_recv_us != 0
+                && let Some(elapsed_us) = ack.client_apply_us.checked_sub(ack.client_recv_us)
+                && elapsed_us < 5_000_000
+            {
+                super::stats::Application {
+                    frame: ack.stamp.frame,
+                    elapsed_us,
+                }
+            } else {
+                super::stats::Application::default()
+            };
+        }
         if ack.applied
             && let (Some(rate), Some(start)) = (&self.rate, next.issued)
             && let Ok(mut r) = rate.lock()
@@ -767,6 +784,33 @@ mod tests {
     }
     fn ack(frame: u64, serial: u64, applied: bool, renew: bool) -> Receipt {
         Receipt::new(Stamp { frame, ..BASE }, serial, applied, renew)
+    }
+
+    #[test]
+    fn client_processing_is_timed_only_on_valid_applied_frames() {
+        let mut q = queue();
+        let mut flow = Flow::default();
+        for (frame, recv, apply, expected) in [
+            (2, 41, 49, (2, 8)),
+            (3, 60, 31, (0, 0)),
+            (4, 0, 17, (0, 0)),
+            (5, 8, 5_000_008, (0, 0)),
+            (6, u64::MAX, 1, (0, 0)),
+            (7, 100, 104, (7, 4)),
+        ] {
+            assert!(q.enqueue(flight(frame, 512)).unwrap());
+            q.acknowledge(ack(frame, frame + 9, true, true).with_timestamps(1, recv, apply))
+                .unwrap();
+            q.status(&mut flow);
+            assert_eq!((flow.applied.frame, flow.applied.elapsed_us), expected);
+        }
+        let mut idle = flight(7, 12);
+        idle.changed = false;
+        assert!(q.enqueue(idle).unwrap());
+        q.acknowledge(ack(7, 17, true, true).with_timestamps(10, 5, 55))
+            .unwrap();
+        q.status(&mut flow);
+        assert_eq!((flow.applied.frame, flow.applied.elapsed_us), (7, 4));
     }
 
     #[test]

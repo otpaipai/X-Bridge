@@ -151,8 +151,12 @@ impl Slot {
         if alpha_on {
             cmd.env("XB_ALPHA_GLYPHS", "1");
         }
+        cmd.env_remove("XB_FAST_LAYER_READ");
         if layers_on {
             cmd.env("XB_LAYERS", "1");
+            if env_flag_enabled("XB_FAST_LAYER_READ", false) {
+                cmd.env("XB_FAST_LAYER_READ", "1");
+            }
         }
         file.set_len(slot_file_len(
             config.capacity,

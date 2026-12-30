@@ -1,5 +1,6 @@
 //! Local, opt-in diagnostics for the live path. No identifiers from X11,
 //! input contents, credentials, geometry or image data belong in this file.
+use super::{cache::CacheStats, render::Update};
 use anyhow::{Context, Result};
 use std::{
     fmt::Write as _,
@@ -14,8 +15,18 @@ use std::{
     time::Instant,
 };
 use xb_capture::{Capture, metrics::KEYS};
-use xb_protocol::{Frame, Op, ROOT};
+use xb_protocol::{Frame, Op, ROOT, live::Compression};
 use xb_raster::DeltaStats;
+
+#[derive(Default)]
+pub(super) struct Costs {
+    pub serialize_us: u64,
+    pub compress_us: u64,
+    pub cache: CacheStats,
+    pub repairs: usize,
+    pub tier: Option<Compression>,
+    pub rate: Option<u64>,
+}
 
 /// Window state at capture admission. Zeros for ordinary polls. Deferrals
 /// count only pre-capture pressure, not pacing or a prepared large update.
@@ -31,6 +42,15 @@ pub(super) struct Flow {
     pub wait_us: u64,
     pub phase_us: u64,
     pub congested: bool,
+    pub applied: Application,
+}
+
+/// Last timed, applied FRAME observed before admission. This can be older
+/// than the frame being logged, or repeated while several frames overlap.
+#[derive(Default, Copy, Clone)]
+pub(super) struct Application {
+    pub frame: u64,
+    pub elapsed_us: u64,
 }
 
 pub struct Log {
@@ -48,6 +68,8 @@ pub struct Observer {
 pub struct Sample {
     line: String,
     done: Instant,
+    layer_read_bytes: usize,
+    applied: Application,
 }
 
 impl Log {
@@ -58,10 +80,18 @@ impl Log {
             .mode(0o600)
             .open(path)
             .context("create capture statistics")?;
-        writeln!(
+        write!(
             file,
             "attachment,epoch,slot,flags,dirty,read_bytes,examined,accepted,rejected,accepted_area,rejected_area,{},capture_us,credits,window_limit,pending,pending_bytes,receipt_us,min_receipt_us,deferred,admission_wait_us,move_groups,phase_shift_us,plan_us,searches,candidates,translated,predicted,merge_tried,merge_pairs,merge_saved,merge_bounded,merge_clipped,merge_conflict,merge_missing,merge_unchanged,encode_us,frame,updated,wire_bytes,copied,restored,patched,draw_ops,layer_patched",
             KEYS.join(",")
+        )?;
+        write!(
+            file,
+            ",layer_read_bytes,layer_copied,preview_ops,preview_pixels,preview_data_bytes,preview_packet_bytes,repair_ops,cache_lookups,cache_hits,cache_stores,cache_evictions,cache_saved_raw_bytes,compression_tier,frame_flags,estimated_Bps,applied_frame,client_process_us"
+        )?;
+        writeln!(
+            file,
+            ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes"
         )?;
         Ok(Arc::new(Self {
             file: Mutex::new(file),
@@ -122,6 +152,11 @@ impl Observer {
         )?;
         Ok(Sample {
             line,
+            layer_read_bytes: capture
+                .layers
+                .as_ref()
+                .map_or(0, |l| l.patches.iter().map(|p| p.bgra.len()).sum()),
+            applied: flow.applied,
             done: Instant::now(),
         })
     }
@@ -130,12 +165,14 @@ impl Observer {
         &self,
         mut sample: Sample,
         frame: Option<&Frame>,
-        number: u64,
-        bytes: usize,
+        update: &Update,
+        costs: &Costs,
     ) -> Result<()> {
         let encode_us = sample.done.elapsed().as_micros();
         let (mut copied, mut restored, mut patched, mut draw_ops) = (0, 0, 0, 0);
         let mut layer_patched = 0;
+        let mut layer_copied = 0;
+        let (mut previews, mut preview_pixels, mut preview_data) = (0, 0, 0);
         if let Some(frame) = frame {
             for op in &frame.ops {
                 match op {
@@ -153,7 +190,16 @@ impl Observer {
                             *area += blit.to.size.pixels()?;
                         }
                     }
-                    Op::CopyLayer { blit, .. } => copied += blit.to.size.pixels()?,
+                    Op::CopyLayer { blit, .. } => {
+                        let pixels = blit.to.size.pixels()?;
+                        layer_copied += pixels;
+                        copied += pixels;
+                    }
+                    Op::PreviewPatch { rect, data, .. } => {
+                        previews += 1;
+                        preview_pixels += rect.size.pixels()?;
+                        preview_data += data.len();
+                    }
                     Op::UpdateLayer { rect, .. } => {
                         let pixels = rect.size.pixels()?;
                         layer_patched += pixels;
@@ -175,9 +221,47 @@ impl Observer {
             }
         }
         let updated = u8::from(frame.is_some());
-        writeln!(
+        let number = update.image.stamp.frame;
+        let bytes = update.bytes();
+        write!(
             sample.line,
             ",{encode_us},{number},{updated},{bytes},{copied},{restored},{patched},{draw_ops},{layer_patched}"
+        )?;
+        // This counts planned XBR2 bytes. An independent preview may still
+        // be cancelled before or during transport.
+        let separate = update.preview.as_ref().map_or(0, Update::packet_wire_bytes);
+        let tier = match costs.tier {
+            None => 0,
+            Some(Compression::Lz4) => 1,
+            Some(Compression::Zstd1) => 2,
+            Some(Compression::Zstd4) => 3,
+        };
+        let cache = costs.cache;
+        write!(
+            sample.line,
+            ",{},{layer_copied},{previews},{preview_pixels},{preview_data},{separate},{},{},{},{},{},{},{tier},{},{},{},{}",
+            sample.layer_read_bytes,
+            costs.repairs,
+            cache.lookups,
+            cache.hits,
+            cache.stores,
+            cache.evictions,
+            cache.saved_bytes,
+            update.image.flags,
+            costs.rate.unwrap_or(0),
+            sample.applied.frame,
+            sample.applied.elapsed_us
+        )?;
+        writeln!(
+            sample.line,
+            ",{},{},{},{},{},{},{}",
+            costs.serialize_us,
+            costs.compress_us,
+            cache.skipped_size,
+            cache.skipped_uniform,
+            cache.skipped_budget,
+            cache.reset_entries,
+            cache.peak_bytes,
         )?;
         self.log
             .file
