@@ -38,7 +38,9 @@ DEB 和 RPM 升级时保留运行中的 xbridge-session@<UID> 与个人服务，
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
 大面积画布平移可另试 --scroll，或直接启用 --profile eda。本版基于 XBR2 协议，与 1.1.1 保持线级兼容（NEGOTIATE = 0x1ffffff，不兼容 1.1.0 的 0xffffff、1.0.0 的 0x7fffff 与旧版 XBR1），请配套使用同一批 1.1.1/1.1.2 客户端、网关和服务端（升级说明见 docs/deployment.md 第 5 节）。
 客户端选择 3–8 帧时，BBR 风格自适应窗口默认开启（保留 --adaptive-window 以兼容旧脚本）。
-可选原生 QUIC：为 serve/node/ingress 追加 --quic 可在同端口额外监听 UDP（ALPN xbr2，v1.1.0 支持多流 High/Bulk 与单向预览流），需在防火墙放行对应 UDP 端口。
+serve/node/ingress 的 --listen 默认同端口监听 TCP/TLS 和 QUIC/UDP。UDP 绑定失败会警告并保留 TCP。
+--no-quic 只监听 TCP，--quic 要求双监听均成功。跨主机用 QUIC 需放行相同端口的 UDP，默认网关端口为 14500。
+系统网关可在 /etc/xbridge/node.env 的 XBRIDGE_NODE_EXTRA_ARGS 中配置这两个互斥选项之一。
 v1.1.1 将 XBL1 顶层窗口层上限由 16 提升至 32，离屏捕获与窗口层像素预算由 128 MiB 提升至 256 MiB，单帧正文上限 MAX_BODY 由 72 MiB 提升至 192 MiB。
 /etc/xbridge/profiles.d/*.conf 支持 opengl=auto|vgl|software 联动 VirtualGL GPU 加速。
 同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。

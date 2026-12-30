@@ -10,7 +10,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
-- 统一的 **TLS 1.3** 原生端口（可选原生 **QUIC**，`--quic` / `quic://`，`ALPN = "xbr2"`）与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
+- 原生直连默认在同一端口监听 **TCP/TLS 1.3** 和 **[QUIC/UDP](crates/transport/QUIC.md)**。UDP 绑定失败时保留 TCP。两者与 **SSH** 子系统共用同一套会话。
 - **不兼容 RFB（VNC）、Xpra、历史 `XBR1`（`0.9.x` 及更早）、`v1.0.0`（`0x7fffff`）或 `v1.1.0`（`0xffffff`）能力基线**：`v1.1.1-preview` 在 **`XBR2`**（`VERSION = 2`）上将 `NEGOTIATE` 提升至 `0x1ffffff`（新增 `FEAT_V111_LAYER_CAPACITY = 1 << 24`），两端与网关请配套使用 `1.1.1` 构建（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装

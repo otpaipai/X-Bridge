@@ -11,7 +11,7 @@ manages persistent, lossless X11 desktop sessions backed by the custom capture
 .B Xvfb
 renderer and the
 .B XBR2
-wire protocol (TLS 1.3 TCP, optional multi-stream QUIC over UDP, and OpenSSH
+wire protocol (TLS 1.3 TCP, multi-stream QUIC over UDP, and OpenSSH
 subsystem).
 .SH COMMANDS
 .TP
@@ -56,11 +56,17 @@ Terminate an idle session directly on the local server by ID, prefix, or name.
 .SH COMMON OPTIONS
 .TP
 .BI \-\-listen " ADDR:PORT"
-Bind a native TLS 1.3 listener (default gateway port is 14500).
+Bind TCP/TLS 1.3 and try QUIC on the same UDP port (gateway default 14500).
+A UDP bind failure logs a warning and keeps TCP available.
 .TP
 .B \-\-quic
-Also listen on the same UDP port for native multi-stream QUIC (ALPN
+Require both TCP and QUIC (ALPN
 .BR xbr2 ).
+Exit on a UDP bind failure.
+.TP
+.B \-\-no-quic
+Listen on TCP only. Mutually exclusive with
+.BR \-\-quic .
 .TP
 .B \-\-auto-tls
 Generate or reuse a server TLS certificate automatically when no manual CA/key
