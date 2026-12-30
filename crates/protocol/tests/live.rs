@@ -1335,3 +1335,38 @@ fn lz4_fine_blocks_threshold_pool_equivalence_and_rejections() {
         f_big
     );
 }
+
+#[test]
+fn lz4_blocks_oversized_33mib_frame_roundtrips_without_retaining() {
+    let size = Size { w: 3840, h: 2160 };
+    let bgra = vec![255u8; size.pixels().unwrap() * 4]; // 33,177,600 B (> 32 MiB)
+    let f = Frame {
+        stamp: Stamp { epoch: 1, frame: 1 },
+        base: 0,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra,
+        }],
+    };
+    let mut enc_pool = LiveCodecScratch::new();
+    enc_pool.set_lz4_blocks(true);
+    enc_pool.set_lz4_pool(true);
+    let mut enc_scope = LiveCodecScratch::new();
+    enc_scope.set_lz4_blocks(true);
+    enc_scope.set_lz4_pool(false);
+
+    let pkt_pool = encode_live_with_scratch(&f, false, Compression::Lz4, &mut enc_pool).unwrap();
+    let pkt_scope = encode_live_with_scratch(&f, false, Compression::Lz4, &mut enc_scope).unwrap();
+    assert_eq!(pkt_pool.flags, pkt_scope.flags);
+    assert_eq!(pkt_pool.body, pkt_scope.body);
+
+    let mut dec_pool = LiveCodecScratch::new();
+    dec_pool.set_parallel_lz4_decode(true);
+    dec_pool.set_lz4_pool(true);
+    assert_eq!(
+        decode_live_with_scratch(&pkt_pool, &mut dec_pool).unwrap(),
+        f
+    );
+}

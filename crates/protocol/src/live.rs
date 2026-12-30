@@ -252,9 +252,21 @@ fn run_lz4_batch(jobs: Vec<Lz4Job>) -> [Option<Lz4JobResult>; MAX_BLOCKS] {
     std::mem::replace(&mut g.results, [const { None }; MAX_BLOCKS])
 }
 
+fn total_block_cap(block_bufs: &[Vec<u8>; MAX_BLOCKS]) -> usize {
+    block_bufs
+        .iter()
+        .fold(0usize, |acc, b| acc.saturating_add(b.capacity()))
+}
+
 fn reset_block_bufs(block_bufs: &mut [Vec<u8>; MAX_BLOCKS]) {
     for buf in block_bufs {
         *buf = Vec::new();
+    }
+}
+
+fn enforce_block_budget(retain: bool, block_bufs: &mut [Vec<u8>; MAX_BLOCKS]) {
+    if !retain || total_block_cap(block_bufs) > MAX_RETAINED_BLOCK_BYTES {
+        reset_block_bufs(block_bufs);
     }
 }
 
@@ -302,9 +314,9 @@ fn pack_blocks(
                     } else {
                         input_len
                     };
-                    if retain {
-                        block_bufs[i] = res.buf;
-                    }
+                    // Always keep res.buf until packet assembly finishes; oversized
+                    // buffers are released right after assembly when !retain.
+                    block_bufs[i] = res.buf;
                 } else {
                     lengths[i] = input_len;
                 }
@@ -366,9 +378,7 @@ fn pack_blocks(
     } else {
         None
     };
-    if !retain {
-        reset_block_bufs(block_bufs);
-    }
+    enforce_block_budget(retain, block_bufs);
     body
 }
 
@@ -413,7 +423,10 @@ fn try_parallel_slot() -> Option<ParallelSlot> {
 }
 
 /// Pre-validates every block header, length bound, and trailing byte before
-/// touching `out` or spawning bounded worker threads. Returns `true` when
+/// touching `out` or dispatching workers. The pooled parallel path also
+/// verifies every block decompresses to its exact length before writing to
+/// `out`; serial/scoped fallback paths may partially write `out` on a payload
+/// error (returning `Err` so callers discard `out`). Returns `true` when
 /// multi-threaded decompression ran.
 fn unpack_blocks(
     payload: &[u8],
@@ -497,27 +510,28 @@ fn unpack_blocks(
                     if !res.ok {
                         all_ok = false;
                     }
-                    if retain {
-                        block_bufs[i] = res.buf;
-                    } else if all_ok {
-                        let dst_start = i * block;
-                        out[dst_start..dst_start + dst_lens[i]]
-                            .copy_from_slice(&res.buf[..dst_lens[i]]);
-                    }
+                    // Always keep res.buf until all blocks succeed and are copied out.
+                    block_bufs[i] = res.buf;
                 } else {
                     all_ok = false;
                 }
             }
-            if !all_ok {
-                if !retain {
-                    reset_block_bufs(block_bufs);
-                }
-                return Err(Error::Length);
-            }
-            if retain {
+            if all_ok {
                 for (i, dst) in out.chunks_mut(block).enumerate() {
                     dst.copy_from_slice(&block_bufs[i][..dst.len()]);
                 }
+            }
+            enforce_block_budget(retain, block_bufs);
+            if !retain
+                || dec_in
+                    .capacity()
+                    .saturating_add(total_block_cap(block_bufs))
+                    > MAX_RETAINED_BLOCK_BYTES
+            {
+                *dec_in = Vec::new();
+            }
+            if !all_ok {
+                return Err(Error::Length);
             }
             return Ok(true);
         }
@@ -1915,8 +1929,11 @@ mod tests {
         raw
     }
 
+    static TEST_LZ4_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn parallel_lz4_gate_falls_back_to_serial_when_busy() {
+        let _test_guard = TEST_LZ4_GATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut raw = synthetic_compressible_6mib();
         let block = block_size(raw.len()).expect("6 MiB should split into blocks");
         let mut bufs: [Vec<u8>; MAX_BLOCKS] = std::array::from_fn(|_| Vec::new());
@@ -2010,5 +2027,100 @@ mod tests {
             body.len(),
             raw.len(),
         );
+    }
+
+    #[test]
+    fn pooled_unpack_enforces_capacity_budget_and_keeps_out_clean_on_short_block() {
+        let _test_guard = TEST_LZ4_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        // 34 MiB (> 32 MiB retention cap), 6 blocks, last block valid LZ4 but 1 B short.
+        let total = 34 * 1024 * 1024;
+        let block = block_size(total).expect("34 MiB splits into 6 blocks");
+        let last_len = total - 5 * block;
+        let full_chunk = vec![0x5au8; block];
+        let short_last = lz4_flex::block::compress(&vec![0x5au8; last_len - 1]);
+        let full_comp = lz4_flex::block::compress(&full_chunk);
+        assert!(full_comp.len() < block && short_last.len() < last_len);
+
+        let mut payload = Vec::new();
+        for _ in 0..5 {
+            payload.extend_from_slice(&(full_comp.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&full_comp);
+        }
+        payload.extend_from_slice(&(short_last.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&short_last);
+
+        let mut out = vec![0xabu8; total];
+        let mut dec_in = Vec::new();
+        let mut bufs: [Vec<u8>; MAX_BLOCKS] = std::array::from_fn(|_| Vec::new());
+        let err = unpack_blocks(
+            &payload,
+            &mut out,
+            false,
+            true,
+            true,
+            &mut dec_in,
+            &mut bufs,
+        );
+        assert_eq!(err.unwrap_err(), Error::Length);
+        assert!(
+            out.iter().all(|&b| b == 0xab),
+            "pooled unpack must not mutate out when a later block decompresses short"
+        );
+        assert_eq!(total_block_cap(&bufs), 0);
+        assert_eq!(dec_in.capacity(), 0);
+
+        // Actual Vec capacity growth across 18 MiB -> 22 MiB must also stay bounded.
+        let mut raw_18 = vec![0x33u8; 18 * 1024 * 1024];
+        let block_18 = block_size(raw_18.len()).unwrap();
+        let _ = pack_blocks(&mut raw_18, block_18, &mut bufs, true).unwrap();
+        assert!(total_block_cap(&bufs) <= MAX_RETAINED_BLOCK_BYTES);
+
+        let mut raw_22 = vec![0x44u8; 22 * 1024 * 1024];
+        let block_22 = block_size(raw_22.len()).unwrap();
+        let body_22 = pack_blocks(&mut raw_22, block_22, &mut bufs, true).unwrap();
+        assert!(total_block_cap(&bufs) <= MAX_RETAINED_BLOCK_BYTES);
+
+        let mut out_22 = vec![0u8; raw_22.len()];
+        let _ = unpack_blocks(
+            &body_22[4..],
+            &mut out_22,
+            false,
+            true,
+            true,
+            &mut dec_in,
+            &mut bufs,
+        )
+        .unwrap();
+        assert_eq!(out_22, raw_22);
+        assert!(
+            dec_in.capacity().saturating_add(total_block_cap(&bufs)) <= MAX_RETAINED_BLOCK_BYTES
+        );
+
+        // Oversized 42 MiB literal payload must evict both block_bufs and dec_in.
+        let total_42 = 42 * 1024 * 1024;
+        let block_42 = block_size(total_42).unwrap();
+        let mut payload_42 = Vec::with_capacity(total_42 + 24);
+        for i in 0..6 {
+            let len = if i == 5 {
+                total_42 - 5 * block_42
+            } else {
+                block_42
+            };
+            payload_42.extend_from_slice(&(len as u32).to_le_bytes());
+            payload_42.extend(std::iter::repeat_n(0x7eu8, len));
+        }
+        let mut out_42 = vec![0u8; total_42];
+        let _ = unpack_blocks(
+            &payload_42,
+            &mut out_42,
+            false,
+            true,
+            true,
+            &mut dec_in,
+            &mut bufs,
+        )
+        .unwrap();
+        assert_eq!(total_block_cap(&bufs), 0);
+        assert_eq!(dec_in.capacity(), 0);
     }
 }
