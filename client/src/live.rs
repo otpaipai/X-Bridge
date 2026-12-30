@@ -180,9 +180,9 @@ impl View {
             "this session is not an interactive desktop"
         );
         let mut codec_scratch = LiveCodecScratch::new();
-        if std::env::var_os("XB_LZ4_PARALLEL_DECODE").as_deref() == Some(std::ffi::OsStr::new("0"))
+        if std::env::var_os("XB_LZ4_PARALLEL_DECODE").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
-            codec_scratch.set_parallel_lz4_decode(false);
+            codec_scratch.set_parallel_lz4_decode(true);
         }
         let desktop = Desktop::new(s.epoch)?;
         Ok(Self {

@@ -997,15 +997,15 @@ fn negotiated_lz4_blocks_are_bounded_exact_and_reliable_only() {
         scratch.set_lz4_blocks(true);
         let pkt = encode_live_with_scratch(&f, false, Compression::Lz4, &mut scratch).unwrap();
         assert_eq!(decode_live(&pkt).unwrap(), f);
-        // Serial and parallel LZ4 block decompression must match bit-exactly.
+        // Serial is default; opt-in parallel LZ4 block decompression must match bit-exactly.
         let mut serial_scratch = LiveCodecScratch::new();
-        serial_scratch.set_parallel_lz4_decode(false);
         assert!(!serial_scratch.parallel_lz4_decode());
         assert_eq!(
             decode_live_with_scratch(&pkt, &mut serial_scratch).unwrap(),
             f
         );
         let mut par_scratch = LiveCodecScratch::new();
+        par_scratch.set_parallel_lz4_decode(true);
         assert!(par_scratch.parallel_lz4_decode());
         assert_eq!(decode_live_with_scratch(&pkt, &mut par_scratch).unwrap(), f);
 
@@ -1117,12 +1117,72 @@ fn codec_scratch_reports_encode_and_decode_timing_only_when_enabled() {
     assert_eq!(decoded_par, f);
     let st_par = scratch.decode_timing();
     assert_eq!(st_par.xeda_tiles, st.xeda_tiles);
-    if pkt.flags & LZ4_BLOCKS != 0
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
-    {
-        assert!(st_par.lz4_blocks_parallel);
-    }
 
     scratch.set_decode_timing(false);
     assert_eq!(scratch.decode_timing(), DecodeTiming::default());
+}
+
+#[test]
+fn two_tier_encode_decode_is_deterministic() {
+    let size = Size { w: 1920, h: 1200 };
+    let mut bgra = vec![255u8; size.pixels().unwrap() * 4];
+    let mut state = 0x517c_c1b7_2722_0a95u64;
+    for y in 0..size.h as usize {
+        for x in 0..size.w as usize {
+            let off = (y * size.w as usize + x) * 4;
+            let (b, g, r) = if (x / 16 + y / 16) % 4 == 0 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (
+                    (state & 0x3f) as u8,
+                    ((state >> 8) & 0x3f) as u8,
+                    ((state >> 16) & 0x3f) as u8,
+                )
+            } else {
+                ((x / 4) as u8, (y / 4) as u8, ((x + y) / 8) as u8)
+            };
+            bgra[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+        }
+    }
+    let f = Frame {
+        stamp: BASE,
+        base: BASE.frame - 1,
+        size,
+        ops: vec![Op::UpdateLayer {
+            layer: Handle {
+                id: 1,
+                generation: 1,
+            },
+            rect: size.full(),
+            data: bgra,
+        }],
+    };
+    for tier in [Compression::Lz4, Compression::Zstd1] {
+        let mut enc_a = LiveCodecScratch::new();
+        let mut enc_b = LiveCodecScratch::new();
+        enc_a.set_lz4_blocks(tier == Compression::Lz4);
+        enc_b.set_lz4_blocks(tier == Compression::Lz4);
+
+        let pkt_a = encode_live_with_scratch(&f, true, tier, &mut enc_a).unwrap();
+        let pkt_b = encode_live_with_scratch(&f, true, tier, &mut enc_b).unwrap();
+        assert_eq!(pkt_a.tag, pkt_b.tag);
+        assert_eq!(pkt_a.flags, pkt_b.flags);
+        assert_eq!(pkt_a.stamp, pkt_b.stamp);
+        assert_eq!(pkt_a.body, pkt_b.body);
+
+        // Stateless re-encode on the same scratch must also be byte-identical.
+        let pkt_a2 = encode_live_with_scratch(&f, true, tier, &mut enc_a).unwrap();
+        assert_eq!(pkt_a.flags, pkt_a2.flags);
+        assert_eq!(pkt_a.body, pkt_a2.body);
+
+        let mut dec_serial = LiveCodecScratch::new();
+        let mut dec_parallel = LiveCodecScratch::new();
+        dec_parallel.set_parallel_lz4_decode(true);
+        let out_serial = decode_live_with_scratch(&pkt_a, &mut dec_serial).unwrap();
+        let out_parallel = decode_live_with_scratch(&pkt_a, &mut dec_parallel).unwrap();
+        assert_eq!(out_serial, f);
+        assert_eq!(out_parallel, f);
+        assert_eq!(out_serial, out_parallel);
+    }
 }

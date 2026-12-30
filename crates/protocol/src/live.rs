@@ -83,6 +83,35 @@ fn unpack_one_block(data: &[u8], dst: &mut [u8]) -> Result<()> {
     }
 }
 
+/// Process-wide cap on concurrent parallel `LZ4_BLOCKS` decompressions; extra sessions decode serially.
+const MAX_PARALLEL_LZ4_DECODES: usize = 1;
+static ACTIVE_PARALLEL_LZ4_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ParallelSlot;
+
+impl Drop for ParallelSlot {
+    fn drop(&mut self) {
+        ACTIVE_PARALLEL_LZ4_DECODES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_parallel_slot() -> Option<ParallelSlot> {
+    let mut cur = ACTIVE_PARALLEL_LZ4_DECODES.load(std::sync::atomic::Ordering::Acquire);
+    while cur < MAX_PARALLEL_LZ4_DECODES {
+        match ACTIVE_PARALLEL_LZ4_DECODES.compare_exchange_weak(
+            cur,
+            cur + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ParallelSlot),
+            Err(observed) => cur = observed,
+        }
+    }
+    None
+}
+
 /// Pre-validates every block header, length bound, and trailing byte before
 /// touching `out` or spawning bounded worker threads. Returns `true` when
 /// multi-threaded decompression ran.
@@ -102,6 +131,12 @@ fn unpack_blocks(payload: &[u8], out: &mut [u8], parallel: bool) -> Result<bool>
     r.end()?;
 
     let active = &spans[..count];
+    let serial_unpack = |out: &mut [u8]| -> Result<bool> {
+        for (dst, &data) in out.chunks_mut(block).zip(active) {
+            unpack_one_block(data, dst)?;
+        }
+        Ok(false)
+    };
     let workers = if parallel && count >= 2 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
@@ -111,11 +146,11 @@ fn unpack_blocks(payload: &[u8], out: &mut [u8], parallel: bool) -> Result<bool>
         1
     };
     if workers < 2 {
-        for (dst, &data) in out.chunks_mut(block).zip(active) {
-            unpack_one_block(data, dst)?;
-        }
-        return Ok(false);
+        return serial_unpack(out);
     }
+    let Some(_slot) = try_parallel_slot() else {
+        return serial_unpack(out);
+    };
 
     let queue = std::sync::Mutex::new(
         out.chunks_mut(block)
@@ -556,7 +591,7 @@ pub struct LiveCodecScratch {
     stream_tier: Option<Compression>,
     dec_stream_ready: bool,
     allow_lz4_blocks: bool,
-    serial_lz4_decode: bool,
+    parallel_lz4_decode: bool,
     encode_timing: bool,
     last_encode_times_us: (u64, u64),
     decode_timing: bool,
@@ -574,13 +609,13 @@ impl LiveCodecScratch {
     }
 
     /// Toggle bounded parallel decompression of negotiated `LZ4_BLOCKS` frames.
-    /// Enabled by default for A/B comparison and constrained-core testing.
+    /// Disabled by default; opt-in for A/B testing.
     pub fn set_parallel_lz4_decode(&mut self, enabled: bool) {
-        self.serial_lz4_decode = !enabled;
+        self.parallel_lz4_decode = enabled;
     }
 
     pub fn parallel_lz4_decode(&self) -> bool {
-        !self.serial_lz4_decode
+        self.parallel_lz4_decode
     }
 
     /// Enable or disable per-encode `(serialize_image_us, outer_compress_us)` timing.
@@ -1106,7 +1141,7 @@ fn decode_with_tag(
     let mut lz4_blocks_parallel = false;
     match codec {
         LZ4 if p.flags & LZ4_BLOCKS != 0 => {
-            lz4_blocks_parallel = unpack_blocks(payload, out, !scratch.serial_lz4_decode)?;
+            lz4_blocks_parallel = unpack_blocks(payload, out, scratch.parallel_lz4_decode)?;
         }
         LZ4 => {
             let expanded =
@@ -1433,5 +1468,94 @@ mod tests {
         assert!(rx.decode(&old, size).is_err());
         old.body.pop();
         assert_eq!(rx.decode(&old, size).unwrap(), events);
+    }
+
+    fn synthetic_compressible_6mib() -> Vec<u8> {
+        let len = 6 * 1024 * 1024;
+        let mut raw = Vec::with_capacity(len);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        while raw.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let run = 8 + ((state as usize) % 24);
+            let value = ((state >> 24) & 0x3f) as u8;
+            let take = run.min(len - raw.len());
+            raw.extend(std::iter::repeat_n(value, take));
+        }
+        raw
+    }
+
+    #[test]
+    fn parallel_lz4_gate_falls_back_to_serial_when_busy() {
+        let raw = synthetic_compressible_6mib();
+        let block = block_size(raw.len()).expect("6 MiB should split into blocks");
+        let mut buf = Vec::new();
+        let body = pack_blocks(&raw, block, &mut buf).expect("synthetic payload must compress");
+        let payload = &body[4..];
+        let mut out = vec![0u8; raw.len()];
+
+        let mut guards = Vec::new();
+        while let Some(slot) = try_parallel_slot() {
+            guards.push(slot);
+        }
+        assert!(!guards.is_empty());
+
+        let used_parallel = unpack_blocks(payload, &mut out, true).unwrap();
+        assert!(!used_parallel, "busy gate must fall back to serial");
+        assert_eq!(out, raw);
+
+        drop(guards);
+        assert!(
+            ACTIVE_PARALLEL_LZ4_DECODES.load(std::sync::atomic::Ordering::Acquire)
+                <= MAX_PARALLEL_LZ4_DECODES
+        );
+
+        out.fill(0);
+        let _ = unpack_blocks(payload, &mut out, true).unwrap();
+        assert_eq!(out, raw);
+        assert!(
+            ACTIVE_PARALLEL_LZ4_DECODES.load(std::sync::atomic::Ordering::Acquire)
+                <= MAX_PARALLEL_LZ4_DECODES
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lz4_blocks_serial_vs_parallel() {
+        let raw = synthetic_compressible_6mib();
+        let block = block_size(raw.len()).expect("6 MiB should split into blocks");
+        let count = raw.len().div_ceil(block);
+        let mut buf = Vec::new();
+        let body = pack_blocks(&raw, block, &mut buf).expect("synthetic payload must compress");
+        let payload = &body[4..];
+        let mut out = vec![0u8; raw.len()];
+
+        let mut measure = |parallel: bool| -> (u64, u64, bool) {
+            let mut ran_parallel = false;
+            for _ in 0..5 {
+                ran_parallel |= unpack_blocks(payload, &mut out, parallel).unwrap();
+            }
+            let mut samples = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let t0 = std::time::Instant::now();
+                ran_parallel |= unpack_blocks(payload, &mut out, parallel).unwrap();
+                samples.push(t0.elapsed().as_micros() as u64);
+            }
+            assert_eq!(out, raw);
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            let p90 = samples[(samples.len() * 9) / 10];
+            (median, p90, ran_parallel)
+        };
+
+        let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let (ser_med, ser_p90, ser_par) = measure(false);
+        let (par_med, par_p90, par_par) = measure(true);
+        println!(
+            "avail={avail} blocks={count} body={} raw={} serial_med_us={ser_med} serial_p90_us={ser_p90} serial_ran_parallel={ser_par} parallel_med_us={par_med} parallel_p90_us={par_p90} parallel_ran_parallel={par_par}",
+            body.len(),
+            raw.len(),
+        );
     }
 }
