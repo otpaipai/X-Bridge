@@ -10,7 +10,7 @@ X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可�
 系统包推荐管理员启用 sudo systemctl enable --now xbridge-node，客户端连接 HOST:14500。
 个人服务默认仅监听 127.0.0.1:14501。先查 ./check-runtime.sh --personal，需要管理员同意启用 Linger。
 共享节点多个账号使用个人服务时，端口 14501 会冲突：请在 ~/.config/xbridge/user.env 设置 XBRIDGE_NO_LISTEN=1（仅 SSH）或换用其他回环端口。
-系统托管用户可在独立 SSH 终端执行 xb-restart-self --check。保存工作并注销全部桌面后，用 xb-restart-self 重启自己的服务（已链接至 /usr/bin，手册页可通过 man xb-server / man xb-client / man xb-restart-self / man xb-replay 查看）。
+系统托管用户可在独立 SSH 终端执行 xb-restart-self --check。保存工作并注销全部桌面后，用 xb-restart-self 重启自己的服务；跨协议升级导致旧桌面无法通过新客户端或列表查询时，可用 xb-restart-self --force 强关本人旧桌面并拉起新版（已链接至 /usr/bin，手册页可通过 man xb-server / man xb-client / man xb-restart-self / man xb-replay 查看）。
 同一节点每个账号只选一种托管服务。xb-server list 显示当前入口，不会自动启动服务。
 系统包可用 sudo /opt/xbridge/check-runtime.sh --auth USER [CLIENT_IP] 预检 NSS 身份和两处 PAM 账号授权，不提交密码。
 AD 域用户请先执行 sudo /opt/xbridge/xb-sssd-ad 只读检查两个 PAM 服务的映射。若确认缺失，按部署文档第 6 节申请远程交互登录权限。

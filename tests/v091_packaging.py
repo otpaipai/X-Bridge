@@ -127,6 +127,8 @@ def test_github_safe_preview_filenames_and_defaults() -> None:
     assert rpm.VERSION == f'{ver}~preview' and rpm.EVR == f'{ver}~preview-1.el8'
     assert '~' not in rpm.RPM_NAME_EL7 and rpm.RPM_NAME_EL7 == f'xbridge-{ver}.preview-1.el7_9.x86_64.rpm'
     assert rpm.EVR_EL7 == f'{ver}~preview-1.el7_9'
+    assert bundle.zip_date_time(0) == (1980, 1, 1, 0, 0, 0)
+    assert bundle.zip_date_time(1798601044)[:3] == (2026, 12, 30)
 
     # Default compat mode on both .deb and .rpm builders (#06).
     assert 'compat: bool = True' in (ROOT / 'packaging/deb.py').read_text(encoding='utf-8')
@@ -255,7 +257,7 @@ def test_restart_self() -> None:
     active = ('active', 431)
     new = ('active', 512)
 
-    def run(states, lists=(), check=False, fail='', user=uid, argv=None):
+    def run(states, lists=(), check=False, fail='', user=uid, argv=None, force=False):
         if argv is None:
             argv = [helper.SERVER, 'serve', '--managed', '--socket', sock]
         with patch.object(helper.os, 'getuid', return_value=user), \
@@ -271,14 +273,17 @@ def test_restart_self() -> None:
              patch.object(helper.subprocess, 'check_output', side_effect=lists) as query, \
              redirect_stdout(io.StringIO()):
             try:
-                helper.restart(check)
+                helper.restart(check, force)
             except helper.Refused as exc:
                 assert fail and fail in str(exc), exc
             else:
                 assert not fail
             assert all(args == (unit,) for args, _ in state.call_args_list)
-            assert all(args[0] == [helper.SERVER, 'list', '--socket', sock, '--json']
-                       for args, _ in query.call_args_list)
+            if force:
+                query.assert_not_called()
+            else:
+                assert all(args[0] == [helper.SERVER, 'list', '--socket', sock, '--json']
+                           for args, _ in query.call_args_list)
             assert all(args == (uid,) for args, _ in start.call_args_list)
             if fail or check:
                 stop.assert_not_called()
@@ -294,9 +299,12 @@ def test_restart_self() -> None:
         fail='MainPID')
     run([active], [b'[]'], check=True)
     run([active], [b'[{"busy":false}]'], fail='Desktops still exist')
+    run([active], [sp.CalledProcessError(1, [helper.SERVER, 'list'], stderr=b'Error: X-Bridge version mismatch')],
+        fail='--force')
     run([active, active], [b'[]', b'[{"busy":true}]'], fail='Desktops still exist')
     run([active, new], [b'[]', b'[]'], fail='Service changed')
     run([active, active, ('inactive', 0), new], [b'[]', b'[]'])
+    run([active, active, ('inactive', 0), new], force=True)
 
 
 def test_sssd_install_check() -> None:
@@ -981,11 +989,17 @@ def test_el7_rpm_and_activator_state_dir() -> None:
             .replace('/usr/lib/locale', str(root / 'no-locale-dir'))
             + '\nprintf "%s" "$LANG"\n'
         )
-        got = sp.check_output(['bash', '-c', probe_set], text=True)
+        clean_env = os.environ.copy()
+        clean_env.pop('LANG', None)
+        got = sp.check_output(['bash', '-c', probe_set], text=True, env=clean_env)
         assert got == 'ja_JP.UTF-8', got
         loc_conf.write_text('# unset LANG\n', encoding='utf-8')
-        got_fallback = sp.check_output(['bash', '-c', probe_set], text=True)
+        # Exercise an unset LANG regardless of the build host's locale.
+        got_fallback = sp.check_output(['bash', '-c', probe_set], text=True, env=clean_env)
         assert got_fallback == 'en_US.UTF-8', got_fallback
+        inherited = sp.check_output(['bash', '-c', probe_set], text=True,
+                                    env=dict(clean_env, LANG='C'))
+        assert inherited == 'C', inherited
 
 
 def main() -> int:

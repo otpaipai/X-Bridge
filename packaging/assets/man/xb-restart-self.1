@@ -3,7 +3,7 @@
 xb-restart-self \- restart your own idle, system-managed X-Bridge session daemon
 .SH SYNOPSIS
 .B xb-restart-self
-.RB [ \-\-check ]
+.RB [ \-\-check | \-\-force ]
 .RB [ \-h | \-\-help ]
 .SH DESCRIPTION
 .B xb-restart-self
@@ -30,6 +30,12 @@ For personal services started outside the system gateway, save work and run:
 .TP
 .B \-\-check
 Perform read-only eligibility checks without stopping or starting the service.
+.TP
+.B \-\-force
+Skip the idle session query (including after an incompatible protocol upgrade
+when the older daemon cannot be queried) and terminate your own session daemon
+along with any active or disconnected desktops before reactivating the updated
+binary. Unsaved work in those desktops will be lost.
 .TP
 .BR \-h ", " \-\-help
 Show a brief usage message and exit.

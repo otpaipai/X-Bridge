@@ -2,7 +2,7 @@
 
 **English** · [中文](README.md)
 
-> **v1.1.1-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
+> **v1.1.2-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
 
 *Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
 
@@ -13,20 +13,22 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
 - A unified **TLS 1.3** native port (with opt-in native **QUIC**, `--quic` / `quic://`, `ALPN = "xbr2"`) and an **SSH** subsystem share one session and byte-stream model; one port manages many sessions.
-- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.1.1-preview` bumps `XBR2` (`VERSION = 2`) `NEGOTIATE` to `0x1ffffff` (`FEAT_V111_LAYER_CAPACITY = 1 << 24`); run matching `1.1.1` builds on clients, gateways, and servers. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
+- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.1.2-preview` keeps the `XBR2` (`VERSION = 2`) `NEGOTIATE` mask at `0x1ffffff` (wire-compatible with `v1.1.1`, adding the dedicated RHEL / CentOS 7.9 build). When upgrading from `1.1.0` or earlier, update clients, gateways, and servers together. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
 
 ## One-command installation
 
-All Linux binaries are built against **glibc 2.28+**, so one set of binaries covers mainstream enterprise distributions:
+Universal Linux binaries are built against **glibc 2.28+**, alongside a dedicated **RHEL / CentOS 7.9 (`glibc 2.17`, `systemd 219`)** build:
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.1.1.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.1.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.1.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.1.preview-1_amd64.deb` |
-| Other Linux (portable) | `X-Bridge-1.1.1-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| Windows x64 | `X-Bridge-1.1.1-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.1.2.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.2.preview-1.el8.x86_64.rpm` |
+| RHEL / CentOS 7.9 (dedicated) | `xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.2.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.2.preview-1_amd64.deb` |
+| Other Linux (portable, glibc 2.28+) | `X-Bridge-1.1.2-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| RHEL / CentOS 7.9 (portable, glibc 2.17) | `X-Bridge-1.1.2-preview-linux-rhel7.9-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-1.1.2-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
 
-On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.1.1.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
+On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.1.2.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
 
 SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.preview` to match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), while `.deb`/`.rpm` internal metadata retains `~preview` for proper package sorting. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
 
@@ -36,11 +38,11 @@ The packaged gateway and personal service default to Linux login through the ded
 
 For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. Installations and upgrades check SSSD mappings without changing them by default. With site approval, set `XBRIDGE_SSSD_AD=example.com` on the RPM command to add a missing mapping and restart an active SSSD in the same transaction. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权).
 
-## `v1.1.1-preview` highlights
+## `v1.1.2-preview` highlights
 
-- **Expanded `XBL1` layer & capture capacity (`FEAT_V111_LAYER_CAPACITY = 1 << 24`)**: raises `MAX_LAYERS` / `XB_MAX_COMPOSITE_LAYERS` from `16` to **`32`**, `MAX_LAYER_DROPS` from `64` to **`128`**, `MAX_CAPTURE_RESOURCES` / `XB_RESOURCE_BUDGET` from `128 MiB` to **`256 MiB`** (`MAX_RESOURCES = 272 MiB`), and `MAX_BODY` / `MAX_WIRE_BODY` from `72 MiB` to **`192 MiB`** so heavy multi-window and 4K / dual-4K `RESET` scenes stay on GPU layers. **Wire bump: `NEGOTIATE = 0x1ffffff` is not compatible with `1.1.0` (`0xffffff`) or `1.0.0` (`0x7fffff`); upgrade all peers together.**
-- **CLI ergonomics (`PATH` & `man1` manual pages)**: `.deb` / `.rpm` packages now expose `/usr/bin/xb-restart-self` directly on `$PATH` and install `xb-server(1)`, `xb-client(1)`, `xb-restart-self(1)`, and `xb-replay(1)` under `/usr/share/man/man1/` (portable tarballs include `man/man1/*.1`).
-- **Retains all `v1.1.0` capabilities**: `RedirectDrawAutomatic` top-level `XBL1` GPU layers, multi-stream QUIC & ephemeral `PREVIEW_FRAME` (`tag = 4`), 512 KiB streaming Zstd, safe SIMD kernels, `MIT-SHM` `64×64` dirty-tile filter, LCD subpixel glyphs, DXGI `Waitable SwapChain(latency=1)`, and launcher/GDI recovery (`05a1676` / `f3a6caf`).
+- **Dedicated RHEL / CentOS 7.9 edition (`glibc 2.17`, `systemd 219`, `rpm 4.11`)**: ships `X-Bridge-1.1.2-preview-linux-rhel7.9-x64.tar.gz` and `xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` (no `Recommends` weak-dependency tags, EL7.9 base-repo `Requires`, `/etc/locale.conf` + `en_US.UTF-8` fallback, `systemd 219` units, and `ensure_user_state_dir`; no `systemctl --user`, use the system gateway or standalone SSH/portable mode). Wire-compatible with `1.1.1` (`NEGOTIATE = 0x1ffffff`).
+- **Upgrade recovery & reproducible timestamps**: `xb-restart-self --force` lets regular users terminate their own older session daemon and desktops after an incompatible protocol upgrade without `sudo`; Windows ZIP entries now derive deterministic UTC timestamps from `SOURCE_DATE_EPOCH` instead of a hardcoded `2026-12-24`.
+- **Retains all `v1.1.1` / `v1.1.0` capabilities**: `XBL1` `32` layers / `256 MiB` budget / `192 MiB` `MAX_BODY` (`FEAT_V111_LAYER_CAPACITY = 1 << 24`), `/usr/bin/xb-restart-self` and `man1` pages, `RedirectDrawAutomatic` GPU layers, multi-stream QUIC & ephemeral `PREVIEW_FRAME` (`tag = 4`), 512 KiB streaming Zstd, safe SIMD kernels, `MIT-SHM` `64×64` dirty-tile filter, LCD subpixel glyphs, DXGI `Waitable SwapChain(latency=1)`, and launcher/GDI recovery (`05a1676` / `f3a6caf`).
 
 ## Enterprise and cluster features
 
@@ -83,11 +85,11 @@ The glibc 2.28 package build also requires Zig 0.13.0, `cargo-zigbuild`, `cpio`,
 ~~~bash
 # SHA-256 78fdcf9b240ad5d6f52d6ed780885e494f7381a26e13975c394de5f58239433e
 export LIBMD_DEB=/path/to/libmd-dev_1.1.0-2build4_amd64.deb
-make release-packages                       # fresh build of all 4 deliverables, staged validation, unified SHA256SUMS
+make release-packages                       # fresh build of all 6 deliverables (incl. RHEL 7.9), staged validation, 6-line SHA256SUMS
 make release-packages-full                  # same, plus full tests/packaged.py --full acceptance
 ~~~
 
-`release-packages` (`packaging/release.sh`) never reuses stale packages and replaces only this version's five files (preserving any other versions in `dist/`).
+`release-packages` (`packaging/release.sh`) never reuses stale packages and replaces only this version's seven files (preserving any other versions in `dist/`).
 
 To reproduce a release, use the same commit and toolchain and set `SOURCE_DATE_EPOCH` to the value in the package’s `BUILD.txt`. For v0.9.1-preview use `SOURCE_DATE_EPOCH=1798367252`.
 

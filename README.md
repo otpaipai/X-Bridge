@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **中文**
 
-> **v1.1.1-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面（`XBR2` 协议）
+> **v1.1.2-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面（`XBR2` 协议）
 
 ## 核心价值
 
@@ -11,20 +11,22 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
 - 统一的 **TLS 1.3** 原生端口（可选原生 **QUIC**，`--quic` / `quic://`，`ALPN = "xbr2"`）与 **SSH** 子系统共用同一套会话与字节流，一个端口可管理多个会话。
-- **不兼容 RFB（VNC）、Xpra、历史 `XBR1`（`0.9.x` 及更早）、`v1.0.0`（`0x7fffff`）或 `v1.1.0`（`0xffffff`）能力基线**：`v1.1.1-preview` 在 **`XBR2`**（`VERSION = 2`）上将 `NEGOTIATE` 提升至 `0x1ffffff`（新增 `FEAT_V111_LAYER_CAPACITY = 1 << 24`），两端与网关请配套使用 `1.1.1` 构建（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
+- **不兼容 RFB（VNC）、Xpra、历史 `XBR1`（`0.9.x` 及更早）、`v1.0.0`（`0x7fffff`）或 `v1.1.0`（`0xffffff`）能力基线**：`v1.1.2-preview` 在 **`XBR2`**（`VERSION = 2`）上与 `v1.1.1` 保持同一能力位 `0x1ffffff`（线级兼容，新增 RHEL / CentOS 7.9 专用构建），升级自 `1.1.0` 及更早版本时请配套更新两端与网关（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
-所有 Linux 程序统一按 **glibc 2.28+** 构建，一套二进制覆盖主流企业发行版：
+所有通用 Linux 程序统一按 **glibc 2.28+** 构建，另提供面向 **RHEL / CentOS 7.9（`glibc 2.17`、`systemd 219`）** 的专用包：
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.1.1.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.1.preview-1.el8.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.1.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.1.preview-1_amd64.deb` |
-| 其他 Linux（便携） | `X-Bridge-1.1.1-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| Windows x64 | `X-Bridge-1.1.1-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.1.2.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.1.2.preview-1.el8.x86_64.rpm` |
+| RHEL / CentOS 7.9（专用） | `xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.1.2.preview-1.el7_9.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.1.2.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.1.2.preview-1_amd64.deb` |
+| 通用 Linux（便携，glibc 2.28+） | `X-Bridge-1.1.2-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| RHEL / CentOS 7.9（便携，glibc 2.17） | `X-Bridge-1.1.2-preview-linux-rhel7.9-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| Windows x64 | `X-Bridge-1.1.2-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
 
-Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_1.1.1.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
+Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_1.1.2.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
 
 SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.preview`（与 GitHub Release 下载名完全一致，可直接 `sha256sum -c SHA256SUMS` 校验），包内 Debian/RPM 元数据保留 `~preview` 以保证正确排序。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
 
@@ -34,11 +36,11 @@ SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.pr
 
 AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装或升级时默认只读检查 SSSD 的 PAM 服务映射。经站点批准，管理员可在 RPM 安装命令中设置 `XBRIDGE_SSSD_AD=域名`，一次补齐缺失映射并重启运行中的 SSSD。详见[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)。
 
-## `v1.1.1-preview` 亮点
+## `v1.1.2-preview` 亮点
 
-- **`XBL1` 图层与资源预算扩容（`FEAT_V111_LAYER_CAPACITY = 1 << 24`）**：`MAX_LAYERS` / `XB_MAX_COMPOSITE_LAYERS` 由 `16` 提升至 **`32`**，`MAX_LAYER_DROPS` 由 `64` 提升至 **`128`**，离屏捕获与窗口层总预算（`MAX_CAPTURE_RESOURCES` / `XB_RESOURCE_BUDGET`）由 `128 MiB` 提升至 **`256 MiB`**（`MAX_RESOURCES = 272 MiB`），单帧正文上限（`MAX_BODY` / `MAX_WIRE_BODY`）由 `72 MiB` 提升至 **`192 MiB`**，支撑重度多窗口与 4K / 双 4K 首帧 `RESET` 不断层。**协议提示：`NEGOTIATE = 0x1ffffff` 与 `1.1.0`（`0xffffff`）及 `1.0.0`（`0x7fffff`）不互通，请配套升级。**
-- **终端易用性（`PATH` 与 `man1` 手册页）**：`.deb` / `.rpm` 新增 `/usr/bin/xb-restart-self` 软链接（终端直接运行 `xb-restart-self --check`），并向 `/usr/share/man/man1/` 注册 `xb-server(1)`、`xb-client(1)`、`xb-restart-self(1)` 与 `xb-replay(1)` 手册页（便携包附带 `man/man1/*.1`）。
-- **继承 `v1.1.0` 全部特性**：`RedirectDrawAutomatic` 顶层 `XBL1` GPU 图层、多流 QUIC 与临时 `PREVIEW_FRAME`（`tag = 4`）、512 KiB 流式 Zstd、安全向量化微内核、`MIT-SHM` `64×64` 脏瓦片预过滤、LCD 亚像素字形、DXGI `Waitable SwapChain(latency=1)` 及启动器/GDI 黑块修复（`05a1676` / `f3a6caf`）。
+- **RHEL / CentOS 7.9 专用版（`glibc 2.17`、`systemd 219`、`rpm 4.11`）**：新增 `X-Bridge-1.1.2-preview-linux-rhel7.9-x64.tar.gz` 与无弱依赖 `Recommends` 标签的 `xbridge-1.1.2.preview-1.el7_9.x86_64.rpm`，适配 `/etc/locale.conf` 与 `en_US.UTF-8` 回退、`systemd 219` 服务单元及 `ensure_user_state_dir`（不支持 `systemctl --user`，推荐系统网关或独立 SSH/便携模式）；与 `1.1.1` 保持 `NEGOTIATE = 0x1ffffff` 线级兼容。
+- **跨协议升级与打包打磨**：`xb-restart-self --force` 支持在旧协议会话无法被新客户端/列表查询时强关本人旧桌面并自动拉起新版；Windows ZIP 条目时间戳改由 `SOURCE_DATE_EPOCH`（UTC）确定性推导，不再固定显示 `2026-12-24`。
+- **继承 `v1.1.1` / `v1.1.0` 全部特性**：`XBL1` `32` 层 / `256 MiB` 预算 / `192 MiB` `MAX_BODY`（`FEAT_V111_LAYER_CAPACITY = 1 << 24`）、`/usr/bin/xb-restart-self` 与 `man1` 手册页、`RedirectDrawAutomatic` GPU 图层、多流 QUIC 与临时 `PREVIEW_FRAME`（`tag = 4`）、512 KiB 流式 Zstd、安全向量化微内核、`MIT-SHM` `64×64` 脏瓦片预过滤、LCD 亚像素字形、DXGI `Waitable SwapChain(latency=1)` 及启动器/GDI 黑块修复（`05a1676` / `f3a6caf`）。
 
 ## 企业与集群功能
 
@@ -81,11 +83,11 @@ make windows               # 交叉构建 Windows x64（xb-viewer.exe 等）
 ~~~bash
 # SHA-256 78fdcf9b240ad5d6f52d6ed780885e494f7381a26e13975c394de5f58239433e
 export LIBMD_DEB=/path/to/libmd-dev_1.1.0-2build4_amd64.deb
-make release-packages                       # 全新编译四件套、在输出文件系统暂存目录校验并写入统一 SHA256SUMS
+make release-packages                       # 全新编译六件套（含 RHEL 7.9）、暂存目录校验并写入统一 6 行 SHA256SUMS
 make release-packages-full                  # 同上，并执行完整 tests/packaged.py --full 验收
 ~~~
 
-`release-packages`（`packaging/release.sh`）绝不复用旧包，且仅精准替换当前版本的五个文件（保留 `dist/` 中的其他历史版本）。
+`release-packages`（`packaging/release.sh`）绝不复用旧包，且仅精准替换当前版本的七个文件（保留 `dist/` 中的其他历史版本）。
 
 复现发布包时，使用同一提交和工具链，并把包内 `BUILD.txt` 记录的 `SOURCE_DATE_EPOCH` 传给构建命令。0.9.1 的历史构建参数见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)。
 
