@@ -18,11 +18,21 @@ const OBSOLETE: u32 = 1;
 struct Slot {
     seq: u64,
     stamp: Option<Stamp>,
+    // Keep watermarks when the active stream finishes or is reset. A
+    // matching marker still permits delivery, a drain retires it inclusively.
+    latest: Option<Stamp>,
+    retired: Option<Stamp>,
     stream: Option<SendStream>,
     waiter: Option<Waker>,
 }
 
 impl Slot {
+    fn advance(watermark: &mut Option<Stamp>, stamp: Stamp) {
+        if watermark.is_none_or(|s| s.epoch != stamp.epoch || s.frame < stamp.frame) {
+            *watermark = Some(stamp);
+        }
+    }
+
     fn cancel(&mut self) {
         self.stamp = None;
         if let Some(mut stream) = self.stream.take() {
@@ -88,6 +98,7 @@ impl Sender {
     /// before earlier reliable frames. Only a newer frame supersedes it.
     pub(crate) fn relay_floor(&self, stamp: Stamp) -> u64 {
         let mut slot = self.slot.lock().unwrap();
+        Slot::advance(&mut slot.latest, stamp);
         if slot
             .stamp
             .is_some_and(|s| s.epoch == stamp.epoch && s.frame >= stamp.frame)
@@ -101,6 +112,7 @@ impl Sender {
 
     pub(crate) fn retire(&self, stamp: Stamp) {
         let mut slot = self.slot.lock().unwrap();
+        Slot::advance(&mut slot.retired, stamp);
         if slot
             .stamp
             .is_some_and(|s| s.epoch == stamp.epoch && s.frame <= stamp.frame)
@@ -120,6 +132,18 @@ impl Sender {
         );
         let (mut attempt, seq, floor) = {
             let mut slot = self.slot.lock().unwrap();
+            // A relay may observe an earlier preview after a newer FRAME or
+            // preview. Test before touching the active stream or its sequence.
+            if slot
+                .latest
+                .is_some_and(|s| s.epoch == p.stamp.epoch && p.stamp.frame < s.frame)
+                || slot
+                    .retired
+                    .is_some_and(|s| s.epoch == p.stamp.epoch && p.stamp.frame <= s.frame)
+            {
+                return Ok((false, slot.seq - u64::from(slot.stamp.is_some())));
+            }
+            Slot::advance(&mut slot.latest, p.stamp);
             slot.cancel();
             let floor = slot.seq;
             // Never queue a preview waiting for another MAX_STREAMS grant.

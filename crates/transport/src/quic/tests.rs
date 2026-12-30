@@ -944,6 +944,7 @@ async fn gateway_preserves_paired_preview_until_replacement_or_drain() -> Result
         .await??;
         assert!(opened);
         let mut uni = timeout(HANDSHAKE, connection(&client).accept_uni()).await??;
+        wr.forward(&preview(80)).await?; // Too old to cancel preview 2.
         assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, frame(16));
         assert_eq!(timeout(HANDSHAKE, client.read(MAX_BODY)).await??, marker);
         assert!(
@@ -964,6 +965,14 @@ async fn gateway_preserves_paired_preview_until_replacement_or_drain() -> Result
         assert_eq!(
             timeout(HANDSHAKE, uni.received_reset()).await??,
             Some(1u32.into())
+        );
+        // No stream is active now. A late preview must still respect the
+        // remembered FRAME 3 or non-renewing receipt for FRAME 2.
+        wr.forward(&big).await?;
+        assert!(
+            timeout(Duration::from_millis(50), connection(&client).accept_uni())
+                .await
+                .is_err()
         );
     }
     Ok(())
