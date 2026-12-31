@@ -38,14 +38,23 @@ def frame_header(conn,epoch,base):
             cursor_body,_=drain_chunked(conn,lane,tag,chunk_len,flags,e,n,has_more,hdr_len,65544)
             require(cursor_body<=65544,'cursor')
             continue
-        require(tag==1 and n>base and flags in RAW_OR_LZ4_FLAGS and (chunk_len>0 or has_more),(tag,n,flags,chunk_len,has_more))
+        require(tag in (1,5) and n>base and flags in RAW_OR_LZ4_FLAGS and (chunk_len>0 or has_more),(tag,n,flags,chunk_len,has_more))
         return n,(lane,tag,chunk_len,flags,e,n,has_more,hdr_len)
     raise AssertionError('missing frame')
 
 
 def drain_frame(conn,info):
     lane,tag,chunk_len,flags,e,n,has_more,hdr_len=info
-    return drain_chunked(conn,lane,tag,chunk_len,flags,e,n,has_more,hdr_len,MAX_BODY)
+    total=wire=0
+    while True:
+        size,used=drain_chunked(conn,lane,tag,chunk_len,flags,e,n,has_more,hdr_len,MAX_BODY)
+        total+=size
+        wire+=used
+        if tag==1:
+            return total,wire
+        lane,tag,chunk_len,flags,epoch,frame,has_more,hdr_len=read_chunk_header(conn,MAX_BODY)
+        require((epoch,frame)==(e,n) and tag in (1,5) and flags in RAW_OR_LZ4_FLAGS
+                and lane=='bulk' and chunk_len>0,(tag,epoch,frame,flags,lane))
 
 
 def baseline(conn,epoch,base=0,*,ack_delay=0):
@@ -90,7 +99,7 @@ def pressure(conn,epoch,home,sink,noise,b,crash):
     chunk_len,has_more=info[2],info[6]
     time.sleep(.075)
     pending=available(conn)
-    require(pending>0 and (has_more or pending<chunk_len),(pending,chunk_len,has_more))
+    require(pending>0 and (info[1]==5 or has_more or pending<chunk_len),(pending,chunk_len,has_more))
     start=time.monotonic()
     if crash:
         conn.close()

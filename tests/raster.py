@@ -31,7 +31,7 @@ def main():
     require(cases['eight-octants']['line']==512,'lost line batch')
     require(cases['twice-xor']['changed']==0 and cases['twice-xor']['line']==8,
             'duplicate XOR was coalesced')
-    # XBR2 micro-header, 20-byte frame prefix, 12-byte op header, eight u32s.
+    # XBR3 micro-header, 20-byte frame prefix, 12-byte op header, eight u32s.
     line_wire = MICRO_HEADER.size + 20 + 12 + 8 * 4
     require(cases['clipped-edge']['line_pixels']==1372 and
             cases['clipped-edge']['raster_wire']==line_wire,'clipped slope')

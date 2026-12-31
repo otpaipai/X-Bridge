@@ -132,6 +132,12 @@ def check(work,mode):
                 rows = read(log,epoch,client)
                 coverage = totals(rows)
                 require(not any(coverage[k] for k in PREVIEW), 'preview in strict lossless mode')
+                if env_flag_enabled('XB_LAYERS'):
+                    pixels = sum(r['layer_patched'] for r in rows if not r['flags'] & 1)
+                    require(pixels >= 12*640*420 and coverage['layer_read_bytes'] >= pixels*4
+                            and any(r['scenes'] for r in rows), ('missing layer updates', pixels, coverage['layer_read_bytes']))
+                    print('XBL1', epoch, 'layer pixels', pixels, 'bytes', coverage['layer_read_bytes'], flush=True)
+                    continue
                 require(coverage['from_pixmap']>=12*640*420,'missing pixmap measurements')
                 if mode=='pixmaps':
                     require(coverage['cold']>=640*420 and coverage['learn_saved']>=640*420
@@ -144,6 +150,9 @@ def check(work,mode):
 
 if __name__=='__main__':
     with on_termination():
-        for strategy in ('split','pixmaps','masks','layers'):
+        # Root pixmap reuse and redirected window painting are separate paths.
+        os.environ.setdefault('XB_LAYERS', '0')
+        modes = ('layers',) if env_flag_enabled('XB_LAYERS') else ('split','pixmaps','masks','layers')
+        for strategy in modes:
             with tempfile.TemporaryDirectory(dir=BUILD,prefix='capture-stats-') as d:
                 check(Path(d),strategy)

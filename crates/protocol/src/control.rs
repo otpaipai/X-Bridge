@@ -18,8 +18,7 @@ pub const MAX_CHALLENGE_PROMPT: usize = 256;
 pub const MAX_CHALLENGE_INFO: usize = 512;
 /// User answer to one challenge round (may legitimately be empty, e.g. Duo push).
 pub const MAX_CHALLENGE_RESPONSE: usize = 256;
-/// XBR2 capability bitmask. All feature bits below are unified into
-/// The unified v1.1.1 baseline is mandatory. Newer features may be optional.
+/// XBR3 requires bits 0 through 27. Bits 28 and 29 are optional.
 /// - Bits 0..=12 (`0x1fff`): base, raster, masks, opaque XEDA, local cursor,
 ///   auxiliary streams, resize, async input, bounded update windows, lossless
 ///   scroll patches, per-download sender rate, Zstd / row-delta coding, mask history.
@@ -28,7 +27,7 @@ pub const BASE_FEATURES: u32 = 0x1fff;
 pub const FEAT_CLUSTER_SHADOW: u32 = 1 << 13;
 /// Desktop launch profile catalog and `CreateDesktop`.
 pub const FEAT_LAUNCH_CATALOG: u32 = 1 << 14;
-/// Unified input/clipboard contract (part of the mandatory XBR2 baseline).
+/// Unified input/clipboard contract (part of the mandatory XBR3 baseline).
 pub const FEAT_V07_INPUT_CLIP: u32 = 1 << 15;
 /// Paired client device listing and revocation.
 pub const FEAT_DEVICE_MGMT: u32 = 1 << 16;
@@ -55,11 +54,11 @@ pub const FEAT_V11_GRAPHICS_STREAM: u32 = 1 << 23;
 pub const FEAT_V111_LAYER_CAPACITY: u32 = 1 << 24;
 /// Control tag for `Control::QueryDesktop`.
 pub const TAG_QUERY_DESKTOP: u16 = 104;
-/// Optional lossless translation inside an existing XBL1 surface.
+/// Lossless translation inside an existing XBL1 surface.
 pub const FEAT_LAYER_COPY: u32 = 1 << 25;
 /// Independent LZ4 blocks in a single reliable frame.
 pub const FEAT_LZ4_BLOCKS: u32 = 1 << 26;
-/// Optional fine-grained independent LZ4 blocks (256 KiB min, 512 KiB..6 MiB frames).
+/// Fine-grained independent LZ4 blocks (256 KiB min, 512 KiB..6 MiB frames).
 pub const FEAT_LZ4_FINE_BLOCKS: u32 = 1 << 27;
 /// XBR3 progressive multi-slice reliable frames (`FRAME_SLICE`, `tag = 5`).
 pub const FEAT_XBR3_SLICES: u32 = 1 << 28;

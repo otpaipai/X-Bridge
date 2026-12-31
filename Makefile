@@ -252,6 +252,7 @@ pan-check: all
 .PHONY: capture-stats scroll-check
 capture-stats: all build/inspect_x11
 	XB_LAYERS=0 $(PYTHON) tests/capture_stats.py
+	XB_LAYERS=1 $(PYTHON) tests/capture_stats.py
 
 scroll-check: all build/inspect_x11 build/scroll
 	XB_LAYERS=0 $(PYTHON) tests/scroll.py

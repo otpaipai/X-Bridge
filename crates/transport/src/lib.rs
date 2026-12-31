@@ -2033,8 +2033,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_requires_unified_xbr2_baseline() -> Result<()> {
-        // Matching XBR2 peers succeed.
+    async fn handshake_requires_unified_xbr3_baseline() -> Result<()> {
+        // Matching XBR3 peers succeed.
         let (mut left, mut right) = pair();
         tokio::try_join!(left.hello(), right.accept_hello())?;
         let local = Requirements::local();

@@ -10,7 +10,7 @@ Matches `crates/protocol/src/{lib,codec,control,window}.rs` and
   `WIRE_LANE_BULK = 1 << 31`, bulk tags: `FRAME` (1), `FRAME_SLICE` (5), and `48..=63 | 66..=74`)
 - 38-byte `window::Receipt` body (`<QBBQQQHH`)
 - Compact `Rect` (`<hhHH`) and `Blit` origin (`<hh`)
-- Required `MIN_COMPAT_FEATURES = 0x0FFFFFFF` plus `FEAT_XBR3_SLICES`
+- Required `MIN_COMPAT_FEATURES = 0x0FFFFFFF` plus optional slices and interactive moves
 """
 from dataclasses import dataclass
 import struct
@@ -45,9 +45,10 @@ FEAT_LAYER_COPY = 1 << 25
 FEAT_LZ4_BLOCKS = 1 << 26
 FEAT_LZ4_FINE_BLOCKS = 1 << 27
 FEAT_XBR3_SLICES = 1 << 28
+FEAT_INTERACTIVE_MOVE = 1 << 29
 MIN_COMPAT_FEATURES = 0x1FFFFFF | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS
 RAW_OR_LZ4_FLAGS = (0, 1, 1 | 0x20, 1 | 0x60)
-NEGOTIATE = MIN_COMPAT_FEATURES | FEAT_XBR3_SLICES
+NEGOTIATE = MIN_COMPAT_FEATURES | FEAT_XBR3_SLICES | FEAT_INTERACTIVE_MOVE
 
 ROOT_HANDLE = (0, 1)
 OP_ALPHA_GLYPH_DEF = 12
@@ -57,6 +58,7 @@ OP_UPDATE_LAYER = 15
 OP_DROP_LAYER = 16
 OP_SET_SCENE = 17
 OP_COPY_LAYER = 19
+OP_INTERACTIVE_MOVE = 20
 
 _OP_HDR = struct.Struct('<III')
 _GLYPH_DEF = struct.Struct('<HBB')
@@ -165,6 +167,8 @@ def decode_phase2_op(buf: bytes | bytearray | memoryview, offset: int = 0) -> tu
         pos += BLIT_ORIGIN.size
         rect = unpack_rect(mv, pos)
         return {'op': 'copy_layer', 'layer': dst, 'origin': origin, 'rect': rect}, pos + RECT.size
+    if tag == OP_INTERACTIVE_MOVE:
+        return {'op': 'interactive_move', 'layer': dst}, pos
     if tag == OP_DROP_LAYER:
         return {'op': 'drop_layer', 'layer': dst}, pos
     if tag == OP_SET_SCENE:
@@ -186,7 +190,7 @@ def decode_phase2_op(buf: bytes | bytearray | memoryview, offset: int = 0) -> tu
 
 
 def is_bulk_tag(tag: int) -> bool:
-    return tag == TAG_FRAME or (48 <= tag <= 63) or (66 <= tag <= 74)
+    return tag in (TAG_FRAME, TAG_FRAME_SLICE) or (48 <= tag <= 63) or (66 <= tag <= 74)
 
 
 def can_use_micro_header(tag: int, body_len: int, flags: int, epoch: int, frame: int) -> bool:
@@ -318,7 +322,7 @@ class _Assembly:
 
 
 class LaneState:
-    """Per-connection reassembly slots for High and Bulk XBR2 lanes."""
+    """Per-connection reassembly slots for High and Bulk XBR3 lanes."""
 
     def __init__(self) -> None:
         self.high: _Assembly | None = None
@@ -352,7 +356,7 @@ def read_chunk_header(
     conn,
     max_body: int = MAX_BODY,
 ) -> tuple[str, int, int, int, int, int, bool, int]:
-    """Read one XBR2 micro or full header without reading its payload bytes.
+    """Read one XBR3 micro or full header without reading its payload bytes.
 
     Returns `(lane, tag, chunk_len, flags, epoch, frame, has_more, hdr_len)`.
     """
@@ -467,7 +471,7 @@ def recv_packet(
     max_body: int = MAX_BODY,
     state: LaneState | None = None,
 ) -> tuple[int, int, int, int, bytes, int]:
-    """Read and reassemble one complete XBR2 packet.
+    """Read and reassemble one complete XBR3 packet.
 
     Returns `(tag, flags, epoch, frame, body, wire_bytes)`.
     """

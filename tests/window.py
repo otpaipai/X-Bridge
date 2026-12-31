@@ -29,24 +29,31 @@ def ack(conn,epoch,frame,serial,ok=True,renew=False,server_send_us=0,client_recv
 
 
 def consume(conn,epoch,previous,stats=None,cursors=None):
-    for i in range(2):
+    first=True
+    sliced=False
+    while True:
         tag,flags,e,n,body,wire_bytes=recv_packet(conn,MAX_BODY)
         require(e==epoch and len(body)<=MAX_BODY,'header')
         if stats is not None:
             stats['down_bytes']+=wire_bytes
-        if i==0 and tag==34:
+        if first and tag==34:
+            first=False
             require(n==previous and len(body)<=65544 and not flags,'cursor')
             if cursors is not None:
                 shape=struct.unpack_from('<4H',body)
                 require(len(body)==8+4*shape[0]*shape[1],'invalid cursor length')
                 cursors.append((shape,body[8:]))
             continue
+        first=False
+        if tag==5:
+            require(n==previous+1 and flags in RAW_OR_LZ4_FLAGS and body,(tag,n,flags))
+            sliced=True
+            continue
         if tag==33:
-            require(not body and flags==0 and n==previous,'wrong idle')
+            require(not sliced and not body and flags==0 and n==previous,'wrong idle')
         else:
             require(tag==1 and n==previous+1 and flags in RAW_OR_LZ4_FLAGS and len(body)>0,(tag,n,flags))
         return n
-    raise AssertionError('no response')
 
 
 def no_reply(conn):
@@ -72,7 +79,7 @@ def blocked(conn,epoch,home,sink,noise):
     chunk_len,has_more=info[2],info[6]
     time.sleep(.07)
     waiting=available(conn)
-    require(waiting>0 and (has_more or waiting<chunk_len),(waiting,chunk_len,has_more))
+    require(waiting>0 and (info[1]==5 or has_more or waiting<chunk_len),(waiting,chunk_len,has_more))
     start=time.monotonic()
     batch(conn,epoch,2,button(8,False)+UP)
     require(line(sink,2)==b'R8','delayed release')

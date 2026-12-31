@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end v0.8.0 architecture, compatibility, and security verification suite:
 
-1. P0-1: Clean-slate XBR2 Hello/Welcome negotiation (requiring full 0xFFFFFF
+1. P0-1: Clean-slate XBR3 Hello/Welcome negotiation (requiring full 0x0FFFFFFF
    baseline) and Incompatible (tag 47) rejection for legacy partial feature
    masks (0.6-0.9), missing bits, or undersized max_body.
 2. P0-2 & P1-4: Non-admin "(管理员)" badge-spoof stripping across ingress &
@@ -44,7 +44,7 @@ from desktop import source, xenv
 from links import CLIENT, SERVER, certificates, require
 from xbr2 import (
     HEADER, MAGIC, MAX_BODY, MIN_COMPAT_FEATURES, NEGOTIATE as FEATURES, VERSION as PROTO_VERSION,
-    recv_exact as _xbr2_recv_exact, recv_packet, send_packet,
+    recv_exact as _wire_recv_exact, recv_packet, send_packet,
 )
 
 HEADER_FMT = HEADER.format
@@ -121,12 +121,16 @@ def send_pkt(sock: socket.socket, tag: int, body: bytes = b'', epoch: int = 0, f
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
-    return _xbr2_recv_exact(sock, n)
+    return _wire_recv_exact(sock, n)
 
 
 def recv_pkt(sock: socket.socket, timeout: float = 10.0) -> tuple[int, int, int, int, bytes]:
     sock.settimeout(timeout)
     tag, flags, epoch, frame, body, _ = recv_packet(sock, MAX_BODY)
+    # The raw harness consumes one logical update. Only its tail is ACKed.
+    while tag == 5:
+        tag, flags, e, n, body, _ = recv_packet(sock, MAX_BODY)
+        require((e,n)==(epoch,frame) and tag in (5,TAG_FRAME), ('slice chain',tag,e,n))
     return tag, flags, epoch, frame, body
 
 
@@ -242,8 +246,8 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
         # Both optional graphics features are independent of the mandatory baseline.
         for feat, mbody, ver in [
             (MIN_COMPAT_FEATURES, MAX_BODY, VERSION),
-            (MIN_COMPAT_FEATURES | 1 << 25, MAX_BODY, VERSION),
-            (MIN_COMPAT_FEATURES | 1 << 26, MAX_BODY, VERSION),
+            (MIN_COMPAT_FEATURES | 1 << 28, MAX_BODY, VERSION),
+            (MIN_COMPAT_FEATURES | 1 << 29, MAX_BODY, VERSION),
             (FEATURES, MAX_BODY, VERSION),
             (FEATURES, 4 * 1024 * 1024, VERSION),
         ]:
@@ -267,7 +271,7 @@ def test_p0_1_cross_version_negotiation(work: Path) -> None:
             (FEATURES_V10, MAX_BODY, '1.0.0'),
             (FEATURES_V110, MAX_BODY_V110, '1.1.0'),
             (0x1FFE, MAX_BODY, '0.4.0'),
-            (FEATURES ^ (1 << 22), MAX_BODY, VERSION),
+            *((FEATURES ^ (1 << bit), MAX_BODY, VERSION) for bit in (22,25,26,27)),
         ]:
             s, tag, body = unix_hello(sock, feat, mbody, ver)
             try:
@@ -837,7 +841,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix='xb-v08-sec-') as td:
         work = Path(td)
         tests = [
-            ('P0-1 XBR2 unified Hello/Welcome negotiation', lambda: test_p0_1_cross_version_negotiation(work)),
+            ('P0-1 XBR3 unified Hello/Welcome negotiation', lambda: test_p0_1_cross_version_negotiation(work)),
             ('P0-2 & P1-4 badge spoof strip & post-detach PairDevice block', lambda: test_p0_2_and_p1_4_badge_strip_and_shadow_detach(work)),
             ('P0-3 & P0-4 single-authority revocation & 02750/0640 store', lambda: test_p0_3_and_p0_4_device_revocation_and_shared_perms(work)),
             ('P1-3 & P1-2 PAM broker socket & LDAP UID >= 100000', lambda: test_p1_3_and_p1_2_pam_broker_and_activate_uid(work)),

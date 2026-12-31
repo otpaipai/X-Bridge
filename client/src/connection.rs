@@ -781,7 +781,7 @@ mod tests {
         let () = srv;
         assert_eq!(pol, expected);
 
-        // Legacy v0.8 server without unified XBR2 baseline features is rejected.
+        // Legacy v0.8 server without unified XBR3 baseline features is rejected.
         let (a, b) = tokio::io::duplex(4096);
         let mut client = Wire::new(a);
         let mut server = Wire::new(b);

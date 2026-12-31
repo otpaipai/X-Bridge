@@ -36,7 +36,12 @@ def verify(slots,run):
             require(0<=s['move_groups']<=s['copy_calls'] and
                     s['move_groups']<=s['from_move'],'invalid group count')
             shift=s['phase_shift_us']
-            if shift:
+            if 0 < shift <= 750:
+                # XBR3 VSync slewing only runs on the 8 ms adaptive drag
+                # clock with a recent acknowledgement and an armed wake.
+                require(i and s['credits'] and run.get('wake') and run.get('adaptive')
+                        and slots[i-1]['credits'], ('unexpected vsync correction', i))
+            elif shift:
                 # All fixtures in this report use a 16 ms target period.
                 require(shift==4000 and i>=4 and s['credits'] and run.get('wake'),
                         ('unexpected phase correction',i))

@@ -396,7 +396,7 @@ impl Observer {
             sample.line,
             ",{encode_us},{number},{updated},{bytes},{copied},{restored},{patched},{draw_ops},{layer_patched}"
         )?;
-        // This counts planned XBR2 bytes. An independent preview may still
+        // This counts planned XBR3 bytes. An independent preview may still
         // be cancelled before or during transport.
         let separate = update.preview.as_ref().map_or(0, Update::packet_wire_bytes);
         let tier_code = |t: Option<Compression>| match t {
@@ -419,7 +419,13 @@ impl Observer {
             cache.stores,
             cache.evictions,
             cache.saved_bytes,
-            update.image.flags,
+            // Flags are a union over the same logical sample as the
+            // peak block count. The final marker can itself be raw.
+            update
+                .slices
+                .iter()
+                .chain(update.preview.iter())
+                .fold(update.image.flags, |flags, packet| flags | packet.flags),
             costs.rate.unwrap_or(0),
             sample.applied.frame,
             sample.applied.elapsed_us

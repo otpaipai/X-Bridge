@@ -1,5 +1,5 @@
-//! Optional QUIC carrier for XBR2. The first client-initiated stream always
-//! starts with the ordinary XBR2 handshake. Both peers must opt into lanes.
+//! Optional QUIC carrier for XBR3. The first client-initiated stream always
+//! starts with the ordinary XBR3 handshake. Both peers must opt into lanes.
 use super::{ByteStream, HANDSHAKE, WIRE_CHUNK_SIZE, endpoint::configure_tcp};
 use anyhow::{Context, Result, ensure};
 pub(super) use lanes::{MULTISTREAM, Rx, Tx};

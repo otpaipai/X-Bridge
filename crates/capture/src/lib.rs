@@ -710,7 +710,7 @@ impl Capture {
 }
 
 /// Host-only XBC1/XBG1 slots always store four 32-bit rectangle fields,
-/// independent of XBR2's compact 8-byte wire rectangles. Fixed-size records
+/// independent of XBR3's compact 8-byte wire rectangles. Fixed-size records
 /// such as `Op::Drop` (kind 2) carry zeroed rectangle fields, so bounds checks
 /// stay on the record kinds and scene fields that actually use geometry.
 pub(crate) fn read_rect(r: &mut Reader<'_>) -> Result<Rect> {
