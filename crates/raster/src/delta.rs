@@ -13,6 +13,8 @@ pub struct DeltaStats {
     pub searches: usize,
     pub candidates: usize,
     pub translated: usize,
+    /// Existing layer handles repositioned by the scene planner.
+    pub scene_moves: usize,
     pub predicted: usize,
 }
 

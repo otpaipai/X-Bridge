@@ -2071,11 +2071,22 @@ async fn send_input(
     writer: Writer,
     conn_stop: &AtomicBool,
 ) -> Result<()> {
+    // The first point is immediate. Coalesce a burst in the existing queue
+    // without holding the ordering lane or delaying a subsequent button.
+    let mut next_motion = tokio::time::Instant::now();
     loop {
         shared.input_ready.notified().await;
         loop {
             if shared.stopped.load(Ordering::Acquire) || conn_stop.load(Ordering::Acquire) {
                 return Ok(());
+            }
+            if tokio::time::Instant::now() < next_motion
+                && ffi::lock_unpoison(&shared.inputs).motion_only()
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_motion) => {},
+                    _ = shared.input_ready.notified() => continue,
+                }
             }
             let mut input = lane.lock().await;
             if shared.stopped.load(Ordering::Acquire) || conn_stop.load(Ordering::Acquire) {
@@ -2085,6 +2096,7 @@ async fn send_input(
             if batch.is_empty() {
                 break;
             }
+            next_motion = tokio::time::Instant::now() + Duration::from_millis(2);
             writer.send(&input.encode(&batch)?).await?;
             if shared.updates.is_none() && batch.iter().any(|e| !matches!(e, Input::Motion { .. }))
             {
@@ -2122,6 +2134,7 @@ async fn frames(
     base_zstd: u64,
     base_delta: u64,
 ) -> Result<()> {
+    view.refresh_phase = Some(super::vsync::phase);
     // Wait for the very first baseline before permitting asynchronous input.
     let mut first = if view.frames == 0 {
         match lane {

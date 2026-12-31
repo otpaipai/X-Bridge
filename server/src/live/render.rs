@@ -2127,7 +2127,9 @@ impl RenderCore {
                 assist: self.assist_packet(current_assist, previous)?,
                 reset: planned.as_ref().is_some_and(|frame| frame.base == 0),
                 move_groups: fallback_cap.move_groups,
-                motion: fallback_cap.move_groups != 0 || delta.translated >= 96 * 96,
+                motion: fallback_cap.move_groups != 0
+                    || delta.scene_moves != 0
+                    || delta.translated >= 96 * 96,
             };
             self.finish_frame_telemetry(measurement, planned.as_ref(), &update, flow, now)?;
             if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
@@ -2195,7 +2197,7 @@ impl RenderCore {
             assist,
             reset,
             move_groups,
-            motion: move_groups != 0 || delta.translated >= 96 * 96,
+            motion: move_groups != 0 || delta.scene_moves != 0 || delta.translated >= 96 * 96,
         };
         self.finish_frame_telemetry(measurement, planned.as_ref(), &update, flow, now)?;
         if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
@@ -2479,17 +2481,26 @@ impl RenderCore {
                 }
                 if frame.base == 0 {
                     self.last_emitted_scene.clear();
-                } else {
-                    for op in &frame.ops {
-                        match op {
-                            xb_protocol::Op::DropLayer(h) => {
-                                self.last_emitted_scene.retain(|p| p.layer != *h);
-                            }
-                            xb_protocol::Op::SetScene(placements) => {
-                                self.last_emitted_scene.clone_from(placements);
-                            }
-                            _ => {}
+                }
+                for op in &frame.ops {
+                    match op {
+                        xb_protocol::Op::DropLayer(h) => {
+                            self.last_emitted_scene.retain(|p| p.layer != *h);
                         }
+                        xb_protocol::Op::SetScene(placements) => {
+                            if frame.base != 0 {
+                                delta.scene_moves += placements
+                                    .iter()
+                                    .filter(|p| {
+                                        self.last_emitted_scene.iter().any(|old| {
+                                            old.layer == p.layer && (old.x, old.y) != (p.x, p.y)
+                                        })
+                                    })
+                                    .count();
+                            }
+                            self.last_emitted_scene.clone_from(placements);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3917,18 +3928,17 @@ mod tests {
             Some(lf3),
             LAYER_FLAG_ACTIVE,
         );
-        let out3 = renderer
-            .plan(
-                f3,
-                None,
-                Stamp {
-                    epoch: 12,
-                    frame: 2,
-                },
-                false,
-            )?
-            .0
-            .expect("SetScene-only move must not be skipped as no-op");
+        let (out3, stats) = renderer.plan(
+            f3,
+            None,
+            Stamp {
+                epoch: 12,
+                frame: 2,
+            },
+            false,
+        )?;
+        assert_eq!(stats.scene_moves, 1);
+        let out3 = out3.expect("SetScene-only move must not be skipped as no-op");
         assert!(matches!(out3.ops.as_slice(), [Op::SetScene(_)]));
         client.apply(&out3)?;
         assert_eq!(client.scene()[0].x, 60);

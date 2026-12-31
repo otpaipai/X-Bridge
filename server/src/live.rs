@@ -30,12 +30,17 @@ pub(super) enum ReceiveEvent {
     Finished,
 }
 
+struct SessionInputs {
+    stream: InputStream,
+    injector: std::sync::Arc<std::sync::Mutex<crate::display::Injector>>,
+}
+
 /// Keep one ordered reader. Consume input here even when the downstream
 /// writer is blocked. Input cannot extend the current poll/ACK deadline.
 async fn receive(
     wire: &mut Wire,
     lease: &Lease,
-    inputs: &mut InputStream,
+    inputs: &mut SessionInputs,
     size: Size,
     ready: bool,
     check_finished: bool,
@@ -85,7 +90,7 @@ async fn receive(
             return Ok(ReceiveEvent::Packet(msg));
         }
         ensure!(ready, "input before desktop baseline");
-        let raw_events = inputs.decode(&msg, size)?;
+        let raw_events = inputs.stream.decode(&msg, size)?;
         if !lease.allows_input() {
             continue;
         }
@@ -96,14 +101,14 @@ async fn receive(
         if let Some(activity) = activity {
             activity.observe(&events, tokio::time::Instant::now());
         }
-        let device = lease.display.clone().context("no live display")?;
+        let device = inputs.injector.clone();
         let active = lease.active.clone();
         let injected = tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut display = device.lock().unwrap();
+            let mut injector = device.lock().unwrap();
             // A failed concurrent write can cancel the reader while this job
             // is queued. Never inject into a later controller's desktop.
             ensure!(*active.borrow(), "retired input stream");
-            display.input(&events)
+            injector.input(&events)
         })
         .await?;
         if let Err(e) = injected {
@@ -133,7 +138,10 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
     let mut known_geometry = false;
     let display = lease.display.as_ref().context("no live display")?;
     let mut renderer = Renderer::new(epoch, options, wire.negotiated())?;
-    let mut inputs = InputStream::new(epoch);
+    let mut inputs = SessionInputs {
+        stream: InputStream::new(epoch),
+        injector: display.lock().unwrap().injector.clone(),
+    };
     let mut previous = Stamp { epoch, frame: 0 };
     let mut serial = 0;
     let mut paced = tokio::time::interval(std::time::Duration::from_millis(8));
@@ -222,7 +230,7 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
                 };
                 if actual != size {
                     lease.resized(actual).map_err(|e| anyhow::anyhow!("{e}"))?;
-                    inputs.resized()?;
+                    inputs.stream.resized()?;
                     known_geometry = false;
                     size = actual;
                     resized = true;
@@ -333,7 +341,7 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
                 && delivered_size != size
             {
                 size = delivered_size;
-                inputs.resized()?;
+                inputs.stream.resized()?;
             }
         }
         known_geometry |= success;

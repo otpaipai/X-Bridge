@@ -23,7 +23,7 @@ use tokio::{
 use xb_protocol::{
     Size, Stamp,
     control::Control,
-    live::{InputStream, RateEstimator},
+    live::RateEstimator,
     window::{Receipt, Window},
 };
 use xb_transport::Wire;
@@ -171,6 +171,7 @@ struct Flight {
 
 struct Queue {
     applied: super::stats::Application,
+    refresh: Option<drag::Refresh>,
     // Credits include issued responses and those still to be sampled.
     credits: usize,
     period_ms: u64,
@@ -189,6 +190,7 @@ impl Queue {
     fn new(window: Window, confirmed: Stamp, serial: u64) -> Self {
         Self {
             applied: super::stats::Application::default(),
+            refresh: None,
             credits: window.depth as usize,
             period_ms: u64::from(window.period_ms),
             confirmed,
@@ -381,6 +383,7 @@ impl Queue {
             self.invalid = true;
         }
         let now = Instant::now();
+        self.refresh = drag::Refresh::from_ack(next.issued, now, ack);
         if next.changed {
             self.applied = super::stats::valid_client_process_us(
                 ack.applied,
@@ -468,7 +471,7 @@ impl Stream {
         self,
         wire: &mut Wire,
         lease: &Lease,
-        inputs: &mut InputStream,
+        inputs: &mut super::SessionInputs,
         mut renderer: Renderer,
     ) -> Result<WindowOutcome> {
         let mut active_watch = lease.active.clone();
@@ -560,6 +563,7 @@ impl Stream {
                         }
                     }
                 };
+                let sample_start = Instant::now();
                 let update = if invalid {
                     // The peer must be able to account for every remaining
                     // credit without waiting for any more desktop activity.
@@ -600,6 +604,13 @@ impl Stream {
                 };
                 if !invalid {
                     due += period;
+                    if period < normal
+                        && due > Instant::now()
+                        && let Some(refresh) = queue.lock().unwrap().refresh
+                    {
+                        shift = refresh.correction(due, sample_start.elapsed());
+                        due += shift;
+                    }
                 }
                 if armed && flight.changed && !flight.reset && period == normal {
                     if motion.observe(update.move_groups) && due > Instant::now() {

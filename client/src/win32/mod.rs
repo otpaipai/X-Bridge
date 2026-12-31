@@ -11,6 +11,7 @@ mod launcher;
 mod layout;
 mod menu;
 mod viewer;
+mod vsync;
 
 use xb_client::timing;
 

@@ -33,7 +33,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 #[cfg(not(test))]
 use supervisor::ProfileCleanup;
@@ -62,6 +62,42 @@ use xb_protocol::{
     live::{CursorShape, Input},
 };
 
+/// Input state has a single serial order, independent of capture and XFixes.
+/// The only nested lock order is Display -> Injector. An input worker must
+/// release its guard before inspecting the display or session registry.
+pub(crate) struct Injector {
+    conn: RustConnection,
+    root: u32,
+    keys: BTreeSet<u8>,
+    buttons: BTreeSet<u8>,
+    wheel: WheelPacing,
+    xkb: XkbLockSync,
+}
+
+impl Injector {
+    pub fn input(&mut self, events: &[Input]) -> Result<()> {
+        send_input_batch(
+            &self.conn,
+            self.root,
+            &mut self.buttons,
+            &mut self.keys,
+            &mut self.wheel,
+            &mut self.xkb,
+            events,
+        )
+    }
+
+    pub fn release(&mut self) -> Result<()> {
+        release_all(
+            &self.conn,
+            self.root,
+            &mut self.buttons,
+            &mut self.keys,
+            &mut self.wheel,
+        )
+    }
+}
+
 pub struct Display {
     // Declaration order ensures:
     // 1. desktop stops first
@@ -79,10 +115,7 @@ pub struct Display {
     display_num: u32,
     capacity: Size,
     root: u32,
-    keys: BTreeSet<u8>,
-    buttons: BTreeSet<u8>,
-    wheel: WheelPacing,
-    xkb: XkbLockSync,
+    pub(crate) injector: Arc<Mutex<Injector>>,
     atoms: DisplayAtoms,
     cursor_selected: bool,
     pixels: bool,
@@ -169,6 +202,8 @@ impl Display {
         // until release. Our input X connection must remain dispatchable
         // during that grab or even a disconnect cannot release the button.
         conn.xtest_grab_control(true)?.check()?;
+        let input_conn = connect(&mut server, display, &cookie)?;
+        input_conn.xtest_grab_control(true)?.check()?;
         // A separate X connection keeps asynchronous selection requests out
         // of the capture and input stream, including while disconnected.
         let clipboard = crate::clipboard::Service::start(connect(&mut server, display, &cookie)?)?;
@@ -312,13 +347,17 @@ impl Display {
             display_num: display,
             capacity: config.capacity,
             root,
-            keys: BTreeSet::new(),
-            buttons: BTreeSet::new(),
-            wheel: WheelPacing {
-                gap_ms: config.wheel_gap_ms,
-                last: None,
-            },
-            xkb: XkbLockSync::Unprobed,
+            injector: Arc::new(Mutex::new(Injector {
+                conn: input_conn,
+                root,
+                keys: BTreeSet::new(),
+                buttons: BTreeSet::new(),
+                wheel: WheelPacing {
+                    gap_ms: config.wheel_gap_ms,
+                    last: None,
+                },
+                xkb: XkbLockSync::Unprobed,
+            })),
             atoms,
             cursor_selected: false,
             pixels: config.pixels,
@@ -371,7 +410,9 @@ impl Display {
             && size.w <= self.capacity.w
             && size.h <= self.capacity.h
         {
-            self.release()?;
+            // Freeze input until Xvfb has committed the new coordinate space.
+            let mut input = self.injector.lock().unwrap();
+            input.release()?;
             self.conn.get_input_focus()?.reply()?;
             self.slot.resize(size)?;
         }
@@ -396,26 +437,15 @@ impl Display {
         Ok(())
     }
 
-    pub fn input(&mut self, events: &[Input]) -> Result<()> {
-        send_input_batch(
-            &self.conn,
-            self.root,
-            &mut self.buttons,
-            &mut self.keys,
-            &mut self.wheel,
-            &mut self.xkb,
-            events,
-        )
+    pub fn input(&self, events: &[Input]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.injector.lock().unwrap().input(events)
     }
 
-    pub fn release(&mut self) -> Result<()> {
-        release_all(
-            &self.conn,
-            self.root,
-            &mut self.buttons,
-            &mut self.keys,
-            &mut self.wheel,
-        )
+    pub fn release(&self) -> Result<()> {
+        self.injector.lock().unwrap().release()
     }
 
     pub fn masks_enabled(&self) -> bool {

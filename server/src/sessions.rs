@@ -1217,7 +1217,7 @@ impl Lease {
         let releases = self.drain_held_releases();
         if !releases.is_empty()
             && let Some(display) = &self.display
-            && let Ok(mut d) = display.lock()
+            && let Ok(d) = display.lock()
             && !d.finished()
         {
             let _ = d.input(&releases);
@@ -1304,7 +1304,7 @@ impl Drop for Lease {
         if let Some(disp) = display {
             let cleanup = move || {
                 if !releases.is_empty()
-                    && let Ok(mut d) = disp.lock()
+                    && let Ok(d) = disp.lock()
                     && !d.finished()
                 {
                     let _ = d.input(&releases);

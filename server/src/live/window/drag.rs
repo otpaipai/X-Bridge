@@ -11,6 +11,57 @@ const RECENT: Duration = Duration::from_millis(40);
 const MAX_FAST_UPDATE_BYTES: usize = 24 * 1024;
 const MAX_FAST_QUEUE_BYTES: usize = 48 * 1024;
 
+/// Local phase reference for the *start* of a sample. A receipt's relative
+/// phase is measured at client apply. The sample-to-apply delay cancels when
+/// anchored to the issued instant, without assuming synchronized clocks.
+#[derive(Clone, Copy)]
+pub(super) struct Refresh {
+    issued: Instant,
+    period: u64,
+    phase: u64,
+}
+
+impl Refresh {
+    pub(super) fn from_ack(
+        issued: Option<Instant>,
+        now: Instant,
+        ack: xb_protocol::window::Receipt,
+    ) -> Option<Self> {
+        let issued = issued?;
+        let period = u64::from(ack.vsync_period_us);
+        let phase = u64::from(ack.vsync_phase_us);
+        if !ack.applied
+            || !ack.renew
+            || !(2_000..=50_000).contains(&period)
+            || !(1..=period).contains(&phase)
+            || now.saturating_duration_since(issued) > RECENT
+        {
+            return None;
+        }
+        Some(Self {
+            issued,
+            period,
+            phase,
+        })
+    }
+
+    pub(super) fn correction(self, due: Instant, render: Duration) -> Duration {
+        let elapsed = due.saturating_duration_since(self.issued);
+        if elapsed > RECENT || render >= FAST {
+            return Duration::ZERO;
+        }
+        // At 60 Hz use two samples per refresh. Target a 1 ms presentation
+        // margin. Only slew forwards, so the 8 ms floor and credits hold.
+        let cadence = self.period / (self.period / 8_000).max(1);
+        let arrival = elapsed.as_micros() as u64 + render.as_micros() as u64 + 1_000;
+        let error = (self.phase + cadence - arrival % cadence) % cadence;
+        if error > cadence / 2 {
+            return Duration::ZERO;
+        }
+        Duration::from_micros((error / 2).min(750))
+    }
+}
+
 #[derive(Default)]
 struct Pointer {
     held: bool,
@@ -136,6 +187,43 @@ mod tests {
         }
         a.observe(&[DOWN, MOVE], now);
         assert_eq!(a.period(&queue, &update, now + RECENT), NORMAL);
+    }
+
+    #[test]
+    fn refresh_only_slews_fresh_bounded_samples() {
+        use xb_protocol::window::Receipt;
+        let now = Instant::now();
+        let receipt = Receipt::new(Stamp { epoch: 1, frame: 1 }, 1, true, true);
+        let at =
+            |period, phase| Refresh::from_ack(Some(now), now, receipt.with_vsync(period, phase));
+        assert!(at(0, 0).is_none());
+        assert!(at(16_667, 0).is_none());
+        assert!(at(8_333, 8_334).is_none());
+        assert!(at(1, 1).is_none());
+        let p = at(16_666, 2_000).unwrap();
+        assert_eq!(
+            p.correction(now + FAST, Duration::ZERO),
+            Duration::from_micros(666)
+        );
+        assert_eq!(
+            at(8_333, 3_000)
+                .unwrap()
+                .correction(now + FAST, Duration::ZERO),
+            Duration::from_micros(750)
+        );
+        assert_eq!(
+            p.correction(now + RECENT + FAST, Duration::ZERO),
+            Duration::ZERO
+        );
+        assert_eq!(p.correction(now + FAST, FAST), Duration::ZERO);
+        assert!(
+            Refresh::from_ack(
+                Some(now),
+                now + RECENT + FAST,
+                receipt.with_vsync(16_666, 2_000)
+            )
+            .is_none()
+        );
     }
 
     #[test]

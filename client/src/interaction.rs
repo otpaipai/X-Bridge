@@ -197,6 +197,12 @@ impl InputQueue {
         }
         self.0.push_back(event);
     }
+    /// Adjacent motion is already collapsed by push(). A button, key or
+    /// release anywhere in the queue must bypass motion pacing.
+    pub fn motion_only(&self) -> bool {
+        self.0.len() == 1 && matches!(self.0.front(), Some(Input::Motion { .. }))
+    }
+
     pub fn take(&mut self) -> Vec<Input> {
         self.0.drain(..self.0.len().min(MAX_INPUT)).collect()
     }
@@ -560,6 +566,28 @@ mod tests {
         assert!(Viewport::scaled(0, 575, source, 100, 0, 0).is_none());
         assert!(Viewport::scaled_size(source, 0).is_none());
         assert!(Viewport::scaled_size(Size { w: u32::MAX, h: 1 }, 200).is_none());
+    }
+
+    #[test]
+    fn motion_pacing_never_holds_an_ordering_barrier() {
+        let mut q = InputQueue::default();
+        let point = Input::Motion { x: 2, y: 3 };
+        assert!(!q.motion_only());
+        q.push(Input::Motion { x: 1, y: 2 });
+        q.push(point);
+        assert!(q.motion_only());
+        let up = Input::Button {
+            button: 1,
+            down: false,
+        };
+        q.push(up);
+        q.push(point);
+        assert!(!q.motion_only());
+        assert_eq!(q.take(), [point, up, point]);
+        q.push(point);
+        q.push(Input::ReleaseAll);
+        assert!(!q.motion_only());
+        assert_eq!(q.take(), [Input::ReleaseAll]);
     }
 
     #[test]

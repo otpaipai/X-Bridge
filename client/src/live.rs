@@ -180,6 +180,7 @@ pub struct View {
     poll_inflight: bool,
     pending_slices: Option<PendingSlices>,
     receipt_serial: u64,
+    pub refresh_phase: Option<fn() -> (u16, u16)>,
     draining: bool,
     pub frames: u64,
     pub bytes: usize,
@@ -307,6 +308,7 @@ impl View {
             poll_inflight: false,
             pending_slices: None,
             receipt_serial: 0,
+            refresh_phase: None,
             draining: false,
             desktop: Arc::new(RwLock::new(desktop)),
             frames: 0,
@@ -572,11 +574,10 @@ impl View {
             .receipt_serial
             .checked_add(1)
             .context("receipt sequence exhausted")?;
-        let ack = Receipt::new(stamp, serial, ok, renew && ok).with_timestamps(
-            0,
-            client_recv_us,
-            client_apply_us,
-        );
+        let (period, phase) = self.refresh_phase.map_or((0, 0), |f| f());
+        let ack = Receipt::new(stamp, serial, ok, renew && ok)
+            .with_vsync(period, phase)
+            .with_timestamps(0, client_recv_us, client_apply_us);
         wire.send(&ack.encode()?).await?;
         self.receipt_serial = serial;
         self.tail = stamp;
@@ -1517,6 +1518,7 @@ mod tests {
             poll_inflight: false,
             pending_slices: None,
             receipt_serial: 0,
+            refresh_phase: None,
             draining: false,
             frames: 1,
             bytes: 0,
@@ -1743,6 +1745,7 @@ mod tests {
             poll_inflight: false,
             pending_slices: None,
             receipt_serial: 0,
+            refresh_phase: None,
             draining: false,
             frames: 1,
             bytes: 0,
@@ -1875,6 +1878,7 @@ mod tests {
             pending_slices: None,
             draining: false,
             receipt_serial: 0,
+            refresh_phase: None,
             frames: 1,
             resets: 1,
             bytes: 0,
@@ -2043,6 +2047,7 @@ mod tests {
             pending_slices: None,
             draining: false,
             receipt_serial: 0,
+            refresh_phase: None,
             frames: 1,
             resets: 1,
             bytes: 0,
@@ -2364,6 +2369,7 @@ mod tests {
             pending_slices: None,
             draining: false,
             receipt_serial: 0,
+            refresh_phase: None,
             frames: 0,
             resets: 0,
             bytes: 0,
