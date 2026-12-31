@@ -91,7 +91,8 @@ def _shadow_row_valid_active(row):
 def validate_shadow_slots(slots):
     if not slots or not any(k in slots[0] for k in SHADOW_ALL_COLS):
         return False
-    require(all(k in slots[0] for k in (*SHADOW_ALL_COLS, 'estimated_Bps')),
+    required_cols = (*SHADOW_ALL_COLS, 'estimated_Bps', 'updated')
+    require(all(all(k in row for k in required_cols) for row in slots),
             'incomplete shadow predictor columns')
     for row in slots:
         if not row['updated']:
@@ -139,7 +140,7 @@ def evaluate_shadow(updates, entry, mbps):
             live_xfer_us = (wb * 1_000_000) // beff if beff > 0 else 0
             # Note: online pred_us includes Receipt decode + apply, whereas
             # offline trace() resource uses encode + (decoded - read) without
-            # apply (~2.5-5.3 ms constant offset across tiers).
+            # apply (~2.57-5.34 ms group-mean range observed across runs).
             cpu_us = max(0, u[pred_us_col] - live_xfer_us)
             projected.append(cpu_us + 8 * wb / mbps)
         tiers[name] = dict(

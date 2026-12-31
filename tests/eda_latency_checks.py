@@ -1,6 +1,8 @@
 """Deterministic checks for capture/presentation association and offline tier costs."""
+from pathlib import Path
+import tempfile
 from unittest import TestCase, main
-from eda_latency import PREVIEW, displayed_age, pair, summarize, transport_summary
+from eda_latency import PREVIEW, displayed_age, pair, rows, summarize, transport_summary
 from eda_tiers import SHADOW_ALL_COLS, TIERS, compare, evaluate_shadow, validate_shadow_slots
 
 
@@ -241,6 +243,16 @@ class TraceTests(TestCase):
                         sh_held['tiers']['lz4']['full_prediction_us'])
         self.assertEqual(sh_held['shadow_candidate'], 'lz4')
         self.assertEqual(sh_held['shadow_excess_us'], 0)
+
+        # Truncated CSV rows and later-row missing keys must raise ValueError.
+        missing_later_key = [slots[0], {k: v for k, v in slots[1].items() if k != 'shadow_tier'}]
+        with self.assertRaises(ValueError):
+            validate_shadow_slots(missing_later_key)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_csv = Path(tmp) / 'bad.csv'
+            bad_csv.write_text('a,b,c\n1,2\n')
+            with self.assertRaises(ValueError):
+                rows(bad_csv)
 
 
 if __name__ == '__main__':

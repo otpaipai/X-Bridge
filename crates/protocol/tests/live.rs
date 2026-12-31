@@ -1621,7 +1621,6 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     );
     assert_eq!(boot.probe_bytes, 64 * 1024);
     assert_eq!(predictor.probes_done(), 1);
-    // In release builds, optimized pure-Rust lz4_flex beats C libzstd on 1000 Mbit/s;
     // Live wall-clock probe times can vary under heavy single-core contention
     // or unoptimized -O0 builds; verify argmin consistency here and test exact
     // bandwidth tier winners in the deterministic allow_probe=false cases below.

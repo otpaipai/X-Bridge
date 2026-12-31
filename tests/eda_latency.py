@@ -17,8 +17,13 @@ def require(ok, why):
 
 def rows(path):
     with path.open(newline='') as source:
-        return [{k: (v if k in ('event', 'presenter') else int(v)) for k, v in row.items()}
-                for row in csv.DictReader(source)]
+        parsed = []
+        for row in csv.DictReader(source):
+            require(None not in row and all(v is not None for v in row.values()),
+                    'truncated or overwide CSV row')
+            parsed.append({k: (v if k in ('event', 'presenter') else int(v))
+                           for k, v in row.items()})
+        return parsed
 
 
 def samples(values):
