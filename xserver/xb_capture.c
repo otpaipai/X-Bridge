@@ -48,7 +48,7 @@
 #define MAX_LAYER_META_BYTES XB_MAX_LAYER_META_BYTES
 #define MAX_LAYER_SECTION_BYTES (XB_RESOURCE_BUDGET + MAX_LAYER_META_BYTES)
 #define MAX_LAYER_DROPS 128U
-/* The slot is larger than a single XBR2 body. Keep the source and
+/* The slot is larger than a single XBR3 body. Keep the source and
  * receiver on the same baseline when a scene exceeds the wire limits. */
 #define MAX_LAYER_CLIPS 64U
 #define MAX_WIRE_BODY (192U * 1024U * 1024U)

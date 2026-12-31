@@ -467,7 +467,7 @@ async fn view_attach_discovers_dlp_and_skips_query_on_legacy_servers() -> Result
     assert_ne!(menus[0], menus[1]);
     assert_eq!(menus[0], menus[2]);
 
-    // Legacy v0.8 server: missing XBR2 unified baseline features must fail closed.
+    // A v0.8 offer lacks the mandatory XBR3 baseline features.
     let (a, b) = tokio::io::duplex(8192);
     let mut client = Wire::new(a);
     let mut server = Wire::new(b);

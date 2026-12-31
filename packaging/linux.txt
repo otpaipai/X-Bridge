@@ -36,7 +36,7 @@ DEB 和 RPM 升级时保留运行中的 xbridge-session@<UID> 与个人服务，
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
 使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。本版基于 XBR2 协议，与 1.1.1/1.1.2/1.2.0 基线兼容（MIN_COMPAT_FEATURES = 0x1ffffff，可选位 25/26/27 仅在两端支持时启用，完整 NEGOTIATE = 0xfffffff；不兼容 1.1.0 的 0xffffff、1.0.0 的 0x7fffff 与旧版 XBR1），升级说明见 docs/deployment.md 第 5 节。
+大面积画布平移可另试 --scroll，或直接启用 --profile eda。本构建使用 XBR3，客户端、网关与会话服务须配套升级。已发布的 1.3.0 使用 XBR2，无法与本构建互通。XBR3 基线为 MIN_COMPAT_FEATURES = 0x0fffffff，完整 NEGOTIATE = 0x3fffffff。位 28（帧条带）及位 29（拖动提示）分别协商。升级说明见 docs/deployment.md 第 5 节。
 客户端选择 3–8 帧时，BBR 风格自适应窗口默认开启（保留 --adaptive-window 以兼容旧脚本）。
 serve/node/ingress 的 --listen 默认同端口监听 TCP/TLS 和 QUIC/UDP。UDP 绑定失败会警告并保留 TCP。
 --no-quic 只监听 TCP，--quic 要求双监听均成功。跨主机用 QUIC 需放行相同端口的 UDP，默认网关端口为 14500。

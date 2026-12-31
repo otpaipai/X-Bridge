@@ -10,7 +10,7 @@ xb-server \- lossless X11 remote desktop server and gateway for X-Bridge
 manages persistent, lossless X11 desktop sessions backed by the custom capture
 .B Xvfb
 renderer and the
-.B XBR2
+.B XBR3
 wire protocol (TLS 1.3 TCP, multi-stream QUIC over UDP, and OpenSSH
 subsystem).
 .SH COMMANDS
@@ -61,7 +61,7 @@ A UDP bind failure logs a warning and keeps TCP available.
 .TP
 .B \-\-quic
 Require both TCP and QUIC (ALPN
-.BR xbr2 ).
+.BR xbr3 ).
 Exit on a UDP bind failure.
 .TP
 .B \-\-no-quic

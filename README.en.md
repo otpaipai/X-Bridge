@@ -89,7 +89,7 @@ sudo systemctl enable --now xbridge-node
 - **AD / SSSD domain accounts**: Run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` to preflight PAM policies. With site approval, pass `XBRIDGE_SSSD_AD=example.com` during RPM install to configure SSSD remote interactive mappings automatically (see [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权)).
 
 > [!NOTE]
-> **Protocol compatibility & seamless upgrades**: X-Bridge speaks **`XBR2`** (not compatible with RFB/VNC, Xpra, legacy `XBR1`, or `v1.0.0`/`v1.1.0`). Official `1.3.0` packages sort strictly above earlier `<= 1.2.0~preview` packages for in-place `apt`/`dnf`/`yum` upgrades, keeping `MIN_COMPAT_FEATURES = 0x1ffffff` (wire-compatible with `v1.1.1`/`v1.1.2`/`v1.2.0`, negotiating optional bits `25`/`26`/`27` automatically). Allow **`14500/udp`** through firewalls for cross-host QUIC (if UDP is blocked, clients fall back to TCP within 500 ms). See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
+> **This development branch uses `XBR3`.** Upgrade the client, gateway and session service together. Released `v1.3.0` packages speak `XBR2` and cannot connect to this branch. Native QUIC uses UDP port 14500 by default. Auto mode can fall back to TCP if UDP is unavailable. See the [protocol specification](docs/protocol.md) and [deployment guide](docs/deployment.md).
 
 ---
 
@@ -158,7 +158,7 @@ python3 tests/packaged.py                   # archive manifests, licenses, GLIBC
 
 ## Documentation
 
-- **Core guides**: [Deployment and operations](docs/deployment.md) · [Architecture](docs/architecture.md) · [`XBR2` protocol specification](docs/protocol.md) · [Dual listeners & QUIC](crates/transport/QUIC.md) · [Licensing audit](docs/license-audit.md) · [Roadmap](PLAN.md#12-首轮开发任务)
+- **Core guides**: [Deployment and operations](docs/deployment.md) · [Architecture](docs/architecture.md) · [`XBR3` protocol specification](docs/protocol.md) · [Dual listeners & QUIC](crates/transport/QUIC.md) · [Licensing audit](docs/license-audit.md) · [Roadmap](PLAN.md#12-首轮开发任务)
 - **Heavy EDA & layout benchmarks**:
   - [`W0–W2` dense layout latency & online auto-tiering (`v1.3.0`)](docs/benchmarks/eda-latency.md) · [Giant layout layer copy & parallel LZ4 blocks (`v1.2.0`)](docs/benchmarks/eda-heavy.md)
   - [Virtuoso layout](docs/benchmarks/virtuoso.md) · [Layout pan and zoom](docs/benchmarks/virtuoso-motion.md) · [Selection and highlight](docs/benchmarks/virtuoso-selection.md) · [Application exit](docs/benchmarks/virtuoso-exit.md)

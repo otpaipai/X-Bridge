@@ -1,0 +1,6 @@
+# These existing CRLF documents keep their line endings in the repository.
+# Check whitespace before CR as usual, without normalizing file contents.
+/README.md whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/README.en.md whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/packaging/linux.txt whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/packaging/windows.txt whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
