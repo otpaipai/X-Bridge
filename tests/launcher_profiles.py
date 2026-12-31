@@ -85,6 +85,11 @@ def run(work,env):
                         click(168,512)
                         wait_for(lambda:check(host,6,None,False))
 
+                        # The primary selector and the advanced submenu share one preference.
+                        for index, prefix in [(2,'quic://'),(1,'tcp://'),(0,'')]:
+                            click(179,461)
+                            choose(index)
+                            wait_for(lambda:check(prefix+host,6,None,False))
                         # Expand Advanced settings drawer (x=30..328, y=400..436 -> center 179,418)
                         click(179,418)
                         save('zh-expanded')

@@ -58,6 +58,9 @@ const REMEMBER: i32 = 119;
 const SWITCH: i32 = 120;
 const PAIR: i32 = 121;
 const NEW_PROFILE: i32 = 122;
+const NATIVE: i32 = 123;
+const TRANSPORT: usize = 400;
+const MODES: [NativeMode; 3] = [NativeMode::Auto, NativeMode::Tcp, NativeMode::Quic];
 const FINISHED: u32 = WM_APP + 20;
 const MFA_REQUEST: u32 = WM_APP + 22;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -864,6 +867,7 @@ impl Launcher {
         button(REMEMBER, 30, 359, 298, 34)?;
         button(SWITCH, 30, 350, 298, 36)?;
         button(PAIR, 30, 443, 298, 36)?;
+        button(NATIVE, 30, 443, 298, 36)?;
         button(ADVANCED, 30, 400, 298, 36)?;
         edit(CONFIG, 41, 333, 226, 22)?;
         button(BROWSE, 286, 325, 42, 38)?;
@@ -942,6 +946,17 @@ impl Launcher {
                     if !open && visible { SW_SHOW } else { SW_HIDE },
                 );
             }
+            let native = self.s.rect(30, if open { 395 } else { 443 }, 298, 36);
+            SetWindowPos(
+                item(h, NATIVE),
+                null_mut(),
+                native.left,
+                native.top,
+                native.right - native.left,
+                native.bottom - native.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            ShowWindow(item(h, NATIVE), if ssh { SW_HIDE } else { SW_SHOW });
             let show_adv = if open { SW_SHOW } else { SW_HIDE };
             ShowWindow(item(h, CONFIG), show_adv);
             ShowWindow(item(h, BROWSE), show_adv);
@@ -1067,7 +1082,7 @@ impl Launcher {
         unsafe {
             for id in [
                 TLS, SSH, HOST, CONFIG, JUMP, REFRESH, BROWSE, ADVANCED, USER, PASSWORD, REMEMBER,
-                SWITCH, PAIR,
+                SWITCH, PAIR, NATIVE,
             ] {
                 EnableWindow(item(h, id), i32::from(ready));
             }
@@ -1103,6 +1118,7 @@ impl Launcher {
             CREATE,
             RECENT,
             ADVANCED,
+            NATIVE,
             PRESET,
             BROWSE,
             NEW_PROFILE,
@@ -1292,6 +1308,7 @@ impl Launcher {
     }
 
     fn save_preference(&self, h: HWND) -> Result<()> {
+        repaint(item(h, NATIVE));
         repaint(item(h, PRESET));
         repaint(item(h, ADVANCED));
         repaint(item(h, NEW_PROFILE));
@@ -1321,6 +1338,49 @@ impl Launcher {
         }
     }
 
+    fn native_menu(&self, h: HWND) -> Result<(exchange::Menu<'_>, u32)> {
+        let menu = exchange::Menu::popup(&self.labels)?;
+        let current = NativeMode::split(&text_of(h, HOST)).0;
+        let mut checked = TRANSPORT;
+        for (idx, mode) in MODES.into_iter().enumerate() {
+            let label = match mode {
+                NativeMode::Auto => tr(
+                    "Auto · QUIC first, TCP fallback",
+                    "自动 · 优先 QUIC，UDP 不通时用 TCP",
+                ),
+                NativeMode::Tcp => tr("TCP only", "仅 TCP"),
+                NativeMode::Quic => tr("QUIC only", "强制 QUIC"),
+            };
+            menu.item(TRANSPORT + idx, label)?;
+            if mode == current {
+                checked = TRANSPORT + idx;
+            }
+        }
+        Ok((menu, checked as u32))
+    }
+
+    fn select_transport(&self, h: HWND, id: usize) -> Result<()> {
+        if self.ssh.get() || !(TRANSPORT..TRANSPORT + MODES.len()).contains(&id) {
+            return Ok(());
+        }
+        let mode = MODES[id - TRANSPORT];
+        let address = text_of(h, HOST);
+        let (current, host) = NativeMode::split(&address);
+        if current == mode {
+            return Ok(());
+        }
+        // Scheme changes retain the selected identity, user and session list.
+        self.switching.set(true);
+        set(h, HOST, &format!("{}{host}", mode.prefix()));
+        self.switching.set(false);
+        if let Some(c) = self.active.borrow_mut().as_mut()
+            && let Some(addr) = c.endpoint.native_address().map(str::to_owned)
+        {
+            mode.select(&mut c.endpoint, addr);
+        }
+        self.save_preference(h)
+    }
+
     fn preset_menu(&self, h: HWND) -> Result<()> {
         const PRESET_BALANCED: usize = 10;
         const PRESET_WAN: usize = 11;
@@ -1330,8 +1390,6 @@ impl Launcher {
         const RATE_BASE: usize = 200;
         const PAINT_DIRTY: usize = 300;
         const PAINT_FULL: usize = 301;
-        const TRANSPORT: usize = 400;
-        const MODES: [NativeMode; 3] = [NativeMode::Auto, NativeMode::Tcp, NativeMode::Quic];
 
         let menu = exchange::Menu::popup(&self.labels)?;
         let mut checked = Vec::new();
@@ -1455,41 +1513,15 @@ impl Launcher {
         checked.push(if full { PAINT_FULL } else { PAINT_DIRTY } as u32);
         menu.submenu(tr("Local rendering mode", "本地渲染方式"), paint_sub)?;
 
-        let address = text_of(h, HOST);
-        let (current, host) = NativeMode::split(&address);
         if !self.ssh.get() {
-            let native = exchange::Menu::popup(&self.labels)?;
-            for (idx, mode) in MODES.into_iter().enumerate() {
-                let label = match mode {
-                    NativeMode::Auto => tr(
-                        "Auto · QUIC first, TCP fallback",
-                        "自动 · 优先 QUIC，UDP 不通时用 TCP",
-                    ),
-                    NativeMode::Tcp => tr("TCP only", "仅 TCP"),
-                    NativeMode::Quic => tr("QUIC only", "仅 QUIC"),
-                };
-                native.item(TRANSPORT + idx, label)?;
-                if mode == current {
-                    checked.push((TRANSPORT + idx) as u32);
-                }
-            }
+            let (native, current) = self.native_menu(h)?;
+            checked.push(current);
             menu.submenu(tr("Native transport", "原生传输协议"), native)?;
         }
         let choice = menu.below_checked(h, item(h, PRESET), &checked)?;
         match choice {
             id if !self.ssh.get() && (TRANSPORT..TRANSPORT + MODES.len()).contains(&id) => {
-                let mode = MODES[id - TRANSPORT];
-                // The address and identity are unchanged. Avoid triggering
-                // EN_CHANGE's account reset when updating only its scheme.
-                self.switching.set(true);
-                set(h, HOST, &format!("{}{host}", mode.prefix()));
-                self.switching.set(false);
-                if let Some(c) = self.active.borrow_mut().as_mut()
-                    && let Some(addr) = c.endpoint.native_address().map(str::to_owned)
-                {
-                    mode.select(&mut c.endpoint, addr);
-                }
-                self.save_preference(h)?;
+                self.select_transport(h, id)?;
             }
             PRESET_BALANCED if self.forced.is_none() => {
                 self.depth.set(DEFAULT_WINDOW);
@@ -1799,6 +1831,11 @@ impl Launcher {
                 return Ok(());
             }
             RECENT => return self.recent(h),
+            NATIVE if !self.ssh.get() => {
+                let (menu, checked) = self.native_menu(h)?;
+                let choice = menu.below_checked(h, item(h, NATIVE), &[checked])?;
+                return self.select_transport(h, choice);
+            }
             PRESET => return self.preset_menu(h),
             NEW_PROFILE => return self.profile_menu(h),
             NEW_SIZE => return self.size_menu(h),
@@ -2442,15 +2479,9 @@ impl Launcher {
                     } else {
                         tr(
                             "Missing ca.pem, client.pem or client.key",
-                            "当前目录未找齐以下三个证书文件：",
+                            "缺少 ca.pem、client.pem 或 client.key",
                         )
                     },
-                );
-                g.label(
-                    (48, 394, 280, 22),
-                    f.small,
-                    MUTED,
-                    "ca.pem   client.pem   client.key",
                 );
             }
         } else {
@@ -2727,7 +2758,7 @@ impl Launcher {
             if id <= REFRESH
                 || matches!(
                     id,
-                    BROWSE | RECENT | ADVANCED | PRESET | PAIR | SWITCH | REMEMBER
+                    BROWSE | RECENT | ADVANCED | NATIVE | PRESET | PAIR | SWITCH | REMEMBER
                 )
             {
                 PANEL
@@ -2786,6 +2817,14 @@ impl Launcher {
         let label = match id {
             RECENT => tr("Recent", "最近连接"),
             ADVANCED => adv_label,
+            NATIVE => match NativeMode::split(&text_of(h, HOST)).0 {
+                NativeMode::Auto => tr(
+                    "Transport   Auto · QUIC first",
+                    "传输协议   自动 · 优先 QUIC",
+                ),
+                NativeMode::Tcp => tr("Transport   TCP only", "传输协议   仅 TCP"),
+                NativeMode::Quic => tr("Transport   QUIC only", "传输协议   强制 QUIC"),
+            },
             PRESET => {
                 preset_label = self.preset_summary();
                 &preset_label
@@ -2829,7 +2868,10 @@ impl Launcher {
             _ => "",
         };
 
-        if matches!(id, RECENT | ADVANCED | PRESET | NEW_PROFILE | NEW_SIZE) {
+        if matches!(
+            id,
+            RECENT | ADVANCED | NATIVE | PRESET | NEW_PROFILE | NEW_SIZE
+        ) {
             if id == ADVANCED && customized && !self.advanced_open.get() {
                 let cx = 18;
                 let cy = (r.bottom - r.top) * 96 / (2 * s.0.max(96));
@@ -2838,7 +2880,7 @@ impl Launcher {
             g.text(
                 RECT {
                     left: r.left
-                        + s.px(if id == PRESET {
+                        + s.px(if matches!(id, PRESET | NATIVE) {
                             14
                         } else if id == NEW_PROFILE {
                             12
@@ -2848,14 +2890,14 @@ impl Launcher {
                     right: r.right - s.px(26),
                     ..r
                 },
-                if id == PRESET {
+                if matches!(id, PRESET | NATIVE) {
                     f.small_strong
                 } else {
                     f.small
                 },
                 ink,
                 label,
-                if matches!(id, PRESET | NEW_PROFILE) {
+                if matches!(id, PRESET | NEW_PROFILE | NATIVE) {
                     DT_LEFT
                 } else {
                     DT_CENTER
@@ -3055,6 +3097,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ui.new_size.set(known.as_ref().and_then(|e| e.desktop_size));
                         repaint(item(h, NEW_SIZE));
                         ui.new_node.replace(None);
+                        repaint(item(h, NATIVE));
                         repaint(item(h, PRESET));
                         repaint(item(h, ADVANCED));
                         repaint(item(h, NEW_PROFILE));

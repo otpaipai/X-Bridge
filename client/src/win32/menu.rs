@@ -300,7 +300,7 @@ impl Drop for Labels {
 // owned, nonactivating window never draws into the remote desktop's DIB.
 const SLIDE: usize = 1;
 const LEAVE: usize = 2;
-const WIDTH: i32 = 416;
+const WIDTH: i32 = 480;
 const STRIP_HEIGHT: i32 = 7;
 const COLLAPSE_AFTER: Duration = Duration::from_secs(4);
 const TRANSIENT_AFTER: Duration = Duration::from_secs(6);
@@ -327,6 +327,7 @@ impl Drop for CachedSurface {
 
 #[derive(Default)]
 pub(super) struct Capsule {
+    transport: Cell<&'static str>,
     window: Cell<HWND>,
     menu: Cell<HMENU>,
     dpi: Cell<i32>,
@@ -429,8 +430,8 @@ impl Capsule {
     }
     fn button(&self, index: usize) -> RECT {
         match index {
-            EXIT => self.rect(294, 6, 114, 32),
-            CANCEL => self.rect(316, 42, 84, 28),
+            EXIT => self.rect(WIDTH - 122, 6, 114, 32),
+            CANCEL => self.rect(WIDTH - 100, 42, 84, 28),
             _ => self.rect(8 + index as i32 * 94, 6, 92, 32),
         }
     }
@@ -594,6 +595,18 @@ impl Capsule {
     fn repaint(&self, h: HWND) {
         if self.dpi.get() > 0 {
             self.render_layered(h, self.px(WIDTH), self.height());
+        }
+    }
+
+    pub(super) fn set_transport(&self, name: &'static str) {
+        let h = self.window.get();
+        if !h.is_null() && self.transport.replace(name) != name {
+            // SAFETY: this popup belongs to the UI thread. Mirror the badge
+            // in its title for accessibility even when the bar is collapsed.
+            unsafe {
+                SetWindowTextW(h, wide(&format!("X-Bridge · {name}")).as_ptr());
+            }
+            self.repaint(h);
         }
     }
 
@@ -1046,6 +1059,9 @@ impl Capsule {
         };
 
         let mut text_items: Vec<(RECT, String, COLORREF)> = Vec::with_capacity(7);
+        let badge = self.rect(294, 10, 58, 24);
+        fill_pill(&mut canvas, badge, HOT, 20);
+        text_items.push((badge, self.transport.get().to_owned(), MINT));
         for (i, name) in labels.into_iter().enumerate() {
             if i == CANCEL && self.percent.get().is_none() {
                 break;
@@ -1077,11 +1093,11 @@ impl Capsule {
                 format!("{}  {p}%", launcher::tr("Transfer", "传输进度")),
                 MINT,
             ));
-            fill_pill(&mut canvas, self.rect(148, 54, 160, 5), HOT, 5);
+            fill_pill(&mut canvas, self.rect(148, 54, WIDTH - 256, 5), HOT, 5);
             if p > 0 {
                 fill_pill(
                     &mut canvas,
-                    self.rect(148, 54, (160 * i32::from(p) / 100).max(5), 5),
+                    self.rect(148, 54, ((WIDTH - 256) * i32::from(p) / 100).max(5), 5),
                     MINT,
                     5,
                 );

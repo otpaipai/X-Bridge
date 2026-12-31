@@ -41,6 +41,14 @@ def run(work, service, env, secret):
         send(env, f'm {x+dx} {y+dy}\nb 1 1\nb 1 0\n')
         time.sleep(.18)
 
+    def transport(index):
+        click(150, 460)
+        chord(env, 110)
+        for _ in range(index):
+            chord(env, 116)
+        chord(env, 36)
+        time.sleep(.25)
+
     def type_letters(value):
         send(env, ''.join(f'k {KEYS[c]} 1\nk {KEYS[c]} 0\n' for c in value))
 
@@ -97,8 +105,9 @@ def run(work, service, env, secret):
     with process(cmd, env=env) as window:
         x, y = wait_for(lambda: position(env))
         time.sleep(.4)
+        transport(2)  # Force QUIC before reusing the saved identity.
         click(150, 510)
-        wait_for(lambda: recent().get('last') == sid)
+        wait_for(lambda: recent().get('last') == sid and recent().get('host') == 'quic://' + host)
         click(815, 445)
         wait_for(lambda: cli(endpoint, 'info', sid)['busy'])
         wait_for(lambda: '"ShadowCheck  ·  X-Bridge"' in tree(env))
@@ -111,15 +120,17 @@ def run(work, service, env, secret):
         with process([CLIENT, *endpoint, 'observe', sid, '--shadow', 'view', '--hold-ms', '2200'],
                      stdout=sp.PIPE) as shadow:
             wait_for(lambda: 'Viewing' in tree(env))
-            popup = wait_for(lambda: re.search(r'(0x[0-9a-f]+) "X-Bridge".*416x76\+', tree(env))).group(1)
+            popup = wait_for(lambda: re.search(r'(0x[0-9a-f]+) "X-Bridge · QUIC".*480x76\+', tree(env))).group(1)
             require(shadow.wait(timeout=8) == 0, 'shadow detach')
-        wait_for(lambda: 'Viewing' not in tree(env) and '416x76+' not in tree(env))
+        wait_for(lambda: 'Viewing' not in tree(env) and '480x76+' not in tree(env))
         wait_for(lambda: 'IsUnMapped' in sp.check_output(['xwininfo', '-id', popup], env=env, text=True))
         mtime = config.stat().st_mtime_ns
         hot(env, 'q')
         wait_for(lambda: not cli(endpoint, 'info', sid)['busy'])
         wait_for(lambda: config.stat().st_mtime_ns > mtime)
-        print('Full screen notice cleared and capsule hidden', flush=True)
+        print('QUIC capsule verified, full screen notice cleared and capsule hidden', flush=True)
+        transport(1)
+        wait_for(lambda: recent().get('host') == 'tcp://' + host)
         with process([CLIENT, *endpoint, 'observe', sid, '--hold-ms', '9000'], stdout=sp.PIPE) as owner:
             wait_for(lambda: cli(endpoint, 'info', sid)['busy'])
             mtime = config.stat().st_mtime_ns
@@ -127,6 +138,7 @@ def run(work, service, env, secret):
             wait_for(lambda: config.stat().st_mtime_ns > mtime)
             click(815, 445)
             wait_for(lambda: 'View only' in tree(env))
+            wait_for(lambda: '"X-Bridge · TCP"' in tree(env))
             time.sleep(.45)
 
             def menu(mode):

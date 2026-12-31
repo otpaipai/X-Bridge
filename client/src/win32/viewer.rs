@@ -861,6 +861,14 @@ impl Window {
         }
     }
     fn update_bar(&self, hwnd: HWND) {
+        self.bar
+            .set_transport(if self.actions.endpoint().endpoint.ssh.is_some() {
+                "SSH"
+            } else if self.shared.quic.load(Ordering::Relaxed) {
+                "QUIC"
+            } else {
+                "TCP"
+            });
         if self.layout.fullscreen() && !self.shared.minimized.load(Ordering::Acquire) {
             let banner = self.actions.combined_banner.borrow().clone();
             self.bar.progress(
@@ -1203,7 +1211,7 @@ impl Window {
         let now = Instant::now();
         let mut hint = self.anchor.get().and_then(|a| {
             let h = self.shared.damage.lock().ok()?.interactive?;
-            (now.checked_duration_since(h.2)? < MAX_AGE
+            (now.saturating_duration_since(h.2) < MAX_AGE
                 && !self.resizing.get()
                 && !self.read_only()
                 && self.actions.reconnect_banner().is_empty())
@@ -1229,8 +1237,13 @@ impl Window {
                 InvalidateRect(hwnd, null(), 0);
             }
         }
-        let project =
-            |d: &Desktop| hint.and_then(|(a, h)| a.project(d, self.pointer.get(), h, now));
+        // A receiver commit can race BeginPaint. Read its matching hint
+        // while holding the same desktop guard used to draw the scene.
+        let project = |d: &Desktop| {
+            let (a, _) = hint?;
+            let h = self.shared.damage.lock().ok()?.interactive?;
+            a.project(d, self.pointer.get(), h, Instant::now())
+        };
         let begin = self.shared.log.as_ref().map(|_| Instant::now());
         let mut drawn = None;
         let mut presented = None;
@@ -1560,10 +1573,23 @@ impl Window {
                         } else if let Ok(mut guard) = active_desktop.write() {
                             let stamp = guard.stamp();
                             let rev = guard.visible_revision();
-                            if let Some((size, pixels)) =
-                                project(&guard).and_then(|scene| guard.present_scene(&scene))
-                            {
-                                handle_gdi_frame(size, &pixels, stamp, rev);
+                            if let Some(scene) = project(&guard) {
+                                // A projected native viewport is already a full redraw.
+                                // Compose directly into the reusable DIB transfer buffer.
+                                if unscaled(v)
+                                    && vp_w == v.width
+                                    && vp_h == v.height
+                                    && guard.image().is_some_and(|(size, _)| size == v.source)
+                                {
+                                    let mut buf = self.paint_buf.borrow_mut();
+                                    if let Some(size) = guard.present_scene_into(&scene, &mut buf) {
+                                        have_frame = true;
+                                        frame_no = stamp.frame;
+                                        unscaled_rect = Some(size.full());
+                                    }
+                                } else if let Some((size, pixels)) = guard.present_scene(&scene) {
+                                    handle_gdi_frame(size, &pixels, stamp, rev);
+                                }
                             } else if let Some((size, pixels)) = guard.composited_bgra() {
                                 handle_gdi_frame(size, pixels, stamp, rev);
                             }
@@ -1830,6 +1856,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     0
                 }
                 RECONNECT_STATUS => {
+                    // The old attachment is gone. Stop the subscription
+                    // before it retries an obsolete ticket every second
+                    // while the new baseline is crossing a slow link.
+                    w.actions.set_ticket(hwnd, None);
                     w.release(hwnd);
                     ReleaseCapture();
                     let text = ffi::lock_unpoison(&w.shared.reconnect_banner).clone();
@@ -2522,7 +2552,7 @@ async fn try_reconnect_once(
         if should_yield_to_takeover(access.is_none(), details.busy, details.epoch, last_epoch) {
             return Ok(None);
         }
-        let (mut view, ticket) = if let Some(desired) = access {
+        let (view, ticket) = if let Some(desired) = access {
             let v = match View::attach_shadow(&mut wire, id, desired).await {
                 Ok(v) => v,
                 Err(e)
@@ -2540,6 +2570,18 @@ async fn try_reconnect_once(
             let t = v.authorize(&mut wire).await?;
             (v, Some(t))
         };
+        Ok(Some((wire, view, ticket)))
+    };
+
+    // The 12 s setup deadline covers control messages only. A large
+    // baseline can take longer while its 48 KiB fragments keep arriving.
+    let Ok(setup) = tokio::time::timeout(Duration::from_secs(12), attempt).await else {
+        return ReconnectAttempt::Retry(anyhow::anyhow!("reconnect handshake timed out"));
+    };
+    let baseline = async {
+        let Some((mut wire, mut view, ticket)) = setup? else {
+            return Ok(None);
+        };
         view.measure = shared.log.is_some();
         view.damage = Some(Arc::clone(&shared.damage));
         view.step(&mut wire, &[]).await?;
@@ -2550,11 +2592,18 @@ async fn try_reconnect_once(
         Ok(Some((wire, view, ticket)))
     };
 
-    match tokio::time::timeout(Duration::from_secs(12), attempt).await {
-        Err(_) => ReconnectAttempt::Retry(anyhow::anyhow!("reconnect attempt timed out")),
-        Ok(Ok(None)) => ReconnectAttempt::SessionEnded,
-        Ok(Ok(Some(triple))) => ReconnectAttempt::Connected(Box::new(triple)),
-        Ok(Err(err)) => match classify_error(&err) {
+    let stop = shared.stop_notify.notified();
+    if shared.stopped.load(Ordering::Acquire) {
+        return ReconnectAttempt::SessionEnded;
+    }
+    let result = tokio::select! {
+        _ = stop => return ReconnectAttempt::SessionEnded,
+        result = baseline => result,
+    };
+    match result {
+        Ok(None) => ReconnectAttempt::SessionEnded,
+        Ok(Some(triple)) => ReconnectAttempt::Connected(Box::new(triple)),
+        Err(err) => match classify_error(&err) {
             ErrorClass::SessionEnded => ReconnectAttempt::SessionEnded,
             ErrorClass::Terminal => ReconnectAttempt::Fatal(err),
             ErrorClass::Retry => ReconnectAttempt::Retry(err),
@@ -2695,11 +2744,11 @@ async fn stream_with_reconnect(
                         base_zstd,
                         base_delta,
                     );
+                    shared.quic.store(next_wire.is_quic(), Ordering::Relaxed);
                     unsafe {
                         PostMessageW(window as HWND, BASELINE_READY, 0, 0);
                         PostMessageW(window as HWND, FRAME_READY, 0, 0);
                     }
-                    shared.quic.store(next_wire.is_quic(), Ordering::Relaxed);
                     wire = next_wire;
                     view = next_view;
                     reconnected = true;
