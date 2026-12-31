@@ -1,4 +1,4 @@
-X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
+X-Bridge Linux x86_64 发行包（glibc 2.28+ 通用构建）
 
 X-Bridge 自有部分按 GPL-3.0-only（GNU 通用公共许可证第 3 版）提供。
 请查阅 LICENSE 和 notices/ 下的第三方声明。
@@ -51,17 +51,17 @@ v1.1.1 将 XBL1 顶层窗口层上限由 16 提升至 32，离屏捕获与窗口
 
 Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3，SHA-1 使用静态链接的 libmd（见 notices/libmd.txt）。修改见 xserver/。
 全部通用 Linux 程序按 glibc 2.28 构建（packaging/build_compat.sh），目标 Ubuntu 20.04+、Debian 10+、RHEL/Rocky/AlmaLinux 8/9 与 SLES 15。
-另提供面向 RHEL / CentOS 7.9（glibc 2.17、systemd 219）的专用构建：便携包 X-Bridge-1.3.0-preview-linux-rhel7.9-x64.tar.gz 与 RPM 包 xbridge-1.3.0.preview-1.el7_9.x86_64.rpm（不支持 systemctl --user，推荐系统网关或独立命令行 / SSH 模式）。
-安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_1.3.0.preview-1_amd64.deb；
-RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-1.3.0.preview-1.el8.x86_64.rpm（SLES 用 zypper install）；
-RHEL / CentOS 7.9 用 sudo yum install ./xbridge-1.3.0.preview-1.el7_9.x86_64.rpm。
+另提供面向 RHEL / CentOS 7.9（glibc 2.17、systemd 219）的专用构建：便携包 X-Bridge-1.3.0-linux-rhel7.9-x64.tar.gz 与 RPM 包 xbridge-1.3.0-1.el7_9.x86_64.rpm（不支持 systemctl --user，推荐系统网关或独立命令行 / SSH 模式）。
+安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_1.3.0-1_amd64.deb；
+RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-1.3.0-1.el8.x86_64.rpm（SLES 用 zypper install）；
+RHEL / CentOS 7.9 用 sudo yum install ./xbridge-1.3.0-1.el7_9.x86_64.rpm。
 安装体积与依赖：
 - 精简安装（复用已有桌面，DEB 加 --no-install-recommends）：仅含基础运行库（Xvfb、dbus-run-session、xkbcomp、xkb-data/xkeyboard-config、Mesa llvmpipe、openssh-client(s)、python3）；需另行安装 xterm 或站点桌面（如 light-eda 需 xfwm4 + xfce4-terminal 或 xterm）。
 - 完整中文桌面（DEB 默认含 Recommends，RPM 需启用 EPEL 后补装）：额外安装 XFCE（xfce4-session、xfwm4、xfce4-panel、xfce4-terminal、thunar、xfdesktop4）、xterm、fcitx5、fcitx5-chinese-addons、fonts-noto-cjk。
 卸载说明：
 - apt remove / dnf remove 会停止服务、删除 /opt/xbridge 及未修改的默认 sshd_config.d/xbridge.conf（避免 sshd 悬空）；自定义 sshd 配置、/etc/ssh/sshd_config 手工项、用户数据（~/.config/xbridge、/var/lib/xbridge-<uid>、/var/tmp/xbridge-<uid>）及已启用的 Linger 均保留。
 - DEB 执行 apt purge xbridge 可清理其余包配置（注：由 0.9.3 及更早版本升级后 dpkg 会把旧 sshd_config.d/xbridge.conf 记为 obsolete conffile 并在 purge 时清理，如需保留自定义修改请先备份）；RPM 被改动的配置保留为 *.rpmsave。如需撤回手工 SSH 配置或关闭 Linger，请管理员分别编辑 sshd_config（sshd -t 后重载）及执行 sudo loginctl disable-linger <user>。
-发布文件名使用 .preview 与 GitHub 下载名一致（包内 Debian/RPM 元数据保留 ~preview）。按需激活脚本兼容 Python 3.6+。
+发布文件名与 GitHub 下载名一致（1.3.0 正式版可直接从 <= 1.2.0~preview 平滑升级）。按需激活脚本兼容 Python 3.6+。
 中断后在同一桌面重新执行原单文件收发命令可自动校验续传。批量只重选未完成的顶层项目，详情见 docs/deployment.md。
 
 数据出口（洁净室 DLP）策略：--clipboard-policy bidirectional|c2s-only|s2c-only|off，--file-policy bidirectional|upload-only|download-only|off（均默认 bidirectional）。

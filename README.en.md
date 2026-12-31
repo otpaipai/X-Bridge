@@ -2,7 +2,7 @@
 
 **English** · [中文](README.md)
 
-> **v1.3.0-preview** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
+> **v1.3.0** · Lossless X11 remote desktop for Linux EDA / CAD / HPC workloads (`XBR2`)
 
 *Most of the linked deployment, protocol, architecture and benchmark documents are currently written in Chinese.*
 
@@ -13,7 +13,7 @@ X-Bridge delivers a lossless remote desktop for graphical Linux EDA, CAD and HPC
 - The renderer is a custom `Xvfb` (captures X11 drawing semantics, no GPU required); the server is written in Rust.
 - Clients are the Win32 GUI viewer `xb-viewer.exe` and the `xb-client` CLI.
 - Native listeners use **TCP/TLS 1.3** and **[QUIC/UDP](crates/transport/QUIC.md)** on the same port by default. The Windows launcher tries QUIC first and falls back to TCP when UDP is unavailable. Both transports and the **SSH** subsystem share sessions. `1.1.x` servers listen on UDP only with `--quic` (new clients automatically fall back to TCP); allow `14500/udp` through firewalls for cross-host QUIC.
-- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.3.0-preview` keeps the **`XBR2`** (`VERSION = 2`) baseline at **`MIN_COMPAT_FEATURES = 0x1ffffff`** (interoperates with `v1.1.1`/`v1.1.2`/`v1.2.0`), with full `NEGOTIATE = 0xfffffff`; optional feature bits (`25`/`26`/`27`) are used only when both peers support them. When upgrading from `1.1.0` or earlier, update clients, gateways, and servers together. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
+- **Not compatible with RFB (VNC), Xpra, legacy `XBR1` (`0.9.x` and earlier), `v1.0.0` (`0x7fffff`), or `v1.1.0` (`0xffffff`).** `v1.3.0` keeps the **`XBR2`** (`VERSION = 2`) baseline at **`MIN_COMPAT_FEATURES = 0x1ffffff`** (interoperates with `v1.1.1`/`v1.1.2`/`v1.2.0`), with full `NEGOTIATE = 0xfffffff`; optional feature bits (`25`/`26`/`27`) are used only when both peers support them. When upgrading from `1.1.0` or earlier, update clients, gateways, and servers together. See [deployment guide section 5](docs/deployment.md#5-预览包的安装升级和移除).
 
 ## One-command installation
 
@@ -21,16 +21,16 @@ Universal Linux binaries are built against **glibc 2.28+**, alongside a dedicate
 
 | Target | Package | Install |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.3.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.3.0.preview-1.el8.x86_64.rpm` |
-| RHEL / CentOS 7.9 (dedicated) | `xbridge-1.3.0.preview-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.3.0.preview-1.el7_9.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.3.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.3.0.preview-1_amd64.deb` |
-| Other Linux (portable, glibc 2.28+) | `X-Bridge-1.3.0-preview-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| RHEL / CentOS 7.9 (portable, glibc 2.17) | `X-Bridge-1.3.0-preview-linux-rhel7.9-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
-| Windows x64 | `X-Bridge-1.3.0-preview-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 & 9 | `xbridge-1.3.0-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.3.0-1.el8.x86_64.rpm` |
+| RHEL / CentOS 7.9 (dedicated) | `xbridge-1.3.0-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.3.0-1.el7_9.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.3.0-1_amd64.deb` | `sudo apt install ./xbridge_1.3.0-1_amd64.deb` |
+| Other Linux (portable, glibc 2.28+) | `X-Bridge-1.3.0-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| RHEL / CentOS 7.9 (portable, glibc 2.17) | `X-Bridge-1.3.0-linux-rhel7.9-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install needed |
+| Windows x64 | `X-Bridge-1.3.0-windows-x64.zip` | Unpack and run `xb-viewer.exe` |
 
-On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.3.0.preview-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
+On Ubuntu and Debian the recommended packages include XFCE, CJK fonts and input methods. To reuse a site desktop, run `sudo apt install --no-install-recommends ./xbridge_1.3.0-1_amd64.deb` and install any required desktop or terminal separately. Prefer the system gateway on shared hosts. Personal services need distinct ports or SSH-only access.
 
-SLES 15 can install the `.rpm` with `zypper install`. Release filenames use `.preview` to match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), while `.deb`/`.rpm` internal metadata retains `~preview` for proper package sorting. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned previews; verify `SHA256SUMS` obtained from a trusted channel first.
+SLES 15 can install the `.rpm` with `zypper install`. Release filenames match GitHub Release download names verbatim (so `sha256sum -c SHA256SUMS` works directly on downloaded files), and `1.3.0` sorts strictly above earlier `<= 1.2.0~preview` packages for seamless upgrades. The on-demand activator supports Python 3.6+ (including EL8 `platform-python`). See the [deployment guide](docs/deployment.md#5-预览包的安装升级和移除) for installation, upgrade, removal and the per-distribution test matrix. Packages are unsigned; verify `SHA256SUMS` obtained from a trusted channel first.
 
 After installing, run `/opt/xbridge/check-runtime.sh --desktop auto --real-home` as the desktop user. For remote access, start the system gateway with `sudo systemctl enable --now xbridge-node` and connect to `HOST:14500`. The personal service requires linger and defaults to loopback at `127.0.0.1:14501`. Choose one service per account. Press F8 for connection details, canvas limits and transfer paths.
 
@@ -38,7 +38,7 @@ The packaged gateway and personal service default to Linux login through the ded
 
 For AD accounts, run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` as an administrator to check the gateway and desktop PAM policies. Installations and upgrades check SSSD mappings without changing them by default. With site approval, set `XBRIDGE_SSSD_AD=example.com` on the RPM command to add a missing mapping and restart an active SSSD in the same transaction. See the [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权).
 
-## `v1.3.0-preview` highlights
+## `v1.3.0` highlights
 
 - **`512 KiB` stream-calibrated Stage-2 online auto-compression**: `--compression auto` now selects `LZ4 / Zstd-1 / Zstd-4` online via a causal CPU + network cost model (`XB_AUTO_TIER_COST=1`), combining `<= 1/s` idle isolated `512 KiB` `StreamEncoder` micro-probes with client `Receipt` decode/apply feedback (`6/6` zero-loss hit across `1000 / 100 / 10 Mbit/s` held-out projections; `>= 50 MB/s` LAN hard lock to `LZ4`, seamless low→high→low re-seeding with automatic `ZSTD_STREAM_RESET`); adds `serve --strict-lossless`.
 - **2× smoother strict-lossless dense EDA pipeline over `1.2.0`**: promotes fused Xvfb 32-bpp layer readback (`XB_FAST_LAYER_READ`), `XBL1` `pread64` direct read + `32 MiB` high-water `ImagePool` (`XB_CAPTURE_POOL`), persistent `Lz4WorkerPool`, optional `FEAT_LZ4_FINE_BLOCKS` (`1 << 27`, `256 KiB` min-block `0x61`), `XEDA v3` `encode_append` + `21 KiB` `TileScratch` + balanced 6-band batch unpack, and `O(1)` full-layer buffer swaps. [Dense benchmarks](docs/benchmarks/eda-latency.md): Xvfb readback `10.78 → 3.81–4.13 ms` (`-58%`), pan intervals `42.26 / 34.00 → 17.45 / 16.56 ms` (`72–78 / 84` frames painted), continuous dense zoom interval `113.18 → 47.33 ms` (`16 → 31–33 / 40` frames painted), arrow-key-to-visible `107.95 → 83.95–85.78 ms` (`0` spikes `>200 ms`).
@@ -127,4 +127,4 @@ Third-party code and upstream X.Org patch context retain their own licenses. See
 
 ## Security notice
 
-This preview binary does not yet carry an Authenticode digital signature. For production deployments, validate it together with server TLS fingerprint pinning, DLP policy and your organisation's security requirements.
+This release binary does not yet carry an Authenticode digital signature. For production deployments, validate it together with server TLS fingerprint pinning, DLP policy and your organisation's security requirements.

@@ -67,12 +67,12 @@ COMPAT_BIN = ROOT / 'build' / 'compat' / 'bin'
 EL7_COMPAT_BIN = ROOT / 'build' / 'compat-el7' / 'bin'
 DIST = ROOT / 'dist'
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
-DEB = DIST / f'xbridge_{VERSION}.preview-1_amd64.deb'
-RPM = DIST / f'xbridge-{VERSION}.preview-1.el8.x86_64.rpm'
-RPM_EL7 = DIST / f'xbridge-{VERSION}.preview-1.el7_9.x86_64.rpm'
-TARBALL = DIST / f'X-Bridge-{VERSION}-preview-linux-glibc2.28-x64.tar.gz'
-TARBALL_EL7 = DIST / f'X-Bridge-{VERSION}-preview-linux-rhel7.9-x64.tar.gz'
-WINZIP = DIST / f'X-Bridge-{VERSION}-preview-windows-x64.zip'
+DEB = DIST / f'xbridge_{VERSION}-1_amd64.deb'
+RPM = DIST / f'xbridge-{VERSION}-1.el8.x86_64.rpm'
+RPM_EL7 = DIST / f'xbridge-{VERSION}-1.el7_9.x86_64.rpm'
+TARBALL = DIST / f'X-Bridge-{VERSION}-linux-glibc2.28-x64.tar.gz'
+TARBALL_EL7 = DIST / f'X-Bridge-{VERSION}-linux-rhel7.9-x64.tar.gz'
+WINZIP = DIST / f'X-Bridge-{VERSION}-windows-x64.zip'
 EL7_ALLOWED_NEEDED = {
     'libc.so.6', 'libm.so.6', 'libpthread.so.0', 'libdl.so.2', 'ld-linux-x86-64.so.2',
     'libpixman-1.so.0', 'libxkbfile.so.1', 'libXfont2.so.2', 'libxshmfence.so.1',
@@ -132,10 +132,10 @@ def test_item1_packaging(work: Path) -> None:
     version = sp.check_output([str(COMPAT_BIN / 'xb-server'), '--version'], text=True, timeout=5).split()
     require(version[-1] == VERSION, ('compat xb-server version', version))
 
-    # .deb control metadata: filename uses .preview (#05), control Version keeps ~preview
+    # .deb control metadata (`<ver>-1`, upgrading cleanly over `<= 1.2.0~preview-1`)
     require(DEB.is_file(), f'missing {DEB}')
     deb_version = sp.check_output(['dpkg-deb', '-f', str(DEB), 'Version'], text=True, timeout=30).strip()
-    require(deb_version == f'{VERSION}~preview-1', ('.deb control Version', deb_version))
+    require(deb_version == f'{VERSION}-1', ('.deb control Version', deb_version))
     depends = sp.check_output(['dpkg-deb', '-f', str(DEB), 'Depends'], text=True, timeout=30).strip()
     recommends = sp.check_output(['dpkg-deb', '-f', str(DEB), 'Recommends'], text=True, timeout=30).strip()
     require('libc6 (>= 2.28)' in depends, ('.deb Depends lacks libc6 (>= 2.28)', depends))
@@ -152,7 +152,7 @@ def test_item1_packaging(work: Path) -> None:
     end += (-end) % 8
     main, store, payload_at = rpm_header(data, end)
     require(rpm_string(main, store, 1000) == 'xbridge', 'rpm NAME')
-    require(rpm_string(main, store, 1001) == f'{VERSION}~preview', 'rpm VERSION')
+    require(rpm_string(main, store, 1001) == VERSION, 'rpm VERSION')
     require(rpm_string(main, store, 1125) == 'gzip', 'rpm PAYLOADCOMPRESSOR')
     payload = gzip.decompress(data[payload_at:])
     root = work / 'rpm-root'

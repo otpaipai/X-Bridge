@@ -1,4 +1,4 @@
-X-Bridge Windows x64 开发预览
+X-Bridge Windows x64 发行包
 
 X-Bridge 自有部分按 GPL-3.0-only（GNU 通用公共许可证第 3 版）提供。
 请查阅 LICENSE 和 notices/ 下的第三方声明。
@@ -61,4 +61,4 @@ TLS + PAM 口令登录与 SSH keyboard-interactive / 加密私钥登录均支持
 可在两个解压目录的 BUILD.txt 内核对 source sha256 是否一致。
 
 详细配置见 docs/deployment.md。xb-client.exe 和 xb-replay.exe 用于脚本及离线核对。
-请配合相同构建版本的 X-Bridge 服务端使用。本预览版二进制尚未附加 Authenticode 数字签名；生产环境部署请配合服务端 TLS 指纹校验、DLP 策略与组织安全规范验收。
+请配合相同构建版本的 X-Bridge 服务端使用。本发行版二进制尚未附加 Authenticode 数字签名；生产环境部署请配合服务端 TLS 指纹校验、DLP 策略与组织安全规范验收。

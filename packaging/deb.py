@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'packaging/assets'
 OUT = ROOT / 'dist'
 DEFAULT_VERSION = '1.3.0'
-DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}~preview-1'
+DEFAULT_DEB_VERSION = f'{DEFAULT_VERSION}-1'
 
 # Runtime dependencies for the glibc 2.28 universal build (Debian 10+/Ubuntu 20.04+).
 # libssl is added only when the shipped Xvfb really links libcrypto (see xvfb_needed()).
@@ -97,11 +97,11 @@ def source_date_epoch(override: int | None = None, recorded: str | None = None) 
 
 
 VERSION = _resolve_version()
-DEB_VERSION = f'{VERSION}~preview-1'
+DEB_VERSION = f'{VERSION}-1'
 DEB_NAME = asset_filename_for(DEB_VERSION)
-LINUX_TAR = OUT / f'X-Bridge-{VERSION}-preview{LEGACY_TAR_SUFFIX}.tar.gz'
-COMPAT_TAR = OUT / f'X-Bridge-{VERSION}-preview{COMPAT_TAR_SUFFIX}.tar.gz'
-EL7_TAR = OUT / f'X-Bridge-{VERSION}-preview{EL7_TAR_SUFFIX}.tar.gz'
+LINUX_TAR = OUT / f'X-Bridge-{VERSION}{LEGACY_TAR_SUFFIX}.tar.gz'
+COMPAT_TAR = OUT / f'X-Bridge-{VERSION}{COMPAT_TAR_SUFFIX}.tar.gz'
+EL7_TAR = OUT / f'X-Bridge-{VERSION}{EL7_TAR_SUFFIX}.tar.gz'
 
 
 def copy_asset(src: Path, dest: Path, mode: int) -> None:

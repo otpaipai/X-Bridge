@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **中文**
 
-> **v1.3.0-preview** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面（`XBR2` 协议）
+> **v1.3.0** · 面向 Linux EDA / CAD / HPC 工作负载的无损 X11 远程桌面（`XBR2` 协议）
 
 ## 核心价值
 
@@ -11,7 +11,7 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 - 渲染端是定制 `Xvfb`（捕获 X11 绘制语义，不依赖 GPU），服务端为 Rust。
 - 客户端有 Win32 图形查看器 `xb-viewer.exe` 和命令行 `xb-client`。
 - 原生直连默认在同一端口监听 **TCP/TLS 1.3** 和 **[QUIC/UDP](crates/transport/QUIC.md)**。Windows 启动器自动优先 QUIC，UDP 无响应时回退 TCP。两者与 **SSH** 子系统共用同一套会话。`1.1.x` 服务端需手动追加 `--quic` 才监听 UDP，新客户端会自动回退 TCP；跨主机使用 QUIC 请按站点策略放行 `14500/udp`。
-- **不兼容 RFB（VNC）、Xpra、历史 `XBR1`（`0.9.x` 及更早）、`v1.0.0`（`0x7fffff`）或 `v1.1.0`（`0xffffff`）能力基线**：`v1.3.0-preview` 在 **`XBR2`**（`VERSION = 2`）上保持 **`MIN_COMPAT_FEATURES = 0x1ffffff`**（与 `v1.1.1`/`v1.1.2`/`v1.2.0` 互通），完整 `NEGOTIATE = 0xfffffff`；新增可选位（`25`/`26`/`27`）仅在双方支持时启用。升级自 `1.1.0` 及更早版本时请配套更新两端与网关（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
+- **不兼容 RFB（VNC）、Xpra、历史 `XBR1`（`0.9.x` 及更早）、`v1.0.0`（`0x7fffff`）或 `v1.1.0`（`0xffffff`）能力基线**：`v1.3.0` 在 **`XBR2`**（`VERSION = 2`）上保持 **`MIN_COMPAT_FEATURES = 0x1ffffff`**（与 `v1.1.1`/`v1.1.2`/`v1.2.0` 互通），完整 `NEGOTIATE = 0xfffffff`；新增可选位（`25`/`26`/`27`）仅在双方支持时启用。升级自 `1.1.0` 及更早版本时请配套更新两端与网关（升级说明见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)）。
 
 ## 一条命令安装
 
@@ -19,16 +19,16 @@ X-Bridge 以 **ThinX X11 语义** 与 **XEDA 瓦片** 编码为 Linux 上的 EDA
 
 | 目标 | 包 | 安装 |
 |---|---|---|
-| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.3.0.preview-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.3.0.preview-1.el8.x86_64.rpm` |
-| RHEL / CentOS 7.9（专用） | `xbridge-1.3.0.preview-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.3.0.preview-1.el7_9.x86_64.rpm` |
-| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.3.0.preview-1_amd64.deb` | `sudo apt install ./xbridge_1.3.0.preview-1_amd64.deb` |
-| 通用 Linux（便携，glibc 2.28+） | `X-Bridge-1.3.0-preview-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| RHEL / CentOS 7.9（便携，glibc 2.17） | `X-Bridge-1.3.0-preview-linux-rhel7.9-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
-| Windows x64 | `X-Bridge-1.3.0-preview-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
+| RHEL / Rocky / AlmaLinux 8 与 9 | `xbridge-1.3.0-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.3.0-1.el8.x86_64.rpm` |
+| RHEL / CentOS 7.9（专用） | `xbridge-1.3.0-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.3.0-1.el7_9.x86_64.rpm` |
+| Debian 11+ / Ubuntu 20.04–26.04 | `xbridge_1.3.0-1_amd64.deb` | `sudo apt install ./xbridge_1.3.0-1_amd64.deb` |
+| 通用 Linux（便携，glibc 2.28+） | `X-Bridge-1.3.0-linux-glibc2.28-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| RHEL / CentOS 7.9（便携，glibc 2.17） | `X-Bridge-1.3.0-linux-rhel7.9-x64.tar.gz` | 解压后 `./check-runtime.sh`，无需安装服务 |
+| Windows x64 | `X-Bridge-1.3.0-windows-x64.zip` | 解压后运行 `xb-viewer.exe` |
 
-Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_1.3.0.preview-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
+Ubuntu / Debian 默认安装包含 XFCE、中文字体和输入法等推荐组件。已有站点桌面可用 `sudo apt install --no-install-recommends ./xbridge_1.3.0-1_amd64.deb`，按需补装终端或桌面。共享节点建议由管理员配置系统网关，多人分别运行个人服务需要使用不同监听端口或仅用 SSH。
 
-SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.preview`（与 GitHub Release 下载名完全一致，可直接 `sha256sum -c SHA256SUMS` 校验），包内 Debian/RPM 元数据保留 `~preview` 以保证正确排序。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。预览包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
+SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名与 GitHub Release 下载名完全一致（可直接 `sha256sum -c SHA256SUMS` 校验），`1.3.0` 正式版包版本高于历史 `<= 1.2.0~preview` 预览包，可直接平滑升级。按需激活脚本兼容 Python 3.6+（含 EL8 `platform-python`）。安装、升级、移除与各发行版实测范围见[部署说明](docs/deployment.md#5-预览包的安装升级和移除)。发行包未签名，请先核对从可信渠道获得的 `SHA256SUMS`。
 
 安装后用目标账号执行 `/opt/xbridge/check-runtime.sh --desktop auto --real-home`。远程直连推荐系统网关，管理员执行 `sudo systemctl enable --now xbridge-node` 后连接 `HOST:14500`。个人服务需要 Linger，默认只监听服务器回环地址 `127.0.0.1:14501`。同一账号请选择[一种服务](docs/deployment.md#安装-deb-或-rpm-后先选一个入口)。按 F8 查看连接状态、桌面尺寸上限和文件路径。
 
@@ -36,7 +36,7 @@ SLES 15 可用 `zypper install` 安装 `.rpm`。发布文件名统一使用 `.pr
 
 AD 域账号首次原生直连前，管理员可运行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 核对网关和桌面权限。安装或升级时默认只读检查 SSSD 的 PAM 服务映射。经站点批准，管理员可在 RPM 安装命令中设置 `XBRIDGE_SSSD_AD=域名`，一次补齐缺失映射并重启运行中的 SSSD。详见[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)。
 
-## `v1.3.0-preview` 亮点
+## `v1.3.0` 亮点
 
 - **`512 KiB` 流式窗口校准与第二阶段在线自动选档**：`--compression auto` 默认启用在线算力-带宽代价模型（`XB_AUTO_TIER_COST=1`），通过每秒至多 1 次的空闲隔离 `512 KiB` `StreamEncoder` 微探针与客户端 `Receipt` 耗时反馈实时评估 `LZ4 / Zstd-1 / Zstd-4`（`1000 / 100 / 10 Mbit/s` 留出集 `6/6` 零损失命中；`>= 50 MB/s` 局域网硬锁 `LZ4`，低→高→低无缝重选档并自动发送 `ZSTD_STREAM_RESET`）；新增 `serve --strict-lossless` 纯无损零预览开关。
 - **密集版图全链路无损提速（较 `1.2.0` 帧率翻倍）**：默认开启定制 Xvfb 32-bpp 图层合并读回（`XB_FAST_LAYER_READ`）、`XBL1` `pread64` 直读与 `32 MiB` 高水位 `ImagePool`（`XB_CAPTURE_POOL`）、常驻 `Lz4WorkerPool` 与可选细粒度分块 `FEAT_LZ4_FINE_BLOCKS`（`1 << 27`，`256 KiB` 最小块 `0x61`）、`XEDA v3` `encode_append` 直写追加 + `21 KiB` `TileScratch` + 均衡 6 带批解包及 `O(1)` 整层缓冲交换。[密集版图实测](docs/benchmarks/eda-latency.md)：Xvfb 读回 `10.78 → 3.81–4.13 ms`（`-58%`），双缓冲/自拷贝平移间隔 `42.26 / 34.00 → 17.45 / 16.56 ms`（绘制 `72–78 / 84` 帧），全视口连续缩放间隔 `113.18 → 47.33 ms`（绘制 `16 → 31–33 / 40` 帧），方向键可见 `107.95 → 83.95–85.78 ms`（`>200 ms` 尖峰清零）。
@@ -125,4 +125,4 @@ X-Bridge 自有部分按 **[GNU 通用公共许可证第 3 版（仅第 3 版，
 
 ## 安全声明
 
-本预览版二进制尚未附加 Authenticode 数字签名；生产环境部署请配合服务端 TLS 指纹校验、DLP 策略与组织安全规范验收。
+本发行版二进制尚未附加 Authenticode 数字签名；生产环境部署请配合服务端 TLS 指纹校验、DLP 策略与组织安全规范验收。

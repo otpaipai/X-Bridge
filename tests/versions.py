@@ -28,8 +28,10 @@ def identify(root):
     build=(root/'BUILD.txt').read_text().splitlines()
     source=build[-1].split()[-1]
     require(re.fullmatch('[0-9a-f]{64}',source),'invalid build digest')
-    name,version,kind=build[0].split()
-    require((name,kind)==('X-Bridge','preview'),'invalid package')
+    parts=build[0].split()
+    require(len(parts) in (2,3) and parts[0]=='X-Bridge' and (len(parts)==2 or parts[2]=='preview'),
+            'invalid package')
+    version=parts[1]
     for program in ('xb-client','xb-server'):
         output=sp.check_output([root/program,'--version'],text=True,timeout=5)
         require(output.strip()==f'{program} {version}','version mismatch within package')

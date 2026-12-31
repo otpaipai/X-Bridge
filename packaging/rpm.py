@@ -32,14 +32,12 @@ deb = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(deb)
 
 NAME = 'xbridge'
-VERSION = f'{deb.VERSION}~preview'
+VERSION = deb.VERSION
 RELEASE = '1.el8'
 EVR = f'{VERSION}-{RELEASE}'
 RELEASE_EL7 = '1.el7_9'
 EVR_EL7 = f'{VERSION}-{RELEASE_EL7}'
 ARCH = 'x86_64'
-# Keep `~preview` inside RPM header VERSION/EVR for proper sorting while using
-# `.preview` in the filename so GitHub Release downloads match SHA256SUMS verbatim.
 RPM_NAME = f"{NAME}-{EVR.replace('~', '.')}.{ARCH}.rpm"
 RPM_NAME_EL7 = f"{NAME}-{EVR_EL7.replace('~', '.')}.{ARCH}.rpm"
 SUMMARY = 'Lossless X11 remote desktop server and client for EDA and HPC'

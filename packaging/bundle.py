@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build preview bundles from explicit inputs, never from a whole build tree."""
+"""Build release bundles from explicit inputs, never from a whole build tree."""
 import gzip
 import hashlib
 import io
@@ -35,7 +35,7 @@ def _resolve_version():
 
 
 VERSION=_resolve_version()
-PREFIX=f'X-Bridge-{VERSION}-preview'
+PREFIX=f'X-Bridge-{VERSION}'
 APACHE=Path('/usr/share/common-licenses/Apache-2.0')
 
 
@@ -178,7 +178,7 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch,el7=False):
             entries['systemd/'+name]=(ROOT/'packaging/assets/systemd'/systemd_dir/name).read_bytes()
         for name in ('xb-server','xb-client','xb-restart-self','xb-replay'):
             raw=(ROOT/'packaging/assets/man'/f'{name}.1').read_text(encoding='utf-8')
-            entries[f'man/man1/{name}.1']=raw.replace('@VERSION@',f'{VERSION}-preview').encode('utf-8')
+            entries[f'man/man1/{name}.1']=raw.replace('@VERSION@',VERSION).encode('utf-8')
     documentation(entries)
     sources=[ROOT/'Cargo.toml',ROOT/'Cargo.lock']
     for base in ['client','server','crates','xserver']:
@@ -186,7 +186,7 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch,el7=False):
     fingerprint=sha(''.join(f'{sha(p.read_bytes())}  {p.relative_to(ROOT)}\n'
                             for p in sorted(sources)).encode())
     target=platform+(' glibc-2.17-rhel7.9' if (compat and el7) else (' glibc-2.28-compat' if compat else ''))
-    entries['BUILD.txt']=(f'X-Bridge {VERSION} preview\n{target}\n'+command('rustc','--version')+
+    entries['BUILD.txt']=(f'X-Bridge {VERSION}\n{target}\n'+command('rustc','--version')+
                           '\n'+command('cargo','--version')+f'\nSOURCE_DATE_EPOCH={epoch}\nsource sha256 '+fingerprint+'\n').encode()
     entries['SHA256SUMS']=''.join(f'{sha(entries[n])}  {n}\n' for n in sorted(entries)).encode()
     for name,data in entries.items():

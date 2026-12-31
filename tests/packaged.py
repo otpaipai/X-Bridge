@@ -130,17 +130,17 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
 
     deb_mod=load_deb_module()
     expected_version=deb_mod.VERSION
-    require(deb_mod.DEB_VERSION==f'{expected_version}~preview-1',
-            f'expected {expected_version}~preview-1 deb version, got {deb_mod.DEB_VERSION}')
-    require(deb_mod.DEB_NAME==f'xbridge_{expected_version}.preview-1_amd64.deb',
-            f'expected GitHub-safe .preview deb filename, got {deb_mod.DEB_NAME}')
+    require(deb_mod.DEB_VERSION==f'{expected_version}-1',
+            f'expected {expected_version}-1 deb version, got {deb_mod.DEB_VERSION}')
+    require(deb_mod.DEB_NAME==f'xbridge_{expected_version}-1_amd64.deb',
+            f'expected GitHub-safe deb filename, got {deb_mod.DEB_NAME}')
 
     tar_version=linux_archive.name.removeprefix('X-Bridge-')
-    for suffix in ('-preview-linux-glibc2.28-x64.tar.gz','-preview-ubuntu-26.04-x64.tar.gz'):
+    for suffix in ('-linux-glibc2.28-x64.tar.gz','-ubuntu-26.04-x64.tar.gz'):
         tar_version=tar_version.removesuffix(suffix)
     require(tar_version==expected_version,
             f'expected {expected_version} Linux archive matching Cargo.toml, got {linux_archive.name}')
-    candidate_deb=dist/deb_mod.asset_filename_for(f'{tar_version}~preview-1')
+    candidate_deb=dist/deb_mod.asset_filename_for(f'{tar_version}-1')
     require(candidate_deb.is_file(),f'missing {candidate_deb} in {dist} (refusing to reuse stale package)')
 
     deb_root=work/'deb-root'
@@ -235,10 +235,10 @@ def verify_deb_package(dist,work,linux_archive,extracted_linux):
         got=sp.run(['bash','-c',probe],stdout=sp.PIPE,stderr=sp.PIPE,universal_newlines=True,check=True).stdout.splitlines()
         require(got==expected,(var_name,got,expected))
 
-    # Verify internal DEBIAN/control Version keeps ~preview while filename uses .preview (#05).
+    # Verify internal DEBIAN/control Version matches release `<ver>-1`.
     deb_meta_ver=sp.check_output(['dpkg-deb','-f',str(candidate_deb),'Version'],text=True,timeout=15).strip()
-    require(deb_meta_ver==f'{tar_version}~preview-1',
-            f'expected control Version {tar_version}~preview-1, got {deb_meta_ver}')
+    require(deb_meta_ver==f'{tar_version}-1',
+            f'expected control Version {tar_version}-1, got {deb_meta_ver}')
     # P0-6 & P1-14: Complete headless Xvfb & Mesa llvmpipe runtime dependencies
     control_txt=(deb_ctrl/'control').read_text()
     depends_line=next((ln for ln in control_txt.splitlines() if ln.startswith('Depends:')),'')
@@ -294,8 +294,8 @@ def verify_rpm_package(dist,work,linux_archive,extracted_linux):
         require(rules==expected, f'unexpected remote PAM rules in {name}: {rules}')
     rebuilt=rpm_mod.build_rpm(linux_tar=linux_archive,out_dir=work/'rebuilt-rpm',epoch=epoch)
     require(candidate.read_bytes()==rebuilt.read_bytes(),'.rpm differs from its deterministic rebuild')
-    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el8.x86_64.rpm','unexpected .rpm name')
-    require(rpm_mod.VERSION==rpm_mod.deb.VERSION+'~preview','unexpected internal .rpm VERSION')
+    require(rpm_mod.RPM_NAME=='xbridge-'+rpm_mod.deb.VERSION+'-1.el8.x86_64.rpm','unexpected .rpm name')
+    require(rpm_mod.VERSION==rpm_mod.deb.VERSION,'unexpected internal .rpm VERSION')
     data=candidate.read_bytes()
     require(data[:4]==bytes.fromhex('edabeedb'),'.rpm lead magic')
     _,_,end=rpm_mod.parse_header(data,96,rpm_mod.REGION_SIG)
@@ -352,7 +352,7 @@ def verify_el7_rpm_package(dist,work,el7_archive,extracted_el7):
         require(rules==expected, f'unexpected remote PAM rules in EL7 {name}: {rules}')
     rebuilt=rpm_mod.build_rpm(linux_tar=el7_archive,out_dir=work/'rebuilt-rpm-el7',epoch=epoch,el7=True)
     require(candidate.read_bytes()==rebuilt.read_bytes(),'.el7_9.rpm differs from its deterministic rebuild')
-    require(rpm_mod.RPM_NAME_EL7=='xbridge-'+rpm_mod.deb.VERSION+'.preview-1.el7_9.x86_64.rpm',
+    require(rpm_mod.RPM_NAME_EL7=='xbridge-'+rpm_mod.deb.VERSION+'-1.el7_9.x86_64.rpm',
             'unexpected .el7_9.rpm name')
     data=candidate.read_bytes()
     _,_,end=rpm_mod.parse_header(data,96,rpm_mod.REGION_SIG)
@@ -391,7 +391,7 @@ def main():
     deb=load_deb_module()
     rpm=load_module('xbridge_rpm',ROOT/'packaging/rpm.py')
     expected={(deb.LINUX_TAR if args.native else deb.COMPAT_TAR).name,
-              f'X-Bridge-{deb.VERSION}-preview-windows-x64.zip'}
+              f'X-Bridge-{deb.VERSION}-windows-x64.zip'}
     if not args.native:
         expected.add(deb.EL7_TAR.name)
     packages=set() if args.native else {deb.DEB_NAME,rpm.RPM_NAME,rpm.RPM_NAME_EL7}

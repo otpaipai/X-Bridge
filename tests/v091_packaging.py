@@ -121,12 +121,13 @@ def test_github_safe_preview_filenames_and_defaults() -> None:
 
     ver = deb.VERSION
     assert ver == bundle.VERSION
-    assert '~' not in deb.DEB_NAME and deb.DEB_NAME == f'xbridge_{ver}.preview-1_amd64.deb'
-    assert deb.DEB_VERSION == f'{ver}~preview-1'
-    assert '~' not in rpm.RPM_NAME and rpm.RPM_NAME == f'xbridge-{ver}.preview-1.el8.x86_64.rpm'
-    assert rpm.VERSION == f'{ver}~preview' and rpm.EVR == f'{ver}~preview-1.el8'
-    assert '~' not in rpm.RPM_NAME_EL7 and rpm.RPM_NAME_EL7 == f'xbridge-{ver}.preview-1.el7_9.x86_64.rpm'
-    assert rpm.EVR_EL7 == f'{ver}~preview-1.el7_9'
+    assert '~' not in deb.DEB_NAME and deb.DEB_NAME == f'xbridge_{ver}-1_amd64.deb'
+    assert deb.DEB_VERSION == f'{ver}-1'
+    assert deb.asset_filename_for('1.2.0~preview-1') == 'xbridge_1.2.0.preview-1_amd64.deb'
+    assert '~' not in rpm.RPM_NAME and rpm.RPM_NAME == f'xbridge-{ver}-1.el8.x86_64.rpm'
+    assert rpm.VERSION == ver and rpm.EVR == f'{ver}-1.el8'
+    assert '~' not in rpm.RPM_NAME_EL7 and rpm.RPM_NAME_EL7 == f'xbridge-{ver}-1.el7_9.x86_64.rpm'
+    assert rpm.EVR_EL7 == f'{ver}-1.el7_9'
     assert bundle.zip_date_time(0) == (1980, 1, 1, 0, 0, 0)
     assert bundle.zip_date_time(1798601044)[:3] == (2026, 12, 30)
 
@@ -953,7 +954,7 @@ def test_el7_rpm_and_activator_state_dir() -> None:
             raise AssertionError('ensure_user_state_dir must reject symlinks')
 
         # Build and verify a synthetic .el7_9.x86_64.rpm.
-        tar = root / f'X-Bridge-{rpm_mod.deb.VERSION}-preview-linux-rhel7.9-x64.tar.gz'
+        tar = root / f'X-Bridge-{rpm_mod.deb.VERSION}-linux-rhel7.9-x64.tar.gz'
         stem = tar.name.removesuffix('.tar.gz')
         with tarfile.open(tar, 'w:gz') as archive:
             entries = {
