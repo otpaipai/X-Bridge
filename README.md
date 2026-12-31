@@ -84,7 +84,7 @@ sudo systemctl enable --now xbridge-node
 - **AD / SSSD 域账号授权**：首次直连前管理员可执行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 预检 PAM 策略；经站点批准可在安装 RPM 时传入 `XBRIDGE_SSSD_AD=域名` 自动补齐远程交互映射，详见[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)。
 
 > [!NOTE]
-> **协议互通与平滑升级说明**：X-Bridge 使用自研 **`XBR2`** 协议（不兼容 RFB/VNC、Xpra、旧版 `XBR1` 或 `v1.0.0`/`v1.1.0`）。`v1.3.0` 正式版包版本严格高于历史 `<= 1.2.0~preview` 预览包，且保持 `MIN_COMPAT_FEATURES = 0x1ffffff`（与 `v1.1.1` / `v1.1.2` / `v1.2.0` 线级互通，新增位 `25`/`26`/`27` 按对端能力自动协商）。跨主机使用原生 QUIC 请放行 **`14500/udp`**（仅放行 TCP 时客户端会在 500 ms 内自动无感回退 TCP）。详见[部署说明第 5 节](docs/deployment.md#5-预览包的安装升级和移除)。
+> **开发分支使用 XBR3**。客户端、网关与会话服务需要使用配套构建。已发布的 `v1.3.0` 使用 `XBR2`，与本分支不互通。原生 QUIC 使用 `14500/udp`，自动模式在 UDP 不可用时可回退 TCP。详见[协议说明](docs/protocol.md)和[部署指南](docs/deployment.md)。
 
 ---
 
@@ -153,7 +153,7 @@ python3 tests/packaged.py                   # 归档清单、许可证、符号�
 
 ## 文档与基准报告
 
-- **核心设计文档**：[部署与运维指南](docs/deployment.md) · [系统架构](docs/architecture.md) · [`XBR2` 协议规范](docs/protocol.md) · [原生双监听与 QUIC](crates/transport/QUIC.md) · [权属与依赖审计](docs/license-audit.md) · [演进计划](PLAN.md#12-首轮开发任务)
+- **核心设计文档**：[部署与运维指南](docs/deployment.md) · [系统架构](docs/architecture.md) · [`XBR3` 协议规范](docs/protocol.md) · [原生双监听与 QUIC](crates/transport/QUIC.md) · [权属与依赖审计](docs/license-audit.md) · [演进计划](PLAN.md#12-首轮开发任务)
 - **重型 EDA 与版图实测**：
   - [`W0–W2` 密集版图低延迟与在线自动选档实测 (`v1.3.0`)](docs/benchmarks/eda-latency.md) · [巨幅版图图层平移与分块并行实测 (`v1.2.0`)](docs/benchmarks/eda-heavy.md)
   - [Virtuoso 版图测试](docs/benchmarks/virtuoso.md) · [真实版图平移与缩放](docs/benchmarks/virtuoso-motion.md) · [选区与高亮](docs/benchmarks/virtuoso-selection.md) · [应用退出清理](docs/benchmarks/virtuoso-exit.md)
