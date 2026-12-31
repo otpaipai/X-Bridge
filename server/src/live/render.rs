@@ -31,7 +31,8 @@ use xb_protocol::{
     Packet, ROOT, Rect, Size, Stamp, check_frame_body_limit, estimate_op_body_bytes,
     live::{
         AssistNotice, Compression, CursorShape, Input, LiveCodecScratch, RateEstimator,
-        encode_live_streaming_with_scratch, encode_preview_live_with_scratch, idle,
+        encode_live_slice_streaming_with_scratch, encode_live_streaming_with_scratch,
+        encode_preview_live_with_scratch, idle,
     },
 };
 use xb_raster::{DeltaStats, Desktop, downsample_2x2_box};
@@ -72,6 +73,7 @@ impl LeaseRef {
 
 pub(super) struct Update {
     pub preview: Option<Packet>,
+    pub slices: Vec<Packet>,
     pub image: Packet,
     pub cursor: Option<Packet>,
     pub assist: Option<Packet>,
@@ -84,6 +86,7 @@ impl Update {
     pub fn idle(previous: Stamp) -> Self {
         Self {
             preview: None,
+            slices: Vec::new(),
             image: idle(previous),
             cursor: None,
             assist: None,
@@ -104,7 +107,11 @@ impl Update {
     }
 
     pub fn bytes(&self) -> usize {
-        Self::packet_wire_bytes(&self.image)
+        self.slices
+            .iter()
+            .map(Self::packet_wire_bytes)
+            .sum::<usize>()
+            + Self::packet_wire_bytes(&self.image)
             + self.preview.as_ref().map_or(0, Self::packet_wire_bytes)
             + self.cursor.as_ref().map_or(0, Self::packet_wire_bytes)
             + self.assist.as_ref().map_or(0, Self::packet_wire_bytes)
@@ -126,6 +133,9 @@ impl Update {
             }
             // Best-effort ephemeral overlay: skip cleanly on busy TCP or legacy single-stream.
             let _ = writer.send_ephemeral_preview(preview).await?;
+        }
+        for slice in &self.slices {
+            writer.send(slice).await?;
         }
         writer.send(&self.image).await
     }
@@ -1200,6 +1210,7 @@ struct RenderCore {
     shadow: Option<Desktop>,
     scroll: bool,
     layer_copy: bool,
+    slices_enabled: bool,
     layer: Option<Underlay>,
     image_cache: Option<ResidualCache>,
     image_pool: Option<xb_capture::ImagePool>,
@@ -1240,6 +1251,8 @@ impl Renderer {
         let transport = core.stats.as_ref().map(stats::Observer::transport);
         core.max_body = (neg.max_body as usize).min(MAX_BODY);
         core.layer_copy = neg.has(xb_protocol::control::FEAT_LAYER_COPY);
+        core.slices_enabled = neg.has(xb_protocol::control::FEAT_XBR3_SLICES)
+            && crate::display::env_flag_enabled("XB_XBR3_SLICES", true);
         core.codec_scratch.set_encode_timing(wants_flow);
         core.codec_scratch
             .set_lz4_blocks(neg.has(xb_protocol::control::FEAT_LZ4_BLOCKS));
@@ -1336,6 +1349,151 @@ impl Renderer {
     }
 }
 
+const SLICE_TRIGGER_RAW_BYTES: usize = 2 * 1024 * 1024;
+const SLICE_TARGET_RAW_BYTES: usize = 1536 * 1024;
+const SLICE_BAND_ROWS: u32 = 256;
+const SLICE_MIN_TAIL_ROWS: u32 = 128;
+
+fn split_frame_into_slices(frame: &Frame) -> Option<Vec<Frame>> {
+    if frame.ops.is_empty() {
+        return None;
+    }
+    let mut total_est = 0usize;
+    for op in &frame.ops {
+        total_est = total_est.saturating_add(estimate_op_body_bytes(op).ok()?);
+    }
+    if total_est < SLICE_TRIGGER_RAW_BYTES {
+        return None;
+    }
+
+    let mut slices: Vec<Frame> = Vec::with_capacity(total_est.div_ceil(SLICE_TARGET_RAW_BYTES) + 1);
+    let mut cur_ops: Vec<Op> = Vec::new();
+    let mut cur_bytes = 0usize;
+    let flush = |slices: &mut Vec<Frame>, cur_ops: &mut Vec<Op>, cur_bytes: &mut usize| {
+        if !cur_ops.is_empty() {
+            slices.push(Frame {
+                stamp: frame.stamp,
+                base: frame.base,
+                size: frame.size,
+                ops: std::mem::take(cur_ops),
+            });
+            *cur_bytes = 0;
+        }
+    };
+
+    for op in &frame.ops {
+        match op {
+            Op::Patch { dst, rect, bgra }
+                if rect.size.h >= SLICE_BAND_ROWS + SLICE_MIN_TAIL_ROWS
+                    && bgra.len() >= 512 * 1024 =>
+            {
+                let row_bytes = rect.size.w as usize * 4;
+                if row_bytes == 0 || bgra.len() != row_bytes * rect.size.h as usize {
+                    let est = estimate_op_body_bytes(op).ok()?;
+                    if !cur_ops.is_empty() && cur_bytes + est > SLICE_TARGET_RAW_BYTES {
+                        flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                    }
+                    cur_ops.push(op.clone());
+                    cur_bytes = cur_bytes.saturating_add(est);
+                    continue;
+                }
+                let mut y_off = 0u32;
+                while y_off < rect.size.h {
+                    let rem = rect.size.h - y_off;
+                    let band_h = if rem < SLICE_BAND_ROWS + SLICE_MIN_TAIL_ROWS {
+                        rem
+                    } else {
+                        SLICE_BAND_ROWS
+                    };
+                    let start = y_off as usize * row_bytes;
+                    let end = (y_off + band_h) as usize * row_bytes;
+                    let band_len = end - start;
+                    if !cur_ops.is_empty() && cur_bytes + band_len > SLICE_TARGET_RAW_BYTES {
+                        flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                    }
+                    cur_ops.push(Op::Patch {
+                        dst: *dst,
+                        rect: Rect {
+                            x: rect.x,
+                            y: rect.y + y_off as i32,
+                            size: Size {
+                                w: rect.size.w,
+                                h: band_h,
+                            },
+                        },
+                        bgra: bgra[start..end].to_vec(),
+                    });
+                    cur_bytes = cur_bytes.saturating_add(band_len);
+                    if cur_bytes >= SLICE_TARGET_RAW_BYTES {
+                        flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                    }
+                    y_off += band_h;
+                }
+            }
+            Op::UpdateLayer { layer, rect, data }
+                if rect.size.h >= SLICE_BAND_ROWS + SLICE_MIN_TAIL_ROWS
+                    && data.len() >= 512 * 1024 =>
+            {
+                let row_bytes = rect.size.w as usize * 4;
+                if row_bytes == 0 || data.len() != row_bytes * rect.size.h as usize {
+                    let est = estimate_op_body_bytes(op).ok()?;
+                    if !cur_ops.is_empty() && cur_bytes + est > SLICE_TARGET_RAW_BYTES {
+                        flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                    }
+                    cur_ops.push(op.clone());
+                    cur_bytes = cur_bytes.saturating_add(est);
+                    continue;
+                }
+                let mut y_off = 0u32;
+                while y_off < rect.size.h {
+                    let rem = rect.size.h - y_off;
+                    let band_h = if rem < SLICE_BAND_ROWS + SLICE_MIN_TAIL_ROWS {
+                        rem
+                    } else {
+                        SLICE_BAND_ROWS
+                    };
+                    let start = y_off as usize * row_bytes;
+                    let end = (y_off + band_h) as usize * row_bytes;
+                    let band_len = end - start;
+                    if !cur_ops.is_empty() && cur_bytes + band_len > SLICE_TARGET_RAW_BYTES {
+                        flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                    }
+                    cur_ops.push(Op::UpdateLayer {
+                        layer: *layer,
+                        rect: Rect {
+                            x: rect.x,
+                            y: rect.y + y_off as i32,
+                            size: Size {
+                                w: rect.size.w,
+                                h: band_h,
+                            },
+                        },
+                        data: data[start..end].to_vec(),
+                    });
+                    cur_bytes = cur_bytes.saturating_add(band_len);
+                    if cur_bytes >= SLICE_TARGET_RAW_BYTES {
+                        flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                    }
+                    y_off += band_h;
+                }
+            }
+            _ => {
+                let est = estimate_op_body_bytes(op).ok()?;
+                if !cur_ops.is_empty() && cur_bytes + est > SLICE_TARGET_RAW_BYTES {
+                    flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                }
+                cur_ops.push(op.clone());
+                cur_bytes = cur_bytes.saturating_add(est);
+                if cur_bytes >= SLICE_TARGET_RAW_BYTES {
+                    flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+                }
+            }
+        }
+    }
+    flush(&mut slices, &mut cur_ops, &mut cur_bytes);
+    (slices.len() >= 2).then_some(slices)
+}
+
 impl RenderCore {
     fn new(
         epoch: u64,
@@ -1388,6 +1546,7 @@ impl RenderCore {
             merge_moves: options.merge_moves,
             scroll: options.scroll,
             layer_copy: false,
+            slices_enabled: false,
             xeda: options.xeda,
             compression: options.compression,
             auto_cost_selection,
@@ -1509,10 +1668,11 @@ impl RenderCore {
                         false,
                     )
                 } else {
+                    let slices_body: usize = update.slices.iter().map(|p| p.body.len()).sum();
                     (
                         self.costs.raw_bytes,
-                        update.image.body.len(),
-                        aux_wire,
+                        slices_body + update.image.body.len(),
+                        aux_wire + update.slices.len() * HEADER,
                         !flow.congested && flow.deferred == 0 && flow.pending == 0,
                     )
                 };
@@ -1559,11 +1719,52 @@ impl RenderCore {
         Ok(pkt)
     }
 
+    fn encode_reliable_slices(&mut self, frame: &Frame) -> Result<(Vec<Packet>, Packet)> {
+        if self.slices_enabled
+            && let Some(slice_frames) = split_frame_into_slices(frame)
+        {
+            self.pending_split_snapshot = None;
+            let tier = self.snapshot_update_compression().0;
+            let first_reset = std::mem::take(&mut self.stream_reset_pending) || frame.base == 0;
+            let total = slice_frames.len();
+            let mut slices = Vec::with_capacity(total.saturating_sub(1));
+            for (idx, sf) in slice_frames.iter().enumerate() {
+                let tag = if idx + 1 == total {
+                    xb_protocol::FRAME
+                } else {
+                    xb_protocol::FRAME_SLICE
+                };
+                let force_reset = idx == 0 && first_reset;
+                match encode_live_slice_streaming_with_scratch(
+                    tag,
+                    sf,
+                    self.xeda,
+                    tier,
+                    force_reset,
+                    &mut self.codec_scratch,
+                ) {
+                    Ok(pkt) => {
+                        self.record_encode_times();
+                        if idx + 1 == total {
+                            return Ok((slices, pkt));
+                        }
+                        slices.push(pkt);
+                    }
+                    Err(err) => {
+                        self.stream_reset_pending = true;
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
+        Ok((Vec::new(), self.encode_reliable_frame(frame)?))
+    }
+
     fn encode_update_packets(
         &mut self,
         frame: &Frame,
         ephemeral_preview: bool,
-    ) -> Result<(Option<Packet>, Packet)> {
+    ) -> Result<(Option<Packet>, Vec<Packet>, Packet)> {
         self.pending_split_snapshot = None;
         let is_pure_preview = frame.base != 0
             && !frame.ops.is_empty()
@@ -1581,9 +1782,14 @@ impl RenderCore {
                 size: frame.size,
                 ops: Vec::new(),
             };
-            return Ok((Some(preview_pkt), self.encode_reliable_frame(&marker)?));
+            return Ok((
+                Some(preview_pkt),
+                Vec::new(),
+                self.encode_reliable_frame(&marker)?,
+            ));
         }
-        Ok((None, self.encode_reliable_frame(frame)?))
+        let (slices, image) = self.encode_reliable_slices(frame)?;
+        Ok((None, slices, image))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1903,18 +2109,19 @@ impl RenderCore {
                 s.planned(delta, moves::Stats::default())?;
             }
             ensure!(!stop.load(Ordering::Acquire), "render worker stopped");
-            let image = if let Some(frame) = &planned {
+            let (slices, image) = if let Some(frame) = &planned {
                 check_frame_body_limit(frame, self.max_body)?;
                 if let Sample::Poll(ack) = sample {
                     let _ = ack.send(());
                 }
                 self.stream_reset_pending = true;
-                self.encode_reliable_frame(frame)?
+                self.encode_reliable_slices(frame)?
             } else {
-                idle(previous)
+                (Vec::new(), idle(previous))
             };
             let update = Update {
                 preview: None,
+                slices,
                 image,
                 cursor: self.cursor_packet(cursor, previous)?,
                 assist: self.assist_packet(current_assist, previous)?,
@@ -1970,7 +2177,7 @@ impl RenderCore {
             }
         );
         let reset = planned.as_ref().is_some_and(|frame| frame.base == 0);
-        let (preview, image) = if let Some(frame) = &planned {
+        let (preview, slices, image) = if let Some(frame) = &planned {
             // The ordinary Poll path must read input while encoding,
             // including when the downstream packet is not ready yet.
             if let Sample::Poll(ack) = sample {
@@ -1978,10 +2185,11 @@ impl RenderCore {
             }
             self.encode_update_packets(frame, ephemeral_preview)?
         } else {
-            (None, idle(previous))
+            (None, Vec::new(), idle(previous))
         };
         let update = Update {
             preview,
+            slices,
             image,
             cursor,
             assist,
@@ -2778,6 +2986,7 @@ mod tests {
 
         let big_u = Update {
             preview: None,
+            slices: Vec::new(),
             image: Packet {
                 tag: xb_protocol::FRAME,
                 flags: 1,
@@ -2800,6 +3009,7 @@ mod tests {
         let chunked_len = WIRE_CHUNK_SIZE + 123;
         let chunked_u = Update {
             preview: None,
+            slices: Vec::new(),
             image: Packet {
                 tag: xb_protocol::FRAME,
                 flags: 0,
@@ -2816,6 +3026,7 @@ mod tests {
 
         let bulk_small = Update {
             preview: None,
+            slices: Vec::new(),
             image: Packet {
                 tag: xb_protocol::FRAME,
                 flags: 0,
@@ -2837,6 +3048,7 @@ mod tests {
                 stamp: Stamp { epoch: 1, frame: 9 },
                 body: vec![0u8; 8192],
             }),
+            slices: Vec::new(),
             image: Packet {
                 tag: xb_protocol::FRAME,
                 flags: 0,
@@ -2908,6 +3120,7 @@ mod tests {
         assert_eq!(pkt1.flags & 0b11, 1); // Cold start without B_eff -> LZ4
         let upd1 = Update {
             preview: None,
+            slices: Vec::new(),
             image: pkt1,
             cursor: None,
             assist: None,
@@ -3031,6 +3244,7 @@ mod tests {
                 }
                 let upd = Update {
                     preview: None,
+                    slices: Vec::new(),
                     image,
                     cursor: None,
                     assist: None,
@@ -3150,6 +3364,7 @@ mod tests {
                     Some(&f1),
                     &Update {
                         preview: None,
+                        slices: Vec::new(),
                         image: p1,
                         cursor: None,
                         assist: None,
@@ -3190,6 +3405,7 @@ mod tests {
                     Some(&f2),
                     &Update {
                         preview: None,
+                        slices: Vec::new(),
                         image: p2,
                         cursor: None,
                         assist: None,
@@ -3244,6 +3460,7 @@ mod tests {
                         Some(&frame),
                         &Update {
                             preview: None,
+                            slices: Vec::new(),
                             image: pkt,
                             cursor: None,
                             assist: None,
@@ -3296,6 +3513,7 @@ mod tests {
                         Some(&frame),
                         &Update {
                             preview: None,
+                            slices: Vec::new(),
                             image: pkt,
                             cursor: None,
                             assist: None,
@@ -3376,6 +3594,7 @@ mod tests {
 
         let upd = Update {
             preview: Some(preview_pkt),
+            slices: Vec::new(),
             image: marker_pkt,
             cursor: None,
             assist: None,
@@ -6978,8 +7197,9 @@ mod tests {
         assert_eq!(decoded_cont, cont);
 
         // Pure-preview split helper encodes ephemeral tag=4 plus zero-op reliable marker FRAME.
-        let (pv_opt, img_pkt) =
+        let (pv_opt, slices, img_pkt) =
             core.encode_update_packets(&preview, /* ephemeral_preview */ true)?;
+        assert!(slices.is_empty());
         let pv_pkt = pv_opt.expect("pure preview over multistream QUIC emits tag=4");
         assert_eq!(pv_pkt.tag, xb_protocol::PREVIEW_FRAME);
         let marker_decoded = decode_live_with_scratch(&img_pkt, &mut view_scratch)?;
@@ -6989,9 +7209,10 @@ mod tests {
         view_scratch.recycle(marker_decoded);
 
         // Non-QUIC / single-stream keeps pure preview inside the reliable FRAME only.
-        let (pv_none, single_pkt) =
+        let (pv_none, slices_none, single_pkt) =
             core.encode_update_packets(&preview, /* ephemeral_preview */ false)?;
         assert!(pv_none.is_none());
+        assert!(slices_none.is_empty());
         let single_decoded = decode_live_with_scratch(&single_pkt, &mut view_scratch)?;
         assert_eq!(single_decoded.ops, preview.ops);
         view_scratch.recycle(single_decoded);
@@ -7022,12 +7243,155 @@ mod tests {
                 },
             ],
         };
-        let (mixed_pv, mixed_pkt) =
+        let (mixed_pv, mixed_slices, mixed_pkt) =
             core.encode_update_packets(&mixed, /* ephemeral_preview */ true)?;
         assert!(mixed_pv.is_none());
+        assert!(mixed_slices.is_empty());
         let mixed_decoded = decode_live_with_scratch(&mixed_pkt, &mut view_scratch)?;
         assert_eq!(mixed_decoded.ops.len(), 2);
         view_scratch.recycle(mixed_decoded);
+        Ok(())
+    }
+
+    #[test]
+    fn xbr3_slices_split_large_frames_and_stream_zstd_continuously_across_bands() -> Result<()> {
+        use xb_protocol::live::{
+            ZSTD_STREAM, ZSTD_STREAM_RESET, decode_live_slice_with_scratch,
+            decode_live_with_scratch,
+        };
+
+        let size = Size { w: 1920, h: 1080 };
+        let mut bgra = Vec::with_capacity(size.pixels()? * 4);
+        let mut st = 0x243f_6a88_85a3_08d3u64;
+        for y in 0..size.h {
+            for x in 0..size.w {
+                if (x + y) % 9 == 0 {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    bgra.extend_from_slice(&[st as u8, (st >> 16) as u8, (st >> 32) as u8, 255]);
+                } else {
+                    bgra.extend_from_slice(&[
+                        ((x / 8) ^ (y / 8)) as u8,
+                        (y / 4) as u8,
+                        (x / 4) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        let baseline = Frame {
+            stamp: Stamp {
+                epoch: 33,
+                frame: 1,
+            },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra,
+            }],
+        };
+
+        let split = split_frame_into_slices(&baseline).expect("1080p baseline >= 2 MiB must split");
+        // 1080 rows -> 256 + 256 + 256 + 312 = 4 slices, all 64-row aligned interior splits.
+        assert_eq!(split.len(), 4);
+        let heights: Vec<u32> = split
+            .iter()
+            .map(|sf| match &sf.ops[0] {
+                Op::Patch { rect, .. } => rect.size.h,
+                _ => panic!("expected Patch"),
+            })
+            .collect();
+        assert_eq!(heights, vec![256, 256, 256, 312]);
+
+        for mode in [CompressionMode::Auto, CompressionMode::Zstd1] {
+            let rate = Arc::new(Mutex::new(RateEstimator::default()));
+            if mode == CompressionMode::Zstd1 {
+                let mut r = rate.lock().unwrap();
+                r.observe(512, 1_000);
+                r.observe(125_000, 101_000);
+            }
+            let opts = RenderOptions::new(false, false, true, false, mode, true, false, None)?;
+            let mut core = RenderCore::new_with_flags(33, &opts, Some(rate), true, true)?;
+            core.slices_enabled = true;
+            core.codec_scratch.set_lz4_blocks(true);
+            core.codec_scratch.set_lz4_fine_blocks(true);
+
+            let (pv, slices, tail) = core.encode_update_packets(&baseline, false)?;
+            assert!(pv.is_none());
+            assert_eq!(slices.len(), 3);
+            assert!(slices.iter().all(|p| p.tag == xb_protocol::FRAME_SLICE));
+            assert_eq!(tail.tag, xb_protocol::FRAME);
+
+            if mode == CompressionMode::Zstd1 {
+                assert_ne!(slices[0].flags & ZSTD_STREAM, 0);
+                assert_ne!(slices[0].flags & ZSTD_STREAM_RESET, 0);
+                for cont in [&slices[1], &slices[2], &tail] {
+                    assert_ne!(cont.flags & ZSTD_STREAM, 0);
+                    assert_eq!(
+                        cont.flags & ZSTD_STREAM_RESET,
+                        0,
+                        "subsequent slices of base=0 baseline must continue 512 KiB Zstd stream"
+                    );
+                }
+            }
+
+            let mut dec_scratch = LiveCodecScratch::new();
+            let mut total_rows = 0u32;
+            let mut reassembled = Vec::with_capacity(size.pixels()? * 4);
+            for sp in &slices {
+                let sf = decode_live_slice_with_scratch(sp, &mut dec_scratch)?;
+                let Op::Patch { rect, bgra, .. } = &sf.ops[0] else {
+                    panic!("expected Patch slice");
+                };
+                assert_eq!(rect.y, total_rows as i32);
+                total_rows += rect.size.h;
+                reassembled.extend_from_slice(bgra);
+            }
+            let tf = decode_live_with_scratch(&tail, &mut dec_scratch)?;
+            let Op::Patch { rect, bgra, .. } = &tf.ops[0] else {
+                panic!("expected tail Patch");
+            };
+            assert_eq!(rect.y, total_rows as i32);
+            total_rows += rect.size.h;
+            reassembled.extend_from_slice(bgra);
+            assert_eq!(total_rows, 1080);
+            let Op::Patch {
+                bgra: ref orig_bgra,
+                ..
+            } = baseline.ops[0]
+            else {
+                unreachable!()
+            };
+            assert_eq!(reassembled, *orig_bgra);
+
+            if mode == CompressionMode::Auto {
+                let upd = Update {
+                    preview: None,
+                    slices,
+                    image: tail,
+                    cursor: None,
+                    assist: None,
+                    reset: true,
+                    move_groups: 0,
+                    motion: false,
+                };
+                core.finish_frame_telemetry(
+                    None,
+                    Some(&baseline),
+                    &upd,
+                    stats::Flow::default(),
+                    Instant::now(),
+                )?;
+                assert_eq!(
+                    core.shadow_predictor.as_ref().map(|p| p.probes_done()),
+                    Some(1),
+                    "shadow predictor must still calibrate on sliced cold baseline"
+                );
+            }
+        }
         Ok(())
     }
 }

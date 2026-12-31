@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Shared XBR2 wire framing helpers for Python raw-wire E2E tests.
+"""Shared XBR3 wire framing helpers for Python raw-wire E2E tests.
 
 Matches `crates/protocol/src/{lib,codec,control,window}.rs` and
 `crates/transport/src/lib.rs`:
-- Magic `b"XBR2"`, version `2`, full header 32 bytes (`<4sHHIIQQ`)
+- Magic `b"XBR3"`, version `3`, full header 32 bytes (`<4sHHIIQQ`)
 - Micro-header magic `b"XM"`, 12 bytes (`<2sBBII`) on the High lane when
   `flags == 0 && tag <= 255 && len(body) <= 255 && epoch <= u32::MAX && frame <= u32::MAX`
 - 48 KiB multiplexed chunking (`WIRE_CHUNK_MORE = 1 << 30`,
-  `WIRE_LANE_BULK = 1 << 31`, bulk tags: `FRAME` (1) and `48..=63 | 66..=74`)
-- 34-byte `window::Receipt` body (`<QBBQQQ`)
+  `WIRE_LANE_BULK = 1 << 31`, bulk tags: `FRAME` (1), `FRAME_SLICE` (5), and `48..=63 | 66..=74`)
+- 38-byte `window::Receipt` body (`<QBBQQQHH`)
 - Compact `Rect` (`<hhHH`) and `Blit` origin (`<hh`)
-- Required `MIN_COMPAT_FEATURES = 0x1FFFFFF` plus optional layer copies and LZ4 blocks
+- Required `MIN_COMPAT_FEATURES = 0x0FFFFFFF` plus `FEAT_XBR3_SLICES`
 """
 from dataclasses import dataclass
 import struct
@@ -44,9 +44,10 @@ BASE_FEATURES = 0x1FFF
 FEAT_LAYER_COPY = 1 << 25
 FEAT_LZ4_BLOCKS = 1 << 26
 FEAT_LZ4_FINE_BLOCKS = 1 << 27
+FEAT_XBR3_SLICES = 1 << 28
 MIN_COMPAT_FEATURES = 0x1FFFFFF | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS
 RAW_OR_LZ4_FLAGS = (0, 1, 1 | 0x20, 1 | 0x60)
-NEGOTIATE = MIN_COMPAT_FEATURES
+NEGOTIATE = MIN_COMPAT_FEATURES | FEAT_XBR3_SLICES
 
 ROOT_HANDLE = (0, 1)
 OP_ALPHA_GLYPH_DEF = 12

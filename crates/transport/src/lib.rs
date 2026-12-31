@@ -1912,10 +1912,10 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_never_upgrades_viewer_graphics_features() -> Result<()> {
-        use xb_protocol::control::MIN_COMPAT_FEATURES;
-        for extra in [0u32, 1 << 28] {
+        use xb_protocol::control::{FEAT_XBR3_SLICES, MIN_COMPAT_FEATURES, NEGOTIATE};
+        for extra in [0u32, FEAT_XBR3_SLICES, FEAT_XBR3_SLICES | (1 << 29)] {
             let advertised = MIN_COMPAT_FEATURES | extra;
-            let expected = MIN_COMPAT_FEATURES;
+            let expected = advertised & NEGOTIATE;
             let (mut gw, mut backend) = pair();
             tokio::try_join!(
                 gw.hello_for_relay(Some(RelayOffer {

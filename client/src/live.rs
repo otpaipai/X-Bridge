@@ -12,14 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 use xb_protocol::{
-    HEADER, Handle, LayerPlacement, MAX_BODY, MICRO_HEADER, Op, Packet, ROOT, Rect, Size, Stamp,
-    applied,
+    FRAME_SLICE, HEADER, Handle, LayerPlacement, MAX_BODY, MICRO_HEADER, Op, Packet, ROOT, Rect,
+    Size, Stamp, applied,
     control::{
         Control, Denial, DlpPolicy, FEAT_MFA_DLP, Id, Info, MAX_CONTROL, ShadowAccess, Ticket,
     },
     live::{
-        ASSIST, AssistNotice, CURSOR, CursorShape, Input, InputStream, LiveCodecScratch,
-        RateEstimator, decode_live_with_scratch, decode_preview_live_with_scratch, idle, poll,
+        ASSIST, AssistNotice, CURSOR, CursorShape, DecodeTiming, Input, InputStream,
+        LiveCodecScratch, RateEstimator, decode_live_slice_with_scratch, decode_live_with_scratch,
+        decode_preview_live_with_scratch, idle, poll,
     },
     window::{Receipt, Window},
 };
@@ -41,6 +42,99 @@ fn packet_wire_bytes(p: &Packet) -> usize {
 pub const LIVE_READ_TIMEOUT: Duration = Duration::from_secs(6);
 /// Hard upper bound on receiving a single multi-chunk baseline frame over ultra-narrowband.
 pub const LIVE_MAX_PACKET_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_FRAME_SLICES: usize = 256;
+
+struct PendingSlices {
+    stamp: Stamp,
+    base: u64,
+    size: Size,
+    ops: Vec<Op>,
+    op_count: usize,
+    pixel_bytes: usize,
+    wire_bytes: usize,
+    slice_count: usize,
+    start: Option<Instant>,
+    cpu_process_us: u64,
+    decompress_us: u64,
+    xeda_us: u64,
+    body_us: u64,
+    xeda_tiles: u32,
+    lz4_parallel: bool,
+    compressed: bool,
+    has_lz4: bool,
+    has_zstd: bool,
+    has_delta: bool,
+}
+
+fn op_pixel_bytes(op: &Op) -> usize {
+    match op {
+        Op::Patch { bgra, .. } => bgra.len(),
+        Op::UpdateLayer { data, .. } | Op::PreviewPatch { data, .. } => data.len(),
+        Op::Scroll(scroll) => scroll.data().len(),
+        Op::DefineAlphaGlyph(g) => g.alpha.len(),
+        _ => 0,
+    }
+}
+
+fn push_coalesced_op(
+    ops: &mut Vec<Op>,
+    next: Op,
+    scratch: &mut LiveCodecScratch,
+) -> std::result::Result<(), xb_protocol::Error> {
+    match (ops.last_mut(), next) {
+        (
+            Some(Op::Patch {
+                dst: prev_dst,
+                rect: prev_rect,
+                bgra: prev_bgra,
+            }),
+            Op::Patch { dst, rect, bgra },
+        ) if *prev_dst == dst
+            && prev_rect.x == rect.x
+            && prev_rect.size.w == rect.size.w
+            && i64::from(prev_rect.y) + i64::from(prev_rect.size.h) == i64::from(rect.y) =>
+        {
+            let new_h = prev_rect
+                .size
+                .h
+                .checked_add(rect.size.h)
+                .ok_or(xb_protocol::Error::Bounds)?;
+            prev_rect.size.h = new_h;
+            prev_bgra.extend_from_slice(&bgra);
+            scratch.recycle_bytes(bgra);
+            Ok(())
+        }
+        (
+            Some(Op::UpdateLayer {
+                layer: prev_layer,
+                rect: prev_rect,
+                data: prev_data,
+            }),
+            Op::UpdateLayer { layer, rect, data },
+        ) if *prev_layer == layer
+            && prev_rect.x == rect.x
+            && prev_rect.size.w == rect.size.w
+            && i64::from(prev_rect.y) + i64::from(prev_rect.size.h) == i64::from(rect.y) =>
+        {
+            let new_h = prev_rect
+                .size
+                .h
+                .checked_add(rect.size.h)
+                .ok_or(xb_protocol::Error::Bounds)?;
+            prev_rect.size.h = new_h;
+            prev_data.extend_from_slice(&data);
+            scratch.recycle_bytes(data);
+            Ok(())
+        }
+        (_, next) => {
+            if ops.len() >= xb_protocol::MAX_OPS {
+                return Err(xb_protocol::Error::Limit);
+            }
+            ops.push(next);
+            Ok(())
+        }
+    }
+}
 
 /// Outcome of reading from a live [`View`] via [`View::advance_or_preview`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +177,8 @@ pub struct View {
     base: Stamp,
     tail: Stamp,
     pending: u8,
+    poll_inflight: bool,
+    pending_slices: Option<PendingSlices>,
     receipt_serial: u64,
     draining: bool,
     pub frames: u64,
@@ -123,7 +219,10 @@ impl View {
             self.shadow_access.is_none(),
             "auxiliary streams unavailable in shadow mode"
         );
-        ensure!(self.pending == 0, "authorization during update window");
+        ensure!(
+            self.pending == 0 && !self.in_slice_sequence(),
+            "authorization during update window"
+        );
         let Control::Granted(ticket) = wire.request(Control::Authorize(self.base)).await? else {
             bail!("expected transfer authorization");
         };
@@ -205,6 +304,8 @@ impl View {
             base: desktop.stamp(),
             tail: desktop.stamp(),
             pending: 0,
+            poll_inflight: false,
+            pending_slices: None,
             receipt_serial: 0,
             draining: false,
             desktop: Arc::new(RwLock::new(desktop)),
@@ -238,6 +339,18 @@ impl View {
 
     pub fn completed(&self) -> bool {
         self.completed
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.desktop.read().unwrap().image().is_some()
+    }
+
+    pub fn poll_inflight(&self) -> bool {
+        self.poll_inflight
+    }
+
+    pub fn in_slice_sequence(&self) -> bool {
+        self.poll_inflight || self.pending_slices.is_some()
     }
 
     pub fn layers(&self) -> Vec<LayerInfo> {
@@ -291,7 +404,7 @@ impl View {
         access: ShadowAccess,
     ) -> Result<bool> {
         ensure!(
-            self.shadow_access.is_some() && self.pending == 0,
+            self.shadow_access.is_some() && self.pending == 0 && !self.in_slice_sequence(),
             "invalid shadow switch"
         );
         wire.control(Control::SetShadowAccess(self.base, access))
@@ -314,7 +427,10 @@ impl View {
         if self.shadow_access.is_some() {
             return Ok(false);
         }
-        ensure!(self.pending == 0, "resize during update window");
+        ensure!(
+            self.pending == 0 && !self.in_slice_sequence(),
+            "resize during update window"
+        );
         if self.session.size == requested {
             return Ok(true);
         }
@@ -341,13 +457,38 @@ impl View {
             events.is_empty() || self.shadow_access != Some(ShadowAccess::ViewOnly),
             "read-only shadow"
         );
-        ensure!(self.pending == 0, "poll during update window");
+        ensure!(
+            self.pending == 0 && !self.in_slice_sequence(),
+            "poll during update window"
+        );
         let start = self.measure.then(Instant::now);
         wire.send(&poll(self.base, events)?).await?;
+        self.poll_inflight = true;
         Ok(matches!(
-            self.receive(wire, start, false, false).await?,
+            self.receive_poll(wire, start, false).await?,
             AdvanceEvent::Frame
         ))
+    }
+
+    async fn receive_poll(
+        &mut self,
+        wire: &mut Wire,
+        start: Option<Instant>,
+        return_on_preview: bool,
+    ) -> Result<AdvanceEvent> {
+        match self.receive(wire, start, false, return_on_preview).await {
+            Ok(AdvanceEvent::Preview) => Ok(AdvanceEvent::Preview),
+            Ok(ev) => {
+                self.poll_inflight = false;
+                Ok(ev)
+            }
+            Err(err) => {
+                self.poll_inflight = false;
+                self.pending_slices = None;
+                self.desktop.write().unwrap().clear_preview_overlay();
+                Err(err)
+            }
+        }
     }
 
     pub fn pending(&self) -> u8 {
@@ -395,15 +536,16 @@ impl View {
             "response budget below outstanding window"
         );
         let start = self.measure.then(Instant::now);
+        if self.poll_inflight {
+            return self.receive_poll(wire, start, return_on_preview).await;
+        }
         if self.pending == 0 {
             let Some(config) =
                 window.filter(|w| self.base.frame != 0 && remaining >= u64::from(w.depth))
             else {
-                return if self.step(wire, &[]).await? {
-                    Ok(AdvanceEvent::Frame)
-                } else {
-                    Ok(AdvanceEvent::Idle)
-                };
+                wire.send(&poll(self.base, &[])?).await?;
+                self.poll_inflight = true;
+                return self.receive_poll(wire, start, return_on_preview).await;
             };
             wire.send(&config.open(self.base)?).await?;
             self.pending = config.depth;
@@ -480,6 +622,143 @@ impl View {
         result.map(|()| true).map_err(Into::into)
     }
 
+    fn ingest_slice_packet(
+        &mut self,
+        p: &Packet,
+        wire_bytes: usize,
+        previous: Stamp,
+        invalid: bool,
+        start: Option<Instant>,
+    ) -> Result<bool> {
+        let cpu_t0 = Instant::now();
+        self.codec_scratch.set_decode_timing(self.measure);
+        let slice = match decode_live_slice_with_scratch(p, &mut self.codec_scratch) {
+            Ok(s) => s,
+            Err(err) => {
+                self.pending_slices = None;
+                self.desktop.write().unwrap().clear_preview_overlay();
+                return Err(err.into());
+            }
+        };
+        let detail = if self.measure {
+            self.codec_scratch.decode_timing()
+        } else {
+            DecodeTiming::default()
+        };
+        if slice.stamp.epoch != self.session.epoch
+            || !(slice.size == self.session.size
+                || (self.shadow_access.is_some() && slice.base == 0))
+            || slice.stamp.frame <= previous.frame
+        {
+            self.codec_scratch.recycle(slice);
+            self.pending_slices = None;
+            self.desktop.write().unwrap().clear_preview_overlay();
+            bail!("wrong live session");
+        }
+        if let Some(pending) = self.pending_slices.as_ref()
+            && (pending.stamp != slice.stamp
+                || pending.base != slice.base
+                || pending.size != slice.size
+                || pending.slice_count >= MAX_FRAME_SLICES)
+        {
+            self.codec_scratch.recycle(slice);
+            self.pending_slices = None;
+            self.desktop.write().unwrap().clear_preview_overlay();
+            bail!(xb_protocol::Error::Sequence);
+        }
+        let mut progressive_applied = false;
+        if !invalid {
+            let apply_res = {
+                let mut desktop = self.desktop.write().unwrap();
+                let res = desktop.apply_progressive_slice(&slice);
+                if let Ok(true) = res
+                    && let Some(damage) = &self.damage
+                {
+                    damage
+                        .lock()
+                        .unwrap()
+                        .progressive_slice(slice.size, &slice.ops);
+                }
+                res
+            };
+            match apply_res {
+                Ok(updated) => progressive_applied = updated,
+                Err(err) => {
+                    self.codec_scratch.recycle(slice);
+                    self.pending_slices = None;
+                    self.desktop.write().unwrap().clear_preview_overlay();
+                    return Err(err.into());
+                }
+            }
+        }
+        let pending = self.pending_slices.get_or_insert_with(|| PendingSlices {
+            stamp: slice.stamp,
+            base: slice.base,
+            size: slice.size,
+            ops: Vec::with_capacity(slice.ops.len().max(4)),
+            op_count: 0,
+            pixel_bytes: 0,
+            wire_bytes: 0,
+            slice_count: 0,
+            start,
+            cpu_process_us: 0,
+            decompress_us: 0,
+            xeda_us: 0,
+            body_us: 0,
+            xeda_tiles: 0,
+            lz4_parallel: false,
+            compressed: false,
+            has_lz4: false,
+            has_zstd: false,
+            has_delta: false,
+        });
+        pending.slice_count += 1;
+        pending.wire_bytes = pending.wire_bytes.saturating_add(wire_bytes);
+        pending.decompress_us = pending.decompress_us.saturating_add(detail.decompress_us);
+        pending.xeda_us = pending.xeda_us.saturating_add(detail.xeda_us);
+        pending.body_us = pending.body_us.saturating_add(detail.body_us);
+        pending.xeda_tiles = pending.xeda_tiles.saturating_add(detail.xeda_tiles);
+        pending.lz4_parallel |= detail.lz4_blocks_parallel;
+        pending.compressed |= p.flags != 0;
+        pending.has_lz4 |= (p.flags & 0b11) == 1;
+        pending.has_zstd |= (p.flags & 0b11) == 2;
+        pending.has_delta |= (p.flags & 4) != 0;
+        if !invalid {
+            for op in slice.ops {
+                let px_bytes = op_pixel_bytes(&op);
+                pending.op_count = pending.op_count.saturating_add(1);
+                if pending.op_count > xb_protocol::MAX_OPS.saturating_mul(4) {
+                    self.pending_slices = None;
+                    self.desktop.write().unwrap().clear_preview_overlay();
+                    bail!(xb_protocol::Error::Limit);
+                }
+                let Some(next_px) = pending
+                    .pixel_bytes
+                    .checked_add(px_bytes)
+                    .filter(|&n| n <= MAX_BODY)
+                else {
+                    self.pending_slices = None;
+                    self.desktop.write().unwrap().clear_preview_overlay();
+                    bail!(xb_protocol::Error::Limit);
+                };
+                pending.pixel_bytes = next_px;
+                if let Err(err) = push_coalesced_op(&mut pending.ops, op, &mut self.codec_scratch) {
+                    self.pending_slices = None;
+                    self.desktop.write().unwrap().clear_preview_overlay();
+                    return Err(err.into());
+                }
+            }
+        } else {
+            self.codec_scratch.recycle(slice);
+        }
+        if let Some(pending) = self.pending_slices.as_mut() {
+            pending.cpu_process_us = pending
+                .cpu_process_us
+                .saturating_add(cpu_t0.elapsed().as_micros() as u64);
+        }
+        Ok(progressive_applied)
+    }
+
     async fn receive(
         &mut self,
         wire: &mut Wire,
@@ -488,17 +767,22 @@ impl View {
         return_on_preview: bool,
     ) -> Result<AdvanceEvent> {
         self.timing = None;
-        let read_started = Instant::now();
         let windowed = self.pending > 0;
         let invalid = windowed && self.base.frame == 0;
         let previous = if windowed { self.tail } else { self.base };
         // Both side messages belong to the same previous stamp. Neither one
         // consumes a window credit; a notice may accompany an idle response.
-        let p = loop {
+        let (p, pkt_read_us) = loop {
+            let pkt_read_started = Instant::now();
             let p = wire
                 .read_with_progress(MAX_BODY, LIVE_READ_TIMEOUT, LIVE_MAX_PACKET_TIMEOUT)
                 .await
+                .inspect_err(|_| {
+                    self.pending_slices = None;
+                    self.desktop.write().unwrap().clear_preview_overlay();
+                })
                 .context("live stream timed out")?;
+            let read_us = pkt_read_started.elapsed().as_micros() as u64;
             match p.tag {
                 CURSOR => {
                     let cursor = CursorShape::parse(&p, previous)?;
@@ -515,6 +799,7 @@ impl View {
                 xb_protocol::PREVIEW_FRAME => {
                     self.bytes += packet_wire_bytes(&p);
                     if !invalid
+                        && self.pending_slices.is_none()
                         && self.base.frame != 0
                         && self.session.epoch != 0
                         && self.apply_ephemeral_preview_packet(&p)?
@@ -525,23 +810,41 @@ impl View {
                         return Ok(AdvanceEvent::Preview);
                     }
                 }
-                _ => break p,
+                FRAME_SLICE => {
+                    let slice_wire = packet_wire_bytes(&p);
+                    self.bytes += slice_wire;
+                    self.rate.observe(slice_wire, read_us);
+                    let updated =
+                        self.ingest_slice_packet(&p, slice_wire, previous, invalid, start)?;
+                    if updated && return_on_preview {
+                        return Ok(AdvanceEvent::Preview);
+                    }
+                }
+                _ => break (p, read_us),
             }
         };
         if let Ok(Control::Complete(stamp)) = Control::decode(&p) {
+            if self.pending_slices.take().is_some() {
+                self.desktop.write().unwrap().clear_preview_overlay();
+                bail!(xb_protocol::Error::Sequence);
+            }
             let _ = wire.control(Control::Detach(stamp)).await;
             self.completed = true;
             self.pending = 0;
+            self.poll_inflight = false;
             self.draining = false;
             return Ok(AdvanceEvent::Idle);
         }
-        let wire_bytes = packet_wire_bytes(&p);
-        self.bytes += wire_bytes;
-        self.rate
-            .observe(wire_bytes, read_started.elapsed().as_micros() as u64);
+        let tail_wire_bytes = packet_wire_bytes(&p);
+        self.bytes += tail_wire_bytes;
+        self.rate.observe(tail_wire_bytes, pkt_read_us);
         let client_recv_us = wall_us();
         let client_recv_at = Instant::now();
         if p == idle(previous) {
+            if self.pending_slices.take().is_some() {
+                self.desktop.write().unwrap().clear_preview_overlay();
+                bail!(xb_protocol::Error::Sequence);
+            }
             ensure!(previous.frame != 0, "missing baseline");
             if windowed {
                 let client_apply_us =
@@ -560,9 +863,24 @@ impl View {
         }
         let received = self.measure.then(Instant::now);
         self.codec_scratch.set_decode_timing(self.measure);
-        let frame = decode_live_with_scratch(&p, &mut self.codec_scratch)?;
+        let mut frame = match decode_live_with_scratch(&p, &mut self.codec_scratch) {
+            Ok(f) => f,
+            Err(err) => {
+                self.pending_slices = None;
+                self.desktop.write().unwrap().clear_preview_overlay();
+                return Err(err.into());
+            }
+        };
         let decoded = self.measure.then(Instant::now);
-        let decode_detail = self.measure.then(|| self.codec_scratch.decode_timing());
+        let tail_detail = self.measure.then(|| self.codec_scratch.decode_timing());
+        let prior_slices = self.pending_slices.take();
+        if let Some(ref ps) = prior_slices
+            && (ps.stamp != frame.stamp || ps.base != frame.base || ps.size != frame.size)
+        {
+            self.codec_scratch.recycle(frame);
+            self.desktop.write().unwrap().clear_preview_overlay();
+            bail!(xb_protocol::Error::Sequence);
+        }
         ensure!(
             frame.stamp.epoch == self.session.epoch
                 && (frame.size == self.session.size
@@ -574,12 +892,63 @@ impl View {
             // complete baseline. Never apply a queued successor to it.
             ensure!(frame.stamp.frame > previous.frame, "stale dependent frame");
             let stamp = frame.stamp;
+            let prior_cpu = prior_slices.as_ref().map_or(0, |ps| ps.cpu_process_us);
             let client_apply_us =
                 client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
+            let eff_recv_us = client_recv_us.saturating_sub(prior_cpu).max(1);
             self.codec_scratch.recycle(frame);
-            self.confirm(wire, stamp, false, false, client_recv_us, client_apply_us)
+            self.confirm(wire, stamp, false, false, eff_recv_us, client_apply_us)
                 .await?;
             return Ok(AdvanceEvent::Idle);
+        }
+        let mut total_wire_bytes = tail_wire_bytes;
+        let mut eff_start = start;
+        let mut prior_cpu_us = 0u64;
+        let mut merged_detail = tail_detail;
+        let mut any_compressed = p.flags != 0;
+        let mut has_lz4 = (p.flags & 0b11) == 1;
+        let mut has_zstd = (p.flags & 0b11) == 2;
+        let mut has_delta = (p.flags & 4) != 0;
+        if let Some(mut ps) = prior_slices {
+            total_wire_bytes = ps.wire_bytes.saturating_add(tail_wire_bytes);
+            if eff_start.is_none() {
+                eff_start = ps.start;
+            }
+            prior_cpu_us = ps.cpu_process_us;
+            any_compressed |= ps.compressed;
+            has_lz4 |= ps.has_lz4;
+            has_zstd |= ps.has_zstd;
+            has_delta |= ps.has_delta;
+            if let Some(td) = tail_detail {
+                merged_detail = Some(DecodeTiming {
+                    decompress_us: ps.decompress_us.saturating_add(td.decompress_us),
+                    xeda_us: ps.xeda_us.saturating_add(td.xeda_us),
+                    body_us: ps.body_us.saturating_add(td.body_us),
+                    xeda_tiles: ps.xeda_tiles.saturating_add(td.xeda_tiles),
+                    lz4_blocks_parallel: ps.lz4_parallel || td.lz4_blocks_parallel,
+                });
+            }
+            for op in frame.ops {
+                let px_bytes = op_pixel_bytes(&op);
+                ps.op_count = ps.op_count.saturating_add(1);
+                if ps.op_count > xb_protocol::MAX_OPS.saturating_mul(4) {
+                    self.desktop.write().unwrap().clear_preview_overlay();
+                    bail!(xb_protocol::Error::Limit);
+                }
+                ps.pixel_bytes = ps
+                    .pixel_bytes
+                    .checked_add(px_bytes)
+                    .filter(|&n| n <= MAX_BODY)
+                    .ok_or_else(|| {
+                        self.desktop.write().unwrap().clear_preview_overlay();
+                        xb_protocol::Error::Limit
+                    })?;
+                if let Err(err) = push_coalesced_op(&mut ps.ops, op, &mut self.codec_scratch) {
+                    self.desktop.write().unwrap().clear_preview_overlay();
+                    return Err(err.into());
+                }
+            }
+            frame.ops = ps.ops;
         }
         let result = {
             let mut desktop = self.desktop.write().unwrap();
@@ -596,6 +965,9 @@ impl View {
                     })
                 });
             let res = desktop.apply(&frame);
+            if res.is_err() {
+                desktop.clear_preview_overlay();
+            }
             if res.is_ok() && moved {
                 self.scene_moves += 1;
             }
@@ -612,7 +984,8 @@ impl View {
             self.codec_scratch.recycle(frame);
             let client_apply_us =
                 client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
-            self.confirm(wire, stamp, false, false, client_recv_us, client_apply_us)
+            let eff_recv_us = client_recv_us.saturating_sub(prior_cpu_us).max(1);
+            self.confirm(wire, stamp, false, false, eff_recv_us, client_apply_us)
                 .await?;
             if base == 0 {
                 return Err(e.into());
@@ -625,21 +998,15 @@ impl View {
         let replayed = self.measure.then(Instant::now);
         let client_apply_us =
             client_recv_us.wrapping_add(client_recv_at.elapsed().as_micros() as u64);
-        self.confirm(
-            wire,
-            self.base,
-            true,
-            renew,
-            client_recv_us,
-            client_apply_us,
-        )
-        .await?;
+        let eff_recv_us = client_recv_us.saturating_sub(prior_cpu_us).max(1);
+        self.confirm(wire, self.base, true, renew, eff_recv_us, client_apply_us)
+            .await?;
         if let (Some(start), Some(received), Some(decoded), Some(applied), Some(detail)) =
-            (start, received, decoded, replayed, decode_detail)
+            (eff_start, received, decoded, replayed, merged_detail)
         {
             self.timing = Some(FrameTiming {
                 frame: self.base.frame,
-                bytes: wire_bytes,
+                bytes: total_wire_bytes,
                 start,
                 received,
                 decoded,
@@ -654,14 +1021,14 @@ impl View {
         }
         self.frames += 1;
         self.resets += usize::from(frame.base == 0);
-        self.compressed += usize::from(p.flags != 0);
+        self.compressed += usize::from(any_compressed);
         self.last_flags = p.flags;
-        match p.flags & 0b11 {
-            1 => self.lz4_frames += 1,
-            2 => self.zstd_frames += 1,
-            _ => {}
+        if has_zstd {
+            self.zstd_frames += 1;
+        } else if has_lz4 {
+            self.lz4_frames += 1;
         }
-        if p.flags & 4 != 0 {
+        if has_delta {
             self.delta_frames += 1;
         }
         for op in &frame.ops {
@@ -703,7 +1070,10 @@ impl View {
         Ok(AdvanceEvent::Frame)
     }
     pub async fn detach(self, wire: &mut Wire) -> Result<()> {
-        ensure!(self.pending == 0, "detach during update window");
+        ensure!(
+            self.pending == 0 && !self.in_slice_sequence(),
+            "detach during update window"
+        );
         ensure!(
             wire.request(Control::Detach(self.base)).await? == Control::Detached(self.base),
             "disconnect confirmation mismatch"
@@ -1144,6 +1514,8 @@ mod tests {
             base: Stamp { epoch: 1, frame: 1 },
             tail: Stamp { epoch: 1, frame: 1 },
             pending: 0,
+            poll_inflight: false,
+            pending_slices: None,
             receipt_serial: 0,
             draining: false,
             frames: 1,
@@ -1368,6 +1740,8 @@ mod tests {
             base: Stamp { epoch: 7, frame: 1 },
             tail: Stamp { epoch: 7, frame: 1 },
             pending: 0,
+            poll_inflight: false,
+            pending_slices: None,
             receipt_serial: 0,
             draining: false,
             frames: 1,
@@ -1497,6 +1871,8 @@ mod tests {
             base: Stamp { epoch: 7, frame: 1 },
             tail: Stamp { epoch: 7, frame: 1 },
             pending: 2,
+            poll_inflight: false,
+            pending_slices: None,
             draining: false,
             receipt_serial: 0,
             frames: 1,
@@ -1663,6 +2039,8 @@ mod tests {
             base: Stamp { epoch: 7, frame: 1 },
             tail: Stamp { epoch: 7, frame: 1 },
             pending: 2,
+            poll_inflight: false,
+            pending_slices: None,
             draining: false,
             receipt_serial: 0,
             frames: 1,
@@ -1891,5 +2269,305 @@ mod tests {
             .resample(size, &initial_px, (7, rev_cleared), 150, 120, None)
             .to_vec();
         assert_eq!(s_cleared, s0);
+    }
+
+    #[tokio::test]
+    async fn progressive_xbr3_slices_render_cold_baseline_and_windowed_updates_atomically() {
+        use xb_protocol::live::{Compression, POLL, encode_live_slice_streaming_with_scratch};
+        use xb_protocol::parse_applied;
+
+        let size = Size { w: 640, h: 512 };
+        let band_h = 128u32;
+        let row_bytes = size.w as usize * 4;
+        let mut full_bgra = Vec::with_capacity(size.pixels().unwrap() * 4);
+        for y in 0..size.h {
+            let band = (y / band_h) as u8;
+            for x in 0..size.w {
+                full_bgra.extend_from_slice(&[
+                    band.wrapping_mul(50).wrapping_add(10),
+                    (x & 0xff) as u8,
+                    (y & 0xff) as u8,
+                    255,
+                ]);
+            }
+        }
+        let layer = Handle {
+            id: 2,
+            generation: 2,
+        };
+        let layer_size = Size { w: 320, h: 256 };
+        let layer_px = [40, 180, 90, 255].repeat(layer_size.pixels().unwrap());
+        let placement = LayerPlacement {
+            layer,
+            x: 40,
+            y: 40,
+            clip: vec![],
+            opacity: 255,
+        };
+
+        // Reference unsliced desktop for bit-exact equivalence check.
+        let mut ref_desktop = Desktop::new(11).unwrap();
+        let ref_f1 = xb_protocol::Frame {
+            stamp: Stamp {
+                epoch: 11,
+                frame: 1,
+            },
+            base: 0,
+            size,
+            ops: vec![
+                Op::Patch {
+                    dst: ROOT,
+                    rect: size.full(),
+                    bgra: full_bgra.clone(),
+                },
+                Op::CreateLayer {
+                    layer,
+                    size: layer_size,
+                    opaque: true,
+                },
+                Op::UpdateLayer {
+                    layer,
+                    rect: layer_size.full(),
+                    data: layer_px.clone(),
+                },
+                Op::SetScene(vec![placement.clone()]),
+            ],
+        };
+        ref_desktop.apply(&ref_f1).unwrap();
+
+        let desktop = Desktop::new(11).unwrap();
+        let damage = Arc::new(std::sync::Mutex::new(crate::damage::Damage::default()));
+        let (client_io, server_io) = tokio::io::duplex(2 * 1024 * 1024);
+        let mut client_wire = Wire::new(client_io);
+        let mut server_wire = Wire::new(server_io);
+        let mut view = View {
+            session: Info {
+                id: Id([9; 16]),
+                name: "xbr3-slices".into(),
+                epoch: 11,
+                busy: false,
+                live: true,
+                size,
+            },
+            desktop: Arc::new(RwLock::new(desktop)),
+            damage: Some(Arc::clone(&damage)),
+            base: Stamp {
+                epoch: 11,
+                frame: 0,
+            },
+            tail: Stamp {
+                epoch: 11,
+                frame: 0,
+            },
+            pending: 0,
+            poll_inflight: false,
+            pending_slices: None,
+            draining: false,
+            receipt_serial: 0,
+            frames: 0,
+            resets: 0,
+            bytes: 0,
+            compressed: 0,
+            lz4_frames: 0,
+            zstd_frames: 0,
+            delta_frames: 0,
+            copies: 0,
+            scene_moves: 0,
+            copied_pixels: 0,
+            patched_pixels: 0,
+            restored_pixels: 0,
+            last_flags: 0,
+            last_preview_frame: 0,
+            rate: RateEstimator::default(),
+            codec_scratch: LiveCodecScratch::new(),
+            cursor: None,
+            assist: AssistNotice::default(),
+            shadow_access: None,
+            dlp: DlpPolicy::default(),
+            cursor_changes: 0,
+            cursor_bytes: 0,
+            measure: true,
+            timing: None,
+            completed: false,
+        };
+
+        // Encode 4 progressive slices of the cold baseline (streaming Zstd1 across bands!).
+        let mut enc = LiveCodecScratch::new();
+        let mut baseline_pkts = Vec::new();
+        for b in 0..4u32 {
+            let y0 = b * band_h;
+            let start = y0 as usize * row_bytes;
+            let end = (y0 + band_h) as usize * row_bytes;
+            let mut ops = vec![Op::Patch {
+                dst: ROOT,
+                rect: Rect {
+                    x: 0,
+                    y: y0 as i32,
+                    size: Size {
+                        w: size.w,
+                        h: band_h,
+                    },
+                },
+                bgra: full_bgra[start..end].to_vec(),
+            }];
+            if b == 3 {
+                ops.push(Op::CreateLayer {
+                    layer,
+                    size: layer_size,
+                    opaque: true,
+                });
+                ops.push(Op::UpdateLayer {
+                    layer,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        size: Size {
+                            w: layer_size.w,
+                            h: 128,
+                        },
+                    },
+                    data: layer_px[..(layer_size.w as usize * 128 * 4)].to_vec(),
+                });
+                ops.push(Op::UpdateLayer {
+                    layer,
+                    rect: Rect {
+                        x: 0,
+                        y: 128,
+                        size: Size {
+                            w: layer_size.w,
+                            h: 128,
+                        },
+                    },
+                    data: layer_px[(layer_size.w as usize * 128 * 4)..].to_vec(),
+                });
+                ops.push(Op::SetScene(vec![placement.clone()]));
+            }
+            let tag = if b == 3 {
+                xb_protocol::FRAME
+            } else {
+                xb_protocol::FRAME_SLICE
+            };
+            baseline_pkts.push(
+                encode_live_slice_streaming_with_scratch(
+                    tag,
+                    &xb_protocol::Frame {
+                        stamp: Stamp {
+                            epoch: 11,
+                            frame: 1,
+                        },
+                        base: 0,
+                        size,
+                        ops,
+                    },
+                    true,
+                    Compression::Zstd1,
+                    b == 0,
+                    &mut enc,
+                )
+                .unwrap(),
+            );
+        }
+
+        // Send only Slice 0 after receiving the single initial POLL(0).
+        let server_task = tokio::spawn(async move {
+            let poll_pkt = server_wire.read(MAX_CONTROL).await.unwrap();
+            assert_eq!(poll_pkt.tag, POLL);
+            assert_eq!(
+                poll_pkt.stamp,
+                Stamp {
+                    epoch: 11,
+                    frame: 0
+                }
+            );
+            server_wire.send(&baseline_pkts[0]).await.unwrap();
+            (server_wire, baseline_pkts)
+        });
+
+        let win_cfg = Some(Window {
+            depth: 2,
+            period_ms: 16,
+        });
+        let ev0 = view
+            .advance_or_preview(&mut client_wire, win_cfg, u64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(ev0, AdvanceEvent::Preview);
+        assert!(view.poll_inflight());
+        assert!(view.in_slice_sequence());
+        assert!(view.has_image());
+        assert_eq!(view.frames, 0);
+        // Top band is live in composited_bgra while lower bands show dark-slate seed!
+        let (_, comp0) = view.composited_bgra().unwrap();
+        assert_eq!(&comp0[..4], &full_bgra[..4]);
+        let unseeded_off = 200 * row_bytes;
+        assert_eq!(
+            &comp0[unseeded_off..unseeded_off + 4],
+            &[0x22, 0x1e, 0x1b, 0xff]
+        );
+        let _ = damage.lock().unwrap().take_pending();
+
+        let (mut server_wire, baseline_pkts) = server_task.await.unwrap();
+
+        // Feed Slices 1 & 2: must NOT send duplicate POLL, and must mark incremental band damage!
+        for (idx, pkt) in baseline_pkts.iter().enumerate().take(3).skip(1) {
+            server_wire.send(pkt).await.unwrap();
+            let ev = view
+                .advance_or_preview(&mut client_wire, win_cfg, u64::MAX)
+                .await
+                .unwrap();
+            assert_eq!(ev, AdvanceEvent::Preview);
+            assert!(view.poll_inflight());
+            assert_eq!(view.frames, 0);
+            let expected_band = Rect {
+                x: 0,
+                y: (idx as u32 * band_h) as i32,
+                size: Size {
+                    w: size.w,
+                    h: band_h,
+                },
+            };
+            assert_eq!(
+                damage.lock().unwrap().source_rects(size),
+                Some(&[expected_band][..])
+            );
+            let _ = damage.lock().unwrap().take_pending();
+        }
+        // Still zero packets sent back by client before committing FRAME!
+        tokio::select! {
+            biased;
+            r = server_wire.read(MAX_CONTROL) => panic!("unexpected packet before baseline commit: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+        }
+
+        // Send committing Slice 3 (tag = FRAME) and verify single Applied(1) + bit-exact Desktop!
+        server_wire.send(&baseline_pkts[3]).await.unwrap();
+        let ev3 = view
+            .advance_or_preview(&mut client_wire, win_cfg, u64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(ev3, AdvanceEvent::Frame);
+        assert!(!view.poll_inflight());
+        assert!(!view.in_slice_sequence());
+        assert_eq!(view.frames, 1);
+        assert_eq!(view.resets, 1);
+        assert_eq!(view.zstd_frames, 1);
+        assert!(view.timing.is_some());
+        let ack = server_wire.read(MAX_CONTROL).await.unwrap();
+        assert_eq!(
+            parse_applied(&ack).unwrap(),
+            (
+                Stamp {
+                    epoch: 11,
+                    frame: 1
+                },
+                true
+            )
+        );
+        assert!(!view.desktop.read().unwrap().has_preview_overlay());
+        assert_eq!(*view.desktop.read().unwrap(), ref_desktop);
+        assert_eq!(
+            view.composited_bgra(),
+            ref_desktop.composited_bgra().map(|(s, p)| (s, p.to_vec()))
+        );
     }
 }

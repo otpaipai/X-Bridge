@@ -1365,6 +1365,121 @@ impl Desktop {
         Ok(())
     }
 
+    /// Paint decoded full-resolution `FRAME_SLICE` bands (`Op::Patch` on `ROOT` or
+    /// `Op::UpdateLayer` on an active layer) into the non-authoritative preview
+    /// overlay so narrowband baselines and giant updates render progressively
+    /// before the final `FRAME` commits atomically via [`Self::apply`].
+    pub fn apply_progressive_slice(&mut self, slice: &Frame) -> Result<bool> {
+        if slice.stamp.epoch != self.stamp.epoch || slice.stamp.frame <= self.stamp.frame {
+            return Ok(false);
+        }
+        let canvas_px = slice.size.pixels()?;
+        if canvas_px > MAX_PIXELS {
+            return Err(Error::Limit);
+        }
+        if slice.base == 0 && !self.surfaces.contains_key(&0) {
+            let mut dark = vec![0u8; canvas_px * 4];
+            for px in dark.as_chunks_mut::<4>().0 {
+                *px = [0x22, 0x1e, 0x1b, 0xff];
+            }
+            self.surfaces.insert(
+                0,
+                Surface {
+                    info: Info {
+                        id: ROOT,
+                        size: slice.size,
+                    },
+                    data: dark,
+                },
+            );
+            self.composited_valid = false;
+            self.cache_dirty.clear();
+        }
+        let Some(root) = self.surfaces.get(&0) else {
+            return Ok(false);
+        };
+        let canvas = root.info.size;
+        if canvas != slice.size {
+            return Ok(false);
+        }
+        let base = slice.base.min(slice.stamp.frame.saturating_sub(1));
+        let mut updated = false;
+        for op in &slice.ops {
+            match op {
+                Op::Patch { dst, rect, bgra } if *dst == ROOT => {
+                    let px = rect.checked(canvas)?;
+                    if bgra.len() != px * 4 || !is_opaque(bgra.as_chunks::<4>().0) {
+                        return Err(Error::Pixels);
+                    }
+                    subtract_preview_rect(&mut self.preview_overlay, *rect, None);
+                    self.preview_overlay.push(PreviewRegion {
+                        base,
+                        rect: *rect,
+                        bgra: bgra.clone(),
+                    });
+                    if self.composited_valid {
+                        push_dirty(&mut self.cache_dirty, canvas, *rect);
+                    }
+                    push_dirty(&mut self.pending_dirty, canvas, *rect);
+                    updated = true;
+                }
+                Op::UpdateLayer { layer, rect, data } => {
+                    let Some(target) = self.layers.get(&layer.id) else {
+                        continue;
+                    };
+                    if target.info.handle != *layer {
+                        continue;
+                    }
+                    let px = rect.checked(target.info.size)?;
+                    if data.len() != px * 4
+                        || (target.info.opaque && !is_opaque(data.as_chunks::<4>().0))
+                    {
+                        return Err(Error::Pixels);
+                    }
+                    let layer_size = target.info.size;
+                    let entry = self
+                        .layer_previews
+                        .entry(layer.id)
+                        .or_insert_with(|| (*layer, Vec::new()));
+                    if entry.0 != *layer {
+                        entry.0 = *layer;
+                        entry.1.clear();
+                    }
+                    subtract_preview_rect(&mut entry.1, *rect, None);
+                    entry.1.push(PreviewRegion {
+                        base,
+                        rect: *rect,
+                        bgra: data.clone(),
+                    });
+                    if self.composited_valid {
+                        push_layer_dirty(
+                            &mut self.cache_dirty,
+                            canvas,
+                            &self.scene,
+                            *layer,
+                            layer_size,
+                            *rect,
+                        );
+                    }
+                    push_layer_dirty(
+                        &mut self.pending_dirty,
+                        canvas,
+                        &self.scene,
+                        *layer,
+                        layer_size,
+                        *rect,
+                    );
+                    updated = true;
+                }
+                _ => {}
+            }
+        }
+        if updated {
+            self.visible_revision = self.visible_revision.wrapping_add(1);
+        }
+        Ok(updated)
+    }
+
     /// Returns the raw `ROOT` surface pixels (never mutated by `SetScene` or
     /// ephemeral previews).
     pub fn image(&self) -> Option<(Size, &[u8])> {

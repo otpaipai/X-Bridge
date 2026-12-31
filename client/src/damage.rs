@@ -278,6 +278,43 @@ impl Damage {
         }
     }
 
+    /// Mark dirty rectangles from a progressive `FRAME_SLICE` band without
+    /// mutating surface/layer/scene metadata once `canvas` is established.
+    pub fn progressive_slice(&mut self, canvas: Size, ops: &[Op]) {
+        if self.size != Some(canvas) {
+            self.size = Some(canvas);
+            self.full = true;
+            self.rects.clear();
+            self.root_full = true;
+            self.root_rects.clear();
+            self.layer_dirty.clear();
+            self.surfaces.clear();
+            self.layers.clear();
+            self.scene.clear();
+            return;
+        }
+        for op in ops {
+            match op {
+                Op::Patch {
+                    dst: ROOT, rect, ..
+                } => {
+                    if rect.checked(canvas).is_ok() {
+                        self.mark_root(*rect, canvas);
+                    }
+                }
+                Op::UpdateLayer { layer, rect, .. } => {
+                    if let Some(&(generation, layer_size)) = self.layers.get(&layer.id)
+                        && generation == layer.generation
+                        && rect.checked(layer_size).is_ok()
+                    {
+                        self.mark_layer_rect(*layer, *rect, layer_size, canvas);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Call only after the transactional rasterizer has accepted this frame.
     pub fn committed(&mut self, frame: &Frame) {
         let size = frame.size;

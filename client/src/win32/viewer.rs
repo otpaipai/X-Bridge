@@ -2097,7 +2097,7 @@ async fn send_input(
 }
 
 async fn drain(wire: &mut Wire, view: &mut View, shared: &Shared) -> Result<()> {
-    while view.pending() > 0 {
+    while view.pending() > 0 || view.poll_inflight() {
         view.advance(wire, None, u64::MAX).await?;
         if view.completed() {
             return Ok(());
@@ -2135,9 +2135,18 @@ async fn frames(
     while !shared.stopped.load(Ordering::Acquire) {
         // Shadows use inline polls so input, release and access changes
         // share one ordered stream. Stop accepting events until the reply.
-        let access = ffi::lock_unpoison(&shared.change_access).take();
+        let in_slices = view.in_slice_sequence();
+        let access = if in_slices {
+            None
+        } else {
+            ffi::lock_unpoison(&shared.change_access).take()
+        };
         let previous_size = view.session.size;
-        let resize = ffi::lock_unpoison(&shared.resize).take();
+        let resize = if in_slices {
+            None
+        } else {
+            ffi::lock_unpoison(&shared.resize).take()
+        };
         let input = if lane.is_none() && view.frames > 0 {
             ffi::lock_unpoison(&shared.inputs).take()
         } else {
@@ -2173,8 +2182,10 @@ async fn frames(
             base_zstd,
             base_delta,
         );
-        first.take();
-        if !baseline_announced && view.frames > 0 {
+        if view.frames > 0 {
+            first.take();
+        }
+        if !baseline_announced && (view.frames > 0 || (is_preview && view.has_image())) {
             baseline_announced = true;
             // SAFETY: wake-up signal only; no pointer is passed.
             unsafe {
@@ -2271,8 +2282,8 @@ async fn frames(
                 }
             }
         }
-        if view.pending() > 0 {
-            // The server owns pacing during an open window.
+        if view.pending() > 0 || view.in_slice_sequence() {
+            // The server owns pacing during an open window or active slice sequence.
             continue;
         } else if shared.minimized.load(Ordering::Acquire) {
             tokio::select! {

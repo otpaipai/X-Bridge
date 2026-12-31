@@ -30,3 +30,6 @@ rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 socket2 = "0.6"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

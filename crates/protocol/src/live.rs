@@ -1178,7 +1178,8 @@ impl ShadowTierPredictor {
     fn maybe_run_probe(&mut self, obs: &ShadowFrameObs, raw_slice: &[u8]) -> usize {
         if !obs.allow_probe
             || obs.raw_bytes < SHADOW_MIN_PROBE_RAW_BYTES
-            || raw_slice.len() != obs.raw_bytes
+            || raw_slice.len() < SHADOW_MIN_PROBE_RAW_BYTES
+            || raw_slice.len() > obs.raw_bytes
         {
             return 0;
         }
@@ -2009,6 +2010,13 @@ impl LiveCodecScratch {
         self.dec_stream_ready = false;
     }
 
+    /// Return a single raw pixel buffer back into this scratch arena.
+    pub fn recycle_bytes(&mut self, buf: Vec<u8>) {
+        if self.image_pool.len() < 4 && buf.len() >= 4096 {
+            self.image_pool.push(buf);
+        }
+    }
+
     /// Return decoded patch/scroll pixel buffers from a consumed `Frame` back
     /// into this scratch arena so subsequent frames reuse allocated pages
     /// without per-frame kernel zero-page faults.
@@ -2100,7 +2108,7 @@ fn encode_stateless_with_tag(
     let mut ser_us = elapsed_us(ser_t0);
     let cmp_t0 = scratch.encode_timing.then(std::time::Instant::now);
     if compression == Compression::Lz4
-        && tag == super::codec::FRAME
+        && matches!(tag, super::codec::FRAME | super::codec::FRAME_SLICE)
         && let Some((block, flags)) = select_block_size(
             raw_len,
             scratch.allow_lz4_blocks,
@@ -2236,25 +2244,17 @@ pub fn encode_live_with_scratch(
     encode_stateless_with_tag(super::codec::FRAME, frame, xeda, compression, scratch)
 }
 
-/// Encode a reliable live frame using a bounded 512 KiB (`window_log = 19`)
-/// sliding-window Zstd stream when `compression` is `Zstd1` or `Zstd4`.
-///
-/// The stream resets automatically on `reset_stream`, `frame.base == 0`, or
-/// tier changes, emitting `ZSTD | ZSTD_STREAM | ZSTD_STREAM_RESET`. Subsequent
-/// frames flush-continue (`EndOp::Flush`) with `ZSTD | ZSTD_STREAM`. If a
-/// frame is too small (`< 1024` bytes) or incompressible (`>= raw_len`), it is
-/// emitted uncompressed (`flags = 0`) and `stream_tier` is cleared so the next
-/// Zstd-compressed frame cleanly resets both encoder and decoder.
-pub fn encode_live_streaming_with_scratch(
+fn encode_streaming_with_tag(
+    tag: u16,
     frame: &Frame,
     xeda: bool,
     compression: Compression,
-    reset_stream: bool,
+    force_reset: bool,
     scratch: &mut LiveCodecScratch,
 ) -> Result<Packet> {
     if compression == Compression::Lz4 {
         scratch.stream_tier = None;
-        return encode_stateless_with_tag(super::codec::FRAME, frame, xeda, compression, scratch);
+        return encode_stateless_with_tag(tag, frame, xeda, compression, scratch);
     }
     let ser_t0 = scratch.encode_timing.then(std::time::Instant::now);
     let want_delta = should_row_delta(frame);
@@ -2282,7 +2282,7 @@ pub fn encode_live_streaming_with_scratch(
             scratch.last_encode_meta = (scratch.frame_buf.len(), 0);
         }
         return Ok(Packet {
-            tag: super::codec::FRAME,
+            tag,
             flags: 0,
             stamp: frame.stamp,
             body: scratch.frame_buf.clone(),
@@ -2291,7 +2291,7 @@ pub fn encode_live_streaming_with_scratch(
     let mut ser_us = elapsed_us(ser_t0);
     let cmp_t0 = scratch.encode_timing.then(std::time::Instant::now);
 
-    let need_reset = reset_stream || frame.base == 0 || scratch.stream_tier != Some(compression);
+    let need_reset = force_reset || scratch.stream_tier != Some(compression);
     let enc = if compression == Compression::Zstd4 {
         scratch
             .zstd_stream_enc_l4
@@ -2347,7 +2347,7 @@ pub fn encode_live_streaming_with_scratch(
             scratch.last_encode_meta = (raw_len, 0);
         }
         return Ok(Packet {
-            tag: super::codec::FRAME,
+            tag,
             flags,
             stamp: frame.stamp,
             body: scratch.compress_buf[..out_off].to_vec(),
@@ -2377,11 +2377,56 @@ pub fn encode_live_streaming_with_scratch(
         scratch.last_encode_meta = (scratch.frame_buf.len(), 0);
     }
     Ok(Packet {
-        tag: super::codec::FRAME,
+        tag,
         flags: 0,
         stamp: frame.stamp,
         body: scratch.frame_buf.clone(),
     })
+}
+
+/// Encode a reliable live frame using a bounded 512 KiB (`window_log = 19`)
+/// sliding-window Zstd stream when `compression` is `Zstd1` or `Zstd4`.
+///
+/// The stream resets automatically on `reset_stream`, `frame.base == 0`, or
+/// tier changes, emitting `ZSTD | ZSTD_STREAM | ZSTD_STREAM_RESET`. Subsequent
+/// frames flush-continue (`EndOp::Flush`) with `ZSTD | ZSTD_STREAM`. If a
+/// frame is too small (`< 1024` bytes) or incompressible (`>= raw_len`), it is
+/// emitted uncompressed (`flags = 0`) and `stream_tier` is cleared so the next
+/// Zstd-compressed frame cleanly resets both encoder and decoder.
+pub fn encode_live_streaming_with_scratch(
+    frame: &Frame,
+    xeda: bool,
+    compression: Compression,
+    reset_stream: bool,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Packet> {
+    encode_streaming_with_tag(
+        super::codec::FRAME,
+        frame,
+        xeda,
+        compression,
+        reset_stream || frame.base == 0,
+        scratch,
+    )
+}
+
+/// Encode one slice of a multi-slice reliable update (`tag` must be
+/// `FRAME_SLICE` for leading slices or `FRAME` for the final committing slice).
+/// Pass `force_reset = true` on slice `0` when resetting the Zstd stream (including
+/// `base == 0`), and `force_reset = false` on slices `1..K` so adjacent bands
+/// share the 512 KiB sliding-window Zstd dictionary across slice boundaries.
+pub fn encode_live_slice_streaming_with_scratch(
+    tag: u16,
+    frame: &Frame,
+    xeda: bool,
+    compression: Compression,
+    force_reset: bool,
+    scratch: &mut LiveCodecScratch,
+) -> Result<Packet> {
+    if !matches!(tag, super::codec::FRAME_SLICE | super::codec::FRAME) {
+        return Err(Error::Unsupported);
+    }
+    encode_streaming_with_tag(tag, frame, xeda, compression, force_reset, scratch)
 }
 
 /// Encode a droppable ephemeral `PREVIEW_FRAME` (`tag = 4`). Every op must be
@@ -2609,6 +2654,12 @@ fn decode_with_tag(
 
 pub fn decode_live_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> Result<Frame> {
     decode_with_tag(p, super::codec::FRAME, true, scratch)
+}
+
+/// Decode a reliable progressive `FRAME_SLICE` (`tag = 5`), advancing streaming
+/// Zstd state identically to `FRAME` (`tag = 1`).
+pub fn decode_live_slice_with_scratch(p: &Packet, scratch: &mut LiveCodecScratch) -> Result<Frame> {
+    decode_with_tag(p, super::codec::FRAME_SLICE, true, scratch)
 }
 
 /// Decode a droppable ephemeral `PREVIEW_FRAME` (`tag = 4`). Rejects streaming
