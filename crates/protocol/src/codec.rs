@@ -21,6 +21,7 @@ pub const OP_DROP_LAYER: u32 = 16;
 pub const OP_SET_SCENE: u32 = 17;
 pub const OP_PREVIEW_PATCH: u32 = 18;
 pub const OP_COPY_LAYER: u32 = 19;
+pub const OP_INTERACTIVE_MOVE: u32 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
@@ -299,6 +300,7 @@ pub fn estimate_op_body_bytes(op: &Op) -> Result<usize> {
         }
         Op::CreateLayer { .. } => 17,
         Op::CopyLayer { .. } => 24,
+        Op::InteractiveMove(_) => 12,
         Op::UpdateLayer { rect, data, .. } => {
             let bytes = rect.size.pixels()?.checked_mul(4).ok_or(Error::Limit)?;
             if data.len() != bytes {
@@ -685,6 +687,12 @@ pub(crate) fn encode_frame_options_into(
                     return Err(Error::Generation);
                 }
                 op_header(v, OP_DROP_LAYER, *layer);
+            }
+            Op::InteractiveMove(layer) => {
+                if !f.valid_move_hint(*layer) {
+                    return Err(Error::Sequence);
+                }
+                op_header(v, OP_INTERACTIVE_MOVE, *layer);
             }
             Op::SetScene(placements) => {
                 if placements.len() > MAX_LAYERS {
@@ -1108,6 +1116,15 @@ pub(crate) fn decode_frame_body(
                     return Err(Error::Generation);
                 }
                 Op::DropLayer(dst)
+            }
+            OP_INTERACTIVE_MOVE => {
+                if base == 0
+                    || n != 2
+                    || !matches!(ops.as_slice(), [Op::SetScene(ps)] if super::move_target(ps, dst))
+                {
+                    return Err(Error::Sequence);
+                }
+                Op::InteractiveMove(dst)
             }
             OP_SET_SCENE if dst == ROOT => {
                 let count = usize::from(r.u16()?);

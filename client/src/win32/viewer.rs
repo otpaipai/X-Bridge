@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use xb_client::{
     connection::Connection,
     damage::{Damage, LayerDirty, source_clip, unscaled},
+    drag::{Anchor, MAX_AGE},
     interaction::{InputQueue, Viewport, keycode, side_buttons, wheel_button, x11_key},
     live::{AdvanceEvent, View},
     reconnect::{
@@ -42,6 +43,7 @@ const RECONNECT_STATUS: u32 = WM_APP + 9;
 const HOOK_KEY: u32 = WM_APP + 10;
 const SIZE_SETTLED: usize = 62;
 const RETRY_PAINT: usize = 63;
+const MOVE_EXPIRES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PaintState {
@@ -242,6 +244,9 @@ struct Window {
     pending: Cell<Option<Size>>,
     shared: Arc<Shared>,
     held: Cell<u16>,
+    anchor: Cell<Option<Anchor>>,
+    pointer: Cell<(u16, u16)>,
+    projecting: Cell<bool>,
     wheel: Cell<i32>,
     hwheel: Cell<i32>,
     cursor: cursor::Pointer,
@@ -376,7 +381,7 @@ impl Window {
     }
 
     fn open_f8_menu(&self, hwnd: HWND) {
-        self.release();
+        self.release(hwnd);
         // SAFETY: releases mouse capture on the active UI thread before opening a popup menu.
         unsafe {
             ReleaseCapture();
@@ -681,7 +686,17 @@ impl Window {
             self.shared.input_ready.notify_one();
         }
     }
-    fn release(&self) {
+    fn end_move(&self, hwnd: HWND) {
+        self.anchor.set(None);
+        if self.projecting.get() {
+            // SAFETY: UI-thread invalidation of the current window.
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+    }
+    fn release(&self, hwnd: HWND) {
+        self.end_move(hwnd);
         self.held.set(0);
         self.wheel.set(0);
         self.hwheel.set(0);
@@ -707,6 +722,16 @@ impl Window {
             self.held.set(old | bit);
         } else {
             self.held.set(old & !bit);
+        }
+        if button == 1 && down && old == 0 {
+            let d = ffi::lock_unpoison(&self.shared.active_desktop).clone();
+            self.anchor.set(
+                d.try_read()
+                    .ok()
+                    .and_then(|desktop| Anchor::press(&desktop, self.pointer.get())),
+            );
+        } else {
+            self.end_move(hwnd);
         }
         self.event(Input::Button { button, down });
         if !down && self.held.get() == 0 {
@@ -767,7 +792,7 @@ impl Window {
         if size == self.size.get() {
             return;
         }
-        self.release();
+        self.release(hwnd);
         // SAFETY: end any old-coordinate drag before changing the viewport.
         unsafe {
             ReleaseCapture();
@@ -879,7 +904,7 @@ impl Window {
         self.update_bar(hwnd);
     }
     fn command(&self, hwnd: HWND, id: usize) {
-        self.release();
+        self.release(hwnd);
         // SAFETY: commands here always run on the active window's UI thread.
         unsafe {
             ReleaseCapture();
@@ -1035,6 +1060,21 @@ impl Window {
             .viewport(hwnd)
             .and_then(|v| v.point(pt.x, pt.y, self.held.get() != 0))
         {
+            if let Input::Motion { x, y } = m {
+                self.pointer.set((x, y));
+                if self.anchor.get().is_some()
+                    && (self.projecting.get()
+                        || self.shared.damage.try_lock().is_ok_and(|d| {
+                            d.interactive
+                                .is_some_and(|(_, _, at)| at.elapsed() < MAX_AGE)
+                        }))
+                {
+                    // SAFETY: Windows combines these requests at the next paint.
+                    unsafe {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            }
             self.event(m);
             true
         } else {
@@ -1158,6 +1198,39 @@ impl Window {
         // Drain any frames already committed into `shared.damage` before
         // BeginPaint so `scaled_dirty` and `ps.rcPaint` match `active_desktop`.
         self.invalidate_updates(hwnd);
+        // The temporary scene is separate from dirty tracking. Redraw on
+        // entry and exit even if no network frame has arrived in between.
+        let now = Instant::now();
+        let mut hint = self.anchor.get().and_then(|a| {
+            let h = self.shared.damage.lock().ok()?.interactive?;
+            (now.checked_duration_since(h.2)? < MAX_AGE
+                && !self.resizing.get()
+                && !self.read_only()
+                && self.actions.reconnect_banner().is_empty())
+            .then_some((a, h))
+        });
+        // SAFETY: this UI-thread timer only invalidates our own HWND. A lost
+        // timer must not strand a projected frame on an otherwise idle screen.
+        unsafe {
+            if let Some((_, (_, _, at))) = hint {
+                let left = (MAX_AGE - now.duration_since(at)).as_millis() as u32 + 1;
+                if SetTimer(hwnd, MOVE_EXPIRES, left, None) == 0 {
+                    hint = None;
+                }
+            }
+        }
+        let was_projecting = self.projecting.replace(hint.is_some());
+        let recompose = was_projecting || hint.is_some();
+        if recompose {
+            self.scaled.borrow_mut().clear();
+            *self.scaled_dirty.borrow_mut() = None;
+            // SAFETY: request a full viewport before BeginPaint clips the DC.
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        let project =
+            |d: &Desktop| hint.and_then(|(a, h)| a.project(d, self.pointer.get(), h, now));
         let begin = self.shared.log.as_ref().map(|_| Instant::now());
         let mut drawn = None;
         let mut presented = None;
@@ -1319,6 +1392,9 @@ impl Window {
                                         match renderer.sync_layers(stamp.epoch, &guard, up_layers) {
                                             Ok(ln) => {
                                                 d3d_uploaded = d3d_uploaded.saturating_add(ln);
+                                                if recompose {
+                                                    renderer.present_move(project(&guard));
+                                                }
                                             }
                                             Err(err) => d3d_err = Some(err),
                                         }
@@ -1484,7 +1560,11 @@ impl Window {
                         } else if let Ok(mut guard) = active_desktop.write() {
                             let stamp = guard.stamp();
                             let rev = guard.visible_revision();
-                            if let Some((size, pixels)) = guard.composited_bgra() {
+                            if let Some((size, pixels)) =
+                                project(&guard).and_then(|scene| guard.present_scene(&scene))
+                            {
+                                handle_gdi_frame(size, &pixels, stamp, rev);
+                            } else if let Some((size, pixels)) = guard.composited_bgra() {
                                 handle_gdi_frame(size, pixels, stamp, rev);
                             }
                             // Explicitly release Desktop RwLock write guard before any GDI call.
@@ -1750,7 +1830,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     0
                 }
                 RECONNECT_STATUS => {
-                    w.release();
+                    w.release(hwnd);
                     ReleaseCapture();
                     let text = ffi::lock_unpoison(&w.shared.reconnect_banner).clone();
                     w.actions.set_reconnect_banner(hwnd, text);
@@ -1786,6 +1866,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     KillTimer(hwnd, SIZE_SETTLED);
                     if w.layout.scale() == Scale::Follow {
                         w.match_window(hwnd);
+                    }
+                    0
+                }
+                WM_TIMER if wp == MOVE_EXPIRES => {
+                    KillTimer(hwnd, MOVE_EXPIRES);
+                    if w.projecting.get() {
+                        InvalidateRect(hwnd, null(), 0);
                     }
                     0
                 }
@@ -1852,7 +1939,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 WM_SIZE => {
                     if wp == SIZE_MINIMIZED as usize {
                         w.bar.hide();
-                        w.release();
+                        w.release(hwnd);
                         ReleaseCapture();
                     } else {
                         w.layout.update(hwnd, w.size.get());
@@ -1978,13 +2065,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_KILLFOCUS | WM_CANCELMODE => {
                     w.sync_keyboard_hook(hwnd);
-                    w.release();
+                    w.release(hwnd);
                     ReleaseCapture();
                     0
                 }
                 WM_CAPTURECHANGED => {
                     if w.held.get() != 0 {
-                        w.release();
+                        w.release(hwnd);
                     }
                     0
                 }
@@ -2766,6 +2853,9 @@ pub fn open(
             minimized: AtomicBool::new(false),
         }),
         held: Cell::new(0),
+        anchor: Cell::new(None),
+        pointer: Cell::new((0, 0)),
+        projecting: Cell::new(false),
         wheel: Cell::new(0),
         hwheel: Cell::new(0),
         cursor: cursor::Pointer::default(),

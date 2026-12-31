@@ -14,8 +14,8 @@ pub mod window;
 pub use codec::{
     APPLIED, FRAME, FRAME_SLICE, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
     OP_ALPHA_GLYPH_DEF, OP_COPY_LAYER, OP_CREATE_LAYER, OP_DROP_LAYER, OP_GLYPH_RUN,
-    OP_PREVIEW_PATCH, OP_SET_SCENE, OP_UPDATE_LAYER, PREVIEW_FRAME, Packet, Reader, applied,
-    check_frame_body_limit, decode_frame, encode_frame, estimate_frame_body_bytes,
+    OP_INTERACTIVE_MOVE, OP_PREVIEW_PATCH, OP_SET_SCENE, OP_UPDATE_LAYER, PREVIEW_FRAME, Packet,
+    Reader, applied, check_frame_body_limit, decode_frame, encode_frame, estimate_frame_body_bytes,
     estimate_op_body_bytes, parse_applied,
 };
 
@@ -380,6 +380,8 @@ pub enum Op {
     /// Replace the bottom-to-top compositing scene stack over `ROOT` without
     /// modifying the `ROOT` surface pixels.
     SetScene(Vec<LayerPlacement>),
+    /// Presentation-only hint. Never changes authoritative geometry.
+    InteractiveMove(Handle),
     /// Half-resolution (2x2 box-filtered) progressive preview patch for a
     /// dirty region of `ROOT` or a live compositing layer. `sample_size` must
     /// equal `(rect.size.w.div_ceil(2), rect.size.h.div_ceil(2))`, and `data`
@@ -406,6 +408,21 @@ pub struct Frame {
     pub base: u64,
     pub size: Size,
     pub ops: Vec<Op>,
+}
+
+impl Frame {
+    pub fn valid_move_hint(&self, handle: Handle) -> bool {
+        self.base != 0
+            && matches!(self.ops.as_slice(),
+            [Op::SetScene(scene), Op::InteractiveMove(h)]
+            if *h == handle && move_target(scene, handle))
+    }
+}
+
+fn move_target(scene: &[LayerPlacement], handle: Handle) -> bool {
+    handle.id != 0
+        && handle.generation != 0
+        && scene.iter().filter(|p| p.layer == handle).count() == 1
 }
 
 /// First implementation uses exactly one in-flight frame. Only a matching

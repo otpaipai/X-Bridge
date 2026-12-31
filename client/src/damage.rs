@@ -24,6 +24,8 @@ struct RectSet {
 
 #[derive(Default)]
 pub struct Damage {
+    /// Retained across damage drains so pointer-only repaints can use this hint.
+    pub interactive: Option<crate::drag::MoveHint>,
     size: Option<Size>,
     full: bool,
     rects: Vec<Rect>,
@@ -256,6 +258,7 @@ impl Damage {
     /// Mark dirty rectangles from an accepted ephemeral `PREVIEW_FRAME` without
     /// altering surface/layer/scene tracking or forcing a full redraw.
     pub fn preview(&mut self, frame: &Frame) {
+        self.interactive = None;
         let Some(size) = self.size else {
             return;
         };
@@ -281,6 +284,7 @@ impl Damage {
     /// Mark dirty rectangles from a progressive `FRAME_SLICE` band without
     /// mutating surface/layer/scene metadata once `canvas` is established.
     pub fn progressive_slice(&mut self, canvas: Size, ops: &[Op]) {
+        self.interactive = None;
         if self.size != Some(canvas) {
             self.size = Some(canvas);
             self.full = true;
@@ -317,6 +321,10 @@ impl Damage {
 
     /// Call only after the transactional rasterizer has accepted this frame.
     pub fn committed(&mut self, frame: &Frame) {
+        self.interactive = match frame.ops.last() {
+            Some(Op::InteractiveMove(h)) => Some((frame.stamp, *h, std::time::Instant::now())),
+            _ => None,
+        };
         let size = frame.size;
         let size_changed = self.size.replace(size).is_some_and(|s| s != size);
         if frame.base == 0 || size_changed {
@@ -437,6 +445,7 @@ impl Damage {
                     }
                     self.scene.retain(|p| p.layer != *layer);
                 }
+                Op::InteractiveMove(_) => {}
                 Op::SetScene(placements) => self.mark_scene_diff(size, placements),
                 Op::DefineMask(_)
                 | Op::DefineAlphaGlyph(_)
@@ -500,6 +509,7 @@ impl Damage {
     /// surface, layer, and scene metadata intact for subsequent frames.
     pub fn take_pending(&mut self) -> Self {
         Self {
+            interactive: None,
             size: self.size,
             full: std::mem::take(&mut self.full),
             rects: std::mem::take(&mut self.rects),

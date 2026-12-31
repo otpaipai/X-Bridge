@@ -1211,6 +1211,7 @@ struct RenderCore {
     scroll: bool,
     layer_copy: bool,
     slices_enabled: bool,
+    interactive_move: bool,
     layer: Option<Underlay>,
     image_cache: Option<ResidualCache>,
     image_pool: Option<xb_capture::ImagePool>,
@@ -1251,6 +1252,9 @@ impl Renderer {
         let transport = core.stats.as_ref().map(stats::Observer::transport);
         core.max_body = (neg.max_body as usize).min(MAX_BODY);
         core.layer_copy = neg.has(xb_protocol::control::FEAT_LAYER_COPY);
+        core.interactive_move = neg.has(xb_protocol::control::FEAT_INTERACTIVE_MOVE)
+            && !options.strict_lossless
+            && crate::display::env_flag_enabled("XB_INTERACTIVE_MOVE", true);
         core.slices_enabled = neg.has(xb_protocol::control::FEAT_XBR3_SLICES)
             && crate::display::env_flag_enabled("XB_XBR3_SLICES", true);
         core.codec_scratch.set_encode_timing(wants_flow);
@@ -1547,6 +1551,7 @@ impl RenderCore {
             scroll: options.scroll,
             layer_copy: false,
             slices_enabled: false,
+            interactive_move: false,
             xeda: options.xeda,
             compression: options.compression,
             auto_cost_selection,
@@ -1717,6 +1722,20 @@ impl RenderCore {
         let pkt = self.encode_ephemeral_preview_with_tier(frame, snap.0)?;
         self.pending_split_snapshot = Some(snap);
         Ok(pkt)
+    }
+
+    fn add_move_hint(&self, f: &mut Frame, delta: &DeltaStats, dragging: bool) {
+        // Attach only after shadow validation, and never to resets or pixel updates.
+        if self.interactive_move
+            && !self.strict_lossless
+            && dragging
+            && let Some(h) = delta.moved_layer
+            && delta.scene_moves == 1
+            && f.base != 0
+            && matches!(f.ops.as_slice(), [Op::SetScene(ps)] if ps.iter().filter(|p|p.layer==h).count()==1)
+        {
+            f.ops.push(Op::InteractiveMove(h));
+        }
     }
 
     fn encode_reliable_slices(&mut self, frame: &Frame) -> Result<(Vec<Packet>, Packet)> {
@@ -2155,7 +2174,7 @@ impl RenderCore {
         } else {
             moves::Stats::default()
         };
-        let (planned, delta) = self.plan_converted_at(
+        let (mut planned, delta) = self.plan_converted_at(
             frame,
             has_phase2,
             scene_meta,
@@ -2167,6 +2186,9 @@ impl RenderCore {
             base_signal,
             now,
         )?;
+        if let Some(f) = &mut planned {
+            self.add_move_hint(f, &delta, flow.dragging);
+        }
         if let Some(s) = &mut measurement {
             s.planned(delta, moves)?;
         }
@@ -2489,14 +2511,16 @@ impl RenderCore {
                         }
                         xb_protocol::Op::SetScene(placements) => {
                             if frame.base != 0 {
-                                delta.scene_moves += placements
-                                    .iter()
-                                    .filter(|p| {
-                                        self.last_emitted_scene.iter().any(|old| {
-                                            old.layer == p.layer && (old.x, old.y) != (p.x, p.y)
-                                        })
-                                    })
-                                    .count();
+                                // Count wire handles after the residual cache remaps generations.
+                                for p in placements {
+                                    if self.last_emitted_scene.iter().any(|old| {
+                                        old.layer == p.layer && (old.x, old.y) != (p.x, p.y)
+                                    }) {
+                                        delta.scene_moves += 1;
+                                        delta.moved_layer =
+                                            (delta.scene_moves == 1).then_some(p.layer);
+                                    }
+                                }
                             }
                             self.last_emitted_scene.clone_from(placements);
                         }
@@ -3938,9 +3962,24 @@ mod tests {
             false,
         )?;
         assert_eq!(stats.scene_moves, 1);
-        let out3 = out3.expect("SetScene-only move must not be skipped as no-op");
+        let mut out3 = out3.expect("SetScene-only move must not be skipped as no-op");
         assert!(matches!(out3.ops.as_slice(), [Op::SetScene(_)]));
+        renderer.add_move_hint(&mut out3, &stats, true);
+        assert_eq!(out3.ops.len(), 1);
+        renderer.interactive_move = true;
+        renderer.add_move_hint(&mut out3, &stats, false);
+        assert_eq!(out3.ops.len(), 1);
+        renderer.strict_lossless = true;
+        renderer.add_move_hint(&mut out3, &stats, true);
+        assert_eq!(out3.ops.len(), 1);
+        renderer.strict_lossless = false;
+        renderer.add_move_hint(&mut out3, &stats, true);
+        assert!(matches!(
+            out3.ops.as_slice(),
+            [Op::SetScene(_), Op::InteractiveMove(_)]
+        ));
         client.apply(&out3)?;
+        assert_eq!(stats.moved_layer, Some(client.scene()[0].layer));
         assert_eq!(client.scene()[0].x, 60);
         assert_eq!(client.scene()[0].y, 44);
         Ok(())

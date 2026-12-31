@@ -71,6 +71,7 @@ impl Capture {
             | Op::UpdateLayer { .. }
             | Op::DropLayer(_)
             | Op::SetScene(_)
+            | Op::InteractiveMove(_)
             | Op::PreviewPatch { .. } => false,
         }) {
             return Err(Error::Unsupported);

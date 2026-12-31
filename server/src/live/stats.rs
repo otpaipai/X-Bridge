@@ -95,6 +95,7 @@ impl Costs {
 /// count only pre-capture pressure, not pacing or a prepared large update.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Flow {
+    pub dragging: bool,
     pub credits: usize,
     pub limit: usize,
     pub pending: usize,

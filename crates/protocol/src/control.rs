@@ -63,6 +63,8 @@ pub const FEAT_LZ4_BLOCKS: u32 = 1 << 26;
 pub const FEAT_LZ4_FINE_BLOCKS: u32 = 1 << 27;
 /// XBR3 progressive multi-slice reliable frames (`FRAME_SLICE`, `tag = 5`).
 pub const FEAT_XBR3_SLICES: u32 = 1 << 28;
+/// Advisory placement hints for a confirmed interactive move.
+pub const FEAT_INTERACTIVE_MOVE: u32 = 1 << 29;
 /// Unified XBR3 baseline: all graphics, layer-copy, and multi-block / fine-block
 /// parallel LZ4 capabilities are mandatory on every XBR3 peer.
 pub const MIN_COMPAT_FEATURES: u32 = BASE_FEATURES
@@ -81,7 +83,7 @@ pub const MIN_COMPAT_FEATURES: u32 = BASE_FEATURES
     | FEAT_LAYER_COPY
     | FEAT_LZ4_BLOCKS
     | FEAT_LZ4_FINE_BLOCKS;
-pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES | FEAT_XBR3_SLICES;
+pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES | FEAT_XBR3_SLICES | FEAT_INTERACTIVE_MOVE;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2375,7 +2377,7 @@ mod tests {
     fn requirements_negotiate_requires_unified_xbr3_baseline() {
         let current = Requirements::local();
         assert_eq!(MIN_COMPAT_FEATURES, 0x0fff_ffff);
-        assert_eq!(NEGOTIATE, 0x1fff_ffff);
+        assert_eq!(NEGOTIATE, 0x3fff_ffff);
         let peer = Requirements {
             features: MIN_COMPAT_FEATURES,
             ..current.clone()
@@ -2407,7 +2409,7 @@ mod tests {
             })
         );
         let with_future_bit = Requirements {
-            features: NEGOTIATE | (1 << 29),
+            features: NEGOTIATE | (1 << 30),
             max_body: 36 * 1024 * 1024,
             version: "3.1.0".into(),
         };

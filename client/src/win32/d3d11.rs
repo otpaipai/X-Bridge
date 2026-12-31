@@ -2654,6 +2654,19 @@ impl Renderer {
         state.sync_layers(epoch, desktop, layer_dirty)
     }
 
+    /// Called immediately after sync_layers, which restores authoritative
+    /// placements. Root and layer textures remain valid across projection.
+    pub fn present_move(&mut self, scene: Option<Vec<LayerPlacement>>) {
+        if let Some(state) = &mut self.state {
+            if let Some(scene) = scene {
+                state.active_scene = scene;
+            }
+            state.scene_valid = false;
+            state.mid_valid = false;
+            state.pending_scene_dirty = None;
+        }
+    }
+
     /// Only probe after an actual occluded present. A device loss here
     /// needs a full GDI repaint even if the remote desktop is now idle.
     pub fn resume_after_occlusion(&mut self) -> bool {

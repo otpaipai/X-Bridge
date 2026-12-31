@@ -290,10 +290,12 @@ fn compact_rect_and_blit_reject_overflow_and_reserved_opcodes() {
     over_pixels.body[38..40].copy_from_slice(&2161u16.to_le_bytes());
     assert_eq!(decode_frame(&over_pixels), Err(Error::Bounds));
 
-    // Reserved opcode (20) still decodes as Unsupported.
+    // A detached InteractiveMove is invalid. Opcode 21 remains reserved.
     f.ops = vec![Op::Drop(ROOT)];
     let mut reserved = encode_frame(&f).unwrap();
-    reserved.body[20..24].copy_from_slice(&20u32.to_le_bytes());
+    reserved.body[20..24].copy_from_slice(&OP_INTERACTIVE_MOVE.to_le_bytes());
+    assert_eq!(decode_frame(&reserved), Err(Error::Sequence));
+    reserved.body[20..24].copy_from_slice(&21u32.to_le_bytes());
     assert_eq!(decode_frame(&reserved), Err(Error::Unsupported));
 }
 

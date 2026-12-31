@@ -646,6 +646,10 @@ impl View {
         } else {
             DecodeTiming::default()
         };
+        ensure!(
+            !matches!(slice.ops.last(), Some(Op::InteractiveMove(_))),
+            "interactive move on a slice"
+        );
         if slice.stamp.epoch != self.session.epoch
             || !(slice.size == self.session.size
                 || (self.shadow_access.is_some() && slice.base == 0))
@@ -812,6 +816,11 @@ impl View {
                     }
                 }
                 FRAME_SLICE => {
+                    ensure!(
+                        wire.negotiated()
+                            .has(xb_protocol::control::FEAT_XBR3_SLICES),
+                        "unnegotiated slice"
+                    );
                     let slice_wire = packet_wire_bytes(&p);
                     self.bytes += slice_wire;
                     self.rate.observe(slice_wire, read_us);
@@ -875,6 +884,15 @@ impl View {
         let decoded = self.measure.then(Instant::now);
         let tail_detail = self.measure.then(|| self.codec_scratch.decode_timing());
         let prior_slices = self.pending_slices.take();
+        if matches!(frame.ops.last(), Some(Op::InteractiveMove(_)))
+            && (prior_slices.is_some()
+                || !wire
+                    .negotiated()
+                    .has(xb_protocol::control::FEAT_INTERACTIVE_MOVE))
+        {
+            self.desktop.write().unwrap().clear_preview_overlay();
+            bail!(xb_protocol::Error::Sequence);
+        }
         if let Some(ref ps) = prior_slices
             && (ps.stamp != frame.stamp || ps.base != frame.base || ps.size != frame.size)
         {

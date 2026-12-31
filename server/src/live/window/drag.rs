@@ -93,6 +93,13 @@ impl Activity {
         }
     }
 
+    pub(super) fn dragging(&self, now: Instant) -> bool {
+        let p = self.pointer.lock().unwrap();
+        p.held
+            && p.moved
+                .is_some_and(|t| now.saturating_duration_since(t) < RECENT)
+    }
+
     pub(super) fn period(&self, queue: &Queue, update: &Update, now: Instant) -> Duration {
         let mut p = self.pointer.lock().unwrap();
         let recent = |t: Instant| now.saturating_duration_since(t) < RECENT;

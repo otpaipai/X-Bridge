@@ -15,6 +15,8 @@ pub struct DeltaStats {
     pub translated: usize,
     /// Existing layer handles repositioned by the scene planner.
     pub scene_moves: usize,
+    /// Only populated for a single, unambiguous placement change.
+    pub moved_layer: Option<Handle>,
     pub predicted: usize,
 }
 

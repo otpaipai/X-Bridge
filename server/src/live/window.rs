@@ -575,6 +575,7 @@ impl Stream {
                     // Arm as part of publication, before the server can draw
                     // again. A stale hint can only cause an extra sample.
                     armed = renderer.wake.is_some() && !draining;
+                    flow.dragging = !draining && activity.dragging(sample_start);
                     let sample = Sample::Window {
                         arm: armed,
                         flow,

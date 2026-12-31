@@ -377,6 +377,7 @@ impl ResidualCache {
                     let removed = sim_layers.remove(&layer.id).expect("checked layer");
                     sim_external = sim_external.saturating_sub(removed.bytes);
                 }
+                Op::InteractiveMove(_) => return Err(Error::Unsupported),
                 Op::SetScene(placements) => {
                     if placements.len() > MAX_LAYERS {
                         return Err(Error::Limit);
@@ -580,6 +581,7 @@ impl ResidualCache {
                     self.external_total = self.external_total.saturating_sub(removed.bytes);
                     out.push(Op::DropLayer(mapped));
                 }
+                Op::InteractiveMove(_) => return Err(Error::Unsupported),
                 Op::SetScene(mut placements) => {
                     for p in &mut placements {
                         p.layer = self.remap_existing_layer(p.layer)?;

@@ -1579,10 +1579,21 @@ impl Desktop {
         {
             return Some((canvas, Cow::Borrowed(self.composited.as_slice())));
         }
+        self.present_scene(&self.scene)
+            .map(|(size, pixels)| (size, Cow::Owned(pixels)))
+    }
+
+    /// Compose a temporary view without changing the committed scene or caches.
+    pub fn present_scene(&self, scene: &[LayerPlacement]) -> Option<(Size, Vec<u8>)> {
+        if scene.len() > MAX_LAYERS || scene.iter().any(|p| p.clip.len() > MAX_SCENE_CLIPS) {
+            return None;
+        }
+        let root = self.surfaces.get(&0)?;
+        let canvas = root.info.size;
         let mut out = root.data.clone();
         let full = canvas.full();
         blit_preview_regions(&mut out, canvas, &self.preview_overlay, full);
-        for p in &self.scene {
+        for p in scene {
             if let Some(layer) = self.layers.get(&p.layer.id)
                 && layer.info.handle == p.layer
             {
@@ -1594,7 +1605,7 @@ impl Desktop {
                 composite_placement(&mut out, canvas, layer, p, full, previews);
             }
         }
-        Some((canvas, Cow::Owned(out)))
+        Some((canvas, out))
     }
     /// A diagnostic trace may restore only data previously delivered by this
     /// protocol. Never read an X server's uninitialized or unrelated pixmaps.
@@ -1945,6 +1956,12 @@ impl Desktop {
                     used -= info.size.pixels()? * 4;
                     tx.layer_catalog.remove(&layer.id);
                     tx.touches_scene = true;
+                }
+                Op::InteractiveMove(h) => {
+                    if !f.valid_move_hint(*h) {
+                        return Err(Error::Sequence);
+                    }
+                    tx.lookup_layer(*h)?;
                 }
                 Op::SetScene(placements) => {
                     if placements.len() > MAX_LAYERS {
@@ -2419,6 +2436,7 @@ impl Desktop {
                     Op::SetScene(placements) => {
                         self.scene.clone_from(placements);
                     }
+                    Op::InteractiveMove(_) => {}
                     Op::PreviewPatch {
                         dst,
                         rect,
