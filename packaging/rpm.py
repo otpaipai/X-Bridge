@@ -59,8 +59,7 @@ DESCRIPTION_EL7 = (
     'administrator shadow co-viewing) and command line tools. Binaries target glibc 2.17 and\n'
     'systemd 219 on RHEL / CentOS 7.9.'
 )
-# Public distribution only. A separate commercial agreement is not an RPM grant.
-LICENSE = ('AGPL-3.0-only AND Adobe-Display-PostScript AND Apache-2.0 AND BSD-2-Clause '
+LICENSE = ('GPL-3.0-only AND Adobe-Display-PostScript AND Apache-2.0 AND BSD-2-Clause '
            'AND BSD-3-Clause AND HPND-sell-variant AND ISC AND MIT AND SGI-B-2.0 '
            'AND Unicode-3.0 AND X11')
 

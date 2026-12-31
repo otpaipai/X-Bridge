@@ -235,7 +235,7 @@ def populate_stage(stage: Path, tar_path: Path, flavor: str = 'deb', epoch: int 
     # Use the archive's own notices. Do not apply today's grant to an older build.
     parts = [opt / 'notices/cargo.txt']
     if (opt / 'LICENSE').is_file():
-        parts[:0] = [opt / 'COMMERCIAL.md', opt / 'LICENSE']
+        parts[:0] = [p for p in (opt / 'COMMERCIAL.md', opt / 'LICENSE') if p.is_file()]
     write_text(doc_dir / 'copyright',
                'Package notices and upstream terms are in /opt/xbridge/notices/ and '
                '/opt/xbridge/xserver/.\n\n' +

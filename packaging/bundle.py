@@ -112,8 +112,8 @@ def notices(platform):
             'Includes build-time and optional workspace packages for this target.',
             'License declarations come from the locked Cargo manifests.',
             'Packages with no standalone license file here use the Apache-2.0 option.',
-            'X-Bridge itself is available under AGPL-3.0-only or a separate written',
-            'commercial agreement. See LICENSE and COMMERCIAL.md at the package root.',
+            'X-Bridge itself is licensed under GPL-3.0-only.',
+            'See LICENSE at the package root.',
             'Third-party materials retain their original terms.']
     texts={}
     for pkg in sorted(meta['packages'],key=lambda p:(p['name'],p['version'])):
@@ -155,8 +155,7 @@ def files(platform,bin_dir=None,win_dir=None,*,epoch,el7=False):
     entries['notices/Rust-library.html']=(sysroot/'share/doc/rust/COPYRIGHT-library.html').read_bytes()
     entries['notices/cargo.txt']=notices(platform)
     entries['notices/Cargo.lock']=(ROOT/'Cargo.lock').read_bytes()
-    for name in ('LICENSE','COMMERCIAL.md'):
-        entries[name]=(ROOT/name).read_bytes()
+    entries['LICENSE']=(ROOT/'LICENSE').read_bytes()
     entries['README.txt']=(ROOT/'packaging'/('windows.txt' if windows else 'linux.txt')).read_bytes()
     if windows:
         for component in ('mingw-w64-common','gcc-mingw-w64-x86-64'):

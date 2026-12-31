@@ -117,11 +117,11 @@ python3 tests/packaged.py
 
 ## 许可证
 
-X-Bridge 自有部分采用 **[AGPLv3（仅第 3 版）](LICENSE) 与 [商业许可](COMMERCIAL.md) 双授权**。遵守 AGPLv3 即可商用。需要其他授权条件时，请联系 [@otpaipai](https://github.com/otpaipai) 另签书面协议。
+X-Bridge 自有部分按 **[GNU 通用公共许可证第 3 版（仅第 3 版，`GPL-3.0-only`）](LICENSE)** 发布。遵守 GPLv3 即可免费用于个人、科研及企业内部商业环境。
 
-分发二进制时请按第 6 条提供对应源码。若修改后通过网络向用户提供交互服务，请按第 13 条向所有远程交互用户显著提供免费获取该版本对应源码的途径。
+分发本程序或修改版的二进制时，请按 GPLv3 第 6 条提供完整对应源码与许可证文本。
 
-第三方代码及 X.Org 补丁中的上游内容保留原许可。详见[权属与依赖审计](docs/license-audit.md)和[补丁声明](xserver/NOTICE)。双授权适用于包含上述声明的版本，既往发布物的随附条款不变。
+第三方代码及 X.Org 补丁中的上游内容保留原许可。详见[权属与依赖审计](docs/license-audit.md)和[补丁声明](xserver/NOTICE)。本授权适用于包含上述声明的版本，既往发布物的随附条款不变。
 
 ## 安全声明
 

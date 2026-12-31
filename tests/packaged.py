@@ -38,7 +38,7 @@ def verify_tree(target):
     require(actual==listed|{'SHA256SUMS'} and 'SHA256SUMS' not in listed,
             ('manifest membership',target,actual^(listed|{'SHA256SUMS'})))
     require(not any(n.endswith(('.key','.pem','.bgra','.cap','.xbr')) for n in actual),'unexpected data')
-    terms=['LICENSE','COMMERCIAL.md']
+    terms=['LICENSE']
     if 'Xvfb' in actual:
         terms.append('xserver/NOTICE')
         require('notices/Xorg-COPYING.txt' in actual,'missing X.Org terms')
@@ -48,7 +48,7 @@ def verify_tree(target):
         source=ROOT/('packaging' if name=='notices/Zig.txt' else '')/name
         require((target/name).read_bytes()==source.read_bytes(),('license mismatch',target,name))
     notices=(target/'notices/cargo.txt').read_text()
-    for marker in ('AGPL-3.0-only','third_party/fiat/LICENSE','src/polyfill/once_cell/LICENSE-MIT',
+    for marker in ('GPL-3.0-only','third_party/fiat/LICENSE','src/polyfill/once_cell/LICENSE-MIT',
                    'LICENSE-UNICODE','src/mpsc/queue.rs','Dmitry Vyukov'):
         require(marker in notices,('missing license notice',target,marker))
     for doc in (target/'docs').glob('*.md'):
@@ -78,7 +78,7 @@ def verify_installation(root,linux):
     opt=root/'opt/xbridge'
     (_,epoch),installed=verify_tree(opt)
     copyright_file=(root/'usr/share/doc/xbridge/copyright').read_bytes()
-    for name in ('LICENSE','COMMERCIAL.md','notices/cargo.txt'):
+    for name in ('LICENSE','notices/cargo.txt'):
         require((opt/name).read_bytes() in copyright_file,('missing installed notice',root,name))
     python_helpers={'xb-activate-daemon','xb-sssd-ad','xb-restart-self'}
     helpers={'xb-gateway','xb-user-serve','xb-session-serve','xb-node-serve'}|python_helpers
@@ -301,7 +301,7 @@ def verify_rpm_package(dist,work,linux_archive,extracted_linux):
     _,_,end=rpm_mod.parse_header(data,96,rpm_mod.REGION_SIG)
     tags,_,_=rpm_mod.parse_header(data,end+(-end % 8),rpm_mod.REGION_IMMUTABLE)
     require(tags[rpm_mod.TAG['RELEASE']]==rpm_mod.RELEASE,'unexpected RPM release in header')
-    require('AGPL-3.0-only' in tags[rpm_mod.TAG['LICENSE']].split(' AND '),'missing RPM public license')
+    require('GPL-3.0-only' in tags[rpm_mod.TAG['LICENSE']].split(' AND '),'missing RPM public license')
     system_rpm=shutil.which('rpm')
     if system_rpm:
         sp.run([system_rpm,'--nosignature','-qpl',str(candidate)],check=True,capture_output=True,timeout=30)

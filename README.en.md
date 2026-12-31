@@ -119,11 +119,11 @@ python3 tests/packaged.py
 
 ## Licensing
 
-Original X-Bridge material is dual-licensed under the **[GNU AGPL version 3 only](LICENSE)** or a **[separate commercial agreement](COMMERCIAL.md)**. Commercial use is permitted under the AGPL. Contact [@otpaipai](https://github.com/otpaipai) to arrange alternative terms in writing.
+Original X-Bridge material is licensed under the **[GNU General Public License version 3 only (`GPL-3.0-only`)](LICENSE)**. Personal, academic and internal commercial use are permitted under the GPLv3.
 
-When distributing binaries, provide Corresponding Source under section 6. If you modify the program and your version supports remote network interaction, section 13 requires a prominent offer of free access to that version's Corresponding Source for all users interacting with it remotely over a network.
+When distributing binaries of this program or modified versions, provide Corresponding Source and license notices under GPLv3 section 6.
 
-Third-party code and upstream X.Org patch context retain their own licenses. See the [licensing audit (Chinese)](docs/license-audit.md) and [patch notices](xserver/NOTICE). Dual licensing applies to versions carrying these notices. Earlier releases retain their accompanying terms.
+Third-party code and upstream X.Org patch context retain their own licenses. See the [licensing audit (Chinese)](docs/license-audit.md) and [patch notices](xserver/NOTICE). This license applies to versions carrying these notices; earlier releases retain their accompanying terms.
 
 ## Security notice
 

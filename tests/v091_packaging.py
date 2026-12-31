@@ -960,7 +960,6 @@ def test_el7_rpm_and_activator_state_dir() -> None:
                 'BUILD.txt': b'SOURCE_DATE_EPOCH=123\nsource sha256 ' + b'0' * 64 + b'\n',
                 'notices/cargo.txt': b'notice',
                 'LICENSE': (ROOT / 'LICENSE').read_bytes(),
-                'COMMERCIAL.md': (ROOT / 'COMMERCIAL.md').read_bytes(),
                 'systemd/xbridge-session@.service': (ROOT / 'packaging/assets/systemd/el7/xbridge-session@.service').read_bytes(),
             }
             for name, data in entries.items():

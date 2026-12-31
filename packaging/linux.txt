@@ -1,7 +1,7 @@
 X-Bridge Linux x86_64 开发预览（glibc 2.28+ 通用构建）
 
-X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可。
-请查阅 LICENSE、COMMERCIAL.md 和 notices/ 下的第三方声明。
+X-Bridge 自有部分按 GPL-3.0-only（GNU 通用公共许可证第 3 版）提供。
+请查阅 LICENSE 和 notices/ 下的第三方声明。
 对应源码请以本构建发布者随下载提供的源码及构建说明为准，用 BUILD.txt 核对版本。
 项目仓库 https://github.com/otpaipai/X-Bridge
 
