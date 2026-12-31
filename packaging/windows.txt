@@ -5,7 +5,7 @@ X-Bridge 自有部分按 AGPL-3.0-only 提供，另可洽谈书面商业许可�
 对应源码请以本构建发布者随下载提供的源码及构建说明为准，用 BUILD.txt 核对版本。
 项目仓库 https://github.com/otpaipai/X-Bridge
 
-本版基于 XBR2 协议，与 1.1.1/1.1.2 基线兼容（MIN_COMPAT_FEATURES = 0x1ffffff，可选位 25/26 仅在两端支持时启用，完整 NEGOTIATE = 0x7ffffff；不兼容 1.1.0 的 0xffffff、1.0.0 的 0x7fffff 与旧版 XBR1；XBL1 上限 32 层 / 256 MiB，MAX_BODY = 192 MiB），升级说明见 docs/deployment.md 第 5 节。
+本版基于 XBR2 协议，与 1.1.1/1.1.2/1.2.0 基线兼容（MIN_COMPAT_FEATURES = 0x1ffffff，可选位 25/26/27 仅在两端支持时启用，完整 NEGOTIATE = 0xfffffff；不兼容 1.1.0 的 0xffffff、1.0.0 的 0x7fffff 与旧版 XBR1；XBL1 上限 32 层 / 256 MiB，MAX_BODY = 192 MiB），升级说明见 docs/deployment.md 第 5 节。
 解压后启动 xb-viewer.exe。原生直连填写主机和端口（默认 14500），自动优先 QUIC，UDP 无响应时回退 TCP/TLS。证书、指纹和登录拒绝不会触发回退。
 高级设置 → 性能 → 原生传输协议 可选自动、仅 TCP、仅 QUIC，也可直接填写 auto://host、tcp://host 或 quic://host。相同主机和端口沿用原有站点绑定。
 查看器的「会话 → 连接信息」显示当前实际协议。命令行使用 --auto HOST、--tls HOST 或 --quic HOST。
