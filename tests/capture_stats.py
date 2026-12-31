@@ -16,6 +16,24 @@ AREAS = ('from_root','from_pixmap','from_move')
 REASONS = ('used','no_source','bad_gc','cold','invalidated','outside_source')
 LEARNS = ('learn_saved','cancel_root','cancel_pixmap')
 PREVIEW = ('preview_ops', 'preview_pixels', 'preview_data_bytes', 'preview_packet_bytes', 'repair_ops')
+SHADOW_COLS = (
+    'shadow_tier', 'shadow_candidate_tier',
+    'shadow_pred_lz4_us', 'shadow_pred_zstd1_us', 'shadow_pred_zstd4_us',
+    'shadow_pred_lz4_bytes', 'shadow_pred_zstd1_bytes', 'shadow_pred_zstd4_bytes',
+    'shadow_probe_bytes',
+)
+
+
+def env_flag_enabled(name, default_on=True):
+    val = os.environ.get(name)
+    if val is None:
+        return default_on
+    norm = val.strip().lower()
+    if norm in ('1', 'true', 'on', 'yes'):
+        return True
+    if norm in ('0', 'false', 'off', 'no'):
+        return False
+    return default_on
 ACCUMULATE = ('examined','accepted','rejected','accepted_area','rejected_area',
               'copy_calls',*AREAS,*REASONS,'learn_queued',*LEARNS,
               'damage_copy','damage_put','damage_extension','damage_clear','damage_draw',
@@ -62,13 +80,21 @@ def read(path, epoch, client):
                 and r['shadow_candidate_tier'] in (0, 1, 2, 3)
                 and r['shadow_probe_bytes'] <= 65536
                 and (r['shadow_probe_bytes'] == 0 or r['updated'] == 1), ('shadow bounds', i))
-        if os.environ.get('XB_SHADOW_PREDICTOR') != '0':
+        if env_flag_enabled('XB_SHADOW_PREDICTOR', True):
             require(bool(r['shadow_tier']) == bool(r['updated'])
                     and bool(r['shadow_candidate_tier']) == bool(r['updated'])
                     and bool(r['shadow_pred_lz4_bytes']) == bool(r['updated'])
                     and bool(r['shadow_pred_zstd1_bytes']) == bool(r['updated'])
                     and bool(r['shadow_pred_zstd4_bytes']) == bool(r['updated']),
                     ('shadow predictor', i))
+            if r['updated']:
+                require(r['shadow_pred_lz4_bytes'] >= r['shadow_pred_zstd1_bytes']
+                        >= r['shadow_pred_zstd4_bytes'] > 0,
+                        ('shadow byte order', i))
+            else:
+                require(all(r[k] == 0 for k in SHADOW_COLS), ('shadow idle zero', i))
+        else:
+            require(all(r[k] == 0 for k in SHADOW_COLS), ('shadow disabled zero', i))
         require(r['client_process_us'] < 5_000_000 and r['applied_frame'] <= r['frame'],
                 ('receipt sample', i))
         require(r['captures'] >= 1 and r['mask_history_draws'] <= r['mask_draws']

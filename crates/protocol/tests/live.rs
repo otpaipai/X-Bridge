@@ -1622,8 +1622,9 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     assert_eq!(boot.probe_bytes, 64 * 1024);
     assert_eq!(predictor.probes_done(), 1);
     // In release builds, optimized pure-Rust lz4_flex beats C libzstd on 1000 Mbit/s;
-    // in unoptimized debug builds, -O0 lz4_flex can be slower than cc -O3 libzstd,
-    // so assert argmin consistency everywhere and strict Lz4 winner in release.
+    // Live wall-clock probe times can vary under heavy single-core contention
+    // or unoptimized -O0 builds; verify argmin consistency here and test exact
+    // bandwidth tier winners in the deterministic allow_probe=false cases below.
     let min_pred = boot
         .pred_lz4_us
         .min(boot.pred_zstd1_us)
@@ -1636,8 +1637,6 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
         Compression::Zstd4
     };
     assert_eq!(boot.candidate, Some(expected_cand));
-    #[cfg(not(debug_assertions))]
-    assert_eq!(boot.candidate, Some(Compression::Lz4));
     assert!(boot.pred_zstd4_bytes <= boot.pred_zstd1_bytes);
     assert!(boot.pred_zstd1_bytes < boot.pred_lz4_bytes);
 

@@ -1,7 +1,7 @@
 """Deterministic checks for capture/presentation association and offline tier costs."""
 from unittest import TestCase, main
 from eda_latency import PREVIEW, displayed_age, pair, summarize, transport_summary
-from eda_tiers import TIERS, compare, evaluate_shadow
+from eda_tiers import SHADOW_ALL_COLS, TIERS, compare, evaluate_shadow, validate_shadow_slots
 
 
 class TraceTests(TestCase):
@@ -182,6 +182,65 @@ class TraceTests(TestCase):
             self.assertEqual(sh['shadow_candidate'], expected)
             self.assertTrue(sh['matches_held_out'])
             self.assertEqual(sh['shadow_excess_us'], 0)
+
+        # Valid active trace without any probe in the phase (probes==0) must still pass.
+        no_probe = [dict(s, shadow_probe_bytes=0) for s in slots]
+        self.assertTrue(validate_shadow_slots(no_probe))
+        self.assertEqual(evaluate_shadow(no_probe, compare(traces, 100), 100)['probes'], 0)
+
+        # Disabled XB_SHADOW_PREDICTOR=0 (all 9 shadow columns zero) or legacy CSV
+        # without shadow columns must return False (omit shadow_auto), whereas mixed
+        # or partially populated rows must raise ValueError.
+        legacy = [{k: v for k, v in s.items() if k not in SHADOW_ALL_COLS} for s in slots]
+        self.assertFalse(validate_shadow_slots(legacy))
+        disabled = [dict(s, **dict.fromkeys(SHADOW_ALL_COLS, 0)) for s in slots]
+        self.assertFalse(validate_shadow_slots(disabled))
+        with self.assertRaises(ValueError):
+            evaluate_shadow(disabled, compare(traces, 1000), 1000)
+        # Mixed enabled + disabled updated rows must fail.
+        with self.assertRaises(ValueError):
+            validate_shadow_slots([slots[0], disabled[1], slots[2], slots[3]])
+        # Corrupt tier codes, zero predicted bytes, non-monotonic bytes, or idle nonzero must fail.
+        for corrupt in (
+            dict(slots[0], shadow_tier=0),
+            dict(slots[0], shadow_candidate_tier=4),
+            dict(slots[0], shadow_pred_zstd4_bytes=0),
+            dict(slots[0], shadow_pred_zstd4_bytes=2000),
+            dict(disabled[0], updated=0, shadow_tier=1),
+        ):
+            with self.assertRaises(ValueError):
+                validate_shadow_slots([corrupt, *slots[1:]])
+
+        # Held-out isolation: shadow_candidate must be chosen strictly from the first
+        # half [:split] (`prediction_us`), never flipped by second-half [split:] changes.
+        held_traces = {
+            'lz4': [(i, 220, 5000) for i in range(4)],     # 1000 Mbit/s -> 260 us (best held-out)
+            'zstd1': [(i, 1050, 1250) for i in range(4)],  # 1000 Mbit/s -> 1060 us (+800 us)
+            'zstd4': [(i, 1252, 1000) for i in range(4)],  # 1000 Mbit/s -> 1260 us
+            'auto': [(i, 220, 5000) for i in range(4)],
+        }
+        held_entry = compare(held_traces, 1000)
+        first_half = [
+            dict(slots[i], shadow_probe_bytes=0,
+                 shadow_pred_lz4_bytes=5000, shadow_pred_zstd1_bytes=1250,
+                 shadow_pred_zstd4_bytes=1000,
+                 shadow_pred_lz4_us=260, shadow_pred_zstd1_us=660, shadow_pred_zstd4_us=1260)
+            for i in range(2)
+        ]
+        # Mutate ONLY the held-out second half so full_prediction_us prefers zstd1 (460 < 1260),
+        # while first-half prediction_us still prefers lz4 (260 < 660 < 1260).
+        second_half_flipped = [
+            dict(slots[i], shadow_probe_bytes=0,
+                 shadow_pred_lz4_bytes=5000, shadow_pred_zstd1_bytes=1250,
+                 shadow_pred_zstd4_bytes=1000,
+                 shadow_pred_lz4_us=2260, shadow_pred_zstd1_us=260, shadow_pred_zstd4_us=1260)
+            for i in range(2, 4)
+        ]
+        sh_held = evaluate_shadow(first_half + second_half_flipped, held_entry, 1000)
+        self.assertLess(sh_held['tiers']['zstd1']['full_prediction_us'],
+                        sh_held['tiers']['lz4']['full_prediction_us'])
+        self.assertEqual(sh_held['shadow_candidate'], 'lz4')
+        self.assertEqual(sh_held['shadow_excess_us'], 0)
 
 
 if __name__ == '__main__':

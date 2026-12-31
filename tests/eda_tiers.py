@@ -65,14 +65,51 @@ def compare(records, mbps):
 
 
 FIXED_TIERS = ('lz4', 'zstd1', 'zstd4')
-SHADOW_COLS = ('shadow_pred_lz4_us', 'shadow_pred_zstd1_us', 'shadow_pred_zstd4_us',
-               'shadow_pred_lz4_bytes', 'shadow_pred_zstd1_bytes', 'shadow_pred_zstd4_bytes',
-               'shadow_probe_bytes', 'estimated_Bps')
+SHADOW_TIER_COLS = ('shadow_tier', 'shadow_candidate_tier')
+SHADOW_US_COLS = ('shadow_pred_lz4_us', 'shadow_pred_zstd1_us', 'shadow_pred_zstd4_us')
+SHADOW_BYTE_COLS = ('shadow_pred_lz4_bytes', 'shadow_pred_zstd1_bytes', 'shadow_pred_zstd4_bytes')
+SHADOW_ALL_COLS = (*SHADOW_TIER_COLS, *SHADOW_US_COLS, *SHADOW_BYTE_COLS, 'shadow_probe_bytes')
+
+
+def _shadow_row_disabled(row):
+    return all(row[k] == 0 for k in SHADOW_ALL_COLS)
+
+
+def _shadow_row_valid_active(row):
+    return (
+        row['shadow_tier'] in (1, 2, 3)
+        and row['shadow_candidate_tier'] in (1, 2, 3)
+        and row['shadow_pred_lz4_bytes']
+        >= row['shadow_pred_zstd1_bytes']
+        >= row['shadow_pred_zstd4_bytes']
+        > 0
+        and all(row[k] >= 0 for k in SHADOW_US_COLS)
+        and 0 <= row['shadow_probe_bytes'] <= 65536
+    )
+
+
+def validate_shadow_slots(slots):
+    if not slots or not any(k in slots[0] for k in SHADOW_ALL_COLS):
+        return False
+    require(all(k in slots[0] for k in (*SHADOW_ALL_COLS, 'estimated_Bps')),
+            'incomplete shadow predictor columns')
+    for row in slots:
+        if not row['updated']:
+            require(_shadow_row_disabled(row), 'nonzero shadow fields on idle slot')
+    sent = [s for s in slots if s['updated']]
+    require(sent, 'no updates in capture trace')
+    if all(_shadow_row_disabled(s) for s in sent):
+        return False
+    require(not any(_shadow_row_disabled(s) for s in sent),
+            'mixed enabled and disabled shadow predictor rows')
+    require(all(_shadow_row_valid_active(s) for s in sent),
+            'invalid or incomplete shadow predictor row')
+    return True
 
 
 def shadow_updates(path):
     slots = rows(path/'capture.csv')
-    if not slots or not all(k in slots[0] for k in SHADOW_COLS):
+    if not validate_shadow_slots(slots):
         return None
     out = {}
     for phase in sorted(path.glob('test-*.csv')):
@@ -87,6 +124,9 @@ def shadow_updates(path):
 
 def evaluate_shadow(updates, entry, mbps):
     require(len(updates) >= 4 and mbps > 0, 'need shadow updates and positive goodput')
+    require(all(all(k in u for k in (*SHADOW_ALL_COLS, 'estimated_Bps'))
+                and _shadow_row_valid_active(u) for u in updates),
+            'invalid or disabled shadow predictor updates')
     split = len(updates)//2
     tiers = {}
     for name in FIXED_TIERS:
@@ -97,6 +137,9 @@ def evaluate_shadow(updates, entry, mbps):
             wb = u[pred_b_col]
             beff = u['estimated_Bps']
             live_xfer_us = (wb * 1_000_000) // beff if beff > 0 else 0
+            # Note: online pred_us includes Receipt decode + apply, whereas
+            # offline trace() resource uses encode + (decoded - read) without
+            # apply (~2.5-5.3 ms constant offset across tiers).
             cpu_us = max(0, u[pred_us_col] - live_xfer_us)
             projected.append(cpu_us + 8 * wb / mbps)
         tiers[name] = dict(
@@ -105,7 +148,9 @@ def evaluate_shadow(updates, entry, mbps):
             prediction_us=round(fmean(projected[:split])),
             full_prediction_us=round(fmean(projected)),
         )
-    pick = min(FIXED_TIERS, key=lambda t: tiers[t]['full_prediction_us'])
+    # Strictly select using the first half [:split] to avoid held-out leakage;
+    # retain full_prediction_us as a retrospective diagnostic only.
+    pick = min(FIXED_TIERS, key=lambda t: tiers[t]['prediction_us'])
     best = entry['best_held_out']
     return dict(
         shadow_candidate=pick,
