@@ -1,7 +1,7 @@
 //! Local presentation of server-confirmed moves. Authoritative pixels, dirty
 //! history, stamps, hit testing and input always use the unmodified Desktop.
 use std::time::{Duration, Instant};
-use xb_protocol::{Handle, LayerPlacement, MAX_SCENE_CLIPS, Rect, Size, Stamp};
+use xb_protocol::{Handle, LayerPlacement, Rect, Size, Stamp};
 use xb_raster::Desktop;
 
 pub const MAX_AGE: Duration = Duration::from_millis(80);
@@ -69,7 +69,7 @@ impl Anchor {
             || d.stamp() != stamp
             || self.down.epoch != stamp.epoch
             || self.down.frame >= stamp.frame
-            || now.checked_duration_since(at)? >= MAX_AGE
+            || now.saturating_duration_since(at) >= MAX_AGE
             || d.has_preview_overlay()
             || d.layer(h)?.0.size != self.size
         {
@@ -78,51 +78,37 @@ impl Anchor {
         let canvas = d.image()?.0;
         let i = d.scene().iter().position(|p| p.layer == h)?;
         let old = bounds(&d.scene()[i], self.size);
-        let new = Rect {
-            x: i32::from(pointer.0) - self.offset.0,
-            y: i32::from(pointer.1) - self.offset.1,
-            size: self.size,
-        };
+        // A partly offscreen source may not carry the missing shape.
+        // Saturate at the prediction limit instead of snapping back.
         old.checked(canvas).ok()?;
-        new.checked(canvas).ok()?;
-        let (dx, dy) = (new.x - old.x, new.y - old.y);
-        if (dx == 0 && dy == 0) || dx.abs().max(dy.abs()) > 128 {
+        let dx = (i32::from(pointer.0) - self.offset.0 - old.x).clamp(-128, 128);
+        let dy = (i32::from(pointer.1) - self.offset.1 - old.y).clamp(-128, 128);
+        if dx == 0 && dy == 0 {
             return None;
         }
         let mut scene = d.scene().to_vec();
-        // XBL1 clips already exclude higher siblings. Never uncover arbitrary
-        // shaped windows or translate a hole caused by an overlapping panel.
-        for (j, p) in scene.iter_mut().enumerate() {
-            if i == j {
-                continue;
-            }
-            let info = d.layer(p.layer)?.0;
-            let rect = bounds(p, info.size);
-            if j > i {
-                if overlaps(rect, old) || overlaps(rect, new) {
-                    return None;
-                }
-            } else if overlaps(rect, old) && !p.clip.is_empty() {
-                // Only fill the old footprint in a known opaque desktop plane.
-                if j != 0
-                    || rect != canvas.full()
-                    || p.opacity != 255
-                    || !info.opaque
-                    || p.clip.len() >= MAX_SCENE_CLIPS
-                {
-                    return None;
-                }
-                p.clip.push(old);
-            }
-        }
+        // Move only the server-provided shape. Sibling clips never grow
+        // locally and higher windows remain above the moved layer.
         let target = &mut scene[i];
-        target.x = new.x.try_into().ok()?;
-        target.y = new.y.try_into().ok()?;
-        for r in &mut target.clip {
-            r.x += dx;
-            r.y += dy;
-            r.checked(canvas).ok()?;
+        target.x = (old.x + dx).try_into().ok()?;
+        target.y = (old.y + dy).try_into().ok()?;
+        if !target.clip.is_empty() {
+            target.clip.retain_mut(|r| {
+                r.x += dx;
+                r.y += dy;
+                if let Some(hit) = crate::damage::clip_rect_i64(*r, canvas.full()) {
+                    *r = hit;
+                    true
+                } else {
+                    false
+                }
+            });
+            // An empty clip denotes the entire layer in the renderer.
+            if target.clip.is_empty() {
+                return None;
+            }
         }
+        xb_raster::placement_bounds(canvas, self.size, target)?;
         Some(scene)
     }
 }
@@ -187,6 +173,20 @@ mod tests {
             2,
             vec![Op::SetScene(vec![at(24)]), Op::InteractiveMove(layer)],
         );
+        let patch = |size: Size| Op::UpdateLayer {
+            layer,
+            rect: size.full(),
+            data: vec![255; size.pixels().unwrap() * 4],
+        };
+        let mut mixed = frame(2, vec![patch(tile), Op::SetScene(vec![at(24)])]);
+        assert!(mixed.append_move_hint(layer));
+        assert!(!mixed.append_move_hint(layer));
+        assert_eq!(decode_frame(&encode_frame(&mixed).unwrap()).unwrap(), mixed);
+        let mut big = frame(
+            2,
+            vec![patch(Size { w: 256, h: 257 }), Op::SetScene(vec![at(24)])],
+        );
+        assert!(!big.append_move_hint(layer));
         let mut packet = encode_frame(&update).unwrap();
         assert_eq!(decode_frame(&packet).unwrap(), update);
         d.apply(&update).unwrap();
@@ -206,8 +206,20 @@ mod tests {
         assert_eq!(d.composited_pixels().unwrap().1[offset(24, 20)], 12);
         assert_eq!(d.stamp(), update.stamp);
         assert!(press.project(&d, (83, 62), hint, now + MAX_AGE).is_none());
-        assert!(press.project(&d, (300, 62), hint, now).is_none());
-        assert!(press.project(&d, (0, 0), hint, now).is_none());
+        for (x, expected) in [(154, 151), (155, 152), (156, 152), (300, 152)] {
+            let scene = press.project(&d, (x, 62), hint, now).unwrap();
+            assert_eq!(
+                (scene[0].x, scene[0].clip[0].x),
+                (expected, i32::from(expected))
+            );
+        }
+        let edge = press.project(&d, (0, 0), hint, now).unwrap();
+        assert_eq!((edge[0].x, edge[0].y), (-3, -2));
+        assert_eq!(edge[0].clip, vec![Size { w: 27, h: 18 }.full()]);
+        let (_, pixels) = d.present_scene(&edge).unwrap();
+        assert_eq!(pixels[offset(0, 0)], 12);
+        assert_eq!(pixels[offset(27, 0)], 255);
+        assert_eq!(pixels[offset(0, 18)], 255);
         assert!(
             press
                 .project(
@@ -242,7 +254,32 @@ mod tests {
         assert_eq!(d.stamp(), update.stamp);
         *packet.body.last_mut().unwrap() ^= 1;
         assert!(decode_frame(&packet).is_err());
-        damage.committed(&frame(3, vec![Op::SetScene(vec![at(31)])]));
+        damage.committed(&frame(3, vec![patch(tile), Op::SetScene(vec![at(24)])]));
+        assert_eq!(
+            damage.interactive,
+            Some((Stamp { epoch: 3, frame: 3 }, layer, now))
+        );
+        damage.committed(&frame(4, vec![Op::SetScene(vec![at(31)])]));
         assert!(damage.interactive.is_none());
+        // A variable-speed circle crosses both canvas edges and the
+        // projection limit. A saturated coordinate must never spring back.
+        let mut out = Vec::with_capacity(size.pixels().unwrap() * 4);
+        let addr = out.as_ptr();
+        for step in 0..128 {
+            let phase = f64::from(step) * std::f64::consts::TAU / 128.0;
+            let t = phase + 0.75 * phase.sin();
+            let x = (80.0 + 80.0 * t.cos()).round() as u16;
+            let y = (80.0 + 80.0 * t.sin()).round() as u16;
+            let next = press.project(&d, (x, y), hint, now).unwrap();
+            assert_eq!(next[0].x, (x as i16 - 3).min(24 + 128));
+            assert_eq!(next[0].y, (y as i16 - 2).min(20 + 128));
+            assert_eq!(d.present_scene_into(&next, &mut out), Some(size));
+            assert_eq!(out.as_ptr(), addr);
+            let clip = next[0].clip[0];
+            let idx = offset(clip.x as usize, clip.y as usize);
+            assert_eq!(out[idx], 12);
+        }
+        assert_eq!(d.scene(), &[at(24)]);
+        assert_eq!(d.composited_pixels().unwrap().1[offset(24, 20)], 12);
     }
 }

@@ -75,7 +75,7 @@ fn line_bounds(s: Segment, size: Size) -> Option<Rect> {
     })
 }
 
-fn clip_rect_i64(a: Rect, b: Rect) -> Option<Rect> {
+pub(crate) fn clip_rect_i64(a: Rect, b: Rect) -> Option<Rect> {
     let x0 = i64::from(a.x).max(i64::from(b.x));
     let y0 = i64::from(a.y).max(i64::from(b.y));
     let x1 = (i64::from(a.x) + i64::from(a.size.w)).min(i64::from(b.x) + i64::from(b.size.w));
@@ -323,6 +323,23 @@ impl Damage {
     pub fn committed(&mut self, frame: &Frame) {
         self.interactive = match frame.ops.last() {
             Some(Op::InteractiveMove(h)) => Some((frame.stamp, *h, std::time::Instant::now())),
+            // A WM can repaint the same geometry in the next transaction.
+            // Carry the previous confirmation but never renew its deadline.
+            _ if frame.base != 0
+                && self.size == Some(frame.size)
+                && frame.ops.iter().all(|op| match op {
+                    Op::SetScene(next) => *next == self.scene,
+                    Op::UpdateLayer { .. } => true,
+                    _ => false,
+                }) =>
+            {
+                self.interactive.and_then(|(stamp, h, at)| {
+                    (stamp.epoch == frame.stamp.epoch
+                        && stamp.frame == frame.base
+                        && at.elapsed() < crate::drag::MAX_AGE)
+                        .then_some((frame.stamp, h, at))
+                })
+            }
             _ => None,
         };
         let size = frame.size;

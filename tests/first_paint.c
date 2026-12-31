@@ -83,6 +83,7 @@ int main(void) {
         case 'p': fill(app, body, 0x1122cc, 84); break;
         case 'u': XUnmapWindow(wm, frame); break;
         case 's': XMapSubwindows(app, root); break;
+        case 'j': XMoveWindow(app, menu, 400, 80); break;
         case 'b': XMapRaised(app, menu); break;
         case 'g': fill(app, menu, 0x5a88ee, 80); break;
         case 'h': XUnmapWindow(app, menu); break;

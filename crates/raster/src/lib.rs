@@ -1585,14 +1585,23 @@ impl Desktop {
 
     /// Compose a temporary view without changing the committed scene or caches.
     pub fn present_scene(&self, scene: &[LayerPlacement]) -> Option<(Size, Vec<u8>)> {
+        let mut out = Vec::new();
+        let size = self.present_scene_into(scene, &mut out)?;
+        Some((size, out))
+    }
+
+    /// Compose into a caller-owned full-size transfer buffer without
+    /// changing the committed scene or its dirty-region cache.
+    pub fn present_scene_into(&self, scene: &[LayerPlacement], out: &mut Vec<u8>) -> Option<Size> {
         if scene.len() > MAX_LAYERS || scene.iter().any(|p| p.clip.len() > MAX_SCENE_CLIPS) {
             return None;
         }
         let root = self.surfaces.get(&0)?;
         let canvas = root.info.size;
-        let mut out = root.data.clone();
+        out.clear();
+        out.extend_from_slice(&root.data);
         let full = canvas.full();
-        blit_preview_regions(&mut out, canvas, &self.preview_overlay, full);
+        blit_preview_regions(out, canvas, &self.preview_overlay, full);
         for p in scene {
             if let Some(layer) = self.layers.get(&p.layer.id)
                 && layer.info.handle == p.layer
@@ -1602,10 +1611,10 @@ impl Desktop {
                     .get(&p.layer.id)
                     .filter(|(h, _)| *h == p.layer)
                     .map_or(&[][..], |(_, v)| v.as_slice());
-                composite_placement(&mut out, canvas, layer, p, full, previews);
+                composite_placement(out, canvas, layer, p, full, previews);
             }
         }
-        Some((canvas, out))
+        Some(canvas)
     }
     /// A diagnostic trace may restore only data previously delivered by this
     /// protocol. Never read an X server's uninitialized or unrelated pixmaps.

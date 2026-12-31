@@ -174,11 +174,14 @@ impl Slot {
         cmd.env_remove("XB_LAYERS");
         cmd.env_remove("XB_FAST_LAYER_READ");
         cmd.env_remove("XB_FIRST_PAINT");
+        cmd.env_remove("XB_INTERACTIVE_MOVE");
         if layers_on {
             cmd.env("XB_LAYERS", "1");
             // GetImage in audit mode is an immediate snapshot of the full X tree.
             let gate = !config.audit && env_flag_enabled("XB_FIRST_PAINT", true);
             cmd.env("XB_FIRST_PAINT", if gate { "1" } else { "0" });
+            let movable = env_flag_enabled("XB_INTERACTIVE_MOVE", true);
+            cmd.env("XB_INTERACTIVE_MOVE", if movable { "1" } else { "0" });
             let fast_read = env_flag_enabled("XB_FAST_LAYER_READ", true);
             cmd.env("XB_FAST_LAYER_READ", if fast_read { "1" } else { "0" });
         }

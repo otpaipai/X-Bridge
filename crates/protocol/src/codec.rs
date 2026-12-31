@@ -12,7 +12,7 @@ pub const INVALIDATE: u16 = 3;
 pub const PREVIEW_FRAME: u16 = 4;
 pub const FRAME_SLICE: u16 = 5;
 
-/// XBR2 Phase 2 opcode IDs (12..=17) and Phase 3 progressive preview opcode (18).
+/// XBR3 Phase 2 opcode IDs (12..=17) and Phase 3 progressive preview opcode (18).
 pub const OP_ALPHA_GLYPH_DEF: u32 = 12;
 pub const OP_GLYPH_RUN: u32 = 13;
 pub const OP_CREATE_LAYER: u32 = 14;
@@ -1118,10 +1118,7 @@ pub(crate) fn decode_frame_body(
                 Op::DropLayer(dst)
             }
             OP_INTERACTIVE_MOVE => {
-                if base == 0
-                    || n != 2
-                    || !matches!(ops.as_slice(), [Op::SetScene(ps)] if super::move_target(ps, dst))
-                {
+                if base == 0 || ops.len() + 1 != n || !super::move_prefix(&ops, dst) {
                     return Err(Error::Sequence);
                 }
                 Op::InteractiveMove(dst)

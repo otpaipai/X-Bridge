@@ -112,6 +112,16 @@ def check():
         capture(2)
         draw('h')
         capture(1)
+        # Unmapping after an unarmed poll or forced baseline must not
+        # restore a menu's private pixmap into a background-less ROOT.
+        draw('j')
+        for control in (0, 8):
+            draw('b')
+            draw('g')
+            capture(2, control, color=0x5a88ee)
+            draw('h')
+            draw('w')
+            capture(1)
         draw('b')
         capture(0)
         draw('x')

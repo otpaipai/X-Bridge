@@ -413,13 +413,35 @@ pub struct Frame {
 impl Frame {
     pub fn valid_move_hint(&self, handle: Handle) -> bool {
         self.base != 0
-            && matches!(self.ops.as_slice(),
-            [Op::SetScene(scene), Op::InteractiveMove(h)]
-            if *h == handle && move_target(scene, handle))
+            && matches!(self.ops.split_last(),Some((Op::InteractiveMove(h),ops))
+            if *h == handle && move_prefix(ops,handle))
+    }
+
+    /// A newly uncovered strip can accompany SetScene. Keep the optional
+    /// presentation hint confined to small, unambiguous incremental updates.
+    pub fn append_move_hint(&mut self, handle: Handle) -> bool {
+        if self.base == 0 || self.ops.len() >= MAX_OPS || !move_prefix(&self.ops, handle) {
+            return false;
+        }
+        self.ops.push(Op::InteractiveMove(handle));
+        true
     }
 }
 
-fn move_target(scene: &[LayerPlacement], handle: Handle) -> bool {
+fn move_prefix(ops: &[Op], handle: Handle) -> bool {
+    let Some((Op::SetScene(scene), updates)) = ops.split_last() else {
+        return false;
+    };
+    let mut budget = 256usize * 1024;
+    for update in updates {
+        let Op::UpdateLayer { data, .. } = update else {
+            return false;
+        };
+        let Some(left) = budget.checked_sub(data.len()) else {
+            return false;
+        };
+        budget = left;
+    }
     handle.id != 0
         && handle.generation != 0
         && scene.iter().filter(|p| p.layer == handle).count() == 1

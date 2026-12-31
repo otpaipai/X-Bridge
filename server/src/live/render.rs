@@ -1725,16 +1725,14 @@ impl RenderCore {
     }
 
     fn add_move_hint(&self, f: &mut Frame, delta: &DeltaStats, dragging: bool) {
-        // Attach only after shadow validation, and never to resets or pixel updates.
+        // Attach after shadow validation and wire handle remapping.
         if self.interactive_move
             && !self.strict_lossless
             && dragging
             && let Some(h) = delta.moved_layer
             && delta.scene_moves == 1
-            && f.base != 0
-            && matches!(f.ops.as_slice(), [Op::SetScene(ps)] if ps.iter().filter(|p|p.layer==h).count()==1)
         {
-            f.ops.push(Op::InteractiveMove(h));
+            f.append_move_hint(h);
         }
     }
 

@@ -106,7 +106,7 @@ enum { ARM_WAKE = 64 };
 static int live_wake = -1;
 static Bool wake_armed;
 /* Timer and layer ownership stay on the DIX thread. Never sleep in dispatch. */
-static Bool paint_gate, live_layers_armed;
+static Bool paint_gate, live_layers_armed, movable_layers;
 static OsTimerPtr paint_timer;
 #define FIRST_PAINT_US 45000U
 static Bool split_copies;
@@ -520,7 +520,9 @@ redirect_auto(WindowPtr win)
 Bool
 xb_skip_unmap_restore(WindowPtr win)
 {
-    return live_layers_armed && !win->realized &&
+    /* A forced baseline or poll can disarm the gate without ending
+     * automatic redirection. Its private pixels still do not belong in ROOT. */
+    return with_layers && !layers_in_fallback && !win->realized &&
            win->redirectDraw == RedirectDrawAutomatic && find_auto_redir_by_win(win);
 }
 
@@ -2614,6 +2616,8 @@ compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
     RegionUninit(&prgn);
     if (RegionBroken(out_vis))
         return FALSE;
+    Bool own_shape = scene && movable_layers && win->redirectDraw == RedirectDrawAutomatic;
+    Bool covered = FALSE;
     for (WindowPtr above = root->firstChild; above && above != win; above = above->nextSib) {
         if (!above->viewable || above->drawable.class == InputOnly)
             continue;
@@ -2631,10 +2635,26 @@ compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
                 occludes = TRUE;
         }
         if (occludes) {
+            if (own_shape && (above->redirectDraw != RedirectDrawAutomatic ||
+                              !find_layer_by_win(above)))
+                own_shape = FALSE;
+            covered = TRUE;
             RegionSubtract(out_vis, out_vis, &above->borderSize);
             if (RegionBroken(out_vis))
                 return FALSE;
         }
+    }
+    /* Publish only visible layers. With an all-automatic stack the client
+     * composites opaque layers back to front, so each one can carry its
+     * actual shape instead of a hole at the last position of its siblings.
+     * This never adds a hidden layer or reads any additional pixmap bytes. */
+    if (own_shape && covered && RegionNotEmpty(out_vis)) {
+        RegionIntersect(out_vis, &win->borderSize, clip_rgn);
+        RegionInit(&prgn, &pbox, 1);
+        RegionIntersect(out_vis, out_vis, &prgn);
+        RegionUninit(&prgn);
+        if (RegionBroken(out_vis))
+            return FALSE;
     }
     return TRUE;
 }
@@ -4165,6 +4185,7 @@ xb_init(void)
     with_alpha_glyphs = capture && getenv("XB_ALPHA_GLYPHS") != NULL;
     with_layers = capture && getenv("XB_LAYERS") != NULL;
     paint_gate = live && with_layers && xb_env_enabled("XB_FIRST_PAINT", TRUE);
+    movable_layers = live && with_layers && xb_env_enabled("XB_INTERACTIVE_MOVE", FALSE);
     fast_layer_read = with_layers && xb_env_enabled("XB_FAST_LAYER_READ", TRUE);
     if ((with_layers || with_tree) && generation == 1)
         generation = 2;
