@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="100%" role="img" aria-labelledby="xb-title xb-desc">
+  <title id="xb-title">X-Bridge Architecture and Lossless EDA Pipeline</title>
+  <desc id="xb-desc">End-to-end overview of X-Bridge: Linux custom Xvfb and safe Rust server, QUIC/TLS/SSH cluster gateway, and native Windows D3D11/GDI viewer.</desc>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --bg-border: #cbd5e1;
+      --card: #ffffff;
+      --card-border: #cbd5e1;
+      --sub: #f1f5f9;
+      --sub-border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #0284c7;
+      --accent-bg: #e0f2fe;
+      --accent-border: #7dd3fc;
+      --green: #059669;
+      --green-bg: #ecfdf5;
+      --green-border: #6ee7b7;
+      --amber: #d97706;
+      --amber-bg: #fffbeb;
+      --amber-border: #fcd34d;
+      --kpi-bg: #0f172a;
+      --kpi-muted: #94a3b8;
+      --kpi-val: #38bdf8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --bg-border: #1e293b;
+        --card: #111827;
+        --card-border: #334155;
+        --sub: #1e293b;
+        --sub-border: #334155;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-bg: #0c2d48;
+        --accent-border: #0284c7;
+        --green: #34d399;
+        --green-bg: #062e22;
+        --green-border: #059669;
+        --amber: #fbbf24;
+        --amber-bg: #2e1f05;
+        --amber-border: #d97706;
+        --kpi-bg: #0f172a;
+        --kpi-muted: #94a3b8;
+        --kpi-val: #38bdf8;
+      }
+    }
+    .root-bg { fill: var(--bg); stroke: var(--bg-border); stroke-width: 1.5; }
+    .card { fill: var(--card); stroke: var(--card-border); stroke-width: 1.5; }
+    .sub { fill: var(--sub); stroke: var(--sub-border); stroke-width: 1; }
+    .pill-blue { fill: var(--accent-bg); stroke: var(--accent-border); stroke-width: 1.2; }
+    .pill-green { fill: var(--green-bg); stroke: var(--green-border); stroke-width: 1.2; }
+    .pill-amber { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 1.2; }
+    .kpi { fill: var(--kpi-bg); stroke: var(--card-border); stroke-width: 1.2; }
+    .t-title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; fill: var(--text); }
+    .t-head { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; fill: var(--text); }
+    .t-sub { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; fill: var(--text); }
+    .t-body { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; fill: var(--muted); }
+    .t-mono { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: var(--accent); }
+    .t-mono-g { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: var(--green); }
+    .t-mono-a { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: var(--amber); }
+    .t-kpi-val { font: 700 18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: var(--kpi-val); }
+    .t-kpi-lbl { font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; fill: var(--kpi-muted); }
+    .arrow { stroke: var(--accent); stroke-width: 2.2; fill: none; }
+    .arrow-head { fill: var(--accent); }
+  </style>
+
+  <defs>
+    <marker id="ah" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <polygon points="0 0, 9 3.5, 0 7" class="arrow-head"/>
+    </marker>
+    <marker id="ah-rev" markerWidth="9" markerHeight="7" refX="1" refY="3.5" orient="auto">
+      <polygon points="9 0, 0 3.5, 9 7" class="arrow-head"/>
+    </marker>
+  </defs>
+
+  <rect x="6" y="6" width="1188" height="418" rx="14" class="root-bg"/>
+
+  <!-- Top Banner Bar -->
+  <text x="28" y="36" class="t-title">X-Bridge (XBR2)  ·  End-to-End Lossless X11 Architecture for EDA, CAD &amp; HPC Clusters</text>
+  <rect x="984" y="18" width="190" height="24" rx="12" class="pill-green"/>
+  <text x="1079" y="34" text-anchor="middle" class="t-mono-g">#![forbid(unsafe_code)]</text>
+
+  <!-- Column 1: Linux Compute / EDA Session (x=24..432, w=408; inner sub x=40..416, w=376) -->
+  <rect x="24" y="54" width="408" height="278" rx="10" class="card"/>
+  <text x="42" y="80" class="t-head">1. Linux EDA / Compute Node</text>
+  <text x="414" y="80" text-anchor="end" class="t-mono">glibc 2.28+ / RHEL 7.9</text>
+
+  <rect x="40" y="94" width="376" height="58" rx="7" class="sub"/>
+  <text x="54" y="114" class="t-sub">X11 Desktop &amp; EDA Apps (DISPLAY=:N)</text>
+  <text x="54" y="132" class="t-body">Virtuoso / Verdi / Calibre · XFCE / Qt · VirtualGL</text>
+  <text x="54" y="146" class="t-mono">Custom Xvfb: XBC1 memfd + XBL1 32 Layers + Glyphs</text>
+
+  <rect x="40" y="164" width="376" height="74" rx="7" class="pill-blue"/>
+  <text x="54" y="184" class="t-sub">Zero-Bounce Capture &amp; Planner (xb-server)</text>
+  <text x="54" y="202" class="t-body">Fused 32-bpp readback (~4.0 ms) + pread64 ImagePool</text>
+  <text x="54" y="218" class="t-body">SetScene / CopyLayer zero-readback moves · O(1) swap</text>
+  <text x="54" y="232" class="t-mono">Slot::settle() timeout &amp; BUSY self-healing</text>
+
+  <rect x="40" y="248" width="376" height="70" rx="7" class="sub"/>
+  <text x="54" y="268" class="t-sub">XEDA v3 Super-Tiles + Online Cost Model</text>
+  <text x="54" y="286" class="t-body">64x64 Palette / Planar-RCT / Raw · Lz4WorkerPool</text>
+  <text x="54" y="303" class="t-mono-g">512 KiB Stream Zstd-1/4 probe + Receipt auto-tier</text>
+
+  <!-- Arrows Column 1 <-> Column 2 -->
+  <line x1="434" y1="176" x2="472" y2="176" class="arrow" marker-end="url(#ah)" marker-start="url(#ah-rev)"/>
+  <line x1="434" y1="256" x2="472" y2="256" class="arrow" marker-end="url(#ah)"/>
+
+  <!-- Column 2: Cluster Gateway & Multipath Transport (x=476..752, w=276; inner sub x=492..736, w=244) -->
+  <rect x="476" y="54" width="276" height="278" rx="10" class="card"/>
+  <text x="494" y="80" class="t-head">2. Gateway &amp; Transport</text>
+
+  <rect x="492" y="94" width="244" height="78" rx="7" class="pill-amber"/>
+  <text x="506" y="114" class="t-sub">xbridge-node + xbridge-pam</text>
+  <text x="506" y="132" class="t-body">Privilege-separated PAM / NIS /</text>
+  <text x="506" y="148" class="t-body">LDAP / AD SSSD + 2FA / Duo MFA</text>
+  <text x="506" y="164" class="t-mono-a">1-click mTLS · DLP · SIEM JSONL</text>
+
+  <rect x="492" y="184" width="244" height="76" rx="7" class="pill-blue"/>
+  <text x="506" y="204" class="t-sub">Same-Port QUIC + TLS 1.3</text>
+  <text x="506" y="222" class="t-body">500 ms QUIC auto-probe + TCP</text>
+  <text x="506" y="238" class="t-body">fallback · SSH subsystem share</text>
+  <text x="506" y="253" class="t-mono">BDP/OWD window + 80ms preview</text>
+
+  <rect x="492" y="270" width="244" height="48" rx="7" class="sub"/>
+  <text x="506" y="290" class="t-sub">Multi-Node HPC &amp; Co-Viewing</text>
+  <text x="506" y="307" class="t-body">Node routing · Admin Assist/Shadow</text>
+
+  <!-- Arrows Column 2 <-> Column 3 -->
+  <line x1="754" y1="176" x2="792" y2="176" class="arrow" marker-end="url(#ah)" marker-start="url(#ah-rev)"/>
+  <line x1="754" y1="256" x2="792" y2="256" class="arrow" marker-end="url(#ah)"/>
+
+  <!-- Column 3: Native Windows Viewer (x=796..1176, w=380; inner sub x=812..1160, w=348) -->
+  <rect x="796" y="54" width="380" height="278" rx="10" class="card"/>
+  <text x="814" y="80" class="t-head">3. Windows Client</text>
+  <text x="1158" y="80" text-anchor="end" class="t-mono">xb-viewer.exe / CLI</text>
+
+  <rect x="812" y="94" width="348" height="74" rx="7" class="pill-green"/>
+  <text x="826" y="114" class="t-sub">Adaptive Direct3D 11 / GDI Presenter</text>
+  <text x="826" y="132" class="t-body">DXGI Waitable SwapChain (max latency = 1)</text>
+  <text x="826" y="148" class="t-body">GPU XBL1 layer composite + Present1 dirty rects</text>
+  <text x="826" y="162" class="t-mono-g">HiDPI Lanczos-2 scaling up to 7680x2160</text>
+
+  <rect x="812" y="178" width="348" height="72" rx="7" class="sub"/>
+  <text x="826" y="198" class="t-sub">Zero-Conflict EDA Ergonomics</text>
+  <text x="826" y="216" class="t-body">Single F8 host key (no Ctrl+Alt+* collisions)</text>
+  <text x="826" y="232" class="t-body">Fullscreen Alt+Tab / Win passthrough · Capsule</text>
+
+  <rect x="812" y="260" width="348" height="58" rx="7" class="sub"/>
+  <text x="826" y="280" class="t-sub">Resumable Folder I/O &amp; Clipboard</text>
+  <text x="826" y="298" class="t-body">Batch folder resume · UTF-8 + X11 PRIMARY sync</text>
+  <text x="826" y="312" class="t-mono">Auto-reconnect &amp; primary seat takeover</text>
+
+  <!-- Bottom Measured KPI Ribbon (x=24..1176, w=1152) -->
+  <rect x="24" y="346" width="1152" height="62" rx="10" class="kpi"/>
+
+  <text x="168" y="373" text-anchor="middle" class="t-kpi-val">16.6 - 17.5 ms</text>
+  <text x="168" y="394" text-anchor="middle" class="t-kpi-lbl">1:1 Lossless EDA Pan (~58 fps)</text>
+
+  <line x1="312" y1="358" x2="312" y2="396" stroke="#334155" stroke-width="1"/>
+
+  <text x="456" y="373" text-anchor="middle" class="t-kpi-val">47.3 ms (~21 fps)</text>
+  <text x="456" y="394" text-anchor="middle" class="t-kpi-lbl">Dense 3250x1125 Lossless Zoom</text>
+
+  <line x1="600" y1="358" x2="600" y2="396" stroke="#334155" stroke-width="1"/>
+
+  <text x="744" y="373" text-anchor="middle" class="t-kpi-val">84.0 ms (0 spikes)</text>
+  <text x="744" y="394" text-anchor="middle" class="t-kpi-lbl">Key-to-Visible P50 (&gt;200 ms = 0)</text>
+
+  <line x1="888" y1="358" x2="888" y2="396" stroke="#334155" stroke-width="1"/>
+
+  <text x="1032" y="373" text-anchor="middle" class="t-kpi-val">1000 / 100 / 10M</text>
+  <text x="1032" y="394" text-anchor="middle" class="t-kpi-lbl">Auto LZ4 / Zstd-1 / Zstd-4 + QUIC</text>
+</svg>
