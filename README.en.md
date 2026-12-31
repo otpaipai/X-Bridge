@@ -4,7 +4,7 @@
 
 **High-Performance Pixel-Exact Lossless X11 Remote Desktop for Linux EDA, CAD & HPC Clusters**
 
-[![Release](https://img.shields.io/badge/Release-v1.3.0-0284c7?style=flat-square)](https://github.com/otpaipai/X-Bridge/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.0.0-0284c7?style=flat-square)](https://github.com/otpaipai/X-Bridge/releases/latest)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-059669?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.89_%C2%B7_forbid(unsafe__code)-d97706?style=flat-square)](Cargo.toml)
 [![Transport](https://img.shields.io/badge/Transport-QUIC_%C2%B7_TLS_1.3_%C2%B7_SSH-6366f1?style=flat-square)](crates/transport/QUIC.md)
@@ -30,7 +30,7 @@ In IC design (Cadence Virtuoso, Synopsys Verdi, Calibre) and HPC environments, e
 
 **X-Bridge** pairs a **custom real `Xvfb` server** with a **`100%` safe Rust (`#![forbid(unsafe_code)]`) daemon** and a **native Windows Direct3D 11 / GDI viewer**—preserving `100%` native X11 compatibility while delivering near-local **bit-exact lossless** EDA responsiveness and zero-database HPC cluster deployment:
 
-| Capability | X-Bridge `v1.3.0` | TigerVNC / TurboVNC | Xpra | Exceed TurboX (ETX) |
+| Capability | X-Bridge `v2.0.0` | TigerVNC / TurboVNC | Xpra | Exceed TurboX (ETX) |
 |---|---|---|---|---|
 | **EDA Image Quality** | **`100%` bit-exact lossless `XEDA v3`** (palette / planar-RCT / raw tiles + LCD subpixel glyph cache) | Lossy JPEG (1-px wire ringing) or slow lossless Zlib | H.264 / VP9 / PNG / RGB mix | X11 primitive proxy + proprietary image codec |
 | **Window Compositing & Drag** | **Custom Xvfb `XBL1` window layers** (`SetScene` / `CopyLayer` **zero root readback**, no drag trails) | Flattened root framebuffer re-scraping | Per-window redirect (seamless or desktop) | Server-side proxy or composited desktop |
@@ -61,12 +61,12 @@ Universal Linux packages target **glibc 2.28+**, alongside dedicated **RHEL / Ce
 
 | Target Platform | Package | One-Command Install / Run |
 |---|---|---|
-| **RHEL / Rocky / AlmaLinux 8 & 9** (and SLES 15) | `xbridge-1.3.0-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.3.0-1.el8.x86_64.rpm` (`zypper install` on SLES) |
-| **RHEL / CentOS 7.9 (dedicated)** | `xbridge-1.3.0-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.3.0-1.el7_9.x86_64.rpm` |
-| **Debian 11+ / Ubuntu 20.04–26.04** | `xbridge_1.3.0-1_amd64.deb` | `sudo apt install ./xbridge_1.3.0-1_amd64.deb` |
-| **Portable Linux** (`glibc 2.28+`, rootless) | `X-Bridge-1.3.0-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install required |
-| **Portable RHEL / CentOS 7.9** (`glibc 2.17`, rootless) | `X-Bridge-1.3.0-linux-rhel7.9-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install required |
-| **Windows x64 Native Client** | `X-Bridge-1.3.0-windows-x64.zip` | Unpack and run `xb-viewer.exe` (zero install; includes `xb-client.exe` CLI) |
+| **RHEL / Rocky / AlmaLinux 8 & 9** (and SLES 15) | `xbridge-2.0.0-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-2.0.0-1.el8.x86_64.rpm` (`zypper install` on SLES) |
+| **RHEL / CentOS 7.9 (dedicated)** | `xbridge-2.0.0-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-2.0.0-1.el7_9.x86_64.rpm` |
+| **Debian 11+ / Ubuntu 20.04–26.04** | `xbridge_2.0.0-1_amd64.deb` | `sudo apt install ./xbridge_2.0.0-1_amd64.deb` |
+| **Portable Linux** (`glibc 2.28+`, rootless) | `X-Bridge-2.0.0-linux-glibc2.28-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install required |
+| **Portable RHEL / CentOS 7.9** (`glibc 2.17`, rootless) | `X-Bridge-2.0.0-linux-rhel7.9-x64.tar.gz` | Unpack and run `./check-runtime.sh`; no service install required |
+| **Windows x64 Native Client** | `X-Bridge-2.0.0-windows-x64.zip` | Unpack and run `xb-viewer.exe` (zero install; includes `xb-client.exe` CLI) |
 
 ### 3-Step Quickstart (Recommended Multi-User Node / Cluster Mode)
 
@@ -89,14 +89,16 @@ sudo systemctl enable --now xbridge-node
 - **AD / SSSD domain accounts**: Run `sudo /opt/xbridge/check-runtime.sh --auth USER CLIENT_IP` to preflight PAM policies. With site approval, pass `XBRIDGE_SSSD_AD=example.com` during RPM install to configure SSSD remote interactive mappings automatically (see [deployment guide](docs/deployment.md#ad-与-sssd-的远程登录授权)).
 
 > [!NOTE]
-> **This development branch uses `XBR3`.** Upgrade the client, gateway and session service together. Released `v1.3.0` packages speak `XBR2` and cannot connect to this branch. Native QUIC uses UDP port 14500 by default. Auto mode can fall back to TCP if UDP is unavailable. See the [protocol specification](docs/protocol.md) and [deployment guide](docs/deployment.md).
+> **`v2.0.0` uses `XBR3` and cannot interoperate with `v1.3.0` (`XBR2`).** Save your work and log out of old desktops before upgrading the client, gateway and session service together. Native QUIC uses UDP port 14500. Auto mode can fall back to TCP when UDP is unavailable. See the [protocol](docs/protocol.md) and [deployment guide](docs/deployment.md).
 
 ---
 
-## `v1.3.0` Architecture & Technical Highlights
+## `v2.0.0` Architecture & Technical Highlights
 
-- **`512 KiB` stream-calibrated Stage-2 online auto-compression**: `--compression auto` selects `LZ4 / Zstd-1 / Zstd-4` online via a causal CPU + network cost model (`XB_AUTO_TIER_COST=1`), combining `<= 1/s` idle isolated `512 KiB` `StreamEncoder` micro-probes with client `Receipt` decode/apply feedback (`6/6` zero-loss hit across `1000 / 100 / 10 Mbit/s` held-out projections; `>= 50 MB/s` LAN hard lock to `LZ4`, seamless low→high→low re-seeding with automatic `ZSTD_STREAM_RESET`); adds `serve --strict-lossless`.
-- **Zero-bounce capture & parallel codec pipeline**: fused Xvfb 32-bpp layer readback (`XB_FAST_LAYER_READ`), `XBL1` `pread64` direct read + `32 MiB` high-water `ImagePool` (`XB_CAPTURE_POOL`), persistent `Lz4WorkerPool`, optional `FEAT_LZ4_FINE_BLOCKS` (`1 << 27`, `256 KiB` min-block `0x61`), `XEDA v3` `encode_append` + `21 KiB` L1D `TileScratch` + balanced 6-band batch unpack, and `O(1)` full-layer buffer swaps.
+- **Progressive display**. When both peers support slices, XBR3 sends large frames in horizontal strips. The viewer can display the first strip on arrival and enables input once the baseline is complete. Each transport fragment refreshes the idle timeout.
+- **Predictive window move**. The Windows viewer previews window positions at the local pointer by default. Toggle **Display → Predictive window move** from the menu bar, the F8 menu or the full-screen toolbar. The change takes effect immediately and persists for the current user.
+- **Desktop defaults**. `xb-server serve` enables the full graphics pipeline with `--compression auto`, choosing LZ4, Zstd-1 or Zstd-4 based on throughput and processing time. Use `--strict-lossless` to suppress temporary previews and predictive window movement.
+- **Capture and encoding**. Xvfb reads compatible 32-bit layers directly. XBL1 patches go straight into reusable storage. The service uses fine LZ4 blocks, persistent workers and direct XEDA v3 encoding.
 - **Capture/resize socket-timeout & `BUSY` slot self-healing**: `Slot::settle()` drains late replies, restores geometry, and upgrades forced baselines across timeouts and stuck non-zero `BUSY` slots (`20/20` fault-injection reconnects).
 - **Default dual listeners & multi-stream QUIC**: `serve`/`node`/`ingress` listen on both **TCP/TLS 1.3** and **[QUIC/UDP](crates/transport/QUIC.md)** on the same port, with head-of-line-free streams, cross-gateway cancellable `80 ms` lossless-converging `PREVIEW_FRAME`s, bounded 2-frame LAN overlap, `MIT-SHM` `64×64` dirty-tile pre-filtering, and LCD subpixel glyphs.
 

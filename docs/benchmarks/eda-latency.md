@@ -1,16 +1,16 @@
 # W0 / W1 重型版图回放与交接
 
-以 [v1.2.0-preview](https://github.com/otpaipai/X-Bridge/releases/tag/v1.2.0-preview) 的 `f025847` 为基线。Carbon 接手后续开发，Astra 做交叉评审。经 W0–W1 多轮合成图与真实密集版图交叉验证，服务端已验证的局部无损加速开关已收口为默认开启（保留 `=0` 回退对照），客户端并行 LZ4 解压保持默认关闭，在线影子代价预测器仅在 `--capture-stats` 下作旁路记录，不改变线上实际选档。
+以 [v1.2.0-preview](https://github.com/otpaipai/X-Bridge/releases/tag/v1.2.0-preview) 的 `f025847` 为基线。以下记录截至 `v1.3.0` 的历史对照。`v2.0.0` 已将验证通过的路径固化到桌面默认配置。旧表中关闭单项优化的组别仅描述当时的实验条件，复现这些组别需要相应的历史代码。
 
-| 开关 | 默认状态 | 作用 |
+| 路径 | v2.0.0 状态 | 作用 |
 |---|---|---|
-| 服务端 `serve --strict-lossless` | 默认关闭 | 保留 EDA 配置，在规划时禁止临时预览，含混合帧和独立预览。整条轨迹应无预览或修复 |
-| 服务端 `XB_FAST_LAYER_READ=0` | **默认开启** | 自编 Xvfb 在合适的小端、不透明、32 bpp 图层上合并读取和 alpha 归一化；设为 `0` 回退到 `GetImage` |
-| 服务端 `XB_CAPTURE_POOL=0` | **默认开启** | XBL1 `pread64` 直读与高水位缓冲池（每会话上限 `32 MiB`）；设为 `0` 回退到常规缓冲分配 |
-| 服务端 `XB_LZ4_FINE_BLOCKS=0` | **默认开启**（需协商位 27） | 双方协商 `FEAT_LZ4_FINE_BLOCKS`（位 27）后，对 `512 KiB..6 MiB` 可靠帧改用 `256 KiB` 最小块（标志 `0x61`，最多 6 块）；旧对端缺位 27 自动保持 `1 MiB` 粗分块；设为 `0` 强制回退粗分块 |
-| 服务端 / 客户端 `XB_LZ4_POOL=0` | **默认开启** | 常驻有界 LZ4 工作线程池（最多 5 个守护线程 + 调用线程参与，`32 MiB` 实际容量上限）；设为 `0` 回退按帧 `std::thread::scope` |
+| 服务端 `serve --strict-lossless` | 默认关闭 | 启用时禁止临时预览和拖动预测，整条轨迹应无预览或修复 |
+| 快速图层读回 | 自动 | 对兼容的小端、不透明、32 bpp 图层合并读回与 alpha 归一化，其他格式使用 `GetImage` |
+| 捕获缓冲池 | 图层模式启用 | XBL1 `pread64` 直读，每会话最多保留 32 MiB |
+| LZ4 细分块 | XBR3 基线 | 对 `512 KiB ≤ N < 6 MiB` 的可靠帧采用最小 256 KiB 的分块，最多 6 块 |
+| LZ4 工作线程池 | 启用 | 最多 5 个工作线程和调用线程共同处理，单个编解码工作区最多保留 32 MiB 的分块缓冲 |
 | 客户端 `XB_LZ4_PARALLEL_DECODE=1` | 默认关闭 | 已协商的分块 LZ4 可用至多 6 个执行线程（含调用线程）；每进程最多一路并行解压，因 Wine GDI 下缩放收益混合（`#260`）暂保默认关闭 |
-| 服务端 `XB_SHADOW_PREDICTOR=0` | `--capture-stats` 下**默认开启** | 在线影子代价预测器（仅影子记录，零探针包、不改动实际线上选档或流式 Zstd 上下文）；未开 `--capture-stats` 或设为 `0` 时完全关闭 |
+| 代价预测器 | 自动压缩或采集统计时启用 | 自动模式以校准结果选档，固定压缩档位仅在记录统计时预测 |
 
 ## 复现
 
@@ -19,10 +19,8 @@
 ```bash
 CARGO_BUILD_JOBS=2 make all windows build/view_control.exe build/inspect_x11
 python3 -B tests/eda_replay.py build/eda-smoke
-XB_FAST_LAYER_READ=0 XB_CAPTURE_POOL=0 XB_LZ4_FINE_BLOCKS=0 XB_LZ4_POOL=0 XB_SHADOW_PREDICTOR=0 \
-  python3 -B tests/eda_replay.py build/eda-fallback --case motion --compression lz4
 python3 -B tests/eda_replay.py build/eda-default --case motion --compression lz4
-python3 -B tests/eda_latency.py --strict build/eda-fallback build/eda-default
+python3 -B tests/eda_latency.py --strict build/eda-default
 mkdir -p build/eda-tiers
 for tier in lz4 zstd1 zstd4 auto
 do
@@ -67,7 +65,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 
 本轮在不改动 `capture.csv` 表头的前提下，为 `--capture-stats` 增加可选旁路日志 `<stem>-transport.csv`（mode `0600`，15 列），使用与 Xvfb `XBD1` 及 `tests/eda_replay.c` 同源的 `CLOCK_MONOTONIC` 记录每帧 `admit`、`written`、`ack`（以 FIFO 槽位 `serial` 唯一关联三事件，避免复用同帧号的 idle 保活事件混淆；含入队等待 `wait_us`、入队后 `pending`/`pending_bytes`、复用窗口有效规则的 `client_process_valid`/`client_process_us`，以及写盘错误显式上报）。关闭统计时零文件、零新时钟、零队列锁外额外开销；同步写盘位于队列锁外但仍在窗口任务内，因此 `written − admit` 含诊断写盘开销，不等同纯网络时间。首帧 `Poll` 不在窗口旁路中。`tests/eda_latency.py` 严格校验 `attachment`/`epoch`、`serial` 单调唯一、字节数一致、三事件齐全、时间戳单调，剔除无效 `client_process_us` 样本，并在 `>200 ms` 按键 `spikes` 中同列 `admit_wait_us` 与源端 `test-k` 的 `pre`/`submit`/`end`。
 
-同机回环、CPU `8–15`、`3440 × 1440` Xfce → 网关 TCP/TLS → Wine GDI 1∶1、严格无损、**纯合成图（未使用本机用户版图 PNG）**。Phase A（改动前基线）与 Phase C（带时间线复测）各交替跑 2 组对照与 2 组双开关（`XB_FAST_LAYER_READ=1 XB_LZ4_PARALLEL_DECODE=1`）。合成缩放帧约 `330 KB`，低于 `2 MiB` 的 `LZ4_BLOCKS` 阈值，因此 `parallel_frames=0`，本轮收益主要反映 `XB_FAST_LAYER_READ=1`。
+同机回环、CPU `8–15`、`3440 × 1440` Xfce → 网关 TCP/TLS → Wine GDI 1∶1、严格无损、**纯合成图（未使用本机用户版图 PNG）**。Phase A（改动前基线）与 Phase C（带时间线复测）各交替跑 2 组对照与 2 组双开关（快速图层读回与 `XB_LZ4_PARALLEL_DECODE=1`）。合成缩放帧约 `330 KB`，低于 `2 MiB` 的 `LZ4_BLOCKS` 阈值，因此 `parallel_frames=0`，本轮收益主要反映 快速图层读回。
 
 ### Phase A / C 汇总（中位数 ms，括号内为独立绘制帧数）
 
@@ -94,18 +92,18 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 ### 观察与卡顿归因
 
 - **合成图未复现 `>300 ms` 或 `>200 ms` 卡顿**（8 组 `k` 最大 `80.53 ms`）。以最慢键相对按键发起时刻分解：`control-2` 键 #2（`80.53 ms`）为 `publish=10.18`、`readback_end=20.81`、`admit=47.97`、`written=48.09`、`ack=60.11 ms`；`fast-1` 键 #2（`71.54 ms`）为 `publish=9.92`、`readback_end=13.88`、`admit=39.84`、`written=39.94`、`ack=51.87 ms`。两端 `wait_us` 均为 `0.01 ms`，回环 `write_us` 仅 `0.10 ms`，客户端回执 `client_process_us` 约 `10.2 ms`，其余为 GDI 绘制（约 `14 ms`）与外层轮询。
-- **`XB_FAST_LAYER_READ=1` 稳定有效**：四项操作读回中位数均下降约 `33%–60%`，`x` 自拷贝绘制间隔从 `26–31 ms` 降至 `19–21 ms`（绘制次数从 `44–50` 增至 `63–67`），`Z` 缩放稳定达到 `39–40 / 40` 帧。
+- **快速图层读回 稳定有效**：四项操作读回中位数均下降约 `33%–60%`，`x` 自拷贝绘制间隔从 `26–31 ms` 降至 `19–21 ms`（绘制次数从 `44–50` 增至 `63–67`），`Z` 缩放稳定达到 `39–40 / 40` 帧。
 - **下一步重点**：
-  - 合成图下缩放段 XEDA 高于外层 LZ4（编码 `9.1–9.6 ms` / 解码 `9.2–10.3 ms` vs LZ4 `3.6–4.7 ms` / `2.3–4.1 ms`）；而 Astra `#244` 在真实密集版图（`CPU 0–7`，`XB_FAST_LAYER_READ=1`，关闭并行 LZ4，1 次隔离回放，停稳像素一致）上测得：缩放（`29/40`，中位间隔 `54.95 ms`，`3.97 MB`）服务端序列化/外压为 `13.37 / 13.91 ms`、客户端 XEDA/外解压为 `8.97 / 8.19 ms`；方向键（`12/12`，`P50 92.37 ms` / `max 104.55 ms`，`1.16 MB`）服务端序列化/外压为 `4.64 / 12.86 ms`、客户端 XEDA/外解压为 `5.29 / 4.45 ms`（且最慢键 #12 `readback_end=13.54 ms → admit=59.93 ms`，入队等待仅 `8 µs`）。**真实负载下外层 LZ4 与 XEDA 占比接近甚至更高**，后续须按真实负载与合成图分组，一起评估外层 LZ4、XEDA 与 `readback_end → admit`。
+  - 合成图下缩放段 XEDA 高于外层 LZ4（编码 `9.1–9.6 ms` / 解码 `9.2–10.3 ms` vs LZ4 `3.6–4.7 ms` / `2.3–4.1 ms`）；而 Astra `#244` 在真实密集版图（`CPU 0–7`，快速图层读回，关闭并行 LZ4，1 次隔离回放，停稳像素一致）上测得：缩放（`29/40`，中位间隔 `54.95 ms`，`3.97 MB`）服务端序列化/外压为 `13.37 / 13.91 ms`、客户端 XEDA/外解压为 `8.97 / 8.19 ms`；方向键（`12/12`，`P50 92.37 ms` / `max 104.55 ms`，`1.16 MB`）服务端序列化/外压为 `4.64 / 12.86 ms`、客户端 XEDA/外解压为 `5.29 / 4.45 ms`（且最慢键 #12 `readback_end=13.54 ms → admit=59.93 ms`，入队等待仅 `8 µs`）。**真实负载下外层 LZ4 与 XEDA 占比接近甚至更高**，后续须按真实负载与合成图分组，一起评估外层 LZ4、XEDA 与 `readback_end → admit`。
   - 按键与缩放中 `readback_end → admit` 仍有约 `17–26 ms`（其中规划约 `9–11 ms`、编码约 `3–4 ms`，剩余为捕获后处理与转换），后续可拆细捕获后处理与 dense 版图复测 `>300 ms` 偶发尖峰（目前推测与本机密集版图下的大帧编码/排队或调度相关，需在带 `capture-transport.csv` 的密集版图回放中确认）。
 
 ### W1 第二轮：XBL1 直读 + 缓冲池与编码元数据（合成图，CPU 8–15，锁定 LZ4）
 
 1. **诊断扩展（`#248`）**：`LiveCodecScratch::encode_meta()` 返回 `(raw_frame_bytes, lz4_blocks)`，`capture.csv` 末尾追加 `raw_frame_bytes,lz4_blocks`（`capture_stats.py` 校验 `bool(raw_frame_bytes) == bool(updated)` 且 `(lz4_blocks >= 2) == bool(frame_flags & 32)`）。
 2. **首版仅池化（`build/w1p`）负面对照**：仅把 `r.take()?.to_vec()` 改为 `ImagePool::take_copy`（不跳过 `Slot::scratch` 中转拷贝）对 `cap − rb` 收益 `< 0.3 ms`（glibc 动态抬高 `M_MMAP_THRESHOLD`，`14.62 MB` 缓冲已在 `brk` 堆内复用，真正开销是 `Slot::scratch` → `LayerPatch.bgra` 的二次 `14.62 MB` 拷贝与 L3 冲刷）。
-3. **升级为 XBL1 直读 + 已初始化高水位缓冲池（`XB_CAPTURE_POOL=1`，默认开启，可设为 `0` 回退）**：`crates/capture` 新增 `ImagePool`（每缓冲 `64 KiB–32 MiB`、每会话上限 `32 MiB`、保留高水位长度免 `memset`、锁外释放）与 `parse_prefix_and_layers` / `composite::parse_section_at`（4 KiB 缓冲头读取，补丁像素直接 `pread64` 写入目标缓冲），`crates/raster` 新增 `compact_motion_with_layers_into` 回收被替换的大缓冲，线格式零改动、零 `unsafe`。
+3. **升级为 XBL1 直读 + 已初始化高水位缓冲池**：`crates/capture` 新增 `ImagePool`（每缓冲 `64 KiB–32 MiB`、每会话上限 `32 MiB`、保留高水位长度免 `memset`、锁外释放）与 `parse_prefix_and_layers` / `composite::parse_section_at`（4 KiB 缓冲头读取，补丁像素直接 `pread64` 写入目标缓冲），`crates/raster` 新增 `compact_motion_with_layers_into` 回收被替换的大缓冲，线格式零改动、零 `unsafe`。
 
-锁定 `--compression lz4`、`XB_FAST_LAYER_READ=1`、`strict-lossless`、CPU `8–15`、纯合成图（`off-1 / on-1 / on-2 / off-2` 交替，单位 ms，括号内为独立绘制帧数）：
+锁定 `--compression lz4`、快速图层读回、`strict-lossless`、CPU `8–15`、纯合成图（`off-1 / on-1 / on-2 / off-2` 交替，单位 ms，括号内为独立绘制帧数）：
 
 | 操作 | `POST_RB` (`off` → `on`) | `capture_us` (`off` → `on`) | 绘制间隔 / 帧数 (`off` → `on`) | `raw_frame_bytes` / `wb` / `lz4_blocks` |
 |---|---:|---:|---:|---:|
@@ -118,7 +116,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 
 ### Astra `#250` 真实密集版图复核（`7530a28`，CPU `0–7`）
 
-锁定 `XB_FAST_LAYER_READ=1`、`--compression lz4`、并行 LZ4 关闭、`XB_CAPTURE_POOL=0 → 1`，停稳像素一致：
+锁定 快速图层读回、`--compression lz4`、并行 LZ4 关闭、捕获池关闭 → 开启，停稳像素一致：
 
 - `m` 双缓冲平移：`capture` `13.76 → 9.04 ms`，绘制间隔 `20.43 (61/84) → 16.24 ms (78/84)`。
 - `x` 自拷贝平移：`capture` `12.57 → 10.38 ms`，绘制间隔 `17.96 (71/84) → 16.76 ms (74/84)`。
@@ -131,11 +129,11 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 1. **根因诊断（Xeon Gold 5218R，`intel_pstate` / `powersave`，`800 MHz..2.9 GHz`）**：原 `pack_blocks` 每帧调用 `std::thread::scope` 创建新内核线程且让主调用线程干等。Linux 调度器给新线程按低利用度分配到 `800 MHz` 空闲核（Wine 客户端每次 `CreateThread` 还触发 `wineserver` RPC）。独立微基准（CPU `8–15`，`lz4_pool_bench.rs`）中，`1.70 MiB` 6 块在 `scope` 下 `blk=2` 反而慢于单核（`14.18` vs `7.88 ms`），`blk=6` 为 `5.50 / 1.17 ms`；改用常驻线程池 + 调用线程参与后，`blk=6` 压/解压降至 **`1.35 / 0.30 ms`**（约 `5.9× / 5.6×`，包体仅 `+794 B`）。`7.58 MiB` 6 块压缩从 `15.76` 降至 **`7.45 ms`**（`2.1×`）。
 2. **实现**：
    - 协议新增可选能力位 `FEAT_LZ4_FINE_BLOCKS = 1 << 27`（`NEGOTIATE = 0xfffffff`，`v1.2.0-preview` 缺位 27 仍保持 `1 MiB` 粗分块兼容）。可靠帧标志 `LZ4 | LZ4_BLOCKS | LZ4_FINE_BLOCKS = 0x61` 对 `512 KiB ≤ N < 6 MiB` 按 `256 KiB` 最小块切分（最多 6 块）；`N ≥ 6 MiB` 保持 `0x21`。
-   - `crates/protocol/src/live.rs` 新增零 `unsafe`、进程级有界常驻线程池 `Lz4WorkerPool`（最多 5 个守护线程 + 调用线程共同消费队列，`try_lock` 忙则退回串行，`catch_unwind` 防死锁，释放 `Arc` 后再扣减 `pending` 避免复制），服务端默认启用、默认关闭 `XB_LZ4_FINE_BLOCKS=1`；客户端 `XB_LZ4_PARALLEL_DECODE=1` 时同样复用线程池，双方均支持 `XB_LZ4_POOL=0` 回退对照。
+   - `crates/protocol/src/live.rs` 新增零 `unsafe`、进程级有界常驻线程池 `Lz4WorkerPool`（最多 5 个守护线程 + 调用线程共同消费队列，`try_lock` 忙则退回串行，`catch_unwind` 防死锁，释放 `Arc` 后再扣减 `pending` 避免复制）。当时服务端默认启用线程池，细分块仍在试验中。客户端开启并行 LZ4 解压时复用线程池。历史对照使用按帧创建线程的版本。
    - `crates/image-codec/src/{encode,decode}.rs` 改为调用线程参与首段编码/解码（减少 1 个线程创建，保持错误顺序和输出逐字节一致）。
    - 同时修正 `d99bb38` 复核遗留的 `crates/capture/src/lib.rs` 测试偏移勘误（`id=2, flags=0`，`prefix[120..124]`）。
 
-锁定 `--compression lz4`、`XB_FAST_LAYER_READ=1`、`strict-lossless`、CPU `8–15`、纯合成图（`build/w1f`，`base-1 / fine-1 / fine-par-1 / base-2`，单位 ms）：
+锁定 `--compression lz4`、快速图层读回、`strict-lossless`、CPU `8–15`、纯合成图（`build/w1f`，`base-1 / fine-1 / fine-par-1 / base-2`，单位 ms）：
 
 | 组别 | `Z` `lz4_blocks` / `parallel` | `Z` `raw` / `wb` | `Z` `outer_compress` P50 / P95 | `Z` `decompress` P50 / P95 | `Z` `paint_interval` (`painted`) | `k` 可见 P50 / max | 总体 `server_wait` P50 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -144,11 +142,11 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 | `fine-par-1` | `6 / 39` | 1811.4 / 325.9 KB | **2.36 / 3.98** | **1.37 / 1.70** | 39.27 (39) | 65.57 / **67.07** | 13.54 |
 | `base-2` | `1 / 0` | 1811.4 / 322.4 KB | 3.59 / 8.89 | 4.00 / 5.01 | 37.14 (39) | 65.61 / 68.10 | 13.33 |
 
-全部四组 `client_process_invalid = 0`、`spikes = 0`、停稳像素一致。合成 `Z`（`1.77 MiB`）启用 `XB_LZ4_FINE_BLOCKS=1` 后，服务端外层 LZ4 P50 下降 **`33%`**、P95 下降 **`58%–69%`**（包体仅 `+3.5 KB` / `+1.1%`）；叠加 `XB_LZ4_PARALLEL_DECODE=1`（常驻线程池，39/39 帧并行）后，客户端外层解压 P50 下降 **`66%`**（`4.04 → 1.37 ms`）、P95 下降 **`67%`**（`5.15 → 1.70 ms`）。合成 `k` 仅 `356.9 KB`（低于 `512 KiB`），保持 `lz4_blocks = 1`。
+全部四组 `client_process_invalid = 0`、`spikes = 0`、停稳像素一致。合成 `Z`（`1.77 MiB`）启用 LZ4 细分块 后，服务端外层 LZ4 P50 下降 **`33%`**、P95 下降 **`58%–69%`**（包体仅 `+3.5 KB` / `+1.1%`）；叠加 `XB_LZ4_PARALLEL_DECODE=1`（常驻线程池，39/39 帧并行）后，客户端外层解压 P50 下降 **`66%`**（`4.04 → 1.37 ms`）、P95 下降 **`67%`**（`5.15 → 1.70 ms`）。合成 `k` 仅 `356.9 KB`（低于 `512 KiB`），保持 `lz4_blocks = 1`。
 
 ### Astra `#260` 真实密集版图复核（`7a45749`，CPU `0–7`，8 次正/倒序回放）
 
-固定 `XB_FAST_LAYER_READ=1`、`XB_CAPTURE_POOL=1`、`--compression lz4`、`strict-lossless`；`8/8` 停稳像素一致，`1353` 帧配对，`invalid = 0`，`96` 次按键全部可见，`>200 ms = 0`（两轮 P50，ms）：
+固定 快速图层读回、捕获缓冲池、`--compression lz4`、`strict-lossless`；`8/8` 停稳像素一致，`1353` 帧配对，`invalid = 0`，`96` 次按键全部可见，`>200 ms = 0`（两轮 P50，ms）：
 
 - `scoped → pool`：`Z`（`7.58 MiB`，6 块）外压 `24.01 / 22.78 → 18.45 / 17.58`（约 **`-23%`**），绘制间隔 `69.22 / 74.56 → 76.52 / 74.82`（`24/23 → 22/24` 帧，无可见提速）。
 - `pool → fine`：`k`（`raw=1,780,685 B`，全 `1 → 6` 块，`wb` `1,163,815 → 1,166,179.5 B`，仅 `+0.20%`）外压 P50 `9.32 / 8.68 → 8.81 / 7.65`、P95 **`18.37 / 17.90 → 10.68 / 9.59`**，标记可见 P50 **`82.78 / 83.46 → 78.13 / 77.00`**。
@@ -165,7 +163,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
    - 解码并发度收敛为 `PARALLEL_PIXELS = 512×512`、`MAX_DECODE_THREADS = 4`、`DECODE_TILES_PER_THREAD = 56`：`1125` 像素高共 `18` 行瓦片，旧上限 `8` 实际按 `ceil(18 / ceil(18/8)) = 6` 条行带（含调用线程）切分；新上限 `4` 使 `Z`（`918` 瓦片）由 `6` 带变为 `4` 带（`[5, 5, 5, 3]` 行），`k` 主补丁（合成图 `640×1125` `180` 瓦片；真实密集版图整帧 `195/213` 瓦片，其中主补丁 `640×1109` `180` 瓦片为 `[6, 6, 6]` 行、`640×1037` `170` 瓦片为 `[6, 6, 5]` 行）均由 `6` 带变为 `3` 带（余下标记小块串行）。
 3. **微基准（`bench_xeda_eda_patches`，CPU `8–15`，`release`）**：`k-like-9c`（`640×1125`）`enc=1.75 ms / dec=0.98 ms`、`k-like-48c` `1.73 / 0.77 ms`、`z-like-9c`（`3250×1125`）`7.07 / 3.17 ms`、`z-like-48c` `6.00 / 2.05 ms`。
 
-锁定 `--compression lz4`、`XB_FAST_LAYER_READ=1`、`XB_LZ4_FINE_BLOCKS=1`、`strict-lossless`、CPU `8–15`、纯合成图（对比 `2dfde92` 基线 `build/w1x/scope-{1,2}` 与本轮 `build/w1x3/opt-{1,par-1,2}`，单位 ms）：
+锁定 `--compression lz4`、快速图层读回、LZ4 细分块、`strict-lossless`、CPU `8–15`、纯合成图（对比 `2dfde92` 基线 `build/w1x/scope-{1,2}` 与本轮 `build/w1x3/opt-{1,par-1,2}`，单位 ms）：
 
 | 组别 | `m` / `x` `xeda_us` P50/P95 | `Z` `serialize_image` | `Z` `xeda_us` P50 / P95 | `Z` `decompress` | `Z` `paint_interval` (`painted`) | `k` `xeda_us` | `k` 可见 P50 / max |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -179,7 +177,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 
 ### Astra `#267` 真实密集版图复核（`8eea601` vs `2dfde92`，CPU `0–7`，4 对正反序 `AB BA BA AB`）
 
-固定 `XB_FAST_LAYER_READ=1`、`XB_CAPTURE_POOL=1`、`XB_LZ4_POOL=1`、`XB_LZ4_FINE_BLOCKS=1`、`XB_LZ4_PARALLEL_DECODE=0`、`--compression lz4`、`strict-lossless`；`8/8` 停稳像素一致，传输配对 `1,481` 帧，`invalid = 0`，`spikes = 0`，`96/96` 按键可见（四轮分位数中位数，ms）：
+固定 快速图层读回、捕获缓冲池、常驻 LZ4 线程池、LZ4 细分块、`XB_LZ4_PARALLEL_DECODE=0`、`--compression lz4`、`strict-lossless`；`8/8` 停稳像素一致，传输配对 `1,481` 帧，`invalid = 0`，`spikes = 0`，`96/96` 按键可见（四轮分位数中位数，ms）：
 
 - `k`（`0x61` 6 块，主补丁 `6 → 3` 带）：`XEDA` 解码 P50 **`5.19 → 4.95`**（`4/4` 降），标记可见 P50 **`86.87 → 83.03`**（`3/4` 降；合并各 48 键 P50 **`87.04 → 84.05`**，P95 `90.22 → 90.88`）。方向键 `3` 带策略成立。
 - `Z`（`918` 瓦片，`0x21` 6 块，`6 → 4` 带）：`XEDA` 解码 P95 **`15.85 → 14.36`**（`-9.4%`，`4/4` 降），但 `XEDA` P50 `9.40 → 10.09`（`+7.4%`，`4/4` 升）、`serialize_image_us` P50 `13.01 → 13.70`（`+5.3%`，`4/4` 升；同轮 `raw+wire` 匹配 77 组差值中位数：XEDA `+0.158 ms`、序列化 `+0.871 ms`），绘制间隔 `54.79 → 54.67`（绘制总数 `122/160 → 120/160`）。
@@ -198,7 +196,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
    - Linux 原生：`k-like-9c` `enc=1.62 / dec=0.99 ms`、`k-like-48c` `1.47 / 0.75 ms`、`k-dense-mix`（`54 BYTE + 116 RAW + 10 RCT`）`2.40 / 1.27 ms`（`90 ms` 节拍 `dec P50=1.67 ms`）；`z-like-9c` **`3.17 / 1.24 ms`**（较 `8eea601` `7.07 / 3.17 ms` 提速逾 `2×`）、`z-like-48c` **`2.48 / 0.80 ms`**、`z-dense-mix` **`7.11 / 1.41 ms`**（`42 ms` 节拍 `dec P50=3.42 ms`）。
    - Wine 独立显示环境 `ABCCBA` 六轮解码对照（`MAX_DECODE_THREADS = 4 / 5 / 6`）：`z-dense-mix`（`7.56 MB`）解码中位数由 `4` 线程的 `5.57 / 5.05 ms`（P95 `6.50 / 6.33`）、`5` 线程的 `4.74 / 4.09 ms`（P95 `6.12 / 5.34`）降至 `6` 线程的 **`3.73 / 4.10 ms`**（P95 **`4.93 / 5.26`**）；`42 ms` 缩放节拍下 `6` 线程 P50 **`6.94 / 6.96 ms`**、P95 **`7.48 / 7.74 ms`**（优于 `4` 线程的 `7.57 / 7.62`、P95 `8.25 / 9.37` 与 `5` 线程的 `7.10 / 6.86`、P95 `9.01 / 7.23`）；`90 ms` 节拍 `k-dense-mix` 三组均为 `3` 线程（P50 `4.00–4.18 ms`）。
 
-锁定 `--compression lz4`、`XB_FAST_LAYER_READ=1`、`XB_LZ4_FINE_BLOCKS=1`、`strict-lossless`、CPU `8–15`、纯合成图（`build/w1x4` `ABBA` 对照 `5` vs `6` 解码线程上限，含一组 `XB_LZ4_PARALLEL_DECODE=1`，单位 ms）：
+锁定 `--compression lz4`、快速图层读回、LZ4 细分块、`strict-lossless`、CPU `8–15`、纯合成图（`build/w1x4` `ABBA` 对照 `5` vs `6` 解码线程上限，含一组 `XB_LZ4_PARALLEL_DECODE=1`，单位 ms）：
 
 | 组别 | `m` / `x` `xeda_us` P50 | `Z` `serialize_image` P50 / P95 | `Z` `xeda_us` P50 / P95 | `Z` `decompress` | `Z` `paint_interval` (`painted`) | `k` `serialize` / `xeda` | `k` 可见 P50 / max |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -212,7 +210,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 
 ### Astra `#270` 真实密集版图复核（`2617143` vs `8eea601`，CPU `0–7`，6 对正反序共 12 轮）
 
-固定 `XB_FAST_LAYER_READ=1`、`XB_CAPTURE_POOL=1`、`XB_LZ4_POOL=1`、`XB_LZ4_FINE_BLOCKS=1`、`XB_LZ4_PARALLEL_DECODE=0`、`--compression lz4`、`strict-lossless`（首批 `AB BA BA AB` 四对，随后追加 `BA AB` 两对复核平移节奏）；`12/12` 停稳像素一致，严格配对 `2,242` 帧，`invalid = 0`，`spikes = 0`，每版 `72/72` 按键可见（按单轮分位数再取各 6 轮中位数，ms）：
+固定 快速图层读回、捕获缓冲池、常驻 LZ4 线程池、LZ4 细分块、`XB_LZ4_PARALLEL_DECODE=0`、`--compression lz4`、`strict-lossless`（首批 `AB BA BA AB` 四对，随后追加 `BA AB` 两对复核平移节奏）；`12/12` 停稳像素一致，严格配对 `2,242` 帧，`invalid = 0`，`spikes = 0`，每版 `72/72` 按键可见（按单轮分位数再取各 6 轮中位数，ms）：
 
 - `Z`（`918` 瓦片，`0x21` 6 块）：`serialize_image_us` P50 **`13.69 → 12.82`**（`4/6` 降，不仅消除 `8eea601` 的 `+0.69 ms` 回退，且低于 `2dfde92` 的 `13.01 ms`），P95 **`19.20 → 18.12`**（`6/6` 全降）；`XEDA` 解码 P50 **`9.32 → 9.05`**（`4/6` 降）、P95 `13.96 → 14.00`；缩放绘制间隔 P50 **`51.50 → 47.79`**（`4/6` 降）、P95 **`84.89 → 77.77`**（`5/6` 降），绘制总数 `185/240 → 191/240`。同轮 `raw+wire` 对齐 `118` 组，组内中位差值：`serialize_image_us` **`-0.472 ms`**（`70/118` 更快）、`XEDA` **`-0.436 ms`**（`67/118` 更快）。
 - `k`（`0x61` 6 块，维持 3 带）：`serialize_image_us` P50 `4.34 → 4.32`；`XEDA` 解码 P50 `4.93 → 4.94`、P95 **`5.55 → 5.30`**（`4/6` 降）；标记可见 P50 `84.63 → 84.94`（`3/6` 降；合并各 72 键 P50 **`84.85 → 84.65`**，P95 `89.42 → 90.38`）。
@@ -232,7 +230,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
    - `crates/image-codec/tests/tiles.rs`：`encode_append_preserves_prefix_and_handles_limits_and_smooth_early_exit`（覆盖串并行 `Written` / `NotSmaller` / `OverLimit` 前缀保护、错误恢复与混合梯度/噪声早退往返）。
    - `crates/protocol/tests/live.rs`：`direct_append_xeda_roundtrips_patch_fallback_scroll_layer_and_preview`（覆盖 `Patch` `tag=10 → tag=5` 回退、`Scroll`、`UpdateLayer`、`PreviewPatch`）。
    - `crates/raster/src/delta.rs`：`full_layer_swap_preserves_same_frame_followup_ops_and_layer_capacity`（同帧后续 `CopyLayer` / `GlyphRun` / 局部 `UpdateLayer` 像素等价与超大容量不膨胀校验）及 `vertical_pan_diagonal_and_noise_equivalence`。
-3. **验证与合成图复测（CPU `8–15`，`--compression lz4`、`XB_FAST_LAYER_READ=1`、`XB_LZ4_FINE_BLOCKS=1`、`strict-lossless`）**：
+3. **验证与合成图复测（CPU `8–15`，`--compression lz4`、快速图层读回、LZ4 细分块、`strict-lossless`）**：
    - `cargo fmt --all --check`、`git diff --check`、LF 行尾校验、单核 `taskset -c 8` release `xb-image-codec`（10 过 1 忽略）、Linux/Windows Clippy（`-D warnings`）、`make all windows`、`eda_latency_checks.py`（6/6）、`XB_LAYERS=0 capture_stats.py`（4/4）通过。全工作区 `cargo test --workspace --locked` 其余全部通过（`xb-server` 既有 `profile_cleanup_drops_after_group_exits` 并发偶发 1 次，单独复跑 0.06s 通过）。
    - Linux 微基准（`bench_xeda_eda_patches`）：`k-like-9c` `1.63 / 0.98 ms`、`k-like-48c` `1.57 / 0.80 ms`、`k-dense-mix` `2.38 / 1.27 ms`（`90 ms` 节拍 `dec P50=1.64 ms`）、`z-like-9c` `3.09 / 1.12 ms`、`z-like-48c` `3.30 / 0.97 ms`、`z-dense-mix` `7.34 / 1.48 ms`（`42 ms` 节拍 `dec P50=3.38 ms`）。
    - 合成图端到端两轮（`r6-1 / r6-2`，停稳像素一致、`invalid=0`、`spikes=0`、`Z raw=1,854,842 B` 逐字节一致）：
@@ -246,7 +244,7 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 
 ### Astra `#272` 真实密集版图复核（`07331bd` vs `2617143`，CPU `0–7`，6 对正反序 `AB BA BA AB BA AB`）
 
-固定 `XB_FAST_LAYER_READ=1`、`XB_CAPTURE_POOL=1`、`XB_LZ4_POOL=1`、`XB_LZ4_FINE_BLOCKS=1`、`XB_LZ4_PARALLEL_DECODE=0`、`--compression lz4`、`strict-lossless`；`12/12` 停稳像素一致，`2,195` 帧严格配对，`invalid = 0`，`spikes = 0`（单轮分位数再取 6 轮中位数，ms）：
+固定 快速图层读回、捕获缓冲池、常驻 LZ4 线程池、LZ4 细分块、`XB_LZ4_PARALLEL_DECODE=0`、`--compression lz4`、`strict-lossless`；`12/12` 停稳像素一致，`2,195` 帧严格配对，`invalid = 0`，`spikes = 0`（单轮分位数再取 6 轮中位数，ms）：
 
 - `Z`（`918` 瓦片，`0x21` 6 块）：`plan_us` P50 **`8.89 → 6.86`**（**`-22.9%`**，`6/6` 降）、P95 **`13.16 → 8.98`**（`6/6` 降）；`serialize_image_us` P50 **`12.83 → 11.06`**（**`-13.8%`**，`6/6` 降）、P95 `16.60 → 17.00`；逐帧 `plan + ser` 合计 P50 **`22.10 → 18.08`**（**`-4.01 ms` / `-18.2%`**，`6/6` 降）、P95 **`29.43 → 24.00`**；`raw+wire` 同画面 `114` 组中位差值：`plan` **`-2.402 ms`**（`104/114` 更快）、`ser` **`-1.408 ms`**（`80/114` 更快）、合计 **`-4.037 ms`**（`96/114` 更快）；`XEDA` 解码 P50 **`9.51 → 8.73`**（**`-8.3%`**，`5/6` 降）、P95 **`15.01 → 14.46`**；绘制 `188/240 → 196/240`，间隔 P50 **`48.77 → 47.33`**、P95 `72.55 → 77.33`（合并帧 P95 `74.40 → 74.36`）。
 - `k`（`0x61` 6 块）：`serialize_image_us` P50 **`3.84 → 3.38`**（`6/6` 降），标记可见 P50 `83.41 → 82.56`（`3/6` 降；合并各 72 键 P50 `82.89 → 83.29`，尚不能断言按键可见变快）。
@@ -257,13 +255,13 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 ### W1 第七轮：在线影子代价预测器与 W1 开关默认化收口
 
 1. **在线影子代价预测器（`ShadowTierPredictor`，`crates/protocol/src/live.rs`、`server/src/live/{render,stats}.rs`）**：
-   - **严格影子模式**：仅在开启 `--capture-stats`（且未将 `XB_SHADOW_PREDICTOR` 设为 `0`/`false`/`off`/`no`）时运行；在 `Sample::mark_encoded()` 快照实际 `encode_us` 之后执行，不向线上发任何探针包、不改变 `active_compression()` 实际选档、不触碰 `LiveCodecScratch` 的流式 Zstd 上下文（`zstd_stream_enc_l1` / `zstd_stream_enc_l4`）。常规生产会话（未开 `--capture-stats`）不分配预测器与探针缓冲、不执行抽样与代价计算（仅保留 `Option` 判空）。
+   - **严格影子模式**：仅在开启 `--capture-stats`时运行；在 `Sample::mark_encoded()` 快照实际 `encode_us` 之后执行，不向线上发任何探针包、不改变 `active_compression()` 实际选档、不触碰 `LiveCodecScratch` 的流式 Zstd 上下文（`zstd_stream_enc_l1` / `zstd_stream_enc_l4`）。常规生产会话（未开 `--capture-stats`）不分配预测器与探针缓冲、不执行抽样与代价计算（仅保留 `Option` 判空）。
    - **有界空闲微抽样**：仅当帧原始序列化长度 `>= 32 KiB` 且窗口空闲无积压（`!flow.congested && flow.deferred == 0 && flow.pending == 0`）时允许抽样；首次冷启动完成一次最多 `64 KiB`（`> 64 KiB` 时取首尾均匀跨距的 `4 × 16 KiB` 切片）基线探针后，后续严格限频为**同时满足 `>= 64` 个更新帧且间隔 `>= 1 s`**。独立 `ShadowProbeScratch` 在初始化时一次性预热 `libzstd` 的 `CCtx`/`DCtx` 页表，避免首次调用的懒分配缺页耗时污染 `Zstd-4` 速率估计。
    - **因果代价模型与滞回**：对 `{Lz4, Zstd1, Zstd4}` 逐帧因果预测 `pred_us(tier) = serialize_us + pred_outer_enc_us(tier) + pred_client_us(tier) + pred_wire_bytes(tier) / B_eff`（按当前活跃档位实测整帧压缩率锚定各档相对压缩率并保持 `Zstd4 <= Zstd1 <= Lz4` 单调性，剥离光标/协助旁路字节并精确计入 `48 KiB` 分片首部；LZ4 按实际协商块数与并行核数折算单核↔多块吞吐；客户端耗时由 `Receipt` 有效 `client_process_us` EWMA 与相对外层解压耗时差联合校准；`B_eff` 冷启动未知时回退 `Lz4`）。滞回层采用 8 帧窗口累计、连续 3 窗胜出（须同时覆盖 `max(5%, 250 µs/帧)` 噪声余量与 `ZSTD_STREAM_RESET` 的 `24 KiB / B_eff` 窗口重置惩罚）及 1 窗冷却；若带宽恢复至高速链路且 `Lz4` 单窗领先 `> 25%` 且 `> 20 ms/帧`，支持非对称 1 窗快速退回。
    - **遥测与离线核对**：`capture.csv` 末尾追加 9 个十进制整数列 `shadow_tier,shadow_candidate_tier,shadow_pred_lz4_us,shadow_pred_zstd1_us,shadow_pred_zstd4_us,shadow_pred_lz4_bytes,shadow_pred_zstd1_bytes,shadow_pred_zstd4_bytes,shadow_probe_bytes`（非更新行或关闭影子预测器时恒为 `0`，兼容既有 `DictReader` 整数解析器）；`eda_latency.py` 汇总影子选档与抽样次数，`eda_tiers.py` 新增 `shadow_auto`（仅在影子列有效启用时输出，且严格按前半段 `prediction_us` 选档、后半段留出集评分，保留 `full_prediction_us` 为全段回顾指标；注意离线 `trace()` 的 `decoded_us - read_us` 不含 `apply_us`，而 `Receipt` 覆盖 `decode + apply`，本轮各组 `apply_us` 均值范围约 `2.57–5.34 ms`；非严格模式下若发生 `PREVIEW_FRAME` + 空标记帧拆分，两包压缩体合并计分片首部属近似值）。
 2. **W1 开关默认化与回退校验**：
-   - 将 `XB_FAST_LAYER_READ`（`xserver/xb_capture.c` 新增 `xb_env_enabled("XB_FAST_LAYER_READ", TRUE)` 与 `server/src/display/slot.rs` 双端同步，`=0` / `false` 可显式关闭）及协商 `FEAT_LZ4_FINE_BLOCKS` 后的 `XB_LZ4_FINE_BLOCKS`（`server/src/live/render.rs`，未协商旧端仍保持 `1 MiB` 粗分块，`=0` 可回退）提升为**默认开启**；保持 `XB_CAPTURE_POOL=1`、`XB_LZ4_POOL=1` 默认开启与 `XB_LZ4_PARALLEL_DECODE=0` 默认关闭。同时补齐 `tests/drag_visible_report.py` 对 `capture-transport.csv` 旁路文件清单的兼容校验。
-   - 常规回归（`CPU 8–15`）：`make test`、单核 Release `xb-image-codec` + `xb-protocol`（65 项全过）、`make window-cases capture-stats scroll-check drag-merge desktop`、`XB_FAST_LAYER_READ=0` 图层回放、`XB_SHADOW_PREDICTOR=0` 统计回退及 `drag_composite.py` 全部通过。
+   - 当时的服务端将快速读回与协商后的 LZ4 细分块改为默认开启，并保留捕获缓冲池和 LZ4 工作线程池。客户端并行 LZ4 解压默认关闭。
+   - 常规回归（`CPU 8–15`）：`make test`、单核 Release `xb-image-codec` + `xb-protocol`（65 项全过）、`make window-cases capture-stats scroll-check drag-merge desktop`、常规读回 图层回放、关闭预测器后的 统计回退及 `drag_composite.py` 全部通过。
 3. **无开关默认配置 vs 全回退对照（`CPU 8–15`，纯合成图，`--compression lz4`，`strict-lossless`，单位 ms）**：
 
 | 组别 | `whole` `readback` / `capture` P50 | `m` `painted` / 间隔 P50 | `x` `painted` / 间隔 P50 | `Z` `lz4_blocks` | `Z` `outer_compress` P50 / P95 | `k` 可见 P50 / max | `server_wait` P50 | 影子抽样次数 / 字节 |
@@ -300,11 +298,11 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
    - **隔离流式窗口微探针**：将原 `4 × 16 KiB` 无状态切片探针升级为与线上 `ZSTD_STREAM`（`ZSTD_STREAM_WINDOW_LOG = 19`）同窗口尺度的隔离 `StreamEncoder` 探针：对 `> 64 KiB` 的序列化帧取中部连续 `<= 64 KiB` 目标块 `target`，先以紧邻其前的 `<= 512 KiB` 前缀 `prefix` 预热独立 `StreamEncoder(1)` / `StreamEncoder(4)` 的环形窗口、哈希链与跨块 `HufRepeat`/`FseRepeat` 熵表（不计入编码速率计时），再仅对 `target` 执行单次 `EndOp::Flush` 同步测量稳态流式边际压缩比与单核吞吐（`LZ4` 同步测量前序 `<= 64 KiB` 窗口下的边际压缩长度）；探针上下文与线上 `LiveCodecScratch` 完全隔离，且在初始化时用非零伪随机序列一次性预触发页表。
    - **工况切换重抽样与吞吐解耦**：保持空闲准入（`!congested && deferred == 0 && pending == 0 && raw_bytes >= 32 KiB`）与 **`<= 1 次/秒`硬上限**不变，在既有 `>= 64` 帧周期外，允许从 `base == 0` 基线切入首个增量帧、`raw_bytes` 发生 `>= 2×` 阶跃（如 `Z → k`）或累计原始字节 `>= 24 MiB`（如多步 `8.9 MB` 缩放）时触发每秒至多一次的空闲重校准；将双级单核流式 Zstd 的吞吐校准与多块并行 `LZ4_BLOCKS` 线程池路径解耦，并对 `> 256 KiB` 超出 L2 缓存的大帧按 `0.8×` 折算 L3/DRAM 流式吞吐（多块 `LZ4` 并行增益修正为 `(6 + 4 * eff_threads) / 10`）。
 2. **第二阶段在线代价自动选档（`server/src/live/{render,window}.rs`）**：
-   - `--compression auto` 默认启用在线代价选档（`XB_AUTO_TIER_COST=1` 默认开启；设 `XB_AUTO_TIER_COST=0` 即退回原 `RateEstimator::select()` 的 `20 MB/s` / `5 MB/s` 固定带宽阈值，设 `XB_SHADOW_PREDICTOR=0` 则同时关闭预测器与遥测）。
+   - `--compression auto` 默认启用在线代价选档。缺少有效探针时沿用 `RateEstimator::select()` 的固定阈值。
    - `ShadowTierPredictor::select_tier` 在冷启动无 `B_eff` 时保持 `Lz4`、高吞吐局域网（`B_eff >= 50 MB/s`）无论探针或历史种子状态均立即锁定并推荐 `Lz4` 档（是否分块取决于能力协商及帧大小，极小帧仍按既有规则裸发；同时在 `select_tier` 与 `update_hysteresis` 中统一清空低中速种子标志 `sub_lan_seeded`、窗口计数、连胜与冷却，确保高→低与低→高→低切换的首个低速帧均按校准代价立即重选档，且局域网 `< 4 KiB` 小帧与全尺寸帧的 `shadow_tier` 与实际 `Lz4` 档严格一致）、低于 `50 MB/s` 且尚未完成内容探针时回退 `RateEstimator::select()`；低中速链路在具备探针与 `B_eff` 后按校准代价模型初始化推荐档位，后续 `< 50 MB/s` 区间内切档严格服从 8 帧 × 3 窗滞回（含 `24 KiB / B_eff` 流式重置惩罚）与 1 窗快速退回 `Lz4`，切档时由 `encode_live_streaming_with_scratch` 自动发出 `ZSTD_STREAM_RESET`。探针侧 `StreamDecoder` 显式排空全部 `prefix.len()` 解压字节后再计时校验 `target` 解码字节相等（`drain_stream_prefix`）。
    - `Renderer::wants_flow()` 与 `RenderCore::finish_frame_telemetry()` 使 `--compression auto` 在**未开启 `--capture-stats`** 的常规生产会话中同样获取队列 `pending/deferred/congested` 与客户端 `Receipt` `client_process_us` 反馈；同时修复拆分 `PREVIEW_FRAME` + 空标记帧场景下两包共用单次 `(tier, rate)` 逻辑快照及独立分片首部的 `extra_wire_bytes` 核算。
 3. **端到端校准与交互验证（`CPU 8–15` 与 Astra `#282/#283` `CPU 0–7` 复核，真实密集版图，`strict-lossless`）**：
-   - 常规与抢占回归：`make test`、Linux/Windows Clippy（`-D warnings`）、单核 `taskset -c 8` Release 协议测试及 4 进程 × 6 批（`24/24`）同核竞争测试、`make capture-stats resize desktop`、`--no-stats` 无统计 `auto` 回放、`XB_AUTO_TIER_COST=0` 回退回放全部通过。
+   - 常规与抢占回归：`make test`、Linux/Windows Clippy（`-D warnings`）、单核 `taskset -c 8` Release 协议测试及 4 进程 × 6 批（`24/24`）同核竞争测试、`make capture-stats resize desktop`、`--no-stats` 无统计 `auto` 回放、历史固定阈值对照回放全部通过。
    - **四档压缩与 `auto` 离线带宽投射留出集核对（`tiers/{lz4,zstd1,zstd4,auto}`，`1000 / 100 / 10 Mbit/s` 共 `6/6` 点零损失命中；注：该表为基于本机回环 `auto` 前半段影子预测的离线带宽投射，真实限速在线切档还受初始 `B_eff` 估速、探针时机与窗口滞回门槛共同约束）**：
      - `test-Z-12-400000`（12 帧缩放，`4` 次 `64 KiB` 空闲探针）：12 帧累计预测字节 `LZ4 / Zstd-1 / Zstd-4` 为 `62.09 / 45.98 / 44.54 MB`（实测 `58.26 / 42.95 / 40.02 MB`，预测 `Zstd-1 − Zstd-4` 跨档差由 `0 B` 校准至 `1.45 MB`）；`1000 / 100 / 10 Mbit/s` 前半段选档依次为 **`lz4`（`92.43 vs 94.21 ms`）→ `zstd1`（`393.38 vs 417.90 ms`）→ `zstd4`（`3,339.36 vs 3,385.16 ms`）**，`6` 帧留出集 `shadow_excess_us` 全部为 **`0 µs`**。
      - `test-k-12-0`（12 次按键，`1` 次 `64 KiB` 空闲探针）：12 帧累计预测字节 `13.37 / 9.98 / 9.55 MB`（实测 `13.99 / 9.93 / 9.71 MB`，`Zstd-1` 与 `Zstd-4` 偏差分别为 **`+0.45%`** 与 **`-1.62%`**）；`1000 / 100 / 10 Mbit/s` 前半段选档依次为 **`lz4`（`22.57 vs 27.94 ms`）→ `zstd1`（`85.85 vs 95.04 ms`）→ `zstd4`（`649.29 vs 664.97 ms`）**，留出集 `shadow_excess_us` 全部为 **`0 µs`**。

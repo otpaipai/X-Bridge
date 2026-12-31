@@ -4,7 +4,7 @@
 
 **面向 Linux EDA / CAD / HPC 集群的高性能逐像素无损 X11 远程桌面**
 
-[![Release](https://img.shields.io/badge/Release-v1.3.0-0284c7?style=flat-square)](https://github.com/otpaipai/X-Bridge/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.0.0-0284c7?style=flat-square)](https://github.com/otpaipai/X-Bridge/releases/latest)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-059669?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.89_%C2%B7_forbid(unsafe__code)-d97706?style=flat-square)](Cargo.toml)
 [![Transport](https://img.shields.io/badge/Transport-QUIC_%C2%B7_TLS_1.3_%C2%B7_SSH-6366f1?style=flat-square)](crates/transport/QUIC.md)
@@ -28,7 +28,7 @@
 
 **X-Bridge** 采用**定制真实 `Xvfb` 内核 + 全程零 `unsafe`（`#![forbid(unsafe_code)]`）Rust 服务端 + 原生 Windows Direct3D 11 / GDI 查看器**，在不牺牲 `100%` 原生 X11 应用兼容性的前提下，提供媲美本地帧率的**逐像素无损**版图交互与开箱即用的 HPC 集群网关：
 
-| 维度 | X-Bridge `v1.3.0` | TigerVNC / TurboVNC | Xpra | Exceed TurboX (ETX) |
+| 维度 | X-Bridge `v2.0.0` | TigerVNC / TurboVNC | Xpra | Exceed TurboX (ETX) |
 |---|---|---|---|---|
 | **版图画质与编码** | **`100%` 逐像素无损 `XEDA v3`**（调色板 / 平面 RCT / 原生像素瓦片 + 亚像素字形缓存） | 有损 JPEG（1px 走线易发虚）或慢速无损 Zlib | H.264 / VP9 / PNG / RGB 混编 | X11 原语代理 + 私有图像压缩 |
 | **窗口合成与拖窗** | **定制 Xvfb `XBL1` 独立窗口层**（`SetScene` / `CopyLayer` 拖窗**零根屏读回**、无黑块残影） | 根屏幕盲抓，遮挡移动需反复重抓重绘 | 独立窗口重定向（无缝或桌面模式） | 服务端代理或桌面合成 |
@@ -59,12 +59,12 @@
 
 | 目标平台 | 发行包 | 一行安装 / 启动命令 |
 |---|---|---|
-| **RHEL / Rocky / AlmaLinux 8 & 9**（及 SLES 15） | `xbridge-1.3.0-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-1.3.0-1.el8.x86_64.rpm`（SLES 用 `zypper install`） |
-| **RHEL / CentOS 7.9（专用构建）** | `xbridge-1.3.0-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-1.3.0-1.el7_9.x86_64.rpm` |
-| **Debian 11+ / Ubuntu 20.04–26.04** | `xbridge_1.3.0-1_amd64.deb` | `sudo apt install ./xbridge_1.3.0-1_amd64.deb` |
-| **通用 Linux 免安装便携包**（`glibc 2.28+`） | `X-Bridge-1.3.0-linux-glibc2.28-x64.tar.gz` | 解压后运行 `./check-runtime.sh`，无需 root 与系统服务 |
-| **RHEL / CentOS 7.9 免安装便携包**（`glibc 2.17`） | `X-Bridge-1.3.0-linux-rhel7.9-x64.tar.gz` | 解压后运行 `./check-runtime.sh`，无需 root 与系统服务 |
-| **Windows x64 原生客户端** | `X-Bridge-1.3.0-windows-x64.zip` | 解压后直接运行 `xb-viewer.exe`（免安装，含 CLI `xb-client.exe`） |
+| **RHEL / Rocky / AlmaLinux 8 & 9**（及 SLES 15） | `xbridge-2.0.0-1.el8.x86_64.rpm` | `sudo dnf install ./xbridge-2.0.0-1.el8.x86_64.rpm`（SLES 用 `zypper install`） |
+| **RHEL / CentOS 7.9（专用构建）** | `xbridge-2.0.0-1.el7_9.x86_64.rpm` | `sudo yum install ./xbridge-2.0.0-1.el7_9.x86_64.rpm` |
+| **Debian 11+ / Ubuntu 20.04–26.04** | `xbridge_2.0.0-1_amd64.deb` | `sudo apt install ./xbridge_2.0.0-1_amd64.deb` |
+| **通用 Linux 免安装便携包**（`glibc 2.28+`） | `X-Bridge-2.0.0-linux-glibc2.28-x64.tar.gz` | 解压后运行 `./check-runtime.sh`，无需 root 与系统服务 |
+| **RHEL / CentOS 7.9 免安装便携包**（`glibc 2.17`） | `X-Bridge-2.0.0-linux-rhel7.9-x64.tar.gz` | 解压后运行 `./check-runtime.sh`，无需 root 与系统服务 |
+| **Windows x64 原生客户端** | `X-Bridge-2.0.0-windows-x64.zip` | 解压后直接运行 `xb-viewer.exe`（免安装，含 CLI `xb-client.exe`） |
 
 ### 三步上手（共享计算节点 / 集群推荐模式）
 
@@ -84,14 +84,16 @@ sudo systemctl enable --now xbridge-node
 - **AD / SSSD 域账号授权**：首次直连前管理员可执行 `sudo /opt/xbridge/check-runtime.sh --auth 用户名 客户端IP` 预检 PAM 策略；经站点批准可在安装 RPM 时传入 `XBRIDGE_SSSD_AD=域名` 自动补齐远程交互映射，详见[域账号登录指引](docs/deployment.md#ad-与-sssd-的远程登录授权)。
 
 > [!NOTE]
-> **开发分支使用 XBR3**。客户端、网关与会话服务需要使用配套构建。已发布的 `v1.3.0` 使用 `XBR2`，与本分支不互通。原生 QUIC 使用 `14500/udp`，自动模式在 UDP 不可用时可回退 TCP。详见[协议说明](docs/protocol.md)和[部署指南](docs/deployment.md)。
+> **`v2.0.0` 采用 `XBR3`，与 `v1.3.0` 的 `XBR2` 不互通。** 请先保存工作并注销旧桌面，再配套升级客户端、网关和会话服务。原生 QUIC 使用 `14500/udp`，自动模式在 UDP 不可用时可回退 TCP。详见[协议说明](docs/protocol.md)和[部署指南](docs/deployment.md)。
 
 ---
 
-## `v1.3.0` 核心架构与技术亮点
+## `v2.0.0` 核心架构与技术亮点
 
-- **`512 KiB` 流式窗口校准与第二阶段在线自动选档**：`--compression auto` 默认启用在线算力-带宽因果代价模型（`XB_AUTO_TIER_COST=1`），以每秒至多 1 次的空闲隔离 `512 KiB` `StreamEncoder` 微探针联合客户端 `Receipt` 处理耗时实时评估 `LZ4 / Zstd-1 / Zstd-4`（`1000 / 100 / 10 Mbit/s` 留出集 `6/6` 零损失命中；`>= 50 MB/s` 局域网硬锁 `LZ4`，低→高→低无缝重选档并自动发送 `ZSTD_STREAM_RESET`）；新增 `serve --strict-lossless` 纯无损零预览模式。
-- **全链路零中转捕获与并行编解码**：定制 Xvfb 32-bpp 图层合并读回（`XB_FAST_LAYER_READ`）、`XBL1` `pread64` 直读与 `32 MiB` 高水位 `ImagePool`（`XB_CAPTURE_POOL`）、常驻 `Lz4WorkerPool` 与细粒度分块 `FEAT_LZ4_FINE_BLOCKS`（`1 << 27`，`256 KiB` 最小块 `0x61`）、`XEDA v3` `encode_append` 直写追加 + `21 KiB` L1D 工作集 + 均衡 6 带批解包，以及 `O(1)` 整层缓冲交换。
+- **渐进显示**。XBR3 在双方支持时把大帧切成水平条带。查看器收到首个条带就能开始显示，完整基线到达后才开放输入。传输按分片进度刷新空闲超时。
+- **窗口拖动预测**。Windows 查看器默认按本地指针预览窗口位置。在菜单栏、F8 菜单或全屏胶囊的「显示」中切换「窗口拖动预测」，无需重连，选择会保存在当前用户的配置里。
+- **服务端默认启用完整图形流水线**。`xb-server serve` 默认使用 `--compression auto`，根据带宽和处理时间选择 LZ4、Zstd-1 或 Zstd-4。需要始终显示已确认的无损画面时，加 `--strict-lossless` 禁止临时预览和拖动预测。
+- **采集和编码**。Xvfb 直接读回兼容的 32 位图层，XBL1 补丁直接读入可复用缓冲区。LZ4 细分块与常驻工作线程、XEDA v3 直接追加编码均随服务启用。
 - **采集槽超时与 `BUSY` 失步自愈**：`Slot::settle()` 在捕获或 RandR 调尺寸套接字超时、迟到应答及非零 `BUSY` 锁死后自动排空恢复几何尺寸并升级强制基线（20 次故障注入重连全绿）。
 - **原生双监听与多流 QUIC**：服务端同端口监听 **TCP/TLS 1.3** 与 **[QUIC/UDP](crates/transport/QUIC.md)**；支持多流免队头阻塞传输、跨网关可取消 `80 ms` 无损收敛瞬态预览（`PREVIEW_FRAME`）、内网大帧 2 帧重叠、`MIT-SHM` `64×64` 脏瓦片预过滤与 LCD 亚像素组件 Alpha 字形。
 

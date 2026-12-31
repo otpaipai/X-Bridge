@@ -1,4 +1,4 @@
-.TH XB-SERVER 1 "2026-12-30" "X-Bridge @VERSION@" "User Commands"
+.TH XB-SERVER 1 "2026-12-31" "X-Bridge @VERSION@" "User Commands"
 .SH NAME
 xb-server \- lossless X11 remote desktop server and gateway for X-Bridge
 .SH SYNOPSIS
@@ -13,6 +13,10 @@ renderer and the
 .B XBR3
 wire protocol (TLS 1.3 TCP, multi-stream QUIC over UDP, and OpenSSH
 subsystem).
+Version 2.0.0 requires matching XBR3 clients, gateways, and session services.
+It cannot interoperate with version 1.3.0 (XBR2).
+Live desktops enable layer capture, pixel reuse, progressive frame slices
+when negotiated, and adaptive scheduling by default.
 .SH COMMANDS
 .TP
 .B serve
@@ -72,9 +76,18 @@ Listen on TCP only. Mutually exclusive with
 Generate or reuse a server TLS certificate automatically when no manual CA/key
 is configured.
 .TP
-.B \-\-profile eda
-Enable the recommended EDA profile (including semantic capture, scrolling
-heuristics, masks, and XBL1 layers).
+.BI \-\-compression " MODE"
+Select frame compression. The default
+.B auto
+chooses among lz4, zstd1, and zstd4 based on throughput and processing time.
+Specify one of these modes to pin the codec.
+.TP
+.B \-\-strict-lossless
+Suppress temporary downsampled previews and predictive window movement.
+.TP
+.BI \-\-numa " MODE"
+Place desktop sessions automatically (auto), disable affinity (off),
+or select a node by number.
 .TP
 .BI \-\-clipboard-policy " POLICY"
 Set cleanroom clipboard DLP policy:

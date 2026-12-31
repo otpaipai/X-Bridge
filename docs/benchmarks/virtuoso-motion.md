@@ -82,7 +82,7 @@ X-Bridge 四种设置共 48 轮的源端和外层显著变化数分别相等。�
 
 [间隔实验](virtuoso-wheel.csv)同时检查原始输入边沿和 Layout 实际执行次数。每对同向滚轮以名义间隔 0、1、4 ms 发送，经 TLS 到达。关闭间隔保护时，36 对中只有 5 对执行了两次动作。默认 4 ms 保护下为 36/36。直接向内部 X11 输入的对照在两组中均为 20/36。物理事件完整抵达仍可能只执行一次应用动作。快速连续的 F2、F3 与方向键各组合计 54 对，在两组中均未触发两次。本次没有对普通键盘输入添加延时。
 
-服务端只给连续同方向的 X11 Button4–7 按下事件补足间隔。方向变化、释放、普通点击和侧键不增加独立等待。断开释放状态时清空间隔记录。前进和后退使用 X11 Button9、Button8。可用 `--wheel-gap-ms 0` 对照，配置范围为 0–8 ms。
+服务端只给连续同方向的 X11 Button4–7 按下事件补足间隔。方向变化、释放、普通点击和侧键不增加独立等待。断开释放状态时清空间隔记录。前进和后退使用 X11 Button9、Button8。历史测试比较了多个间隔，v2.0.0 固定为 4 ms。
 
 ## 复现与已知异常
 
@@ -98,7 +98,7 @@ python3 -B tests/eda.py "${fixture[@]}" "${motion[@]}" --manager --mode optimize
 python3 -B tests/eda_compare.py "$RUN_DIR" --prefix build/layout-result
 JOBS=2 tests/build_compat.sh
 python3 -B tests/eda_onsite.py "${fixture[@]}" "${motion[@]}" --bin build/compat/bin \
-    --mode optimized --scroll --wake --adaptive
+    --mode optimized --scroll --wake
 python3 -B tests/onsite_report.py "$ONSITE_DIR" --prefix build/onsite-result
 ~~~
 

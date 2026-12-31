@@ -44,7 +44,7 @@
 
 ~~~bash
 pick=("${fixture[@]}" --selection-only --bin build/compat/bin)
-viewer=(--mode optimized --scroll --wake --adaptive --visible --exit-attached)
+viewer=(--mode optimized --scroll --wake --visible --exit-attached)
 python3 -B tests/eda_onsite.py "${pick[@]}" --mode stock
 python3 -B tests/eda_onsite.py "${pick[@]}" "${viewer[@]}" --audit
 python3 -B tests/eda_onsite.py "${pick[@]}" "${viewer[@]}"

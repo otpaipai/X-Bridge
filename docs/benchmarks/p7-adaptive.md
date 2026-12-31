@@ -2,7 +2,7 @@
 
 本文保留 0.3.0 预览版及此前的测量。后续服务端对带宽恢复时往返时间也上升的处理，见 [rise4 对照与回归验证](p7-rise4.md)。
 
-**试用建议**　当连接经常限速且已启用多帧流水，可在服务端加 `--adaptive-window`。[配套预览](#配套预览的限速复核)在本机模拟的 60 ms 额外 RTT、4 Mbit/s 下，外层可见画面年龄 P90 从 401.15 ms 降到 141.18 ms，可见变化仍约每秒 20 次。该设置不会增加可用带宽，也不能保证这个延迟适用于其他画面内容。保持默认关闭。
+**历史对照**　下表记录固定与自适应窗口的对照。XBR3 在协商深度至少为 3 时自动启用自适应窗口。[配套预览](#配套预览的限速复核)在本机模拟的 60 ms 额外 RTT、4 Mbit/s 下，外层可见画面年龄 P90 从 401.15 ms 降到 141.18 ms，可见变化仍约每秒 20 次。该设置不会增加可用带宽，也不能保证这个延迟适用于其他画面内容。
 
 ## 控制方法
 
@@ -89,16 +89,16 @@ Ubuntu 26.04 x86_64，XFCE 私有桌面，Win32 查看器运行于 Wine。使用
 
 ## 复测
 
-按 [构建说明](../../README.md)准备环境。测归档版本时，设置 `XBRIDGE_TEST_LINUX` 与 `XBRIDGE_TEST_WINDOWS` 分别指向解压后包含 `BUILD.txt` 的目录。不设置时使用工作区构建。采集限速组时，第一、第四遍带 `--adaptive`，中间两遍省略。只改 RTT 的对照测两遍，分别带和不带 `--adaptive`。把命令打印的每个 `output` 目录路径依次传给复核程序。
+按 [构建说明](../../README.md)准备环境。XBR3 的命令只产生自适应组。要复核旧的固定窗口对照，请使用原始数据或配套的历史代码和测试脚本。
 
 ~~~bash
 make all windows build/ticker build/marker_probe build/wine_input build/inspect_x11
 python3 -B tests/rtt_viewer.py --routes tls ssh jump --rtt 60 0 --depths 8 \
   --paint dirty --mbps 40 --queue-kib 64 --switch-mbps 8 4 40 \
-  --warm 2 --seconds 24 --blocks 1 --idle-wake --capture-stats --adaptive
+  --warm 2 --seconds 24 --blocks 1 --idle-wake --capture-stats
 python3 -B tests/flow_report.py "$A1" "$F2" "$F3" "$A4" --out build/bandwidth.csv
 python3 -B tests/rtt_viewer.py --routes tls ssh jump --rtt 0 --depths 8 \
   --paint dirty --switch-rtt 60 180 60 0 --warm 2 --seconds 30 --blocks 3 \
-  --idle-wake --capture-stats --adaptive
+  --idle-wake --capture-stats
 python3 -B tests/flow_report.py "$ADAPTIVE" "$FIXED" --out build/rtt-steps.csv
 ~~~

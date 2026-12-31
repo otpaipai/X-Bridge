@@ -2,12 +2,14 @@
 
 [构建](../README.md) · [接入记录](benchmarks/p2.md) · [交互验证](benchmarks/p8.md) · [协议](protocol.md)
 
-建议先用测试账号及回环监听。以普通用户操作，需要管理员权限的步骤标出了 `sudo`。示例假定当前路径为源码根目录。0.9.0 起通用 Linux 程序统一按 glibc 2.28 构建（`packaging/build_compat.sh`），目标为 Ubuntu 20.04+、Debian 10+、RHEL / Rocky / AlmaLinux 8 与 9、SLES 15；1.1.2 起另提供 **RHEL / CentOS 7.9 专用构建**（`packaging/build_compat.sh --el7`，`glibc 2.17`、`systemd 219`，产物为 `X-Bridge-<ver>-preview-linux-rhel7.9-x64.tar.gz` 与 `xbridge-<ver>.preview-1.el7_9.x86_64.rpm`）。开发验证仍在 Ubuntu 26.04 上进行，其他发行版请在本地核对 Xorg、桌面和库版本（运行 `check-runtime.sh`）。
+> **`v2.0.0` 使用 `XBR3`，与 `v1.3.0` 的 `XBR2` 不互通。** 客户端、网关和会话服务必须配套升级。升级前请用户保存工作并注销旧桌面。安装包会保留正在运行的用户服务，必须等旧服务退出并启动新版后才能用新客户端连接。
+
+建议先用测试账号及回环监听。以普通用户操作，需要管理员权限的步骤标出了 `sudo`。示例假定当前路径为源码根目录。0.9.0 起通用 Linux 程序统一按 glibc 2.28 构建（`packaging/build_compat.sh`），目标为 Ubuntu 20.04+、Debian 10+、RHEL / Rocky / AlmaLinux 8 与 9、SLES 15；1.1.2 起另提供 **RHEL / CentOS 7.9 专用构建**（`packaging/build_compat.sh --el7`，`glibc 2.17`、`systemd 219`，产物为 `X-Bridge-2.0.0-linux-rhel7.9-x64.tar.gz` 与 `xbridge-2.0.0-1.el7_9.x86_64.rpm`）。开发验证仍在 Ubuntu 26.04 上进行，其他发行版请在本地核对 Xorg、桌面和库版本（运行 `check-runtime.sh`）。
 
 ### RHEL / CentOS 7.9 专用版说明
 
 * **系统与认证**：针对 RHEL / CentOS `7.9`（`glibc 2.17`、内核 `3.10.0-693+`、`rpm 4.11.3`、`systemd 219`）。`.el7_9.x86_64.rpm` 不包含弱依赖 `Recommends` 标签，仅依赖 EL7.9 基础源中原生存在的运行库（`libXfont2`、`libxkbfile`、`libxshmfence`、`libdrm`、`mesa-libGL`、`mesa-dri-drivers`、`pixman` 等）。
-* **运行模式**：`systemd 219` 不支持用户级 `systemctl --user` 服务，因此在 EL7.9 上请使用**系统网关模式**（`sudo yum install ./xbridge-<ver>.preview-1.el7_9.x86_64.rpm && sudo systemctl enable --now xbridge-node`）或**免 root 便携 / 独立命令行模式**（`xb-server serve`）。
+* **运行模式**：`systemd 219` 不支持用户级 `systemctl --user` 服务，因此在 EL7.9 上请使用**系统网关模式**（`sudo yum install ./xbridge-2.0.0-1.el7_9.x86_64.rpm && sudo systemctl enable --now xbridge-node`）或**免 root 便携 / 独立命令行模式**（`xb-server serve`）。
 * **SSH 与 TLS**：RHEL 7.9 自带 OpenSSH 7.4 不加载 `/etc/ssh/sshd_config.d/*.conf`；如需 SSH 传输，请管理员在 `/etc/ssh/sshd_config` 全局段（首个 `Match` 前）手工添加一行 `Subsystem xbridge /opt/xbridge/xb-gateway`，执行 `sudo sshd -t && sudo systemctl reload sshd`。由于 EL7.9 的 OpenSSL 为 1.0.2k，请使用纯 Rust 的 `--auto-tls` 自举配对流程（`init-tls` 仍需要 OpenSSL 1.1.1+）。
 * **Locale 与桌面**：EL7.9 不包含 `C.UTF-8`，包装脚本与服务端在未设置 `LANG` 时会自动回退到 `en_US.UTF-8`。默认可选 GNOME Classic、KDE 或 `xterm`，启用 EPEL 后也可使用 MATE / XFCE。
 
@@ -60,7 +62,7 @@ install -d -m 700 "$run" "$profiles"
 target/release/xb-server serve \
   --socket "$run/service.sock" --profiles "$profiles" \
   --xvfb "$PWD/build/xserver/probe/Xvfb" \
-  --listen 0.0.0.0:14500 --auto-tls --profile eda
+  --listen 0.0.0.0:14500 --auto-tls
 ~~~
 
 - 客户端首次连接时核对一次服务端 SHA-256 指纹（TOFU）：勾选“记住并配对此电脑”即在本机生成私钥并自动把公开证书写入服务端 `authorized_clients/`，下次免密直连；不勾选则为**临时登录**，客户端本机与服务端均不留任何设备证书。
@@ -116,7 +118,7 @@ target/release/xb-server serve \
 - 在服务端本机可直接通过本地 Unix 套接字免证书管理会话：`xb-server create "工作台" --size 2560x1440 --desktop-profile light-eda --socket "$run/service.sock" --profiles "$profiles"`、`xb-server list --socket "$run/service.sock"`、`xb-server kill 工作台 --socket "$run/service.sock"`（或设置 `XBRIDGE_SOCKET` 省略 `--socket`），便于在集群登录机预建后台会话后再由 Windows 客户端接回。
 - **SSH / LSF / Slurm 命令行 `DISPLAY=:<N>` 投屏接入**：用户会话守护进程（`xbridge-session@<UID>.service` 与 `xbridge.service`）不启用 `PrivateTmp` 挂载空间隔离，所有会话的 X11 Unix 域套接字统一注册在宿主机共享 `/tmp/.X11-unix/X<N>`（服务端 `Xvfb` 仍校验对端 `SO_PEERCRED` UID 与 `MIT-MAGIC-COOKIE-1`）。工程师通过 SSH 登录计算节点或在 LSF / Slurm 交互式作业中，查询当前桌面显示号（如 `xb-server list` 输出的 `:<N>`）后，可直接执行 `DISPLAY=:<N> virtuoso &` 或 `DISPLAY=:<N> xterm &` 将图形界面投放到持久运行的 X-Bridge 桌面中。
 - `--pinyin` 为新会话启用 Fcitx5 离线拼音。服务端需有 `fcitx5`、`fcitx5-pinyin`、相应应用的输入法前端及中文字体。每个会话有独立的字典和总线。关闭云拼音和 Fcitx5 的剪贴板插件。
-- `--pixels` 强制只发无损补图。`--audit` 为测试取整屏并逐像素核对，会影响性能。`--trace` 只接收合成记录，不能代替桌面。实验图形开关见[架构](architecture.md)。
+- `serve` 默认启用完整图形流水线和 `--compression auto`。可固定 `lz4`、`zstd1` 或 `zstd4`。需要禁止临时预览和预测位移时使用 `--strict-lossless`。详见[架构](architecture.md)。
 - 每个新桌面的 `HOME`、Xauthority、运行目录、D-Bus 和桌面配置位于 `profiles/<session_id>` 下。会话不会读取原有桌面的自动启动项。应用仍享有所属 Linux UID 的权限，同 UID 下的多个桌面无操作系统级隔离。新 HOME 会影响应用配置、许可证搜索路径和文件保存位置。
 - 关闭客户端仅断开，应用继续运行。注销会终止桌面及其应用，保留该 HOME 的文件。服务进程本身退出也会终止它管理的桌面。服务重启不能恢复原进程，可将 TLS 监听独立为第 4 节的入口以便维护。不要把持久目录放在临时文件系统中。
 
@@ -147,7 +149,7 @@ target/release/xb-server serve \
 
 鼠标第 4、5 个实体键（Windows XBUTTON1 和 XBUTTON2）转发为 X11 Button8 和 Button9，供远端应用处理后退和前进。垂直滚轮保留 Button4 和 Button5，水平滚轮对应 Button6 和 Button7。关闭窗口或失去焦点时释放远端按键。鼠标驱动若将侧键改成键盘宏，查看器接收到的是该宏发出的键盘事件。
 
-0.3.0 的服务端默认给同方向的相邻滚轮按下保留至少 4 ms 间隔，降低网络集中送达时应用合并缩放动作的概率。连续快速滚动可能增加后续输入的等待。在 `serve` 的 Xvfb 参数中加 `--wheel-gap-ms 0` 可关闭，允许范围 0–8。这个选项不改变滚动方向、步数或侧键映射。
+服务端为相邻同向滚轮按下补足 4 ms 的间隔，降低网络集中送达时应用合并缩放动作的概率。换向、释放和普通按键无需额外等待。
 
 0.2.0 起，查看器默认通过同一主连接独立发送键鼠事件，不必等正在接收的大图结束。只在排查问题时，可在本次启动的环境里设置 `XBRIDGE_INPUT=inline` 恢复跟随 Poll 的发送方式。两个程序需使用同一版本。
 
@@ -160,9 +162,9 @@ target/release/xb-server serve \
 | 局域网高刷 | 8 帧 | 默认 | 局部 |
 | 保守兼容 | 单帧 | 默认 | 整屏 |
 
-启动器可用进程环境变量 `XBRIDGE_WINDOW=1` 临时覆盖已保存的选择。命令行直达桌面时，`--window` 优先于 `XBRIDGE_WINDOW`，取值 1–8。都未设置时默认 6 帧。使用 `XBRIDGE_INPUT=inline` 时默认单帧，显式指定大于 1 的值会报错。流水发送时查看器请求的采样间隔为 16 ms。静止时仍有无变化回复。服务端启动 `serve` 时可另加 `--idle-wake`，试用在静止后由画面变化或输入唤醒采样。此选项只对流水发送生效。
+启动器可用进程环境变量 `XBRIDGE_WINDOW=1` 临时覆盖已保存的选择。命令行直达桌面时，`--window` 优先于 `XBRIDGE_WINDOW`，取值 1–8。都未设置时默认 6 帧。使用 `XBRIDGE_INPUT=inline` 时默认单帧，显式指定大于 1 的值会报错。流水发送时查看器请求的采样间隔为 16 ms。静止时仍有无变化回复。流水模式下，画面变化或输入会唤醒静止的桌面采样。
 
-**自适应窗口与拥塞控制**　从 `v1.0.0-preview`（`XBR2`）起，当客户端使用 3 至 8 帧流水时，BBR 风格 RTT 膨胀自适应窗口**默认开启**（保留 `--adaptive-window` 参数以兼容既有脚本）。服务端会按实际回执与 38 字节回执中的微秒时间戳临时调整在途帧数，客户端设置仍是上限。低带宽或高抖动下，边长 ≥ 128 px 的更新可先下发 `PreviewPatch` 半分辨率预览，并在 80 ms 后通过防饿死定时器无损收敛。大面积平移和斜向拖动可另试 `--scroll`，它会增加服务端的像素比较。
+**自适应窗口与拥塞控制**　当客户端使用 3 至 8 帧流水时，服务端根据 38 字节回执调节在途帧数，客户端设置仍是上限。在带宽不足或抖动较大时，未指定 `--strict-lossless` 的会话可以先显示低分辨率预览，再发送无损画面。
 
 **原生直连**　`xb-server serve --listen`、`node` 和 `ingress` 默认同端口接受 TCP/TLS 与 QUIC/UDP。UDP 绑定失败时记录警告，TCP 继续可用。`--no-quic` 仅启用 TCP，`--quic` 要求两种监听都成功。对外提供 QUIC 需要单独允许 UDP，网关默认使用 14500 端口。无需为只走 SSH 或 Unix 套接字的服务增加监听。
 
@@ -172,27 +174,24 @@ Windows 启动器直接填主机名，默认先探测 QUIC。DNS 解析后最多
 
 **VirtualGL**　`/etc/xbridge/profiles.d/*.conf` 支持 `opengl=auto|vgl|software` 按会话启用 VirtualGL GPU 加速或强制软件 GLX。
 
-使用 `--profile eda` 或同时开启 `--idle-wake` 和 `--adaptive-window` 时，查看器可在左键拖动期间临时加快画面更新。客户端需使用 4–8 帧流水和默认 16 ms 采样间隔。服务端检测到窗口搬移或较大范围的像素平移，且传输有余量时，采样间隔可缩短到 8 ms。松手、停止移动或传输积压后恢复常规节奏。实际更新速度取决于应用绘制、链路和本机显示。此优化可用于启用或禁用 X Server Composite 扩展的桌面。
+查看器可在左键拖动期间临时加快画面更新。客户端需使用 4–8 帧流水和默认 16 ms 采样间隔。服务端检测到窗口搬移或较大范围的像素平移，且传输有余量时，采样间隔可缩短到 8 ms。松手、停止移动或传输积压后恢复常规节奏。实际更新速度取决于应用绘制、链路和本机显示。此优化可用于启用或禁用 X Server Composite 扩展的桌面。
 
-**拖动与 Composite**　默认保留 X Server 的 Composite 扩展。使用 `--profile eda` 或同时开启 `--layers` 和 `--scroll` 时，服务端会从本机窗口树获取顶层窗口的位移。对重定向的窗口只记录身份和几何信息，跳过子树和裁剪区域。即使窗口没有独立标题栏，也可以用这个位移尝试复用画面。缺少窗口信息时还可尝试同帧复制和上次位移。转向后若原位移解释不了画面变化，服务端会重新搜索或发送补图。每个复制区域都与当前可见画面逐字节核对。
+**拖动与 Composite**　默认保留 X Server 的 Composite 扩展。服务端会从本机窗口树获取顶层窗口的位移。对重定向的窗口只记录身份和几何信息，跳过子树和裁剪区域。即使窗口没有独立标题栏，也可以用这个位移尝试复用画面。缺少窗口信息时还可尝试同帧复制和上次位移。转向后若原位移解释不了画面变化，服务端会重新搜索或发送补图。每个复制区域都与当前可见画面逐字节核对。
 
 对只运行传统 X11 应用的桌面，可在对应的 `/etc/xbridge/profiles.d/*.conf` 设置 `composite=off`，再按该规格新建桌面。服务端只给这个桌面的 Xvfb 增加 `-extension COMPOSITE`。GNOME 或需要透明窗口、客户端装饰的 GTK 应用建议保持 `composite=on`。省略该项也默认开启。此设置不会改变已有桌面，也不会修改窗口管理器的合成设置。
 
-### 如何选择试用设置
+### 查看器和服务端设置
 
-服务端参数加在上面 `xb-server serve` 命令末尾。同一个服务的两种入口共用服务端图形选项。客户端从“自动均衡”开始即可。如需对照排查画面问题，可切换到“保守兼容”。
+Windows 查看器的菜单栏、F8 菜单和全屏胶囊都提供「显示 → 窗口拖动预测」。该选项默认开启，保存在 `%LOCALAPPDATA%\X-Bridge\viewer.json`。关闭时立即恢复服务器确认的位置，无需重新连接。服务端启用 `--strict-lossless` 时不会发送预测提示。
 
-| 场景 | 服务端可试 | 查看器可试 |
+| 场景 | 服务端 | 查看器 |
 |---|---|---|
-| 首次接入或排查画面差异 | 保持默认，必要时单独用 `--pixels` 取得纯像素对照 | 单帧、完整重绘 |
-| 通用 EDA 与多窗口桌面（推荐组合） | `--profile eda`（一键启用四路图形复用、跨帧掩码、残余图像缓存、平移、XEDA、自适应压缩与唤醒） | 六帧、局部重绘，优先 1∶1 |
-| 经常拖动带遮挡的大窗口 | `--split --layers --idle-wake`，输入频繁时可加 `--merge-moves` | 六帧、局部重绘，优先 1∶1 |
-| 密集版图平移、滚动网页 | `--pixmaps --masks --raster --xeda --delta --scroll --image-cache --idle-wake` | 六帧、局部重绘 |
-| 带宽波动、跨网跳板或长队列 | 在试用配置上加 `--adaptive-window --compression auto`，同时传文件可设文件限速 | 六至八帧，比较恢复时的画面年龄和松键 |
+| 通用桌面与密集版图 | 保持默认的自动压缩、空闲唤醒与图形复用 | 六帧、局部重绘，优先 1∶1 |
+| 拖动有遮挡的窗口 | 保持默认，自动合并同帧复制 | 启用窗口拖动预测 |
+| 需要始终看见已确认的无损画面 | `--strict-lossless` | 按需选择完整重绘 |
+| 带宽波动或长队列 | 保持 `--compression auto` | 六至八帧，同时传文件时可设文件限速 |
 
-当输入速度高于画面采样速度时，同一窗口可能在一次采样里被搬动多次。服务端的 `--merge-moves` 可[合并同一帧的重复复制](architecture.md#同一帧内连续移动)，减少查看器的内存搬运量。默认关闭，不与 `--pixels` 同用。若每帧只有一次窗口位移，或移动的是应用窗口内部的版图，通常无此收益。可用 `xb-server serve --help` 核对当前构建是否有此选项。
-
-组合选项增加 CPU 与缓存使用。图形问题应先保留相同应用、显示尺寸和操作记录，逐项对照。切换服务端启动参数需要重启该服务，运行中的桌面会受影响。建议在独立试验服务上验证。
+服务端自动[合并同一帧的重复复制](architecture.md#同一帧内连续移动)。排查画面问题时，建议固定应用、显示尺寸和操作记录。服务端启动参数的变更需要重启服务，应先在独立桌面验证。
 
 用 `xb-viewer.exe --open 会话ID` 加上相同的连接参数直达桌面时，可另加 `--presentation-log 新文件.csv`，以本地单调时钟记录收帧、解码、应用、确认和本地绘制的时间点，单位为微秒。文件必须不存在，默认不记录。绘制记录的 `presenter` 列标明实际使用的 `gdi` 或 `d3d11`。日志包含帧号、消息字节数、计时和绘制像素数，不保存按键或像素内容。最多暂存 65,536 条记录，超出时在末行记录跳过数量，正常关闭时才写入。这项诊断不能测得显示器的物理刷新时间。
 
@@ -415,11 +414,13 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 **复现构建**　0.9.2 起，构建脚本在编译前固定一次 `SOURCE_DATE_EPOCH` 并写入各包各自的 `BUILD.txt`。Windows 程序的 PE 文件头时间戳固定为 0，避免复用编译缓存时混入前次构建时间；1.1.2 起 Windows ZIP 内条目时间戳也由 `SOURCE_DATE_EPOCH`（UTC）确定性推导，不再固定为 `2026-12-24`。优先使用显式设置的 Unix 秒数，默认取当前 Git 提交时间，解压的无 Git 源码树默认取 0。复现时使用同一提交、相同工具链和打包依赖，将记录的值作为环境变量传给 `make release-packages`。0.9.1 沿用了最后一次代码提交的时间，之后还有一次文档提交。复现该版时，在 `v0.9.1-preview` 源码树运行 `SOURCE_DATE_EPOCH=1798367252 make release-packages`。单独从新版 Linux 便携包重打 DEB 或 RPM 时，未显式指定时间则沿用包内记录。
 
-**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-1.3.0-1.el8.x86_64.rpm`（RHEL / CentOS 7.9 专用版使用 `sudo yum install ./xbridge-1.3.0-1.el7_9.x86_64.rpm`；SLES：`sudo zypper install ./xbridge-*.rpm`；自 `v1.3.0` 正式版起包名与内部 `VERSION` 均为 `1.3.0`，可直接从 `<= 1.2.0~preview` 升级）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，默认升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。EL 的 RPM 版用 `password-auth` 完成口令认证和账号授权，启动桌面的 `session` 阶段保留 `system-auth`。其他发行版安装前应确认本机有对应的 PAM 栈。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，安装程序不修改防火墙。使用默认网关端口时，按站点策略允许 `14500/tcp` 和 `14500/udp`。只允许 TCP 时，自动模式会在探测超时后回退。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
+**RHEL / Rocky / AlmaLinux 8–9 与 SLES 的 `.rpm` 安装**　`sudo dnf install ./xbridge-2.0.0-1.el8.x86_64.rpm`（RHEL / CentOS 7.9 专用版使用 `sudo yum install ./xbridge-2.0.0-1.el7_9.x86_64.rpm`；SLES：`sudo zypper install ./xbridge-*.rpm`）。依赖 `glibc >= 2.28`、`pam`、`shadow-utils`、`systemd`、`openssh-clients`、`xorg-x11-xauth`、`xorg-x11-xkb-utils`、`xorg-x11-server-utils`、`xkeyboard-config`、`libXfont2`、`mesa-libGL`、`mesa-dri-drivers`、`pixman`、`libXau`、`libXdmcp`、`freetype`、`libfontenc`、`libzstd`、`bzip2-libs`、`libpng`、`/usr/bin/dbus-run-session`、提供 `libbrotlidec.so.1` 的包（EL 上为 `brotli`）和 `/usr/bin/python3`（按需激活脚本 `xb-activate-daemon` 兼容 Python 3.6+，含 EL8 `platform-python`）；XFCE（`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`xterm`）仅为 `Recommends`，EL 上需先启用 EPEL，或改用 `light-eda` / `xterm` / `xstartup` 桌面规格。`/etc/xbridge/*`、`/etc/pam.d/xbridge*` 与 `/etc/ssh/sshd_config.d/xbridge.conf` 以 `%config(noreplace)` 安装，升级保留本地修改。`%post` 用 `getent … || groupadd -r` / `useradd -r -g xbridge-node -d /nonexistent -s /sbin/nologin xbridge-node` 创建服务账户，默认升级时同 `.deb` 一样只重启 `xbridge-node`、`xbridge-pam` 与 `xbridge-activate.socket`，不动运行中的 `xbridge-session@<UID>`。EL 的 RPM 版用 `password-auth` 完成口令认证和账号授权，启动桌面的 `session` 阶段保留 `system-auth`。其他发行版安装前应确认本机有对应的 PAM 栈。EL 启用 SELinux 或 firewalld 时，`restorecon` 由 `%post` 执行，安装程序不修改防火墙。使用默认网关端口时，按站点策略允许 `14500/tcp` 和 `14500/udp`。只允许 TCP 时，自动模式会在探测超时后回退。本 RPM 由纯 Python 构建且未签名，EL 的 PAM、SELinux 与桌面行为尚待在目标发行版上实测。
 
-> **开发分支升级提示**　当前源码使用 `XBR3`，需要配套部署客户端、网关和会话服务。已发布的 `v1.3.0` 仍使用 `XBR2`。下方为已发布版本的安装与升级说明。
+> **`v2.0.0` 使用 `XBR3`，与 `v1.3.0` 的 `XBR2` 不互通。** 客户端、网关和会话服务必须配套升级。旧服务在内存中仍使用旧协议。请安排维护窗口，等旧桌面注销后重启用户服务，再用新版客户端验证。
 
-**`v1.3.0`（`XBR2`）发布说明**　首个去掉 `-preview` 后缀的正式版，项目自有代码统一按 **`GPL-3.0-only`** 发布（移除双商业许可文件），并完成重型密集版图全链路无损加速与第二阶段在线代价自动选档：`--compression auto` 默认启用基于 `512 KiB` 隔离流式微探针与客户端 `Receipt` 耗时反馈的在线代价模型（局域网 `>= 50 MB/s` 硬锁 `LZ4`，中低速链路自动切入流式 `Zstd-1` / `Zstd-4` 并随档位切换自动发送 `ZSTD_STREAM_RESET`；支持 `XB_AUTO_TIER_COST=0` 回退固定阈值与 `serve --strict-lossless` 纯无损模式）；默认开启自编 Xvfb 32-bpp 图层合并读回（`XB_FAST_LAYER_READ`）、`XBL1` `pread64` 直读高水位缓冲池（`XB_CAPTURE_POOL`）、常驻 `Lz4WorkerPool` 与新增可选位 `FEAT_LZ4_FINE_BLOCKS = 1 << 27`（`512 KiB..6 MiB` 帧 `256 KiB` 细粒度 6 块标志 `0x61`），完成 `XEDA v3` `encode_append` 直写追加、`21 KiB` `TileScratch`、均衡 6 带批解包、`O(1)` 整层缓冲交换与采集槽超时/`BUSY` 失步自愈（`Slot::settle()`）。协议基线保持 `MIN_COMPAT_FEATURES = 0x1ffffff`（与 `1.1.1`/`1.1.2`/`1.2.0` 互通），完整 `NEGOTIATE = 0xfffffff`。
+**`v2.0.0`（`XBR3`）**　新增渐进帧条带、按分片进度刷新的传输超时、新窗口首绘等待和客户端拖动预测。图形流水线默认启用。升级自定义启动脚本时，请移除旧版图形微调参数，按 `xb-server serve --help` 核对保留的运维选项。
+
+**历史版本 `v1.3.0`（`XBR2`）**　项目自有代码统一采用 `GPL-3.0-only`，移除商业许可文件，发布包名取消 `-preview` 后缀。此版本引入流式窗口代价校准、XBL1 直读、LZ4 细分块、XEDA 直接追加编码和采集槽异常恢复。
 
 **`v1.2.0-preview`（`XBR2`）发布说明**　首次公开发布合并后的原生默认双监听（TCP/TLS 1.3 + QUIC/UDP 同端口）、客户端 QUIC 自动探测（500 ms 预算，UDP 不通回退 TCP，证书/指纹/登录被拒绝不降级，启动器可选自动 / 仅 TCP / 仅 QUIC）、跨认证网关可取消临时预览与重型版图优化（`FEAT_LAYER_COPY = 1 << 25` 同层平移 `op 19`、`FEAT_LZ4_BLOCKS = 1 << 26` 并行分块 LZ4、局域网低延迟大帧 2 帧重叠、`covering_layer` 零拷贝直读），同时首次公开发布 RHEL / CentOS 7.9 专用构建（`glibc 2.17`、`systemd 219`）与 `xb-restart-self --force`。协议基线保持 `MIN_COMPAT_FEATURES = 0x1ffffff`（与 `1.1.1`/`1.1.2` 互通），完整 `NEGOTIATE = 0x7ffffff`；升级至新版网关/客户端时请按站点策略放行 `14500/udp`。
 
@@ -435,7 +436,7 @@ DEB 和 RPM 升级会保留正在运行的系统会话与个人桌面服务。�
 
 历史 **`v1.0.0-preview`（`XBR2`）** 变更要点：升级至 `XBR2`（`VERSION = 2`、`0x7fffff`，移除旧版 `XBR1` 兼容层）、`12 B` `XM` 微首部与 `48 KiB` High/Bulk 分片多路复用、`XEDA v3`、`256×256` `TileGrid` CoW 镜像、常驻 `RenderWorker`、`depth >= 3` 默认 BBR 自适应窗口、A8 字形与 `RedirectDrawManual` 窗口层、零静态导入 D3D11 呈现器、`PreviewPatch` 80 ms 无损收敛、可选原生 QUIC 与 VirtualGL 联动。
 
-**升级（含 `.deb` 保留桌面升级）**　在 Debian / Ubuntu 系统部署中使用 `sudo apt install ./xbridge_1.3.0-1_amd64.deb`（控制字段 `Version: 1.3.0-1`，排序严格高于 `<= 1.2.0~preview-1`，可直接平滑升级）安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**——注意从 `0.9.x`（`XBR1`）、`1.0.0`（`0x7fffff`）或 `1.1.0`（`0xffffff`）升级至 `1.1.1`/`1.1.2`/`1.2.0`/`1.3.0`（基线 `0x1ffffff`）时，正在运行的旧版桌面需待用户保存工作、注销并重启 `xbridge-session@<UID>.service` 后方可由新版查看器连接（而在同一能力基线版本之间热升级仍保持无感切换）。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；切换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回两端程序。
+**Debian / Ubuntu 安装与升级**　使用 `sudo apt install ./xbridge_2.0.0-1_amd64.deb`（控制字段 `Version: 2.0.0-1`）。安装或升级时，包管理器会自动补齐无头计算节点所需的 `libxfont2`、`libfreetype6`、`libfontenc1`、`libzstd1`、`libbz2-1.0`、`libpng16-16t64`（或 `libpng16-16`）、`libbrotli1`、`libgl1`、`libglx-mesa0`、`libgl1-mesa-dri`（Mesa `llvmpipe` 软件 OpenGL）等运行时依赖，`libc6 (>= 2.28)` 即可运行；仅当 `Xvfb` 实际链接 `libcrypto.so.3` 时才增加 `libssl3t64 | libssl3`。`xfce4-session`、`xfwm4`、`xfce4-panel`、`xfce4-terminal`、`thunar`、`xfdesktop4`、`xterm`、`fcitx5`、`fcitx5-chinese-addons`、`fonts-noto-cjk` 为 `Recommends`，无头节点可用 `--no-install-recommends` 精简安装。**升级过程中 `postinst` 仅重载 systemd 并平滑重启无状态的 `xbridge-node.service`、`xbridge-pam.service` 与 `xbridge-activate.socket`，绝不重启或中断任何运行中的 `xbridge-session@<UID>.service` 用户守护进程**。旧用户服务退出后，使用 `v2.0.0` 重启。独立解压目录部署方式则先保留旧的配套包和配置，解压到新目录；切换用户服务或 `Xvfb` 前请先通知用户保存工作、注销并停止旧用户服务，保留原有 `profiles` 数据。升级后用新建桌面验证列表、断开、重连、输入和注销。回退时也同时切回客户端、网关和会话服务。
 
 **普通用户重启自己的系统托管服务**。先保存工作、注销该账号的全部桌面（含已断开的桌面），关闭自动重连，并在独立 SSH 终端执行。先用 `xb-restart-self --check`（`/usr/bin/xb-restart-self`，系统包已加入默认 `PATH`）只读检查，再用 `xb-restart-self` 重启。若跨协议升级后旧会话守护进程无法被新客户端或列表查询，可在确认放弃未保存工作后执行 **`xb-restart-self --force`**，仅强关本人账号下的旧 `xbridge-session@UID.service` 及其名下桌面并自动拉起新版。系统包同时在 `/usr/share/man/man1/` 注册了 `xb-server(1)`、`xb-client(1)`、`xb-restart-self(1)` 和 `xb-replay(1)` 手册页。该命令不接受目标 UID，只处理当前普通账号的 `xbridge-session@UID.service`，要求系统按需激活器可用。工具会两次检查会话列表（`--force` 跳过空闲检查），确认主进程属于自己后请求正常退出，再通过原有激活器启动并核对新 PID。检查与退出之间请勿并发新建或接入桌面。若服务已停止，正常连接即可按需启动。个人模式则使用 `systemctl --user restart xbridge.service`，须先保存工作。以上操作均不会更新磁盘上的程序或重启节点网关及 SSSD。
 
@@ -498,10 +499,10 @@ sudo journalctl -u xbridge-node -u xbridge-pam --since "10 minutes ago" --no-pag
 **随 RPM 安装、升级或同版本重装自动配置**。依赖已满足时，用活动域名替换 `example.com`，仅在本次安装命令中传入选项。将域名换成 `auto` 时必须恰好有一个活动域。
 
 ~~~bash
-sudo env XBRIDGE_SSSD_AD=example.com rpm -Uvh ./xbridge-1.3.0-1.el8.x86_64.rpm
+sudo env XBRIDGE_SSSD_AD=example.com rpm -Uvh ./xbridge-2.0.0-1.el8.x86_64.rpm
 ~~~
 
-从 `1.1.1`（`1.1.1~preview-1.el8`）、`1.2.0`（`1.2.0~preview-1.el8`）或其他版本升至 `1.3.0`（`1.3.0-1.el8`）时可直接运行上述命令；RHEL 7.9 专用版对应 `xbridge-1.3.0-1.el7_9.x86_64.rpm`；同一版本的 RPM 发行号由 `1.el8` 升至 `2.el8` 时亦同。升级后用 `rpm -q xbridge` 确认发行号，用 `rpm -V xbridge` 检查安装文件，注意区分站点自行修改的配置。仅重装同一发行号时才需追加 `--replacepkgs`。
+从 `1.3.0` 升至 `2.0.0`（`2.0.0-1.el8`）时可直接运行上述命令。RHEL 7.9 专用版对应 `xbridge-2.0.0-1.el7_9.x86_64.rpm`。升级后用 `rpm -q xbridge` 确认发行号，用 `rpm -V xbridge` 检查安装文件，注意区分站点自行修改的配置。仅重装同一发行号时才需追加 `--replacepkgs`。
 
 脚本仅在检测到 `Unmapped under AD default deny` 且没有冲突策略时添加映射。已映射时报告 `Both PAM services use remote interactive rights`，不重复写入或重启。新建映射后，原本运行的 SSSD 会重启并检查状态，成功时显示 `SSSD restarted and active`。已停止的 SSSD 保持停止，下次启动时生效。若重启失败，脚本撤回本次新增文件并尝试恢复原服务。若看到 `WARNING`，请检查前面的诊断信息，RPM 安装成功不代表映射成功。卸载不会删除站点已启用的映射。
 

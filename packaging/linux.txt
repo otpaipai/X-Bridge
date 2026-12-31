@@ -35,15 +35,14 @@ DEB 和 RPM 升级时保留运行中的 xbridge-session@<UID> 与个人服务，
 双向文件策略下，xb-client 可用 rename、move、delete 管理 Outbox 内项目。加 --inbox 管理 Inbox。删除需 --yes，非空文件夹另需 --recursive。
 支持双向自动剪贴板与 X11 PRIMARY 选区（高亮复制与鼠标中键粘贴）同步。
 需要中文输入时安装 Fcitx5、拼音及相应前端，启动服务时加 --pinyin。
-使用多帧画面更新时可试用 --idle-wake。大窗口拖动有遮挡时可配合 --split。
-大面积画布平移可另试 --scroll，或直接启用 --profile eda。本构建使用 XBR3，客户端、网关与会话服务须配套升级。已发布的 1.3.0 使用 XBR2，无法与本构建互通。XBR3 基线为 MIN_COMPAT_FEATURES = 0x0fffffff，完整 NEGOTIATE = 0x3fffffff。位 28（帧条带）及位 29（拖动提示）分别协商。升级说明见 docs/deployment.md 第 5 节。
-客户端选择 3–8 帧时，BBR 风格自适应窗口默认开启（保留 --adaptive-window 以兼容旧脚本）。
+xb-server serve 默认启用完整图形流水线、空闲唤醒和 --compression auto。需要禁止临时预览与客户端拖动预测时，加 --strict-lossless。
+v2.0.0 使用 XBR3，与 v1.3.0 的 XBR2 不互通。请先保存工作并注销旧桌面，再配套升级客户端、网关和会话服务。XBR3 基线为 MIN_COMPAT_FEATURES = 0x0fffffff，完整 NEGOTIATE = 0x3fffffff。位 28（帧条带）及位 29（拖动提示）分别协商。升级说明见 docs/deployment.md 第 5 节。
+客户端选择 3–8 帧流水时，服务端自动调节在途帧数。Windows 查看器的「显示 → 窗口拖动预测」默认开启，切换立即生效。
 serve/node/ingress 的 --listen 默认同端口监听 TCP/TLS 和 QUIC/UDP。UDP 绑定失败会警告并保留 TCP。
 --no-quic 只监听 TCP，--quic 要求双监听均成功。跨主机用 QUIC 需放行相同端口的 UDP，默认网关端口为 14500。
 系统网关可在 /etc/xbridge/node.env 的 XBRIDGE_NODE_EXTRA_ARGS 中配置这两个互斥选项之一。
 v1.1.1 将 XBL1 顶层窗口层上限由 16 提升至 32，离屏捕获与窗口层像素预算由 128 MiB 提升至 256 MiB，单帧正文上限 MAX_BODY 由 72 MiB 提升至 192 MiB。
 /etc/xbridge/profiles.d/*.conf 支持 opengl=auto|vgl|software 联动 VirtualGL GPU 加速。
-同向滚轮默认保留 4 ms 间隔，可用 --wheel-gap-ms 0 关闭。参数均用于 xb-server serve。
 
 使用普通用户。每个服务和每个桌面目录均应由相应用户独占。关闭查看器只释放控制权，
 停止用户服务将关闭它管理的各个桌面。请先保存工作。保持默认回环或按内网策略部署，
@@ -51,17 +50,17 @@ v1.1.1 将 XBL1 顶层窗口层上限由 16 提升至 32，离屏捕获与窗口
 
 Xvfb 基于 Ubuntu xorg-server-source 2:21.1.22-1ubuntu1.3，SHA-1 使用静态链接的 libmd（见 notices/libmd.txt）。修改见 xserver/。
 全部通用 Linux 程序按 glibc 2.28 构建（packaging/build_compat.sh），目标 Ubuntu 20.04+、Debian 10+、RHEL/Rocky/AlmaLinux 8/9 与 SLES 15。
-另提供面向 RHEL / CentOS 7.9（glibc 2.17、systemd 219）的专用构建：便携包 X-Bridge-1.3.0-linux-rhel7.9-x64.tar.gz 与 RPM 包 xbridge-1.3.0-1.el7_9.x86_64.rpm（不支持 systemctl --user，推荐系统网关或独立命令行 / SSH 模式）。
-安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_1.3.0-1_amd64.deb；
-RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-1.3.0-1.el8.x86_64.rpm（SLES 用 zypper install）；
-RHEL / CentOS 7.9 用 sudo yum install ./xbridge-1.3.0-1.el7_9.x86_64.rpm。
+另提供面向 RHEL / CentOS 7.9（glibc 2.17、systemd 219）的专用构建：便携包 X-Bridge-2.0.0-linux-rhel7.9-x64.tar.gz 与 RPM 包 xbridge-2.0.0-1.el7_9.x86_64.rpm（不支持 systemctl --user，推荐系统网关或独立命令行 / SSH 模式）。
+安装包：Debian/Ubuntu 用 sudo apt install ./xbridge_2.0.0-1_amd64.deb；
+RHEL 8/9、Rocky、AlmaLinux 用 sudo dnf install ./xbridge-2.0.0-1.el8.x86_64.rpm（SLES 用 zypper install）；
+RHEL / CentOS 7.9 用 sudo yum install ./xbridge-2.0.0-1.el7_9.x86_64.rpm。
 安装体积与依赖：
 - 精简安装（复用已有桌面，DEB 加 --no-install-recommends）：仅含基础运行库（Xvfb、dbus-run-session、xkbcomp、xkb-data/xkeyboard-config、Mesa llvmpipe、openssh-client(s)、python3）；需另行安装 xterm 或站点桌面（如 light-eda 需 xfwm4 + xfce4-terminal 或 xterm）。
 - 完整中文桌面（DEB 默认含 Recommends，RPM 需启用 EPEL 后补装）：额外安装 XFCE（xfce4-session、xfwm4、xfce4-panel、xfce4-terminal、thunar、xfdesktop4）、xterm、fcitx5、fcitx5-chinese-addons、fonts-noto-cjk。
 卸载说明：
 - apt remove / dnf remove 会停止服务、删除 /opt/xbridge 及未修改的默认 sshd_config.d/xbridge.conf（避免 sshd 悬空）；自定义 sshd 配置、/etc/ssh/sshd_config 手工项、用户数据（~/.config/xbridge、/var/lib/xbridge-<uid>、/var/tmp/xbridge-<uid>）及已启用的 Linger 均保留。
 - DEB 执行 apt purge xbridge 可清理其余包配置（注：由 0.9.3 及更早版本升级后 dpkg 会把旧 sshd_config.d/xbridge.conf 记为 obsolete conffile 并在 purge 时清理，如需保留自定义修改请先备份）；RPM 被改动的配置保留为 *.rpmsave。如需撤回手工 SSH 配置或关闭 Linger，请管理员分别编辑 sshd_config（sshd -t 后重载）及执行 sudo loginctl disable-linger <user>。
-发布文件名与 GitHub 下载名一致（1.3.0 正式版可直接从 <= 1.2.0~preview 平滑升级）。按需激活脚本兼容 Python 3.6+。
+发布文件名与 GitHub 下载名一致。更新包后请确认旧会话服务已退出，新进程使用 v2.0.0。按需激活脚本兼容 Python 3.6+。
 中断后在同一桌面重新执行原单文件收发命令可自动校验续传。批量只重选未完成的顶层项目，详情见 docs/deployment.md。
 
 数据出口（洁净室 DLP）策略：--clipboard-policy bidirectional|c2s-only|s2c-only|off，--file-policy bidirectional|upload-only|download-only|off（均默认 bidirectional）。

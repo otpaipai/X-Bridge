@@ -2,7 +2,7 @@
 
 在 4 Mbit/s 的链路上，缩小在途窗口能减少排队。若带宽恢复的同时，往返时间从 0 或 60 ms 增至 180 ms，原来用来判断队列已排空的短回执可能再也不会出现。服务端仍只允许两三帧在途，查看器每秒能看到的变化次数会被这个上限卡住。
 
-这里比较的是同一连接内的变化。服务端需显式开启 `--adaptive-window`，且协商深度至少为 3。默认设置、协议、客户端授信、基准帧和 512 KiB 在途字节限制保持原样。历史预览包的数据见[带宽变化与画面延迟](p7-adaptive.md)。
+这里比较的是同一连接内的变化。本次历史测试显式启用了自适应窗口。XBR3 在协商深度至少为 3 时自动启用。默认设置、协议、客户端授信、基准帧和 512 KiB 在途字节限制保持原样。历史预览包的数据见[带宽变化与画面延迟](p7-adaptive.md)。
 
 ## 为什么修改最初的 rise4
 
@@ -146,7 +146,7 @@ python3 -B tests/window_model_report.py "$work/base-follow.csv" \
 
 ```bash
 make all windows build/ticker build/marker_probe build/inspect_x11 build/wine_input build/turn_clock
-common=(--routes tls ssh jump --depths 8 --paint dirty --idle-wake --adaptive --capture-stats --warm 2)
+common=(--routes tls ssh jump --depths 8 --paint dirty --idle-wake --capture-stats --warm 2)
 python3 -B tests/rtt_viewer.py "${common[@]}" --seconds 30 --rtt 60 --mbps 40 \
     --switch-mbps 4 40 40 40 --switch-rtt 60 180 180 60
 python3 -B tests/rtt_viewer.py "${common[@]}" --seconds 25 --rtt 0 --mbps 40 \

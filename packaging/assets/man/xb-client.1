@@ -1,4 +1,4 @@
-.TH XB-CLIENT 1 "2026-12-30" "X-Bridge @VERSION@" "User Commands"
+.TH XB-CLIENT 1 "2026-12-31" "X-Bridge @VERSION@" "User Commands"
 .SH NAME
 xb-client \- command-line client for X-Bridge remote desktops
 .SH SYNOPSIS
@@ -11,6 +11,8 @@ xb-client \- command-line client for X-Bridge remote desktops
 connects to an X-Bridge server or gateway over TLS 1.3 TCP, optional native
 multi-stream QUIC, or OpenSSH subsystem to manage sessions, paired devices,
 clipboard contents, and Inbox/Outbox file transfers.
+Version 2.0.0 uses XBR3. Upgrade clients, gateways, and session services
+together. Version 1.3.0 uses the incompatible XBR2 protocol.
 .SH CONNECTION OPTIONS
 .TP
 .BI \-\-auto " HOST[:PORT]"

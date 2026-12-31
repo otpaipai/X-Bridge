@@ -78,7 +78,7 @@ common=(--body --idle-wake --period-ms 8 --merge-moves --require-merge --warm 2 
 python3 -B tests/drag_visible.py "${common[@]}" --width 3840 --graphics split --audit
 python3 -B tests/drag_visible.py "${common[@]}" --width 1920 --graphics layers --audit
 python3 -B tests/drag_visible.py "${common[@]}" --width 2560 --graphics optimized --audit
-python3 -B tests/drag_visible.py "${common[@]}" --width 1920 --graphics split --adaptive \
+python3 -B tests/drag_visible.py "${common[@]}" --width 1920 --graphics split \
   --routes tls ssh jump --rtt 0 60 --scene covered
 python3 -B tests/drag_visible_report.py "$DRAG_DIR"
 ~~~
