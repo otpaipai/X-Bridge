@@ -322,7 +322,17 @@
  
  #ifdef PANORAMIX
  #include "panoramiXsrv.h"
-@@ -559,7 +560,11 @@
+@@ -179,5 +180,8 @@
++            /* Unmapping a private capture layer must not copy its temporary
++             * background onto the ROOT that was visible underneath. */
++            Bool restore = !xb_skip_unmap_restore(pWin);
+             compSetParentPixmap(pWin);
+-            compRestoreWindow(pWin, pPixmap);
++            if (restore) compRestoreWindow(pWin, pPixmap);
+             (*pScreen->DestroyPixmap) (pPixmap);
+         }
+     }
+@@ -559,7 +563,11 @@
          RegionTranslate(prgnSrc,
                          pWin->drawable.x - ptOldOrg.x,
                          pWin->drawable.y - ptOldOrg.y);
@@ -334,7 +344,7 @@
      }
      cs->CopyWindow = pScreen->CopyWindow;
      pScreen->CopyWindow = compCopyWindow;
-@@ -624,6 +629,7 @@
+@@ -624,6 +632,7 @@
      /* Did we just destroy the overlay window? */
      if (pWin == cs->pOverlayWin)
          cs->pOverlayWin = NULL;
@@ -342,7 +352,7 @@
  
  /*    compCheckTree (pWin->drawable.pScreen); can't check -- tree isn't good*/
      return ret;
-@@ -649,7 +655,9 @@
+@@ -649,7 +658,9 @@
      /*
       * Report that as damaged so it will be redrawn
       */
@@ -352,7 +362,7 @@
      RegionUninit(&damage);
      /*
       * Save the new border clip region
-@@ -667,12 +675,108 @@
+@@ -667,12 +678,108 @@
      return &cw->borderClip;
  }
  

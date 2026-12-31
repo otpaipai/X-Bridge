@@ -158,7 +158,7 @@ def on_termination():
 
 @contextlib.contextmanager
 def display(binary, log, slot=None, split=False, pixmaps=False, raster=False, flat=False,
-            live=None, *, screen_size=None):
+            live=None, *, screen_size=None, no_background=False):
     if screen_size is not None and (slot or live):
         raise ValueError('variable size is only available for an outer display')
     width,height=screen_size or (WIDTH,HEIGHT)
@@ -202,6 +202,8 @@ def display(binary, log, slot=None, split=False, pixmaps=False, raster=False, fl
             server_env['XB_RASTER'] = '1'
         cmd = [binary, f':{n}', '-nolisten', 'tcp', '-noreset', '-auth', env['XAUTHORITY'],
                '-screen', '0', f'{width}x{height}x24', '-nocursor']
+        if no_background:
+            cmd.extend(['-background', 'none'])
         if live:
             handles = dict(stdin=slot.fd, stdout=live[1])
         else:

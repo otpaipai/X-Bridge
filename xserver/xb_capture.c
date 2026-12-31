@@ -335,32 +335,54 @@ static void signal_change(void);
 static Bool compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
                               RegionPtr clip_rgn, RegionPtr out_vis, Bool scene);
 
+/* A frame can contain an intermediate WM-owned plate. Walk a bounded
+ * subtree; on an ambiguous deep tree let the existing deadline decide. */
+static Bool
+first_paint_owner(WindowPtr top, int index)
+{
+    int owner = CLIENT_ID(top->drawable.id);
+    WindowPtr node = top->firstChild;
+    for (unsigned n = 0; node && n < 32; ++n) {
+        if (node->drawable.class != InputOnly) {
+            int id = CLIENT_ID(node->drawable.id);
+            if (id != owner)
+                return id == index;
+            if (node->firstChild) {
+                node = node->firstChild;
+                continue;
+            }
+        }
+        while (node != top && !node->nextSib)
+            node = node->parent;
+        if (node == top)
+            return owner == index;
+        node = node->nextSib;
+    }
+    return !node && owner == index;
+}
+
+static Bool
+observe_first_paint(Layer *L)
+{
+    if (!L || !L->paint_until)
+        return FALSE;
+    /* Map and Configure background fills are not explicit client paints. */
+    ClientPtr client = GetCurrentClient();
+    if (!client || !((client->majorOp >= X_ClearArea && client->majorOp <= X_ImageText16) ||
+                     client->majorOp >= 128) || !first_paint_owner(L->win, client->index))
+        return FALSE;
+    L->paint_until = 0;
+    return TRUE;
+}
+
 static void
 layer_nonempty(DamagePtr damage, RegionPtr region, void *context)
 {
     (void)damage;
     (void)region;
     Layer *L = context;
-    if (L && L->paint_until) {
-        /* A map's background clear and a WM painting its border are not a
-         * client paint. Damage also covers Render and the SHM fast path. */
-        ClientPtr client = GetCurrentClient();
-        if (client && ((client->majorOp >= X_CopyArea && client->majorOp <= X_ImageText16) ||
-                       client->majorOp >= 128)) {
-            WindowPtr win = L->win;
-            int owner = CLIENT_ID(win->drawable.id);
-            for (WindowPtr child = win->firstChild; child; child = child->nextSib) {
-                if (child->drawable.class == InputOnly ||
-                    CLIENT_ID(child->drawable.id) == owner)
-                    continue;
-                owner = CLIENT_ID(child->drawable.id);
-                break;
-            }
-            if (client->index == owner)
-                L->paint_until = 0;
-        }
-    }
-    signal_change();
+    if (observe_first_paint(L) || !L || !L->held || !L->paint_until)
+        signal_change();
 }
 
 static void
@@ -469,27 +491,37 @@ find_auto_redir_by_win(WindowPtr win)
     return NULL;
 }
 
-static void
-record_auto_redir(WindowPtr win, XID ccw_id)
+/* Never free the Composite resource from compSetParentPixmap: its
+ * caller still owns the CompWindow. An unmapped window may keep its XID
+ * indefinitely, so reclaim idle redirects at the next admission instead. */
+static XID
+redirect_auto(WindowPtr win)
 {
-    if (!win || ccw_id == None)
-        return;
-    AutoRedir *existing = find_auto_redir_by_win(win);
-    if (existing) {
-        existing->wid = win->drawable.id;
-        existing->ccw_id = ccw_id;
-        return;
-    }
+    AutoRedir *slot_for_win = NULL;
     for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
-        if (!auto_redirs[i].win) {
-            auto_redirs[i] = (AutoRedir){
-                .win = win,
-                .wid = win->drawable.id,
-                .ccw_id = ccw_id,
-            };
-            return;
+        AutoRedir *ar = &auto_redirs[i];
+        if (ar->win && !ar->win->mapped && !ar->win->realized &&
+            ar->win->redirectDraw == RedirectDrawNone) {
+            AutoRedir stale = *ar;
+            *ar = (AutoRedir){0};
+            xb_comp_auto_unredirect(stale.win, stale.ccw_id);
         }
+        if (!ar->win && !slot_for_win)
+            slot_for_win = ar;
     }
+    if (!slot_for_win || find_auto_redir_by_win(win))
+        return None;
+    XID id = xb_comp_auto_redirect(win);
+    if (id != None)
+        *slot_for_win = (AutoRedir){.win = win, .wid = win->drawable.id, .ccw_id = id};
+    return id;
+}
+
+Bool
+xb_skip_unmap_restore(WindowPtr win)
+{
+    return live_layers_armed && !win->realized &&
+           win->redirectDraw == RedirectDrawAutomatic && find_auto_redir_by_win(win);
 }
 
 void
@@ -539,14 +571,7 @@ xb_before_realize(WindowPtr win)
     size_t bytes = width * height * 4U;
     if (bytes > RESOURCE_BUDGET || tracked_bytes > RESOURCE_BUDGET - bytes)
         return;
-    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
-        if (!auto_redirs[i].win) {
-            XID id = xb_comp_auto_redirect(win);
-            if (id != None)
-                record_auto_redir(win, id);
-            break;
-        }
-    }
+    redirect_auto(win);
 }
 
 static Bool
@@ -671,6 +696,7 @@ xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap)
     if (!with_layers || !slot || publishing || layers_in_fallback || !win)
         return;
     Layer *old = find_layer_by_win(win);
+    uint64_t deadline = old && !old->announced ? old->paint_until : 0;
     if (old && old->pix != new_pixmap)
         forget_layer(old, TRUE);
     if (!win->parent || win->parent != win->drawable.pScreen->root)
@@ -680,8 +706,11 @@ xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap)
             layers_need_fallback = TRUE;
         return;
     }
-    if (!enroll_layer(win, new_pixmap))
+    Layer *L = enroll_layer(win, new_pixmap);
+    if (!L)
         layers_need_fallback = TRUE;
+    else if (!L->announced)
+        L->paint_until = deadline;
     signal_change();
 }
 
@@ -964,6 +993,9 @@ xb_shm_put_image_fast(DrawablePtr pDraw, GCPtr pGC, int depth,
         }
     }
 
+    /* A black-on-black first SHM image is still a completed paint. */
+    if (observe_first_paint(L))
+        signal_change();
     if (!any_changed) {
         RegionUninit(&changed_rgn);
         cur_opcode = 0;
@@ -2669,14 +2701,15 @@ prepare_auto_redirects(WindowPtr root)
 
     for (unsigned i = 0; i < n_to_redir; ++i) {
         WindowPtr win = to_redir[i];
-        XID ccw_id = xb_comp_auto_redirect(win);
+        XID ccw_id = redirect_auto(win);
         if (ccw_id == None || win->redirectDraw != RedirectDrawAutomatic) {
-            if (ccw_id != None)
+            if (ccw_id != None) {
+                xb_auto_redir_forget_win(win);
                 xb_comp_auto_unredirect(win, ccw_id);
+            }
             layers_need_fallback = TRUE;
             return FALSE;
         }
-        record_auto_redir(win, ccw_id);
         PixmapPtr pix = screen->GetWindowPixmap(win);
         if (!enroll_layer(win, pix)) {
             layers_need_fallback = TRUE;
