@@ -12,7 +12,7 @@ import time
 from capture import BUILD, process
 from desktop import desktop_ready, source, xenv
 from links import certificates, cli, require, service, tls
-from paint_viewer import command, line, paint_samples, region
+from paint_viewer import command, line, paint_samples, predictive_move, region
 from viewer import screen
 from wine import BIN, WINE, winpath, wine_display
 
@@ -63,6 +63,12 @@ def main():
                                  stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0) as tool:
                         require(line(tool) == b'ready', 'geometry helper')
                         native_frame(env, home, tool)
+                        # A fresh user gets prediction. Reopening the same desktop
+                        # loads the disabled preference saved by the first viewer.
+                        command(tool, 'T')
+                        require(predictive_move(env) is (attach == 'resume'), 'drag preference')
+                        native_frame(env, home, tool)
+                        print(attach, 'saved drag prediction', predictive_move(env), flush=True)
                         tool.stdin.write(b'x')
                         require(tool.wait(timeout=5) == 0, 'window helper exit')
                     require(viewer.wait(timeout=10) == 0, 'viewer exit')

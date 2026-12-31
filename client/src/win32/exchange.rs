@@ -70,6 +70,7 @@ pub const SEND_PRINT: usize = 364;
 pub const RENDER_AUTO: usize = 365;
 pub const RENDER_D3D11: usize = 366;
 pub const RENDER_GDI: usize = 367;
+pub const PREDICTIVE_MOVE: usize = 368;
 // Display monitor-subset command IDs stay isolated at >= 5000 (no overlap with file transfer IDs).
 pub const MONITOR_FIRST: usize = 5000;
 pub const MONITOR_LAST: usize = MONITOR_FIRST + xb_client::interaction::MAX_MONITORS - 1;
@@ -79,7 +80,8 @@ const _: () = assert!(
     ZOOM_LAST < RATE
         && RATE + 16 < SEND_F8
         && SEND_PRINT < RENDER_AUTO
-        && RENDER_GDI < SIZE_FIRST
+        && RENDER_GDI < PREDICTIVE_MOVE
+        && PREDICTIVE_MOVE < SIZE_FIRST
         && MONITOR_LAST < MONITORS_MODE
 );
 
@@ -392,6 +394,10 @@ fn populate_display_scale_items(menu: &Menu<'_>, actions: &Actions) -> Result<()
             .then_some(text)
     })?;
     menu.submenu(tr("Remote resolution", "更改远端分辨率"), sizes)?;
+    menu.item(
+        PREDICTIVE_MOVE,
+        tr("Predictive window move", "窗口拖动预测"),
+    )?;
     let advanced = Menu::popup(menu.1)?;
     advanced.item(DIRTY, tr("Repaint changed regions", "局部脏区重绘"))?;
     advanced.separator()?;

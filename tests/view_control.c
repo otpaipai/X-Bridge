@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <wchar.h>
 
+/* Route the Display > Predictive window move command in the isolated viewer.
+ * Wine menu handles are process-local. The caller checks the saved preference. */
+static int toggle_prediction(HWND target)
+{
+    DWORD_PTR result;
+    return SendMessageTimeoutW(target,WM_COMMAND,368,0,SMTO_ABORTIFHUNG,2000,&result)!=0;
+}
+
 int main(void)
 {
     const char *enabled=getenv("XBRIDGE_PAINT_TEST");
@@ -68,12 +76,21 @@ int main(void)
             if (!RedrawWindow(target,&r,NULL,RDW_INVALIDATE|RDW_UPDATENOW)) return 6;
             break;
         }
+        case 'T':
+            if (!toggle_prediction(target)) return 18;
+            break;
+        case 'D':
         case 'd': {
             // Trigger unrelated WM_PAINTs while the caller drags in Fit mode.
             // Limit exposure to this test window and a corner away from the drag.
             RECT r={4,4,8,8};
             ULONGLONG end=GetTickCount64()+1100;
+            int toggled=0;
             while (GetTickCount64()<end) {
+                if (c=='D' && !toggled && GetTickCount64()+980>=end) {
+                    if (!toggle_prediction(target)) return 19;
+                    toggled=1;
+                }
                 if (!RedrawWindow(target,&r,NULL,RDW_INVALIDATE|RDW_UPDATENOW)) return 16;
                 Sleep(2);
             }

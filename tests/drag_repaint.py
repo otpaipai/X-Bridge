@@ -14,9 +14,9 @@ import time
 from capture import BUILD, on_termination, process
 from desktop import WIDTH, HEIGHT, desktop_ready, source, state, xenv
 from drag_composite import COLOR, geometry
-from exchange_viewer import chord
+from exchange_viewer import chord, hot
 from links import certificates, cli, require, service, tls
-from paint_viewer import command, line, region
+from paint_viewer import command, line, predictive_move, region
 from viewer import OUTER_WIDTH, screen, send
 from wine import BIN, WINE, wine_display, winpath
 
@@ -28,7 +28,7 @@ def fitted(tool):
     return x + (w - dw) // 2, y + (h - dh) // 2, dw, dh
 
 
-def drag(home, env, app, tool, view, path):
+def drag(home, env, app, tool, view, path, disable=False):
     left, top, w, h = view
     x, y, _, _ = geometry(home, app, 32)
     ox = left + round((x + 125) * w / WIDTH)
@@ -38,7 +38,7 @@ def drag(home, env, app, tool, view, path):
         time.sleep(.08)
         # The helper runs on its own thread of execution in the private
         # Wine desktop. Read its acknowledgment only after moving.
-        tool.stdin.write(b'd')
+        tool.stdin.write(b'D' if disable else b'd')
         middle = len(path) // 2
         for index, segment in enumerate((path[:middle], path[middle:])):
             send(env, ''.join(f'm {ox + round(dx*w/WIDTH)} {oy + round(dy*h/HEIGHT)}\n'
@@ -92,7 +92,12 @@ def exercise(home, env, app, tool):
     }
     for attempt in range(2):
         for name, path in paths.items():
-            drag(home, env, app, tool, view, path)
+            # Switch off while dragging. The button must stay held, subsequent
+            # frames must keep arriving, and the restored image must be exact.
+            disable = attempt == 1 and name == 'right'
+            drag(home, env, app, tool, view, path, disable)
+            if disable:
+                require(predictive_move(env) is False, 'drag prediction still on')
             partial, exposed = compare_settled(home, env, tool, view)
             print(name, attempt + 1, 'different pixels', partial, 'after expose', exposed, flush=True)
             if partial or exposed:
@@ -104,7 +109,7 @@ def trial(work):
     certificates(work)
     profiles = work/'profiles'
     profiles.mkdir(mode=0o700)
-    flags = source(profiles, audit=True) + ['--profile', 'eda', '--cluster-dir', work/'cluster']
+    flags = source(profiles, audit=True) + ['--cluster-dir', work/'cluster']
     with wine_display(work, log_path=work/'wine.log') as env, service(work, source=flags) as (_, port):
         ep = tls(work, port)
         sid = cli(ep, 'create', 'Paint Cases')['id']
@@ -130,6 +135,8 @@ def trial(work):
                          stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0) as tool:
                 require(line(tool) == b'ready', 'window helper')
                 failures = exercise(home, env, app, tool)
+                hot(env, 'prediction')
+                require(predictive_move(env) is True, 'F8 did not restore drag prediction')
                 tool.stdin.write(b'q')
                 require(tool.wait(timeout=5) == 0, 'helper exit')
             chord(env, 64, 70)

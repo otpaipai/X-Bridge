@@ -32,6 +32,13 @@ def command(p,c):
     return line(p)
 
 
+def predictive_move(env):
+    users = Path(env['WINEPREFIX'])/'drive_c/users'
+    files = list(users.glob('*/AppData/Local/X-Bridge/viewer.json'))
+    require(len(files) == 1, ('viewer preferences', files))
+    return json.loads(files[0].read_bytes())['predictive_move']
+
+
 def paint_samples(log, env):
     """Verify the renderer used, including after device and resize transitions."""
     with log.open() as f:
@@ -161,7 +168,7 @@ def main():
         profiles=work/'profiles'
         profiles.mkdir(mode=0o700)
         log=work/'draw.csv'
-        with wine_display(work) as env,service(work,source=source(profiles)+flags) as (_,port):
+        with wine_display(work) as env,service(work,source=source(profiles,isolated=True)+flags) as (_,port):
             ep=tls(work,port)
             sid=cli(ep,'create','Paint Cases')['id']
             home=profiles/sid

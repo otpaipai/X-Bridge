@@ -245,6 +245,7 @@ struct Window {
     pending: Cell<Option<Size>>,
     shared: Arc<Shared>,
     held: Cell<u16>,
+    predictive_move: Cell<bool>,
     anchor: Cell<Option<Anchor>>,
     pointer: Cell<(u16, u16)>,
     projecting: Cell<bool>,
@@ -395,8 +396,7 @@ impl Window {
             };
             self.layout.update_menu(hwnd, popup.raw());
             exchange::check_size(popup.raw(), self.size.get());
-            menu::check(popup.raw(), exchange::DIRTY, self.dirty.get());
-            self.check_renderer_menu(popup.raw());
+            self.check_display_menu(popup.raw());
             self.actions
                 .update_menu(popup.raw(), self.switching.get(), false);
 
@@ -884,7 +884,9 @@ impl Window {
             self.bar.hide();
         }
     }
-    fn check_renderer_menu(&self, menu: HMENU) {
+    fn check_display_menu(&self, menu: HMENU) {
+        menu::check(menu, exchange::DIRTY, self.dirty.get());
+        menu::check(menu, exchange::PREDICTIVE_MOVE, self.predictive_move.get());
         let pref = self.renderer.borrow().preference();
         menu::check(
             menu,
@@ -908,13 +910,53 @@ impl Window {
         if !menu.is_null() {
             self.layout.update_menu(hwnd, menu);
             exchange::check_size(menu, self.size.get());
-            menu::check(menu, exchange::DIRTY, self.dirty.get());
-            self.check_renderer_menu(menu);
+            self.check_display_menu(menu);
             self.actions.update_menu(menu, self.switching.get(), true);
         }
         self.update_bar(hwnd);
     }
+    fn toggle_predictive_move(&self, hwnd: HWND) {
+        let enabled = !self.predictive_move.get();
+        self.predictive_move.set(enabled);
+        if !enabled {
+            let pending = self.move_repaint_pending.replace(false);
+            self.move_bounds.set(None);
+            // Keep projecting set until paint consumes the transition. The GPU
+            // scene and scaled caches must return to the authoritative desktop
+            // even when the server has no more damage to send.
+            // SAFETY: the UI thread owns both timers and holds no paint borrows.
+            unsafe {
+                KillTimer(hwnd, MOVE_EXPIRES);
+                KillTimer(hwnd, MOVE_REPAINT);
+                if self.projecting.get() || pending {
+                    self.reset_d3d_dirty();
+                    InvalidateRect(hwnd, null(), 0);
+                    UpdateWindow(hwnd);
+                }
+            }
+        } else if self.anchor.get().is_some() {
+            // SAFETY: repaint the current drag on this viewer's UI thread.
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        self.update_controls(hwnd);
+        if launcher::save_predictive_move(enabled).is_err() {
+            self.show_display_notice(
+                hwnd,
+                launcher::tr(
+                    "Window move preference applies to this viewer only",
+                    "未能保存拖动预测偏好，仅本窗口生效",
+                ),
+            );
+        }
+    }
+
     fn command(&self, hwnd: HWND, id: usize) {
+        if id == exchange::PREDICTIVE_MOVE {
+            self.toggle_predictive_move(hwnd);
+            return;
+        }
         self.release(hwnd);
         // SAFETY: commands here always run on the active window's UI thread.
         unsafe {
@@ -1073,7 +1115,8 @@ impl Window {
         {
             if let Input::Motion { x, y } = m {
                 self.pointer.set((x, y));
-                if self.anchor.get().is_some()
+                if self.predictive_move.get()
+                    && self.anchor.get().is_some()
                     && (self.projecting.get()
                         || self.shared.damage.try_lock().is_ok_and(|d| {
                             d.interactive
@@ -1224,14 +1267,18 @@ impl Window {
         // The temporary scene is separate from dirty tracking. Redraw on
         // entry and exit even if no network frame has arrived in between.
         let now = Instant::now();
-        let mut hint = self.anchor.get().and_then(|a| {
-            let h = self.shared.damage.lock().ok()?.interactive?;
-            (now.saturating_duration_since(h.2) < MAX_AGE
-                && !self.resizing.get()
-                && !self.read_only()
-                && self.actions.reconnect_banner().is_empty())
-            .then_some((a, h))
-        });
+        let mut hint = self
+            .anchor
+            .get()
+            .filter(|_| self.predictive_move.get())
+            .and_then(|a| {
+                let h = self.shared.damage.lock().ok()?.interactive?;
+                (now.saturating_duration_since(h.2) < MAX_AGE
+                    && !self.resizing.get()
+                    && !self.read_only()
+                    && self.actions.reconnect_banner().is_empty())
+                .then_some((a, h))
+            });
         // SAFETY: this UI-thread timer only invalidates our own HWND. A lost
         // timer must not strand a projected frame on an otherwise idle screen.
         unsafe {
@@ -2024,7 +2071,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // drains the latest desktop damage. Coalesce the matching
                     // network redraw with it. Arm once so the first stationary
                     // update still paints even if no more mouse events arrive.
-                    if w.move_bounds.get().is_some()
+                    if w.predictive_move.get()
+                        && w.move_bounds.get().is_some()
                         && w.anchor.get().is_some()
                         && w.shared.damage.try_lock().is_ok_and(|d| {
                             d.interactive
@@ -2975,6 +3023,7 @@ pub fn open(
             minimized: AtomicBool::new(false),
         }),
         held: Cell::new(0),
+        predictive_move: Cell::new(launcher::predictive_move()),
         anchor: Cell::new(None),
         pointer: Cell::new((0, 0)),
         projecting: Cell::new(false),

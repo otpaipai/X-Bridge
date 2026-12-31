@@ -129,14 +129,36 @@ fn load(dir: &str) -> History {
     }
     History::default()
 }
+// Viewer preferences also apply to direct CLI launches. Keep them separate
+// from the launcher's in-memory history so concurrent saves cannot undo them.
+pub(super) fn predictive_move() -> bool {
+    use std::io::Read;
+    profile()
+        .and_then(|p| fs::File::open(p.with_file_name("viewer.json")).ok())
+        .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file.take(4096)).ok())
+        .and_then(|v| v.get("predictive_move")?.as_bool())
+        .unwrap_or(true)
+}
+
+pub(super) fn save_predictive_move(enabled: bool) -> Result<()> {
+    let path = profile()
+        .context("LOCALAPPDATA")?
+        .with_file_name("viewer.json");
+    let prefs = serde_json::json!({ "predictive_move": enabled });
+    save_config(path, &serde_json::to_vec(&prefs)?)
+}
+
 fn save(history: &History) -> Result<()> {
+    save_config(profile().context("LOCALAPPDATA")?, &history.encode()?)
+}
+
+fn save_config(path: PathBuf, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let path = profile().context("LOCALAPPDATA")?;
     fs::create_dir_all(path.parent().unwrap())?;
     let stage = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&stage)?;
     let publish = (|| {
-        file.write_all(&history.encode()?)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&stage, &path)?;

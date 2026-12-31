@@ -54,6 +54,8 @@ def hot(env,key):
         pick(4+base,1)
     elif key=='a':
         pick(4+base,3)
+    elif key=='prediction':
+        pick(4+base,5)
     elif key=='c':
         pick(5+base,1)
     elif key=='v':
