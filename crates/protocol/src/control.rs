@@ -61,7 +61,8 @@ pub const FEAT_LAYER_COPY: u32 = 1 << 25;
 pub const FEAT_LZ4_BLOCKS: u32 = 1 << 26;
 /// Optional fine-grained independent LZ4 blocks (256 KiB min, 512 KiB..6 MiB frames).
 pub const FEAT_LZ4_FINE_BLOCKS: u32 = 1 << 27;
-/// Required 1.1.1 baseline. Older viewers can still receive literal layer patches.
+/// Unified XBR3 baseline: all graphics, layer-copy, and multi-block / fine-block
+/// parallel LZ4 capabilities are mandatory on every XBR3 peer.
 pub const MIN_COMPAT_FEATURES: u32 = BASE_FEATURES
     | FEAT_CLUSTER_SHADOW
     | FEAT_LAUNCH_CATALOG
@@ -74,9 +75,11 @@ pub const MIN_COMPAT_FEATURES: u32 = BASE_FEATURES
     | FEAT_FILE_RESUME
     | FEAT_FILE_MANAGE
     | FEAT_V11_GRAPHICS_STREAM
-    | FEAT_V111_LAYER_CAPACITY;
-pub const NEGOTIATE: u32 =
-    MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS;
+    | FEAT_V111_LAYER_CAPACITY
+    | FEAT_LAYER_COPY
+    | FEAT_LZ4_BLOCKS
+    | FEAT_LZ4_FINE_BLOCKS;
+pub const NEGOTIATE: u32 = MIN_COMPAT_FEATURES;
 pub const PREAUTH: Stamp = Stamp { epoch: 0, frame: 0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2367,15 +2370,16 @@ mod tests {
     }
 
     #[test]
-    fn requirements_negotiate_requires_unified_xbr2_baseline() {
+    fn requirements_negotiate_requires_unified_xbr3_baseline() {
         let current = Requirements::local();
-        assert_eq!(MIN_COMPAT_FEATURES, 0x1ff_ffff);
-        let old = Requirements {
+        assert_eq!(MIN_COMPAT_FEATURES, 0x0fff_ffff);
+        assert_eq!(NEGOTIATE, 0x0fff_ffff);
+        let peer = Requirements {
             features: MIN_COMPAT_FEATURES,
             ..current.clone()
         };
         assert_eq!(
-            current.negotiate(&old).unwrap().features,
+            current.negotiate(&peer).unwrap().features,
             MIN_COMPAT_FEATURES
         );
         assert!(current.negotiate(&current).unwrap().has(FEAT_LAYER_COPY));
@@ -2386,14 +2390,13 @@ mod tests {
                 .unwrap()
                 .has(FEAT_LZ4_FINE_BLOCKS)
         );
+        // Earlier XBR2 peers lacking mandatory XBR3 bits (e.g. bit 27) are rejected.
         let v120 = Requirements {
-            features: MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS,
+            features: 0x07ff_ffff,
             version: "1.2.0".into(),
             ..current.clone()
         };
-        let neg_v120 = current.negotiate(&v120).unwrap();
-        assert!(neg_v120.has(FEAT_LZ4_BLOCKS));
-        assert!(!neg_v120.has(FEAT_LZ4_FINE_BLOCKS));
+        assert_eq!(current.negotiate(&v120), None);
         assert_eq!(
             current.negotiate(&current),
             Some(Negotiated {

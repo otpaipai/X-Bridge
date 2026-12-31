@@ -171,7 +171,7 @@ fn adversarial_packet_headers_never_panic() {
     for i in 0..2048 {
         rng.fill(&mut header);
         if i % 3 == 0 {
-            header[..4].copy_from_slice(b"XBR2");
+            header[..4].copy_from_slice(xb_protocol::MAGIC);
             header[4..6].copy_from_slice(&xb_protocol::VERSION.to_le_bytes());
         }
         if i % 5 == 0 {
@@ -201,7 +201,7 @@ fn adversarial_packet_headers_never_panic() {
     // Explicitly verify MAX_BODY + 1 and u32::MAX are rejected even with max = usize::MAX.
     for huge in [(MAX_BODY + 1) as u32, u32::MAX] {
         header = [0u8; HEADER];
-        header[..4].copy_from_slice(b"XBR2");
+        header[..4].copy_from_slice(xb_protocol::MAGIC);
         header[4..6].copy_from_slice(&xb_protocol::VERSION.to_le_bytes());
         header[8..12].copy_from_slice(&huge.to_le_bytes());
         assert!(Packet::from_header(&header, usize::MAX).is_err());

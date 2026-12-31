@@ -27,7 +27,7 @@ use tokio_rustls::{
 mod lanes;
 mod preview;
 
-const ALPN: &[u8] = b"xbr2";
+const ALPN: &[u8] = b"xbr3";
 
 #[cfg(any(windows, test))]
 mod basic_udp;

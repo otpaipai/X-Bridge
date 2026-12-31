@@ -28,6 +28,7 @@ pub const ADMIN_BADGE: &str = "(管理员)";
 const TAG_FRAME: u16 = 1;
 const TAG_APPLIED: u16 = 2;
 const TAG_INVALIDATE: u16 = 3;
+const TAG_FRAME_SLICE: u16 = xb_protocol::FRAME_SLICE;
 const TAG_DETACH: u16 = 25;
 const TAG_DETACHED: u16 = 26;
 const TAG_COMPLETE: u16 = 29;
@@ -123,6 +124,7 @@ fn is_shadow_downstream_allowed(tag: u16) -> bool {
     matches!(
         tag,
         TAG_FRAME
+            | TAG_FRAME_SLICE
             | PREVIEW_FRAME_TAG
             | IDLE
             | CURSOR
@@ -186,9 +188,14 @@ pub async fn splice_packets(mut client: Wire, mut backend: Wire, mode: Relay) ->
     let (detach_tx, detach_rx) = oneshot::channel::<()>();
     let mut detach_tx = Some(detach_tx);
 
+    let on_progress = || idle.progress();
+
     let upstream = async {
         loop {
-            let pkt = match client.read_stream(MAX_BODY).await {
+            let pkt = match client
+                .read_stream_with_progress(MAX_BODY, &on_progress)
+                .await
+            {
                 Ok(p) => p,
                 Err(_) => return Ok::<_, anyhow::Error>(()),
             };
@@ -257,7 +264,7 @@ pub async fn splice_packets(mut client: Wire, mut backend: Wire, mode: Relay) ->
                         detach_deadline = Some(tokio::time::Instant::now() + DETACH_DRAIN_TIMEOUT);
                         continue;
                     }
-                    res = backend.read_stream(MAX_BODY) => match res {
+                    res = backend.read_stream_with_progress(MAX_BODY, &on_progress) => match res {
                         Ok(p) => Some(p),
                         Err(_) => return Ok::<_, anyhow::Error>(()),
                     }

@@ -12,7 +12,7 @@ mod masks;
 pub use masks::MaskHistory;
 pub mod window;
 pub use codec::{
-    APPLIED, FRAME, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
+    APPLIED, FRAME, FRAME_SLICE, HEADER, INVALIDATE, MAGIC, MAX_BODY, MICRO_HEADER, MICRO_MAGIC,
     OP_ALPHA_GLYPH_DEF, OP_COPY_LAYER, OP_CREATE_LAYER, OP_DROP_LAYER, OP_GLYPH_RUN,
     OP_PREVIEW_PATCH, OP_SET_SCENE, OP_UPDATE_LAYER, PREVIEW_FRAME, Packet, Reader, applied,
     check_frame_body_limit, decode_frame, encode_frame, estimate_frame_body_bytes,
@@ -43,7 +43,7 @@ pub const ROOT: Handle = Handle {
     id: 0,
     generation: 1,
 };
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

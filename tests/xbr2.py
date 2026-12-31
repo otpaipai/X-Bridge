@@ -16,13 +16,13 @@ from dataclasses import dataclass
 import struct
 import weakref
 
-MAGIC = b'XBR2'
-VERSION = 2
+MAGIC = b'XBR3'
+VERSION = 3
 MICRO_MAGIC = b'XM'
 
 HEADER = struct.Struct('<4sHHIIQQ')
 MICRO_HEADER = struct.Struct('<2sBBII')
-RECEIPT = struct.Struct('<QBBQQQ')
+RECEIPT = struct.Struct('<QBBQQQHH')
 RECT = struct.Struct('<hhHH')
 BLIT_ORIGIN = struct.Struct('<hh')
 
@@ -36,16 +36,17 @@ WIRE_LEN_MASK = ~(WIRE_CHUNK_MORE | WIRE_LANE_BULK) & 0xFFFFFFFF
 TAG_FRAME = 1
 TAG_APPLIED = 2
 TAG_INVALIDATE = 3
+TAG_FRAME_SLICE = 5
 TAG_OPEN = 64
 TAG_RECEIPT = 65
 
 BASE_FEATURES = 0x1FFF
-MIN_COMPAT_FEATURES = 0x1FFFFFF
 FEAT_LAYER_COPY = 1 << 25
 FEAT_LZ4_BLOCKS = 1 << 26
 FEAT_LZ4_FINE_BLOCKS = 1 << 27
+MIN_COMPAT_FEATURES = 0x1FFFFFF | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS
 RAW_OR_LZ4_FLAGS = (0, 1, 1 | 0x20, 1 | 0x60)
-NEGOTIATE = MIN_COMPAT_FEATURES | FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS
+NEGOTIATE = MIN_COMPAT_FEATURES
 
 ROOT_HANDLE = (0, 1)
 OP_ALPHA_GLYPH_DEF = 12
@@ -205,6 +206,8 @@ def pack_receipt(
     server_send_us: int = 0,
     client_recv_us: int = 0,
     client_apply_us: int = 0,
+    vsync_period_us: int = 0,
+    vsync_phase_us: int = 0,
     validate: bool = True,
 ) -> bytes:
     if validate and (serial <= 0 or (not applied and renew)):
@@ -216,13 +219,15 @@ def pack_receipt(
         server_send_us,
         client_recv_us,
         client_apply_us,
+        vsync_period_us,
+        vsync_phase_us,
     )
 
 
 def unpack_receipt(body: bytes) -> tuple[int, bool, bool, int, int, int]:
     if len(body) != RECEIPT.size:
         raise ValueError(('invalid receipt length', len(body)))
-    serial, applied, renew, server_send_us, client_recv_us, client_apply_us = RECEIPT.unpack(body)
+    serial, applied, renew, server_send_us, client_recv_us, client_apply_us, _, _ = RECEIPT.unpack(body)
     if serial == 0 or applied not in (0, 1) or renew not in (0, 1) or (applied == 0 and renew == 1):
         raise ValueError(('invalid receipt fields', serial, applied, renew))
     return serial, bool(applied), bool(renew), server_send_us, client_recv_us, client_apply_us

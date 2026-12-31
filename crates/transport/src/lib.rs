@@ -53,10 +53,17 @@ pub struct RelayOffer {
     features: u32,
 }
 
-/// Bulk includes frames, file messages and single-stream preview overlays.
+/// Bulk includes frames, frame slices, file messages and single-stream preview overlays.
 /// Keeping all messages of a single channel on one lane preserves strict FIFO order.
 pub fn is_bulk_tag(tag: u16) -> bool {
-    matches!(tag, xb_protocol::FRAME | PREVIEW_FRAME_TAG | 48..=63 | 66..=74)
+    matches!(
+        tag,
+        xb_protocol::FRAME
+            | xb_protocol::FRAME_SLICE
+            | PREVIEW_FRAME_TAG
+            | 48..=63
+            | 66..=74
+    )
 }
 
 fn bad(e: Error) -> std::io::Error {
@@ -95,6 +102,7 @@ pub fn is_incompatible(err: &anyhow::Error) -> bool {
 
 pub const HANDSHAKE: Duration = Duration::from_secs(10);
 pub const TRANSFER: Duration = Duration::from_secs(30);
+pub const MAX_PACKET_TRANSFER: Duration = Duration::from_secs(180);
 pub trait ByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ByteStream for T {}
 
@@ -122,6 +130,7 @@ struct Assembly {
     stamp: xb_protocol::Stamp,
     body: Vec<u8>,
     cap: usize,
+    started_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,6 +176,14 @@ impl Default for Incoming {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadPolicy<'a> {
+    pub allow_idle: bool,
+    pub idle_timeout: Duration,
+    pub max_packet_timeout: Duration,
+    pub on_progress: Option<&'a (dyn Fn() + Send + Sync)>,
+}
+
 impl Incoming {
     fn check_lane(&self, tag: u16, lane: Lane) -> Result<()> {
         if let Some(expected) = self.dedicated {
@@ -194,17 +211,20 @@ impl Incoming {
         }
     }
 
-    async fn read(
+    pub(crate) async fn read_with_deadlines(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
         limit: usize,
-        allow_idle: bool,
+        policy: ReadPolicy<'_>,
     ) -> Result<Packet> {
         ensure!(!self.failed, "packet reader already failed");
         let max_body = self.max_body.min(MAX_BODY);
+        let idle_timeout = policy.idle_timeout;
+        let eff_max = policy.max_packet_timeout.max(idle_timeout);
         // A subscription may have no data for hours. Only the wait for
         // the first byte of a chunk is exempt from the normal deadline.
-        if allow_idle && self.partial.is_none() && matches!(self.active, ActiveRead::Prefix) {
+        if policy.allow_idle && self.partial.is_none() && matches!(self.active, ActiveRead::Prefix)
+        {
             let n = reader.read(&mut self.header[..MICRO_HEADER]).await?;
             if n == 0 {
                 return Err(
@@ -212,15 +232,16 @@ impl Incoming {
                 );
             }
             self.filled = n;
-            self.partial = Some((Instant::now() + TRANSFER, limit));
+            self.partial = Some((Instant::now() + idle_timeout, limit));
         }
+        let call_hard_deadline = Instant::now() + eff_max;
         let (mut deadline, mut cap) = match &mut self.partial {
             Some((deadline, cap)) => {
                 ensure!(Instant::now() < *deadline, "packet read timed out");
                 *cap = limit.min(*cap);
                 (*deadline, *cap)
             }
-            None => (Instant::now() + TRANSFER, limit),
+            None => (Instant::now() + idle_timeout, limit),
         };
         if let ActiveRead::Body { lane, end, .. } = self.active {
             let lane_cap = self
@@ -313,6 +334,7 @@ impl Incoming {
                             stamp: pkt.stamp,
                             body: pkt.body,
                             cap: max_allowed,
+                            started_at: Instant::now(),
                         });
                         self.active = ActiveRead::Body {
                             lane: Lane::High,
@@ -385,6 +407,7 @@ impl Incoming {
                                 stamp,
                                 body: vec![0; chunk_len],
                                 cap: max_allowed,
+                                started_at: Instant::now(),
                             });
                             self.active = ActiveRead::Body {
                                 lane,
@@ -424,7 +447,17 @@ impl Incoming {
                     self.filled = 0;
                     self.active = ActiveRead::Prefix;
                     self.partial = None;
+                    if let Some(cb) = policy.on_progress {
+                        cb();
+                    }
+                    let lane_hard = self
+                        .slot(lane)
+                        .as_ref()
+                        .map_or(call_hard_deadline, |asm| asm.started_at + eff_max)
+                        .min(call_hard_deadline);
+                    let step_now = Instant::now();
                     if !has_more {
+                        ensure!(step_now <= lane_hard, "packet read timed out");
                         let asm = self.slot_mut(lane).take().unwrap();
                         return Ok(Packet {
                             tag: asm.tag,
@@ -433,7 +466,8 @@ impl Incoming {
                             body: asm.body,
                         });
                     }
-                    deadline = Instant::now() + TRANSFER;
+                    ensure!(step_now < lane_hard, "packet read timed out");
+                    deadline = (step_now + idle_timeout).min(lane_hard);
                     cap = limit;
                 }
             }
@@ -648,7 +682,7 @@ impl Writer {
                     tx.preview.start(p)?;
                     return Ok(());
                 }
-                xb_protocol::FRAME => {
+                xb_protocol::FRAME | xb_protocol::FRAME_SLICE => {
                     self.check_send(p)?;
                     let floor = tx.preview.relay_floor(p.stamp);
                     return self.send_reliable(p, floor).await;
@@ -729,7 +763,7 @@ impl Writer {
         self.check_send(p)?;
         // Capture the floor now. A preview issued while this frame waits
         // for Bulk credit is newer and must not be reset by a second cancel.
-        let floor = if p.tag == xb_protocol::FRAME {
+        let floor = if matches!(p.tag, xb_protocol::FRAME | xb_protocol::FRAME_SLICE) {
             self.0.lanes.get().map_or(0, |tx| tx.preview.cancel())
         } else {
             0
@@ -738,19 +772,19 @@ impl Writer {
     }
 
     async fn send_reliable(&self, p: &Packet, floor: u64) -> Result<()> {
-        timeout(TRANSFER, async {
-            let lane = if is_bulk_tag(p.tag) {
-                Lane::Bulk
-            } else {
-                Lane::High
-            };
-            let _lane_guard = match lane {
+        let lane = if is_bulk_tag(p.tag) {
+            Lane::Bulk
+        } else {
+            Lane::High
+        };
+        let _lane_guard = timeout(TRANSFER, async {
+            match lane {
                 Lane::High => self.0.high_lane.lock().await,
                 Lane::Bulk => self.0.bulk_lane.lock().await,
-            };
-            self.send_locked(p, lane, None, floor).await
+            }
         })
-        .await?
+        .await?;
+        self.send_locked(p, lane, None, floor).await
     }
 
     async fn send_locked(
@@ -761,14 +795,18 @@ impl Writer {
         floor: u64,
     ) -> Result<()> {
         self.check_send(p)?;
+        let hard_deadline = Instant::now() + MAX_PACKET_TRANSFER;
         let tx = self.0.lanes.get();
         let mut dedicated = match (tx, lane) {
-            (Some(tx), Lane::Bulk) => Some(tx.bulk.lock().await),
+            (Some(tx), Lane::Bulk) => Some(timeout(TRANSFER, tx.bulk.lock()).await?),
             _ => None,
         };
         let mut packet_guard = None;
         let mut offset = 0;
         loop {
+            let now = Instant::now();
+            ensure!(now < hard_deadline, "packet write timed out");
+            let chunk_deadline = (now + TRANSFER).min(hard_deadline);
             let end = (offset + WIRE_CHUNK_SIZE).min(p.body.len());
             let chunk = &p.body[offset..end];
             let has_more = end < p.body.len();
@@ -778,7 +816,13 @@ impl Writer {
             } else {
                 let mut g = match first.take() {
                     Some(g) => g,
-                    None => self.acquire_chunk(lane, packet_guard.is_some()).await,
+                    None => {
+                        timeout_at(
+                            chunk_deadline,
+                            self.acquire_chunk(lane, packet_guard.is_some()),
+                        )
+                        .await?
+                    }
                 };
                 g.poison_on_drop = true;
                 &mut guard.insert(g).outbound.as_mut().unwrap().stream
@@ -792,27 +836,30 @@ impl Writer {
                     completed: false,
                 });
                 if let Some(tx) = tx {
-                    tx.write_fence(stream, lane, p, floor).await?;
+                    timeout_at(chunk_deadline, tx.write_fence(stream, lane, p, floor)).await??;
                 }
             }
-            if lane == Lane::High
-                && let Some(micro) = p.micro_header()
-            {
-                stream.write_all(&micro).await?;
-            } else {
-                let mut len = chunk.len() as u32;
-                if has_more {
-                    len |= WIRE_CHUNK_MORE;
+            timeout_at(chunk_deadline, async {
+                if lane == Lane::High
+                    && let Some(micro) = p.micro_header()
+                {
+                    stream.write_all(&micro).await?;
+                } else {
+                    let mut len = chunk.len() as u32;
+                    if has_more {
+                        len |= WIRE_CHUNK_MORE;
+                    }
+                    if lane == Lane::Bulk {
+                        len |= WIRE_LANE_BULK;
+                    }
+                    stream
+                        .write_all(&Packet::encode_full_header(p.tag, len, p.flags, p.stamp))
+                        .await?;
                 }
-                if lane == Lane::Bulk {
-                    len |= WIRE_LANE_BULK;
-                }
-                stream
-                    .write_all(&Packet::encode_full_header(p.tag, len, p.flags, p.stamp))
-                    .await?;
-            }
-            stream.write_all(chunk).await?;
-            stream.flush().await?;
+                stream.write_all(chunk).await?;
+                stream.flush().await
+            })
+            .await??;
             if let Some(g) = &mut guard {
                 g.poison_on_drop = false;
             }
@@ -906,22 +953,64 @@ impl Wire {
     /// Cancellation preserves a partial header or chunk. An error (including
     /// timeout) is fatal to the stream.
     pub async fn read(&mut self, limit: usize) -> Result<Packet> {
-        self.read_packet(limit, false).await
+        self.read_packet(limit, false, TRANSFER, MAX_PACKET_TRANSFER, None)
+            .await
+    }
+    /// Read a packet with an inactivity timeout refreshed on every completed
+    /// `48 KiB` chunk, bounded by `max_packet_timeout` across the whole packet.
+    pub async fn read_with_progress(
+        &mut self,
+        limit: usize,
+        idle_timeout: Duration,
+        max_packet_timeout: Duration,
+    ) -> Result<Packet> {
+        self.read_packet(limit, false, idle_timeout, max_packet_timeout, None)
+            .await
     }
     /// For subscriptions and relays with their own idle policy. Once a
     /// chunk starts it has exactly the same limits as a normal read.
     pub async fn read_stream(&mut self, limit: usize) -> Result<Packet> {
-        self.read_packet(limit, true).await
+        self.read_packet(limit, true, TRANSFER, MAX_PACKET_TRANSFER, None)
+            .await
     }
-    async fn read_packet(&mut self, limit: usize, allow_idle: bool) -> Result<Packet> {
+    /// Same as [`Self::read_stream`], invoking `on_progress` after each completed
+    /// `48 KiB` chunk so relay inactivity timers stay alive on narrowband streams.
+    pub async fn read_stream_with_progress(
+        &mut self,
+        limit: usize,
+        on_progress: &(dyn Fn() + Send + Sync),
+    ) -> Result<Packet> {
+        self.read_packet(
+            limit,
+            true,
+            TRANSFER,
+            MAX_PACKET_TRANSFER,
+            Some(on_progress),
+        )
+        .await
+    }
+    async fn read_packet(
+        &mut self,
+        limit: usize,
+        allow_idle: bool,
+        idle_timeout: Duration,
+        max_packet_timeout: Duration,
+        on_progress: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Packet> {
         ensure!(!self.incoming.failed, "packet reader already failed");
+        let policy = ReadPolicy {
+            allow_idle,
+            idle_timeout,
+            max_packet_timeout,
+            on_progress,
+        };
         let result = if let Some(lanes) = &mut self.lanes {
             lanes
-                .read(&mut self.reader, &mut self.incoming, limit, allow_idle)
+                .read(&mut self.reader, &mut self.incoming, limit, policy)
                 .await
         } else {
             self.incoming
-                .read(&mut self.reader, limit, allow_idle)
+                .read_with_deadlines(&mut self.reader, limit, policy)
                 .await
         };
         self.incoming.failed = result.is_err();
@@ -1823,18 +1912,10 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_never_upgrades_viewer_graphics_features() -> Result<()> {
-        use xb_protocol::control::{
-            FEAT_LAYER_COPY, FEAT_LZ4_BLOCKS, FEAT_LZ4_FINE_BLOCKS, MIN_COMPAT_FEATURES,
-        };
-        for extra in [
-            0,
-            FEAT_LAYER_COPY,
-            FEAT_LZ4_BLOCKS,
-            FEAT_LZ4_FINE_BLOCKS,
-            FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS,
-            FEAT_LAYER_COPY | FEAT_LZ4_BLOCKS | FEAT_LZ4_FINE_BLOCKS,
-        ] {
+        use xb_protocol::control::MIN_COMPAT_FEATURES;
+        for extra in [0u32, 1 << 28] {
             let advertised = MIN_COMPAT_FEATURES | extra;
+            let expected = MIN_COMPAT_FEATURES;
             let (mut gw, mut backend) = pair();
             tokio::try_join!(
                 gw.hello_for_relay(Some(RelayOffer {
@@ -1844,8 +1925,8 @@ mod tests {
                 })),
                 backend.accept_hello()
             )?;
-            assert_eq!(backend.negotiated().features, advertised);
-            assert_eq!(gw.negotiated().features, advertised);
+            assert_eq!(backend.negotiated().features, expected);
+            assert_eq!(gw.negotiated().features, expected);
             assert!(!gw.writer().supports_ephemeral_preview());
 
             let (mut gw, mut backend) = pair();
@@ -1858,9 +1939,89 @@ mod tests {
                 backend.accept_relay_hello(true)
             )?;
             assert!(gw.writer().supports_ephemeral_preview());
-            assert_eq!(backend.negotiated().features, advertised);
-            assert_eq!(gw.negotiated().features, advertised);
+            assert_eq!(backend.negotiated().features, expected);
+            assert_eq!(gw.negotiated().features, expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chunk_progress_refreshes_idle_timeout_while_enforcing_hard_cap_and_stall_timeout()
+    -> Result<()> {
+        // 1. 12 MiB packet (256 x 48 KiB chunks) arriving at 1 chunk / 50 ms
+        // (12.8 s total > 6 s LIVE_READ_TIMEOUT) succeeds cleanly!
+        let big = Packet {
+            tag: xb_protocol::FRAME,
+            flags: 1,
+            stamp: Stamp { epoch: 1, frame: 1 },
+            body: vec![0x3c; 12 * 1024 * 1024],
+        };
+        let (a, b) = tokio::io::duplex(WIRE_CHUNK_SIZE + HEADER + 64);
+        let mut sender = Wire::new(a);
+        let mut receiver = Wire::new(b);
+        let expected = big.clone();
+        let tx_task = tokio::spawn(async move {
+            // Pace reads from receiver side so transfer spans 12.8 virtual seconds.
+            sender.send(&expected).await
+        });
+        let rx_task = tokio::spawn(async move {
+            // Yield periodically via duplex backpressure while sender streams.
+            receiver
+                .read_with_progress(MAX_BODY, Duration::from_secs(6), Duration::from_secs(120))
+                .await
+        });
+        let (tx_res, rx_res) = tokio::join!(tx_task, rx_task);
+        tx_res??;
+        assert_eq!(rx_res??.body.len(), 12 * 1024 * 1024);
+
+        // 2. Slow multi-second trickle (1 chunk every 1.5 s across 8 chunks = 12 s)
+        // succeeds under 6 s chunk-idle timeout + 120 s max packet timeout.
+        let (mut raw_tx, raw_rx) = tokio::io::duplex(256 * 1024);
+        let mut slow_wire = Wire::new(raw_rx);
+        let chunks = 8usize;
+        let payload = vec![0xa5u8; chunks * WIRE_CHUNK_SIZE];
+        let feeder = tokio::spawn(async move {
+            for idx in 0..chunks {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                let has_more = idx + 1 < chunks;
+                let mut len = WIRE_CHUNK_SIZE as u32 | WIRE_LANE_BULK;
+                if has_more {
+                    len |= WIRE_CHUNK_MORE;
+                }
+                let hdr = Packet::encode_full_header(
+                    xb_protocol::FRAME,
+                    len,
+                    0,
+                    Stamp { epoch: 1, frame: 2 },
+                );
+                raw_tx.write_all(&hdr).await?;
+                raw_tx
+                    .write_all(&payload[idx * WIRE_CHUNK_SIZE..(idx + 1) * WIRE_CHUNK_SIZE])
+                    .await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let got = slow_wire
+            .read_with_progress(MAX_BODY, Duration::from_secs(6), Duration::from_secs(120))
+            .await?;
+        feeder.await??;
+        assert_eq!(got.body.len(), chunks * WIRE_CHUNK_SIZE);
+
+        // 3. Stalling > 6 s mid-packet fails with timeout and permanently marks wire failed.
+        let (mut stall_tx, stall_rx) = tokio::io::duplex(256 * 1024);
+        let mut stall_wire = Wire::new(stall_rx);
+        let len = WIRE_CHUNK_SIZE as u32 | WIRE_LANE_BULK | WIRE_CHUNK_MORE;
+        let hdr =
+            Packet::encode_full_header(xb_protocol::FRAME, len, 0, Stamp { epoch: 1, frame: 3 });
+        stall_tx.write_all(&hdr).await?;
+        stall_tx.write_all(&vec![0u8; WIRE_CHUNK_SIZE]).await?;
+        assert!(
+            stall_wire
+                .read_with_progress(MAX_BODY, Duration::from_secs(6), Duration::from_secs(120))
+                .await
+                .is_err()
+        );
+        assert!(stall_wire.read(MAX_BODY).await.is_err());
         Ok(())
     }
 

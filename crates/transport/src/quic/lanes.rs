@@ -5,7 +5,7 @@
 //! independent input. Fences preserve e.g. Bound -> Frame -> Idle even when
 //! the streams arrive in the opposite order.
 use super::{preview, stream};
-use crate::{ByteStream, Incoming, Lane, TRANSFER};
+use crate::{ByteStream, Incoming, Lane, ReadPolicy};
 use anyhow::{Result, ensure};
 use quinn::Connection;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -15,14 +15,14 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use xb_protocol::{
-    APPLIED, FRAME, INVALIDATE, MAX_BODY, Packet, Stamp,
+    APPLIED, FRAME, FRAME_SLICE, INVALIDATE, MAX_BODY, Packet, Stamp,
     live::{ASSIST, CURSOR, INPUT, POLL},
     window::{RECEIPT, Receipt},
 };
 
 pub(crate) const MULTISTREAM: u32 = 1 << 31;
 const _: () = assert!(MULTISTREAM & xb_protocol::control::NEGOTIATE == 0);
-const BULK_MAGIC: &[u8; 4] = b"XBL2";
+const BULK_MAGIC: &[u8; 4] = b"XBL3";
 type Reader = ReadHalf<Box<dyn ByteStream>>;
 type Writer = WriteHalf<Box<dyn ByteStream>>;
 
@@ -76,7 +76,7 @@ impl Tx {
             Lane::Bulk => &mut sent.bulk,
         };
         *count = count.checked_add(1).ok_or(xb_protocol::Error::Sequence)?;
-        if p.tag == FRAME {
+        if matches!(p.tag, FRAME | FRAME_SLICE) {
             sent.frame = Some((p.stamp, sent.bulk));
         } else if p.tag == RECEIPT && Receipt::parse(p).is_ok_and(|ack| !ack.renew) {
             // A drained marker can leave its preview buffered in Quinn even
@@ -136,8 +136,8 @@ impl Fence {
         reader: &mut Reader,
         parser: &mut Incoming,
         limit: usize,
-        allow_idle: bool,
         other: u64,
+        policy: ReadPolicy<'_>,
     ) -> Result<Option<Packet>> {
         let len = if parser.dedicated == Some(Lane::High) {
             8
@@ -146,10 +146,12 @@ impl Fence {
         };
         while self.filled < len {
             let read = reader.read(&mut self.header[self.filled..len]);
-            let n = if self.filled == 0 && allow_idle {
+            let n = if self.filled == 0 && policy.allow_idle {
                 read.await?
             } else {
-                let deadline = self.deadline.unwrap_or_else(|| Instant::now() + TRANSFER);
+                let deadline = self
+                    .deadline
+                    .unwrap_or_else(|| Instant::now() + policy.idle_timeout);
                 ensure!(Instant::now() < deadline, "QUIC fence timed out");
                 timeout_at(deadline, read).await??
             };
@@ -160,17 +162,21 @@ impl Fence {
             }
             self.filled += n;
             self.deadline
-                .get_or_insert_with(|| Instant::now() + TRANSFER);
+                .get_or_insert_with(|| Instant::now() + policy.idle_timeout);
         }
         if self.needs() > other {
             return Ok(None);
         }
         self.cap = self.cap.min(limit);
-        let deadline = self.deadline.unwrap();
-        ensure!(Instant::now() < deadline, "QUIC packet timed out");
-        let packet = timeout_at(deadline, parser.read(reader, self.cap, false)).await??;
+        let strict_policy = ReadPolicy {
+            allow_idle: false,
+            ..policy
+        };
+        let packet = parser
+            .read_with_deadlines(reader, self.cap, strict_policy)
+            .await?;
         ensure!(
-            packet.tag == FRAME || self.preview_floor() == 0,
+            matches!(packet.tag, FRAME | FRAME_SLICE) || self.preview_floor() == 0,
             "unexpected preview fence"
         );
         self.delivered = self
@@ -235,7 +241,7 @@ impl Rx {
         reader: &mut Reader,
         incoming: &mut Incoming,
         limit: usize,
-        allow_idle: bool,
+        policy: ReadPolicy<'_>,
     ) -> Result<Packet> {
         let limit = limit.min(incoming.max_body).min(MAX_BODY);
         self.incoming.max_body = incoming.max_body;
@@ -249,13 +255,16 @@ impl Rx {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
             ensure!(high || bulk, "unsatisfiable QUIC packet dependencies");
-            let idle = allow_idle && !high_wait && !bulk_wait;
+            let lane_policy = ReadPolicy {
+                allow_idle: policy.allow_idle && !high_wait && !bulk_wait,
+                ..policy
+            };
             tokio::select! {
                 biased;
-                r = self.high.receive(reader, incoming, limit, idle, bulk_done), if high => {
+                r = self.high.receive(reader, incoming, limit, bulk_done, lane_policy), if high => {
                     if let Some(p) = r? { return Ok(p); }
                 }
-                r = self.bulk.receive(&mut self.reader, &mut self.incoming, limit, idle, high_done), if bulk => {
+                r = self.bulk.receive(&mut self.reader, &mut self.incoming, limit, high_done, lane_policy), if bulk => {
                     if let Some(p) = r? {
                         self.preview.discard_through(self.bulk.preview_floor());
                         return Ok(p);

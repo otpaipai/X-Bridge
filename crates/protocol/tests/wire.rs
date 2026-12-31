@@ -51,7 +51,7 @@ fn stream_boundaries_and_truncation() {
     let p = encode_frame(&sample()).unwrap();
     let mut bytes = Vec::new();
     p.write(&mut bytes).unwrap();
-    assert_eq!(&bytes[0..8], b"XBR2\x02\x00\x01\x00");
+    assert_eq!(&bytes[0..8], b"XBR3\x03\x00\x01\x00");
     for end in 0..bytes.len() {
         assert!(Packet::read(&bytes[..end], MAX_BODY).is_err());
     }

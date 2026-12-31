@@ -36,9 +36,11 @@ fn packet_wire_bytes(p: &Packet) -> usize {
     }
 }
 
-/// Maximum silence permitted on an active live desktop stream before treating
-/// the peer or network path as stalled (`Window` sends ~128 ms idle heartbeats).
+/// Maximum chunk-level silence permitted on an active live desktop stream before
+/// treating the peer or network path as stalled (`Window` sends ~128 ms heartbeats).
 pub const LIVE_READ_TIMEOUT: Duration = Duration::from_secs(6);
+/// Hard upper bound on receiving a single multi-chunk baseline frame over ultra-narrowband.
+pub const LIVE_MAX_PACKET_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Outcome of reading from a live [`View`] via [`View::advance_or_preview`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,9 +495,10 @@ impl View {
         // Both side messages belong to the same previous stamp. Neither one
         // consumes a window credit; a notice may accompany an idle response.
         let p = loop {
-            let p = tokio::time::timeout(LIVE_READ_TIMEOUT, wire.read(MAX_BODY))
+            let p = wire
+                .read_with_progress(MAX_BODY, LIVE_READ_TIMEOUT, LIVE_MAX_PACKET_TIMEOUT)
                 .await
-                .context("live stream timed out")??;
+                .context("live stream timed out")?;
             match p.tag {
                 CURSOR => {
                     let cursor = CursorShape::parse(&p, previous)?;

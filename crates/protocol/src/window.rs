@@ -61,9 +61,17 @@ pub struct Receipt {
     pub server_send_us: u64,
     pub client_recv_us: u64,
     pub client_apply_us: u64,
+    /// Viewer monitor refresh interval in microseconds (e.g. `16667` for 60 Hz,
+    /// `8333` for 120 Hz, `6944` for 144 Hz; `0` when unknown).
+    pub vsync_period_us: u16,
+    /// Microseconds from `client_apply_us` until the viewer's next estimated
+    /// display present / VSync boundary (`0` when unknown).
+    pub vsync_phase_us: u16,
 }
 
 impl Receipt {
+    pub const BODY_LEN: usize = 38;
+
     pub const fn new(stamp: Stamp, serial: u64, applied: bool, renew: bool) -> Self {
         Self {
             stamp,
@@ -73,6 +81,8 @@ impl Receipt {
             server_send_us: 0,
             client_recv_us: 0,
             client_apply_us: 0,
+            vsync_period_us: 0,
+            vsync_phase_us: 0,
         }
     }
 
@@ -85,6 +95,12 @@ impl Receipt {
         self.server_send_us = server_send_us;
         self.client_recv_us = client_recv_us;
         self.client_apply_us = client_apply_us;
+        self
+    }
+
+    pub const fn with_vsync(mut self, vsync_period_us: u16, vsync_phase_us: u16) -> Self {
+        self.vsync_period_us = vsync_period_us;
+        self.vsync_phase_us = vsync_phase_us;
         self
     }
 
@@ -101,12 +117,14 @@ impl Receipt {
 
     pub fn encode(self) -> Result<Packet> {
         self.validate()?;
-        let mut body = Vec::with_capacity(34);
+        let mut body = Vec::with_capacity(Self::BODY_LEN);
         body.extend_from_slice(&self.serial.to_le_bytes());
         body.extend([self.applied as u8, self.renew as u8]);
         body.extend_from_slice(&self.server_send_us.to_le_bytes());
         body.extend_from_slice(&self.client_recv_us.to_le_bytes());
         body.extend_from_slice(&self.client_apply_us.to_le_bytes());
+        body.extend_from_slice(&self.vsync_period_us.to_le_bytes());
+        body.extend_from_slice(&self.vsync_phase_us.to_le_bytes());
         Ok(Packet {
             tag: RECEIPT,
             flags: 0,
@@ -119,7 +137,7 @@ impl Receipt {
         if p.tag != RECEIPT || p.flags != 0 {
             return Err(Error::Unsupported);
         }
-        if p.body.len() != 34 {
+        if p.body.len() != Self::BODY_LEN {
             return Err(Error::Length);
         }
         let mut r = Reader::new(&p.body);
@@ -130,6 +148,8 @@ impl Receipt {
         let server_send_us = r.u64()?;
         let client_recv_us = r.u64()?;
         let client_apply_us = r.u64()?;
+        let vsync_period_us = r.u16()?;
+        let vsync_phase_us = r.u16()?;
         Self {
             stamp: p.stamp,
             serial,
@@ -138,6 +158,8 @@ impl Receipt {
             server_send_us,
             client_recv_us,
             client_apply_us,
+            vsync_period_us,
+            vsync_phase_us,
         }
         .validate()
     }
@@ -173,9 +195,11 @@ mod tests {
 
     #[test]
     fn receipt_cannot_renew_an_invalidated_chain() {
-        let ack = Receipt::new(BASE, 42, true, true).with_timestamps(1_000, 2_500, 3_100);
+        let ack = Receipt::new(BASE, 42, true, true)
+            .with_timestamps(1_000, 2_500, 3_100)
+            .with_vsync(8_333, 2_100);
         let mut p = ack.encode().unwrap();
-        assert_eq!(p.body.len(), 34);
+        assert_eq!(p.body.len(), Receipt::BODY_LEN);
         assert!(p.can_use_micro_header());
         assert_eq!(Receipt::parse(&p), Ok(ack));
         for (i, value) in [(9, 2), (8, 2), (8, 0), (0, 0)] {

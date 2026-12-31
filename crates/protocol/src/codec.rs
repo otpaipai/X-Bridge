@@ -4,12 +4,13 @@ use std::io::{self, Read, Write};
 pub const HEADER: usize = 32;
 pub const MICRO_HEADER: usize = 12;
 pub const MAX_BODY: usize = 192 * 1024 * 1024;
-pub const MAGIC: &[u8; 4] = b"XBR2";
+pub const MAGIC: &[u8; 4] = b"XBR3";
 pub const MICRO_MAGIC: &[u8; 2] = b"XM";
 pub const FRAME: u16 = 1;
 pub const APPLIED: u16 = 2;
 pub const INVALIDATE: u16 = 3;
 pub const PREVIEW_FRAME: u16 = 4;
+pub const FRAME_SLICE: u16 = 5;
 
 /// XBR2 Phase 2 opcode IDs (12..=17) and Phase 3 progressive preview opcode (18).
 pub const OP_ALPHA_GLYPH_DEF: u32 = 12;
