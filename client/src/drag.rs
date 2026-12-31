@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use xb_protocol::{Handle, LayerPlacement, Rect, Size, Stamp};
 use xb_raster::Desktop;
 
+const MAX_SHIFT: i32 = 128;
 pub const MAX_AGE: Duration = Duration::from_millis(80);
 pub type MoveHint = (Stamp, Handle, Instant);
 
@@ -58,6 +59,27 @@ impl Anchor {
         None
     }
 
+    /// Covers both the authoritative layer and every in-range projection.
+    /// A later pointer event cannot move pixels outside these bounds as
+    /// long as the scene stays unchanged.
+    pub fn redraw_bounds(&self, d: &Desktop) -> Option<Rect> {
+        let canvas = d.image()?.0;
+        let p = d.scene().iter().find(|p| p.layer == self.layer)?;
+        if d.layer(self.layer)?.0.size != self.size {
+            return None;
+        }
+        let old = bounds(p, self.size);
+        let halo = Rect {
+            x: old.x - MAX_SHIFT,
+            y: old.y - MAX_SHIFT,
+            size: Size {
+                w: old.size.w + 2 * MAX_SHIFT as u32,
+                h: old.size.h + 2 * MAX_SHIFT as u32,
+            },
+        };
+        crate::damage::clip_rect_i64(halo, canvas.full())
+    }
+
     pub fn project(
         &self,
         d: &Desktop,
@@ -81,8 +103,8 @@ impl Anchor {
         // A partly offscreen source may not carry the missing shape.
         // Saturate at the prediction limit instead of snapping back.
         old.checked(canvas).ok()?;
-        let dx = (i32::from(pointer.0) - self.offset.0 - old.x).clamp(-128, 128);
-        let dy = (i32::from(pointer.1) - self.offset.1 - old.y).clamp(-128, 128);
+        let dx = (i32::from(pointer.0) - self.offset.0 - old.x).clamp(-MAX_SHIFT, MAX_SHIFT);
+        let dy = (i32::from(pointer.1) - self.offset.1 - old.y).clamp(-MAX_SHIFT, MAX_SHIFT);
         if dx == 0 && dy == 0 {
             return None;
         }
@@ -264,6 +286,8 @@ mod tests {
         // A variable-speed circle crosses both canvas edges and the
         // projection limit. A saturated coordinate must never spring back.
         let mut out = Vec::with_capacity(size.pixels().unwrap() * 4);
+        let redraw = press.redraw_bounds(&d).unwrap();
+        assert_eq!(redraw, Size { w: 182, h: 168 }.full());
         let addr = out.as_ptr();
         for step in 0..128 {
             let phase = f64::from(step) * std::f64::consts::TAU / 128.0;
@@ -276,6 +300,7 @@ mod tests {
             assert_eq!(d.present_scene_into(&next, &mut out), Some(size));
             assert_eq!(out.as_ptr(), addr);
             let clip = next[0].clip[0];
+            assert_eq!(crate::damage::clip_rect_i64(redraw, clip), Some(clip));
             let idx = offset(clip.x as usize, clip.y as usize);
             assert_eq!(out[idx], 12);
         }

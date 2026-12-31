@@ -44,6 +44,7 @@ const HOOK_KEY: u32 = WM_APP + 10;
 const SIZE_SETTLED: usize = 62;
 const RETRY_PAINT: usize = 63;
 const MOVE_EXPIRES: usize = 64;
+const MOVE_REPAINT: usize = 65;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PaintState {
@@ -247,6 +248,8 @@ struct Window {
     anchor: Cell<Option<Anchor>>,
     pointer: Cell<(u16, u16)>,
     projecting: Cell<bool>,
+    move_bounds: Cell<Option<RECT>>,
+    move_repaint_pending: Cell<bool>,
     wheel: Cell<i32>,
     hwheel: Cell<i32>,
     cursor: cursor::Pointer,
@@ -1077,9 +1080,15 @@ impl Window {
                                 .is_some_and(|(_, _, at)| at.elapsed() < MAX_AGE)
                         }))
                 {
-                    // SAFETY: Windows combines these requests at the next paint.
+                    // SAFETY: InvalidateRect copies the client coordinates.
+                    // The paint handler adds the latest confirmed bounds.
+                    let previous = self.move_bounds.get();
                     unsafe {
-                        InvalidateRect(hwnd, null(), 0);
+                        InvalidateRect(
+                            hwnd,
+                            previous.as_ref().map_or(null(), std::ptr::from_ref),
+                            0,
+                        );
                     }
                 }
             }
@@ -1203,6 +1212,12 @@ impl Window {
     }
 
     fn paint(&self, hwnd: HWND) {
+        if self.move_repaint_pending.replace(false) {
+            // SAFETY: this window owns the one-shot redraw request.
+            unsafe {
+                KillTimer(hwnd, MOVE_REPAINT);
+            }
+        }
         // Drain any frames already committed into `shared.damage` before
         // BeginPaint so `scaled_dirty` and `ps.rcPaint` match `active_desktop`.
         self.invalidate_updates(hwnd);
@@ -1227,14 +1242,40 @@ impl Window {
                 }
             }
         }
+        let active_desktop = ffi::lock_unpoison(&self.shared.active_desktop).clone();
         let was_projecting = self.projecting.replace(hint.is_some());
         let recompose = was_projecting || hint.is_some();
         if recompose {
             self.scaled.borrow_mut().clear();
             *self.scaled_dirty.borrow_mut() = None;
-            // SAFETY: request a full viewport before BeginPaint clips the DC.
+            // Native GDI needs only the old and new motion ranges, plus
+            // any unrelated damage already invalidated by the receiver.
+            // Scaled caches, GPU transitions and expiry get a full redraw.
+            let bounds = hint.and_then(|(a, _)| {
+                let v = self.viewport(hwnd)?;
+                if !self.dirty.get() || !unscaled(v) || self.renderer.borrow().is_ready() {
+                    return None;
+                }
+                let guard = active_desktop.try_read().ok()?;
+                let r = a.redraw_bounds(&guard)?;
+                Some(RECT {
+                    left: v.left + r.x,
+                    top: v.top + r.y,
+                    right: v.left + r.x + r.size.w as i32,
+                    bottom: v.top + r.y + r.size.h as i32,
+                })
+            });
+            let previous = self.move_bounds.replace(bounds);
+            // SAFETY: client coordinates copied synchronously before BeginPaint.
             unsafe {
-                InvalidateRect(hwnd, null(), 0);
+                if let (Some(old), Some(new)) = (previous, bounds)
+                    && InvalidateRect(hwnd, &old, 0) != 0
+                    && InvalidateRect(hwnd, &new, 0) != 0
+                {
+                    // Both positions are covered by the update region.
+                } else {
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
         }
         // A receiver commit can race BeginPaint. Read its matching hint
@@ -1248,7 +1289,6 @@ impl Window {
         let mut drawn = None;
         let mut presented = None;
         let mut paint_failed = false;
-        let active_desktop = ffi::lock_unpoison(&self.shared.active_desktop).clone();
         // SAFETY: BeginPaint and EndPaint are paired on WM_PAINT. We hold the
         // Desktop RwLock read guard only long enough to copy/resample the visible
         // viewport rectangle and drop it before invoking GDI.
@@ -1277,6 +1317,7 @@ impl Window {
                     let mut have_frame = false;
                     let mut frame_no = 0u64;
                     let mut unscaled_rect = None;
+                    let mut native_stride = None;
                     let mut scaled_ready = false;
                     let mut d3d_drawn = None;
 
@@ -1574,8 +1615,8 @@ impl Window {
                             let stamp = guard.stamp();
                             let rev = guard.visible_revision();
                             if let Some(scene) = project(&guard) {
-                                // A projected native viewport is already a full redraw.
-                                // Compose directly into the reusable DIB transfer buffer.
+                                // Compose directly into the reusable DIB. Its scanlines
+                                // span the desktop, even when GDI only needs a subrange.
                                 if unscaled(v)
                                     && vp_w == v.width
                                     && vp_h == v.height
@@ -1585,7 +1626,11 @@ impl Window {
                                     if let Some(size) = guard.present_scene_into(&scene, &mut buf) {
                                         have_frame = true;
                                         frame_no = stamp.frame;
-                                        unscaled_rect = Some(size.full());
+                                        unscaled_rect = Some(
+                                            source_clip(v, p.left, p.top, p.right, p.bottom)
+                                                .unwrap_or(size.full()),
+                                        );
+                                        native_stride = Some(size.w);
                                     }
                                 } else if let Some((size, pixels)) = guard.present_scene(&scene) {
                                     handle_gdi_frame(size, &pixels, stamp, rev);
@@ -1639,10 +1684,15 @@ impl Window {
                             }
                         };
                         if let Some(rect) = unscaled_rect {
+                            let (stride, start, src_x) = match native_stride {
+                                Some(w) => (w, rect.y as usize * w as usize * 4, rect.x),
+                                None => (rect.size.w, 0, 0),
+                            };
+                            let end = start + rect.size.h as usize * stride as usize * 4;
                             draw(gdi::Dib {
-                                pixels: &self.paint_buf.borrow(),
-                                stride_px: rect.size.w as i32,
-                                src_x: 0,
+                                pixels: &self.paint_buf.borrow()[start..end],
+                                stride_px: stride as i32,
+                                src_x,
                                 dst: Rect {
                                     x: v.left + rect.x,
                                     y: v.top + rect.y,
@@ -1961,9 +2011,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     0
                 }
+                WM_TIMER if wp == MOVE_REPAINT => {
+                    KillTimer(hwnd, MOVE_REPAINT);
+                    if w.move_repaint_pending.replace(false) {
+                        w.invalidate_updates(hwnd);
+                    }
+                    0
+                }
                 FRAME_READY => {
                     w.shared.wake_pending.store(false, Ordering::Release);
-                    w.invalidate_updates(hwnd);
+                    // While projecting in native GDI, a pointer paint already
+                    // drains the latest desktop damage. Coalesce the matching
+                    // network redraw with it. Arm once so the first stationary
+                    // update still paints even if no more mouse events arrive.
+                    if w.move_bounds.get().is_some()
+                        && w.anchor.get().is_some()
+                        && w.shared.damage.try_lock().is_ok_and(|d| {
+                            d.interactive
+                                .is_some_and(|(_, _, at)| at.elapsed() < MAX_AGE)
+                        })
+                        && (w.move_repaint_pending.get()
+                            || SetTimer(hwnd, MOVE_REPAINT, 10, None) != 0)
+                    {
+                        w.move_repaint_pending.set(true);
+                    } else {
+                        w.invalidate_updates(hwnd);
+                    }
                     0
                 }
                 WM_SIZE => {
@@ -2905,6 +2978,8 @@ pub fn open(
         anchor: Cell::new(None),
         pointer: Cell::new((0, 0)),
         projecting: Cell::new(false),
+        move_bounds: Cell::new(None),
+        move_repaint_pending: Cell::new(false),
         wheel: Cell::new(0),
         hwheel: Cell::new(0),
         cursor: cursor::Pointer::default(),
