@@ -39,11 +39,14 @@ struct View<'a> {
 impl View<'_> {
     // Look for a changed, non-flat run in each of a bounded number of
     // scanlines. A pattern with too many possible origins gets no vote.
+    // Horizontal scans are row-contiguous; vertical scans collect anchors
+    // first and sweep `old` top-to-bottom once to avoid repeated column
+    // stride DTLB misses.
     fn vote(&self, vertical: bool, wide: bool) -> [(u8, i32); ALTERNATIVES] {
-        let (width, height, old_step, new_step) = if vertical {
-            (self.h, self.w, self.stride, self.w)
+        let (width, height) = if vertical {
+            (self.h, self.w)
         } else {
-            (self.w, self.h, 1, 1)
+            (self.w, self.h)
         };
         let radius = if wide {
             LAYER_SHIFT.min(width * 3 / 4)
@@ -52,44 +55,130 @@ impl View<'_> {
         };
         let mut storage = [0u8; LAYER_SHIFT * 2 + 1];
         let votes = &mut storage[..radius * 2 + 1];
-        for i in 0..LINES {
-            let line = (2 * i + 1) * height / (2 * LINES);
-            let (old_offset, new_offset) = if vertical {
-                (line, line)
-            } else {
-                (line * self.stride, line * self.w)
-            };
-            let old = &self.old[old_offset..];
-            let new = &self.new[new_offset..];
-            let length = width - 7;
-            let start = length / 6 + (i * 17 % LINES) * (length * 2 / 3) / LINES;
-            let Some(pos) = (start..(start + 128).min(length)).find(|&k| {
-                new[k * new_step] != new[(k + 1) * new_step]
-                    && (new[k * new_step] != old[k * old_step]
-                        || new[(k + 1) * new_step] != old[(k + 1) * old_step])
-            }) else {
-                continue;
-            };
-            let pattern = &new[pos * new_step..];
-            let mut hits = [0; 8];
-            let mut n = 0;
-            for j in pos.saturating_sub(radius)..(pos + radius + 1).min(length) {
-                let p = &old[j * old_step..];
-                if p[0] != pattern[0]
-                    || p[old_step] != pattern[new_step]
-                    || !(2..8).all(|k| p[k * old_step] == pattern[k * new_step])
-                {
-                    continue;
-                }
-                if n == hits.len() {
-                    n = 0;
-                    break;
-                }
-                hits[n] = j + radius - pos;
-                n += 1;
+        let length = width - 7;
+        if vertical {
+            struct VAnchor {
+                col: usize,
+                pos: usize,
+                j_lo: usize,
+                j_hi: usize,
+                pat: [[u8; 4]; 8],
+                hits: [usize; 8],
+                n: u8,
+                overflowed: bool,
             }
-            for &index in &hits[..n] {
-                votes[index] += 1;
+            let mut anchors: Vec<VAnchor> = Vec::with_capacity(LINES);
+            let mut min_j_lo = usize::MAX;
+            let mut max_j_hi = 0usize;
+            for i in 0..LINES {
+                let col = (2 * i + 1) * height / (2 * LINES);
+                let start = length / 6 + (i * 17 % LINES) * (length * 2 / 3) / LINES;
+                let Some(pos) = (start..(start + 128).min(length)).find(|&k| {
+                    let nk0 = self.new[k * self.w + col];
+                    let nk1 = self.new[(k + 1) * self.w + col];
+                    nk0 != nk1
+                        && (nk0 != self.old[k * self.stride + col]
+                            || nk1 != self.old[(k + 1) * self.stride + col])
+                }) else {
+                    continue;
+                };
+                let pat = [
+                    self.new[pos * self.w + col],
+                    self.new[(pos + 1) * self.w + col],
+                    self.new[(pos + 2) * self.w + col],
+                    self.new[(pos + 3) * self.w + col],
+                    self.new[(pos + 4) * self.w + col],
+                    self.new[(pos + 5) * self.w + col],
+                    self.new[(pos + 6) * self.w + col],
+                    self.new[(pos + 7) * self.w + col],
+                ];
+                let j_lo = pos.saturating_sub(radius);
+                let j_hi = (pos + radius + 1).min(length);
+                min_j_lo = min_j_lo.min(j_lo);
+                max_j_hi = max_j_hi.max(j_hi);
+                anchors.push(VAnchor {
+                    col,
+                    pos,
+                    j_lo,
+                    j_hi,
+                    pat,
+                    hits: [0; 8],
+                    n: 0,
+                    overflowed: false,
+                });
+            }
+            if !anchors.is_empty() {
+                for j in min_j_lo..max_j_hi {
+                    let row0 = &self.old[j * self.stride..];
+                    for a in &mut anchors {
+                        if a.overflowed || j < a.j_lo || j >= a.j_hi {
+                            continue;
+                        }
+                        if row0[a.col] != a.pat[0] {
+                            continue;
+                        }
+                        if self.old[(j + 1) * self.stride + a.col] != a.pat[1] {
+                            continue;
+                        }
+                        if !(2..8).all(|k| self.old[(j + k) * self.stride + a.col] == a.pat[k]) {
+                            continue;
+                        }
+                        if usize::from(a.n) == a.hits.len() {
+                            a.n = 0;
+                            a.overflowed = true;
+                            continue;
+                        }
+                        a.hits[usize::from(a.n)] = j + radius - a.pos;
+                        a.n += 1;
+                    }
+                }
+                for a in &anchors {
+                    if !a.overflowed {
+                        for &index in &a.hits[..usize::from(a.n)] {
+                            votes[index] += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..LINES {
+                let line = (2 * i + 1) * height / (2 * LINES);
+                let old = &self.old[line * self.stride..];
+                let new = &self.new[line * self.w..];
+                let start = length / 6 + (i * 17 % LINES) * (length * 2 / 3) / LINES;
+                let Some(pos) = (start..(start + 128).min(length)).find(|&k| {
+                    new[k] != new[k + 1] && (new[k] != old[k] || new[k + 1] != old[k + 1])
+                }) else {
+                    continue;
+                };
+                let pat = &new[pos..pos + 8];
+                let p0 = pat[0];
+                let p1 = pat[1];
+                let pat_tail = pat[2..8].as_flattened();
+                let mut hits = [0; 8];
+                let mut n = 0;
+                let j_lo = pos.saturating_sub(radius);
+                let j_hi = (pos + radius + 1).min(length);
+                let mut cur = j_lo;
+                while cur < j_hi {
+                    let Some(rel) = old[cur..j_hi].iter().position(|&px| px == p0) else {
+                        break;
+                    };
+                    let j = cur + rel;
+                    cur = j + 1;
+                    if old[j + 1] != p1 || old[j + 2..j + 8].as_flattened() != pat_tail {
+                        continue;
+                    }
+                    if n == hits.len() {
+                        n = 0;
+                        break;
+                    }
+                    hits[n] = j + radius - pos;
+                    n += 1;
+                }
+                for &index in &hits[..n] {
+                    votes[index] += 1;
+                }
             }
         }
         let mut best = [(0, 0i32); ALTERNATIVES];
@@ -193,7 +282,7 @@ impl View<'_> {
                     let old_row = &self.old[y * self.stride..];
                     for x in (x_base..x_end).step_by(4) {
                         let p = &new_row[x..x + 8];
-                        if p == &old_row[x..x + 8] {
+                        if p.as_flattened() == old_row[x..x + 8].as_flattened() {
                             continue;
                         }
                         let transitions = (0..7).filter(|&k| p[k] != p[k + 1]).count();
@@ -259,49 +348,65 @@ impl View<'_> {
             let pat = &self.new[ny * self.w + nx..ny * self.w + nx + 8];
             let p0 = pat[0];
             let p1 = pat[1];
-            let x0 = nx.saturating_sub(radius);
-            let x1 = (nx + radius + 1).min(self.w - 7);
-            let y0 = ny.saturating_sub(radius);
-            let y1 = (ny + radius + 1).min(self.h);
+            let pat_tail = pat[2..8].as_flattened();
+            let min_oy = ny
+                .saturating_sub(radius)
+                .max(ny.saturating_sub(max_dy as usize));
+            let max_oy = (ny + radius + 1).min(self.h).min(ny + max_dy as usize + 1);
+            let xa = nx
+                .saturating_sub(radius)
+                .max(nx.saturating_sub(max_dx as usize));
+            let xb = (nx + radius + 1)
+                .min(self.w - 7)
+                .min(nx + max_dx as usize + 1);
             // Keep the 8 closest matches by Manhattan distance so repeated terminal
             // lines (e.g. 19px row height) do not discard the true short shift.
             let mut hits = [(0i32, 0i32, i32::MAX); 8];
             let mut n = 0usize;
             let mut exhausted = false;
-            for oy in y0..y1 {
+            for oy in min_oy..max_oy {
                 let dy = oy as i32 - ny as i32;
-                if dy.abs() > max_dy {
-                    continue;
-                }
                 let row = &self.old[oy * self.stride..];
                 let dy_inner = dy.unsigned_abs() as usize <= skip_inner;
-                for ox in x0..x1 {
-                    let dx = ox as i32 - nx as i32;
-                    if (dx == 0 && dy == 0)
-                        || dx.abs() > max_dx
-                        || (dy_inner && dx.unsigned_abs() as usize <= skip_inner)
-                    {
+                let segs: [(usize, usize); 2] = if dy_inner {
+                    [
+                        (xa, nx.saturating_sub(skip_inner).min(xb)),
+                        ((nx + skip_inner + 1).max(xa), xb),
+                    ]
+                } else {
+                    [(xa, xb), (0, 0)]
+                };
+                for (s0, s1) in segs {
+                    if s0 >= s1 {
                         continue;
                     }
                     if *remaining_steps == 0 {
                         exhausted = true;
                         break;
                     }
-                    *remaining_steps -= 1;
-                    if row[ox] != p0 || row[ox + 1] != p1 {
-                        continue;
-                    }
-                    if row[ox + 2..ox + 8] != pat[2..8] {
-                        continue;
-                    }
-                    let dist = dx.abs() + dy.abs();
-                    if n < hits.len() {
-                        hits[n] = (dx, dy, dist);
-                        n += 1;
-                    } else if let Some(worst) = (0..hits.len()).max_by_key(|&i| hits[i].2)
-                        && dist < hits[worst].2
-                    {
-                        hits[worst] = (dx, dy, dist);
+                    let take = (s1 - s0).min(*remaining_steps);
+                    *remaining_steps -= take;
+                    let end = s0 + take;
+                    let mut cur = s0;
+                    while cur < end {
+                        let Some(rel) = row[cur..end].iter().position(|&px| px == p0) else {
+                            break;
+                        };
+                        let ox = cur + rel;
+                        cur = ox + 1;
+                        if row[ox + 1] != p1 || row[ox + 2..ox + 8].as_flattened() != pat_tail {
+                            continue;
+                        }
+                        let dx = ox as i32 - nx as i32;
+                        let dist = dx.abs() + dy.abs();
+                        if n < hits.len() {
+                            hits[n] = (dx, dy, dist);
+                            n += 1;
+                        } else if let Some(worst) = (0..hits.len()).max_by_key(|&i| hits[i].2)
+                            && dist < hits[worst].2
+                        {
+                            hits[worst] = (dx, dy, dist);
+                        }
                     }
                 }
                 if exhausted {
@@ -516,7 +621,7 @@ impl View<'_> {
         (b.top..b.bottom).all(|y| {
             let to = y * self.w + x;
             let from = (y as i32 + dy) as usize * self.stride + (x as i32 + dx) as usize;
-            self.new[to..to + w] == self.old[from..from + w]
+            self.new[to..to + w].as_flattened() == self.old[from..from + w].as_flattened()
         })
     }
 }

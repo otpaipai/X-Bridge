@@ -216,3 +216,28 @@ python3 -B tests/eda_tiers.py build/eda-tiers --mbps 1000 100 10
 - `k`（`0x61` 6 块，维持 3 带）：`serialize_image_us` P50 `4.34 → 4.32`；`XEDA` 解码 P50 `4.93 → 4.94`、P95 **`5.55 → 5.30`**（`4/6` 降）；标记可见 P50 `84.63 → 84.94`（`3/6` 降；合并各 72 键 P50 **`84.85 → 84.65`**，P95 `89.42 → 90.38`）。
 - 平移跟踪：`m` 双缓冲平移追加两对均反向，6 轮中位 `18.38 → 18.54`（绘制 `409/504 → 410/504`）；`x` 自拷贝平移绘制间隔 P50 `16.97 → 17.82`（`6/6` 升，但追加两对仅差 `+0.124 / +0.089 ms`，各轮平均间隔中位数 `18.27 → 18.22 ms`，绘制 `441/504 → 438/504`，合并帧序列化 / XEDA 仅 `+0.5 / +7 µs`，暂无法归因于编解码，后续继续跟踪绘制节奏）。
 - 独立边界与差分复核：单核/八核各 `2,586` 组输入（含 21 级缩放、40 个 `k` 补丁、900 组溢出透明度边界）编码与回退逐字节一致；`8bpp` `36,312` 合法变体与 `34,908` 非法变体（含 `10,332` 行尾非法值）、`PLANAR_RCT` `3,456` 组标量参考流、分带 `1–8` 核各 60 哨兵样例与 `40,000` 组切分枚举全部通过。后续优化优先按实测占比最高的 `RAW`（`63.21%`）与 `FOUR`（`27.71%`）及捕获/规划链路推进。
+
+### W1 第六轮：`RAW` 直写追加与 `is_opaque` / `plan_us` 热路径剪枝
+
+1. **改动（零 `unsafe`、无新增依赖或常驻线程、线格式与 XEDA v3 输出逐字节不变）**：
+   - **编码与序列化（`crates/image-codec/src/{lib,encode}.rs`、`crates/protocol/src/{codec,live}.rs`）**：
+     - 新增 `EncodeAppend` 与 `encode_append(..., out, max_payload)` 直接向帧缓冲 `frame_buf` 追加 XEDA v3 负载（失败、`NotSmaller` 或 `OverLimit` 时原地回退 `out.truncate(base)`，且保持 `limit` 优先于 `max_payload`）；移除 `LiveCodecScratch::tile_buf` 与每帧整帧二次拷贝（密集 `Z` 省去约 `7.95 MB` `tile_buf → frame_buf` 拷贝与额外大缓冲留存）。
+     - `is_opaque` 改为 16 像素（`64 B`）双独立 `u32` AND 累加器 + 块级早退；`Tile::encode` 的不透明 `RAW` 路径按 4 行（`768 B`）批写 `out`（`64×64` 瓦片 `extend_from_slice` 由 64 次降至 16 次）；`is_smooth_for_rct` 增加精确上下界早退；`alpha_differs` 改为 `u32` 掩码归约。
+   - **规划段 `plan_us`（`crates/raster/src/{lib,delta}.rs`、`crates/raster/src/delta/motion.rs`）**：
+     - `Layer::put` 与 `Surface::put` 增加全宽连续拷贝快路径；引入内部 `OpRef` 与 `apply_observing_mut`，当整层/整屏补丁被替换且长度与容量严格匹配时执行 `O(1)` `std::mem::swap` 接管缓冲（跳过 `14.6 MB` shadow 复制且不膨胀内部缓冲容量）。
+     - `motion.rs` 将 `View::matches` 及 8 像素块比较切至 `.as_flattened()` 以触发字节级 `memcmp`；垂直 `vote` 改为行主序单次扫描（收集最多 24 个锚点后自上而下扫一遍 `old`，降低跨行 DTLB 失配）；水平 `vote` 与 `search_ring_2d` 预裁剪坐标边界并按 `position` 扫描连续行切片，保持搜索结果与步数扣减逐位一致。
+2. **新增回归测试**：
+   - `crates/image-codec/tests/tiles.rs`：`encode_append_preserves_prefix_and_handles_limits_and_smooth_early_exit`（覆盖串并行 `Written` / `NotSmaller` / `OverLimit` 前缀保护、错误恢复与混合梯度/噪声早退往返）。
+   - `crates/protocol/tests/live.rs`：`direct_append_xeda_roundtrips_patch_fallback_scroll_layer_and_preview`（覆盖 `Patch` `tag=10 → tag=5` 回退、`Scroll`、`UpdateLayer`、`PreviewPatch`）。
+   - `crates/raster/src/delta.rs`：`full_layer_swap_preserves_same_frame_followup_ops_and_layer_capacity`（同帧后续 `CopyLayer` / `GlyphRun` / 局部 `UpdateLayer` 像素等价与超大容量不膨胀校验）及 `vertical_pan_diagonal_and_noise_equivalence`。
+3. **验证与合成图复测（CPU `8–15`，`--compression lz4`、`XB_FAST_LAYER_READ=1`、`XB_LZ4_FINE_BLOCKS=1`、`strict-lossless`）**：
+   - `cargo fmt --all --check`、`git diff --check`、LF 行尾校验、单核 `taskset -c 8` release `xb-image-codec`（10 过 1 忽略）、Linux/Windows Clippy（`-D warnings`）、`make all windows`、`eda_latency_checks.py`（6/6）、`XB_LAYERS=0 capture_stats.py`（4/4）通过。全工作区 `cargo test --workspace --locked` 其余全部通过（`xb-server` 既有 `profile_cleanup_drops_after_group_exits` 并发偶发 1 次，单独复跑 0.06s 通过）。
+   - Linux 微基准（`bench_xeda_eda_patches`）：`k-like-9c` `1.63 / 0.98 ms`、`k-like-48c` `1.57 / 0.80 ms`、`k-dense-mix` `2.38 / 1.27 ms`（`90 ms` 节拍 `dec P50=1.64 ms`）、`z-like-9c` `3.09 / 1.12 ms`、`z-like-48c` `3.30 / 0.97 ms`、`z-dense-mix` `7.34 / 1.48 ms`（`42 ms` 节拍 `dec P50=3.38 ms`）。
+   - 合成图端到端两轮（`r6-1 / r6-2`，停稳像素一致、`invalid=0`、`spikes=0`、`Z raw=1,854,842 B` 逐字节一致）：
+
+| 组别 | `m` `plan_us` P50/P95 (`pi` / 帧) | `x` `plan_us` P50/P95 (`pi` / 帧) | `Z` `plan_us` P50/P95 | `Z` `serialize` P50/P95 | `Z` `xeda_us` P50/P95 (`pi` / 帧) | `k` `plan_us` / 可见 P50 |
+|---|---:|---:|---:|---:|---:|---:|
+| `r6-1` | **6.76 / 9.89** (`16.76` / 76) | **5.94 / 9.32** (`16.75` / 78) | **8.38 / 10.86** | 8.02 / 12.05 | 9.24 / 10.72 (`45.86` / 39) | 10.81 / 65.38 |
+| `r6-2` | **6.82 / 9.97** (`17.21` / 70) | **5.72 / 9.47** (`16.33` / 79) | **8.29 / 10.31** | 8.62 / 11.33 | 9.72 / 13.30 (`42.44` / 40) | 10.41 / 65.60 |
+
+对比上一轮合成图（`Z plan_us` 约 `10.08 / 14.50 ms`、`x plan_us` 约 `6.36 / 10.68 ms`），`Z` 的 `plan_us` P50 下降约 **`17%`**、P95 下降约 **`25%–29%`**。直写追加在真实密集 `Z`（`RAW 63.21%`、`raw ≈ 7.95 MB`）上的净收益待 Astra 于 CPU `0–7` 复核确认。

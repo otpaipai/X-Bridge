@@ -138,6 +138,17 @@ pub fn encode_with_scratch(
     }
 }
 
+/// Result of [`encode_append`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeAppend {
+    /// Appended `usize` XEDA v3 bytes (`len + 4 < bgra.len()` and `len <= max_payload`).
+    Written(usize),
+    /// Candidate did not beat raw (`len + 4 >= bgra.len()`); `out` restored to pre-call length.
+    NotSmaller,
+    /// Candidate beat raw (`len + 4 < bgra.len()`) but `len > max_payload`; `out` restored to pre-call length.
+    OverLimit,
+}
+
 /// Encode into caller-owned `out`, reusing both `scratch` and `out`.
 /// Returns `Ok(true)` when `out` holds a strictly smaller XEDA v3 payload
 /// (`out.len() + 4 < bgra.len()`), or `Ok(false)` with `out` cleared.
@@ -149,6 +160,26 @@ pub fn encode_into(
     out: &mut Vec<u8>,
 ) -> Result<bool> {
     out.clear();
+    Ok(matches!(
+        encode_append(width, height, bgra, scratch, out, usize::MAX)?,
+        EncodeAppend::Written(_)
+    ))
+}
+
+/// Append a strictly smaller XEDA v3 payload directly onto `out` without an
+/// intermediate frame copy. Always restores `out` to its pre-call length when
+/// returning `Ok(EncodeAppend::NotSmaller)`, `Ok(EncodeAppend::OverLimit)`, or `Err(_)`.
+/// `limit` (`len + 4 < bgra.len()`) is checked before `max_payload` so precedence
+/// matches calling [`encode_into`] followed by a payload-size check.
+pub fn encode_append(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    scratch: &mut EncoderScratch,
+    out: &mut Vec<u8>,
+    max_payload: usize,
+) -> Result<EncodeAppend> {
+    let base = out.len();
     let g = Geometry::new(width, height)?;
     if bgra.len() != g.count() * 4 {
         return Err(Error::Length);
@@ -156,6 +187,9 @@ pub fn encode_into(
     let input = bgra.as_chunks::<4>().0;
     let total_tiles = g.tile_count();
     let limit = bgra.len().saturating_sub(4);
+    if HEADER_LEN >= limit {
+        return Ok(EncodeAppend::NotSmaller);
+    }
 
     if g.count() >= PARALLEL_PIXELS && total_tiles >= MIN_PARALLEL_TILES {
         let threads = std::thread::available_parallelism()
@@ -163,22 +197,31 @@ pub fn encode_into(
             .min(MAX_THREADS)
             .min(total_tiles / 8);
         if threads >= 2 {
-            return encode_parallel(g, input, limit, threads, scratch, out);
+            return encode_parallel(g, input, limit, threads, scratch, out, max_payload);
         }
     }
 
-    out.reserve((bgra.len() / 8).clamp(64, 1024 * 1024));
+    out.reserve(
+        (bgra.len() / 8)
+            .clamp(64, 1024 * 1024)
+            .min(max_payload.saturating_add(64)),
+    );
     out.extend_from_slice(&g.header());
     for ty in 0..g.tiles_y {
         for tx in 0..g.tiles_x {
             g.tile_at(tx, ty).encode(input, &mut scratch.tile, out);
-            if out.len() >= limit {
-                out.clear();
-                return Ok(false);
+            if out.len() - base >= limit {
+                out.truncate(base);
+                return Ok(EncodeAppend::NotSmaller);
             }
         }
     }
-    Ok(true)
+    let written = out.len() - base;
+    if written > max_payload {
+        out.truncate(base);
+        return Ok(EncodeAppend::OverLimit);
+    }
+    Ok(EncodeAppend::Written(written))
 }
 
 fn encode_parallel(
@@ -188,7 +231,8 @@ fn encode_parallel(
     threads: usize,
     scratch: &mut EncoderScratch,
     out: &mut Vec<u8>,
-) -> Result<bool> {
+    max_payload: usize,
+) -> Result<EncodeAppend> {
     // Fixed partition order: each tile row `ty` (or flat chunk when `tiles_y == 1`)
     // writes into its own deterministic slot and is concatenated in row-major order.
     // Interleaved worker assignment balances heavy/light bands across cores.
@@ -290,18 +334,21 @@ fn encode_parallel(
     };
 
     if aborted {
-        return Ok(false);
+        return Ok(EncodeAppend::NotSmaller);
     }
     let total_len = HEADER_LEN + chunk_slice.iter().map(Vec::len).sum::<usize>();
     if total_len >= limit {
-        return Ok(false);
+        return Ok(EncodeAppend::NotSmaller);
+    }
+    if total_len > max_payload {
+        return Ok(EncodeAppend::OverLimit);
     }
     out.reserve(total_len);
     out.extend_from_slice(&g.header());
     for buf in chunk_slice.iter() {
         out.extend_from_slice(buf);
     }
-    Ok(true)
+    Ok(EncodeAppend::Written(total_len))
 }
 
 impl Tile {
@@ -521,10 +568,27 @@ impl Tile {
                 out.extend_from_slice(input[row].as_flattened());
             }
         } else if self.w == TILE {
-            let mut row_bgr = [0u8; TILE * 3];
-            for row in self.rows() {
-                pack_bgra_to_bgr(&input[row], &mut row_bgr);
-                out.extend_from_slice(&row_bgr);
+            let mut block_bgr = [0u8; TILE * 3 * 4];
+            let mut dy = 0usize;
+            while dy + 4 <= self.h {
+                for r in 0..4 {
+                    let row_start = self.first + (dy + r) * self.stride;
+                    pack_bgra_to_bgr(
+                        &input[row_start..row_start + TILE],
+                        &mut block_bgr[r * TILE * 3..(r + 1) * TILE * 3],
+                    );
+                }
+                out.extend_from_slice(&block_bgr);
+                dy += 4;
+            }
+            while dy < self.h {
+                let row_start = self.first + dy * self.stride;
+                pack_bgra_to_bgr(
+                    &input[row_start..row_start + TILE],
+                    &mut block_bgr[..TILE * 3],
+                );
+                out.extend_from_slice(&block_bgr[..TILE * 3]);
+                dy += 1;
             }
         } else {
             let out_len = self.w * 3;
@@ -549,6 +613,14 @@ impl Tile {
         let mut cliff = 0u32;
         let y_step = if self.h >= 16 { 4 } else { 2 };
         let x_step = if self.w >= 16 { 2 } else { 1 };
+        let y_cnt = (self.h - 1).div_ceil(y_step);
+        let x_cnt = (self.w - 1).div_ceil(x_step);
+        let final_total = (y_cnt * x_cnt) as u32;
+        if final_total == 0 {
+            return false;
+        }
+        let max_cliff = final_total / 12;
+        let min_smooth_5 = final_total * 2;
         for dy in (1..self.h).step_by(y_step) {
             let row_start = self.first + dy * self.stride;
             let prev_start = row_start - self.stride;
@@ -570,8 +642,12 @@ impl Tile {
                     cliff += 1;
                 }
             }
+            let rem = final_total - total;
+            if cliff > max_cliff || (smooth_nz + rem) * 5 < min_smooth_5 {
+                return false;
+            }
         }
-        total > 0 && smooth_nz * 5 >= total * 2 && cliff * 12 <= total
+        smooth_nz * 5 >= min_smooth_5 && cliff <= max_cliff
     }
 
     #[inline]
@@ -628,21 +704,22 @@ fn find_first_diff_pixel(slice: &[Color], first: Color) -> Option<usize> {
 /// Branchless 32-byte (8-pixel) chunked check for any alpha byte != `first_a`.
 #[inline]
 fn alpha_differs(slice: &[Color], first_a: u8) -> bool {
+    let mask_a = u32::from(first_a) << 24;
     let (chunks, tail) = slice.as_chunks::<8>();
     for chunk in chunks {
-        let mut diff = 0u8;
+        let mut diff = 0u32;
         for &p in chunk {
-            diff |= p[3] ^ first_a;
+            diff |= u32::from_le_bytes(p) ^ mask_a;
         }
-        if diff != 0 {
+        if (diff >> 24) != 0 {
             return true;
         }
     }
-    let mut diff = 0u8;
+    let mut diff = 0u32;
     for &p in tail {
-        diff |= p[3] ^ first_a;
+        diff |= u32::from_le_bytes(p) ^ mask_a;
     }
-    diff != 0
+    (diff >> 24) != 0
 }
 
 /// Branchless 32-byte-in (8 BGRA pixels) -> 24-byte-out packed BGR conversion.

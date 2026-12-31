@@ -474,6 +474,10 @@ impl Layer {
 
     fn put(&mut self, rect: Rect, src: &[u8]) {
         let first = self.at(rect.x, rect.y);
+        if rect.x == 0 && rect.size.w == self.info.size.w {
+            self.data[first..first + src.len()].copy_from_slice(src);
+            return;
+        }
         let stride = self.stride();
         let width = rect.size.w as usize * 4;
         for (i, line) in src.chunks_exact(width).enumerate() {
@@ -840,6 +844,10 @@ impl Surface {
 
     fn put(&mut self, rect: Rect, src: &[u8]) {
         let first = self.at(rect.x, rect.y);
+        if rect.x == 0 && rect.size.w == self.info.size.w {
+            self.data[first..first + src.len()].copy_from_slice(src);
+            return;
+        }
         let stride = self.stride();
         let width = rect.size.w as usize * 4;
         for (i, line) in src.chunks_exact(width).enumerate() {
@@ -1899,17 +1907,7 @@ impl Desktop {
     }
 
     pub fn apply(&mut self, f: &Frame) -> Result<Stamp> {
-        self.apply_observing(f, |_, _, _, _| {})
-    }
-
-    // The hook sees the validated source exactly at this write in the
-    // transaction. This includes all earlier scrolls and overlapping patches.
-    fn apply_observing(
-        &mut self,
-        f: &Frame,
-        mut before_patch: impl FnMut(usize, PatchTarget<'_>, Rect, &[u8]),
-    ) -> Result<Stamp> {
-        let mut tx = match self.validate(f) {
+        let tx = match self.validate(f) {
             Ok(tx) => tx,
             Err(e) => {
                 // A late message from a revoked connection must not disturb
@@ -1920,9 +1918,101 @@ impl Desktop {
                 return Err(e);
             }
         };
-        if f.base == 0 {
-            let mut root = Surface::new(tx.catalog[&0])?;
-            if let Op::Patch { bgra, .. } = &f.ops[0] {
+        let Prepared {
+            catalog,
+            new,
+            new_layers,
+            mut scratch,
+            masks,
+            touches_scene,
+            ..
+        } = tx;
+        let ops = f.ops.iter().map(OpRef::Shared);
+        self.apply_observing_inner(
+            f.stamp,
+            f.base,
+            f.size,
+            &catalog,
+            new,
+            new_layers,
+            &mut scratch,
+            &masks,
+            touches_scene,
+            ops,
+            |_, _, _, _| false,
+        )
+    }
+
+    // The hook sees the validated source exactly at this write in the
+    // transaction. This includes all earlier scrolls and overlapping patches.
+    // Returning `true` lets the caller transfer a full-surface replacement
+    // buffer into `self` with an O(1) swap when length and capacity match.
+    fn apply_observing_mut(
+        &mut self,
+        f: &mut Frame,
+        before_patch: impl FnMut(usize, PatchTarget<'_>, Rect, &[u8]) -> bool,
+    ) -> Result<Stamp> {
+        let (catalog, new, new_layers, mut scratch, owned_masks, touches_scene) = {
+            let tx = match self.validate(f) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    if f.stamp.epoch == self.stamp.epoch && f.stamp.frame > self.stamp.frame {
+                        self.invalidate();
+                    }
+                    return Err(e);
+                }
+            };
+            let owned_masks: Vec<Bitmap> = tx.masks.into_iter().cloned().collect();
+            (
+                tx.catalog,
+                tx.new,
+                tx.new_layers,
+                tx.scratch,
+                owned_masks,
+                tx.touches_scene,
+            )
+        };
+        let mask_refs: Vec<&Bitmap> = owned_masks.iter().collect();
+        let ops = f.ops.iter_mut().map(OpRef::Mut);
+        self.apply_observing_inner(
+            f.stamp,
+            f.base,
+            f.size,
+            &catalog,
+            new,
+            new_layers,
+            &mut scratch,
+            &mask_refs,
+            touches_scene,
+            ops,
+            before_patch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_observing_inner<'a>(
+        &mut self,
+        stamp: Stamp,
+        base: u64,
+        canvas: Size,
+        catalog: &BTreeMap<u32, Info>,
+        new: Vec<Surface>,
+        new_layers: Vec<Layer>,
+        scratch: &mut Vec<u8>,
+        tx_masks: &[&Bitmap],
+        touches_scene: bool,
+        ops: impl Iterator<Item = OpRef<'a>>,
+        mut before_patch: impl FnMut(usize, PatchTarget<'_>, Rect, &[u8]) -> bool,
+    ) -> Result<Stamp> {
+        let mut generation = if base == 0 { 1 } else { self.max_generation };
+        let mut created = new.into_iter();
+        let mut created_layers = new_layers.into_iter();
+        let mut ops = ops.enumerate();
+        if base == 0 {
+            let mut root = Surface::new(catalog[&0])?;
+            if let Some((_, first_op)) = ops.next()
+                && let Op::Patch { bgra, .. } = first_op.as_ref()
+            {
                 root.data.copy_from_slice(bgra);
             }
             self.surfaces.clear();
@@ -1935,14 +2025,14 @@ impl Desktop {
             self.composited_valid = false;
             self.cache_dirty.clear();
             self.pending_dirty.clear();
-            self.pending_dirty.push(f.size.full());
+            self.pending_dirty.push(canvas.full());
             self.preview_overlay.clear();
             self.layer_previews.clear();
             self.last_shift = None;
-            let mut created_layers = tx.new_layers.into_iter();
-            for op in &f.ops[1..] {
-                match op {
+            for (_, op_ref) in ops {
+                match op_ref.as_ref() {
                     Op::CreateLayer { layer, .. } => {
+                        generation = layer.generation;
                         self.layers.insert(layer.id, created_layers.next().unwrap());
                     }
                     Op::UpdateLayer { layer, rect, data } => {
@@ -1955,18 +2045,15 @@ impl Desktop {
                 }
             }
         } else {
-            let canvas = f.size;
             let mut frame_dirty = Vec::new();
-            let old_scene_snapshot = tx.touches_scene.then(|| self.scene.clone());
-            let old_layer_sizes: BTreeMap<u32, Size> = if tx.touches_scene {
+            let old_scene_snapshot = touches_scene.then(|| self.scene.clone());
+            let old_layer_sizes: BTreeMap<u32, Size> = if touches_scene {
                 self.layers.iter().map(|(&k, l)| (k, l.info.size)).collect()
             } else {
                 BTreeMap::new()
             };
-            let mut created = tx.new.into_iter();
-            let mut created_layers = tx.new_layers.into_iter();
-            for (position, op) in f.ops.iter().enumerate() {
-                match op {
+            for (position, mut op_ref) in ops {
+                match op_ref.as_ref() {
                     Op::DefineMask(_) => {}
                     Op::Mask {
                         dst,
@@ -1975,7 +2062,7 @@ impl Desktop {
                         fg,
                         bg,
                     } => {
-                        let bitmap = self.masks.resolve(&tx.masks, *index).unwrap();
+                        let bitmap = self.masks.resolve(tx_masks, *index).unwrap();
                         self.surfaces
                             .get_mut(&dst.id)
                             .unwrap()
@@ -1985,6 +2072,7 @@ impl Desktop {
                         }
                     }
                     Op::Create { dst, .. } => {
+                        generation = dst.generation;
                         self.surfaces.insert(dst.id, created.next().unwrap());
                     }
                     Op::Drop(h) => {
@@ -2038,16 +2126,29 @@ impl Desktop {
                         self.surfaces
                             .get_mut(&ROOT.id)
                             .unwrap()
-                            .scroll_patch(patch, &mut tx.scratch);
+                            .scroll_patch(patch, scratch);
                         push_dirty(&mut frame_dirty, canvas, patch.rect());
                     }
                     Op::Patch { dst, rect, bgra } => {
+                        let dst = *dst;
+                        let rect = *rect;
                         let surface = self.surfaces.get_mut(&dst.id).unwrap();
-                        if *dst == ROOT {
-                            before_patch(position, PatchTarget::Root(surface), *rect, bgra);
-                            push_dirty(&mut frame_dirty, canvas, *rect);
+                        let adopt = if dst == ROOT {
+                            push_dirty(&mut frame_dirty, canvas, rect);
+                            before_patch(position, PatchTarget::Root(surface), rect, bgra)
+                        } else {
+                            false
+                        };
+                        if adopt
+                            && let OpRef::Mut(Op::Patch { bgra: buf, .. }) = &mut op_ref
+                            && rect == surface.info.size.full()
+                            && buf.len() == surface.data.len()
+                            && buf.capacity() == surface.data.capacity()
+                        {
+                            std::mem::swap(&mut surface.data, buf);
+                        } else if let Op::Patch { bgra, .. } = op_ref.as_ref() {
+                            surface.put(rect, bgra);
                         }
-                        surface.put(*rect, bgra)
                     }
                     Op::Copy { src, dst, rects } => {
                         if src != dst {
@@ -2069,11 +2170,11 @@ impl Desktop {
                                     image.scroll(b);
                                 }
                             } else {
-                                tx.scratch.clear();
+                                scratch.clear();
                                 for &b in rects {
-                                    image.snapshot(b, &mut tx.scratch);
+                                    image.snapshot(b, scratch);
                                 }
-                                let mut bytes = tx.scratch.as_slice();
+                                let mut bytes = scratch.as_slice();
                                 for b in rects {
                                     let len = b.to.size.w as usize * b.to.size.h as usize * 4;
                                     image.put(b.to, &bytes[..len]);
@@ -2113,7 +2214,7 @@ impl Desktop {
                             if let Some((h, regions)) = self.layer_previews.get_mut(&dst.id)
                                 && *h == *dst
                             {
-                                subtract_preview_rect(regions, *clip, Some(f.stamp.frame));
+                                subtract_preview_rect(regions, *clip, Some(stamp.frame));
                                 if regions.is_empty() {
                                     self.layer_previews.remove(&dst.id);
                                 }
@@ -2130,6 +2231,7 @@ impl Desktop {
                         }
                     }
                     Op::CreateLayer { layer, .. } => {
+                        generation = layer.generation;
                         self.layers.insert(layer.id, created_layers.next().unwrap());
                     }
                     Op::UpdateLayer { layer, rect, .. }
@@ -2137,22 +2239,34 @@ impl Desktop {
                         layer,
                         blit: Blit { to: rect, .. },
                     } => {
+                        let layer = *layer;
+                        let rect = *rect;
                         let target = self.layers.get_mut(&layer.id).unwrap();
-                        match op {
+                        let adopt = match op_ref.as_ref() {
                             Op::UpdateLayer { data, .. } => {
-                                before_patch(position, PatchTarget::Layer(target), *rect, data);
-                                target.put(*rect, data);
+                                before_patch(position, PatchTarget::Layer(target), rect, data)
                             }
                             Op::CopyLayer { blit, .. } => {
                                 let stride = target.stride();
                                 move_pixels(&mut target.data, stride, *blit);
+                                false
                             }
                             _ => unreachable!(),
+                        };
+                        if adopt
+                            && let OpRef::Mut(Op::UpdateLayer { data: buf, .. }) = &mut op_ref
+                            && rect == target.info.size.full()
+                            && buf.len() == target.data.len()
+                            && buf.capacity() == target.data.capacity()
+                        {
+                            std::mem::swap(&mut target.data, buf);
+                        } else if let Op::UpdateLayer { data, .. } = op_ref.as_ref() {
+                            target.put(rect, data);
                         }
                         if let Some((h, regions)) = self.layer_previews.get_mut(&layer.id)
-                            && *h == *layer
+                            && *h == layer
                         {
-                            subtract_preview_rect(regions, *rect, Some(f.stamp.frame));
+                            subtract_preview_rect(regions, rect, Some(stamp.frame));
                             if regions.is_empty() {
                                 self.layer_previews.remove(&layer.id);
                             }
@@ -2162,9 +2276,9 @@ impl Desktop {
                             &mut frame_dirty,
                             canvas,
                             &self.scene,
-                            *layer,
+                            layer,
                             layer_size,
-                            *rect,
+                            rect,
                         );
                     }
                     Op::DropLayer(layer) => {
@@ -2203,7 +2317,7 @@ impl Desktop {
                             if let Some((h, regions)) = self.layer_previews.get_mut(&dst.id)
                                 && *h == *dst
                             {
-                                subtract_preview_rect(regions, *rect, Some(f.stamp.frame));
+                                subtract_preview_rect(regions, *rect, Some(stamp.frame));
                                 if regions.is_empty() {
                                     self.layer_previews.remove(&dst.id);
                                 }
@@ -2223,7 +2337,7 @@ impl Desktop {
             }
             if !self.preview_overlay.is_empty() {
                 for &r in &frame_dirty {
-                    subtract_preview_rect(&mut self.preview_overlay, r, Some(f.stamp.frame));
+                    subtract_preview_rect(&mut self.preview_overlay, r, Some(stamp.frame));
                 }
             }
             if let Some(old_scene) = old_scene_snapshot {
@@ -2251,13 +2365,28 @@ impl Desktop {
         }
         // An old slot can still be read by the last command in this frame.
         // Validation already checked every definition and its row budget.
-        for bitmap in tx.masks {
+        for &bitmap in tx_masks {
             self.masks.remember(bitmap).expect("validated bitmap");
         }
-        self.max_generation = tx.generation;
+        self.max_generation = generation;
         self.needs_reset = false;
-        self.stamp = f.stamp;
+        self.stamp = stamp;
         self.visible_revision = self.visible_revision.wrapping_add(1);
         Ok(self.stamp)
+    }
+}
+
+enum OpRef<'a> {
+    Shared(&'a Op),
+    Mut(&'a mut Op),
+}
+
+impl OpRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Op {
+        match self {
+            OpRef::Shared(op) => op,
+            OpRef::Mut(op) => op,
+        }
     }
 }

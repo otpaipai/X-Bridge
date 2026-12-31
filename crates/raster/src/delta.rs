@@ -172,18 +172,19 @@ fn push_shift(shifts: &mut Vec<(i32, i32)>, shift: (i32, i32)) {
 }
 
 fn initial_shifts(
-    f: &Frame,
+    ops: &[Op],
+    size: Size,
     window: Option<(i32, i32)>,
     previous: Option<(i32, i32)>,
 ) -> Vec<(i32, i32)> {
     let mut shifts = Vec::new();
     if let Some((dx, dy)) = window
-        && dx.unsigned_abs() < f.size.w
-        && dy.unsigned_abs() < f.size.h
+        && dx.unsigned_abs() < size.w
+        && dy.unsigned_abs() < size.h
     {
         push_shift(&mut shifts, (dx, dy));
     }
-    for op in &f.ops {
+    for op in ops {
         if let Op::Copy {
             src: ROOT,
             dst: ROOT,
@@ -272,11 +273,15 @@ impl Desktop {
             };
             available = available.saturating_sub(cost);
         }
-        let mut replacements = vec![];
-        // Wait for apply_observing to validate all coordinates before
-        // subtracting them. Frames without root patches need no hints.
-        let mut hints = None;
+        let mut replacements: Vec<(usize, Vec<Op>)> = vec![];
+        let base = f.base;
+        let frame_size = f.size;
         let previous_shift = self.last_shift;
+        let mut hints = if translate && base != 0 {
+            Some(initial_shifts(&f.ops, frame_size, shift, previous_shift))
+        } else {
+            None
+        };
         let mut verified_shift: Option<(i32, i32)> = None;
         let mut remaining_2d_steps = motion::BUDGET_2D_STEPS;
         let kept_bytes = |bands: &[Band]| -> usize {
@@ -299,10 +304,10 @@ impl Desktop {
                 push_shift(shifts, s);
             }
         };
-        self.apply_observing(f, |pos, target, rect, bgra| {
+        self.apply_observing_mut(f, |pos, target, rect, bgra| {
             let surface = match target {
                 PatchTarget::Root(s) => s,
-                PatchTarget::Layer(_) if !layer_copy || f.base == 0 => return,
+                PatchTarget::Layer(_) if !layer_copy || base == 0 => return false,
                 PatchTarget::Layer(layer) => {
                     stats.inspected += bgra.len() / 4;
                     if let Some(Plan::Areas(blits, bands)) = motion::layer_plan(
@@ -318,23 +323,34 @@ impl Desktop {
                         stats.omitted += (bgra.len() - kept_bytes(&bands)) / 4;
                         stats.fragments += parts;
                         available = available + 1 - parts;
+                        let layer_handle = layer.info.handle;
                         let plan = Plan::Areas(blits, bands);
-                        record_shift(
-                            hints.get_or_insert_with(|| initial_shifts(f, shift, previous_shift)),
-                            &plan,
-                        );
-                        replacements.push((pos, plan));
+                        record_shift(hints.get_or_insert_with(Vec::new), &plan);
+                        let Plan::Areas(blits, bands) = plan else {
+                            unreachable!()
+                        };
+                        let mut out_ops = Vec::with_capacity(blits.len() + bands.len());
+                        out_ops.extend(blits.into_iter().map(|blit| Op::CopyLayer {
+                            layer: layer_handle,
+                            blit,
+                        }));
+                        for band in bands {
+                            let Op::Patch { rect, bgra, .. } = crop(rect, bgra, band) else {
+                                unreachable!()
+                            };
+                            out_ops.push(Op::UpdateLayer {
+                                layer: layer_handle,
+                                rect,
+                                data: bgra,
+                            });
+                        }
+                        replacements.push((pos, out_ops));
+                        return true;
                     }
-                    return;
+                    return false;
                 }
             };
-            let frame_shifts = hints.get_or_insert_with(|| {
-                if translate {
-                    initial_shifts(f, shift, previous_shift)
-                } else {
-                    Vec::new()
-                }
-            });
+            let frame_shifts = hints.get_or_insert_with(Vec::new);
             stats.inspected += bgra.len() / 4;
             let budget = available + 1;
             let replacement = if let Some(bands) = plan(surface, rect, bgra, budget) {
@@ -436,11 +452,11 @@ impl Desktop {
                         &mut remaining_2d_steps,
                     )
                 }) else {
-                    return;
+                    return false;
                 };
                 parts
             } else {
-                return;
+                return false;
             };
             record_shift(frame_shifts, &replacement);
             let parts = match &replacement {
@@ -458,7 +474,39 @@ impl Desktop {
             stats.unchanged += usize::from(parts == 0);
             stats.fragments += parts;
             available = budget - parts;
-            replacements.push((pos, replacement));
+            let out_ops = match replacement {
+                Plan::Sparse(patch) => vec![Op::Scroll(patch)],
+                Plan::Trimmed(sub_rect, copies, sub_bgra, bands) => {
+                    let mut v = Vec::with_capacity(usize::from(!copies.is_empty()) + bands.len());
+                    if !copies.is_empty() {
+                        v.push(Op::Copy {
+                            src: ROOT,
+                            dst: ROOT,
+                            rects: copies,
+                        });
+                    }
+                    v.extend(
+                        bands
+                            .into_iter()
+                            .map(|band| crop(sub_rect, &sub_bgra, band)),
+                    );
+                    v
+                }
+                Plan::Areas(copies, bands) => {
+                    let mut v = Vec::with_capacity(usize::from(!copies.is_empty()) + bands.len());
+                    if !copies.is_empty() {
+                        v.push(Op::Copy {
+                            src: ROOT,
+                            dst: ROOT,
+                            rects: copies,
+                        });
+                    }
+                    v.extend(bands.into_iter().map(|band| crop(rect, bgra, band)));
+                    v
+                }
+            };
+            replacements.push((pos, out_ops));
+            true
         })?;
         if !replacements.is_empty() {
             let ops = std::mem::take(&mut f.ops);
@@ -466,76 +514,21 @@ impl Desktop {
             let mut plans = replacements.into_iter().peekable();
             for (index, op) in ops.into_iter().enumerate() {
                 if plans.peek().is_some_and(|(i, ..)| *i == index) {
-                    let (_, replacement) = plans.next().unwrap();
-                    if let Op::UpdateLayer { layer, rect, data } = op {
-                        let Plan::Areas(blits, bands) = replacement else {
-                            unreachable!()
-                        };
-                        f.ops
-                            .extend(blits.into_iter().map(|blit| Op::CopyLayer { layer, blit }));
-                        for band in bands {
-                            let Op::Patch { rect, bgra, .. } = crop(rect, &data, band) else {
-                                unreachable!()
-                            };
-                            f.ops.push(Op::UpdateLayer {
-                                layer,
-                                rect,
-                                data: bgra,
-                            });
+                    let (_, out_ops) = plans.next().unwrap();
+                    match op {
+                        Op::UpdateLayer { data, .. } if data.capacity() >= 64 * 1024 => {
+                            if let Some(out) = recycled.as_deref_mut() {
+                                out.push(data);
+                            }
                         }
-                        if data.capacity() >= 64 * 1024
-                            && let Some(out) = recycled.as_deref_mut()
-                        {
-                            out.push(data);
-                        }
-                        continue;
-                    }
-                    let (src_rect, src_bgra, copies, bands) = match replacement {
-                        Plan::Sparse(patch) => {
-                            f.ops.push(Op::Scroll(patch));
-                            if let Op::Patch { bgra, .. } = op
-                                && bgra.capacity() >= 64 * 1024
-                                && let Some(out) = recycled.as_deref_mut()
-                            {
+                        Op::Patch { bgra, .. } if bgra.capacity() >= 64 * 1024 => {
+                            if let Some(out) = recycled.as_deref_mut() {
                                 out.push(bgra);
                             }
-                            continue;
                         }
-                        Plan::Trimmed(sub_rect, copies, sub_bgra, bands) => {
-                            (sub_rect, Some(sub_bgra), copies, bands)
-                        }
-                        Plan::Areas(copies, bands) => (
-                            match &op {
-                                Op::Patch { rect, .. } => *rect,
-                                _ => unreachable!(),
-                            },
-                            None,
-                            copies,
-                            bands,
-                        ),
-                    };
-                    let pixels = match src_bgra.as_deref() {
-                        Some(p) => p,
-                        None => match &op {
-                            Op::Patch { bgra, .. } => bgra.as_slice(),
-                            _ => unreachable!(),
-                        },
-                    };
-                    if !copies.is_empty() {
-                        f.ops.push(Op::Copy {
-                            src: ROOT,
-                            dst: ROOT,
-                            rects: copies,
-                        });
+                        _ => {}
                     }
-                    f.ops
-                        .extend(bands.into_iter().map(|band| crop(src_rect, pixels, band)));
-                    if let Op::Patch { bgra, .. } = op
-                        && bgra.capacity() >= 64 * 1024
-                        && let Some(out) = recycled.as_deref_mut()
-                    {
-                        out.push(bgra);
-                    }
+                    f.ops.extend(out_ops);
                 } else {
                     f.ops.push(op);
                 }
@@ -817,5 +810,238 @@ mod tests {
         if let Some(ptr) = orig_ptr {
             assert!(recycled.iter().any(|b| b.as_ptr() == ptr));
         }
+    }
+
+    #[test]
+    fn full_layer_swap_preserves_same_frame_followup_ops_and_layer_capacity() {
+        let size = Size { w: 320, h: 240 };
+        let layer_size = Size { w: 256, h: 192 };
+        let layer = Handle {
+            id: 257,
+            generation: 2,
+        };
+        let root_bg = vec![255u8; size.pixels().unwrap() * 4];
+        let layer_img0 = test_window_pixels(layer_size.w, layer_size.h);
+
+        // Shift layer contents horizontally by +16px so `layer_plan` replaces full `UpdateLayer`.
+        let mut layer_img1 = vec![0u8; layer_img0.len()];
+        let stride = layer_size.w as usize * 4;
+        for y in 0..layer_size.h as usize {
+            let row = y * stride;
+            layer_img1[row..row + (layer_size.w as usize - 16) * 4]
+                .copy_from_slice(&layer_img0[row + 16 * 4..row + stride]);
+            for x in (layer_size.w as usize - 16)..layer_size.w as usize {
+                let off = row + x * 4;
+                layer_img1[off..off + 4].copy_from_slice(&[33, 66, 99, 255]);
+            }
+        }
+        // Oversized capacity buffer must NOT inflate shadow layer's internal capacity.
+        let mut oversized = Vec::with_capacity(layer_img1.len() + 65_536);
+        oversized.extend_from_slice(&layer_img1);
+        let oversized_ptr = oversized.as_ptr();
+        let partial_patch = [11u8, 22, 33, 255].repeat(32 * 32);
+
+        let glyph = AlphaGlyph {
+            index: 0,
+            width: 4,
+            height: 4,
+            subpixel: false,
+            alpha: vec![200u8; 16],
+        };
+        let make_frames = |full_buf: Vec<u8>| {
+            let f1 = Frame {
+                stamp: Stamp { epoch: 1, frame: 1 },
+                base: 0,
+                size,
+                ops: vec![
+                    Op::Patch {
+                        dst: ROOT,
+                        rect: size.full(),
+                        bgra: root_bg.clone(),
+                    },
+                    Op::CreateLayer {
+                        layer,
+                        size: layer_size,
+                        opaque: true,
+                    },
+                    Op::UpdateLayer {
+                        layer,
+                        rect: layer_size.full(),
+                        data: layer_img0.clone(),
+                    },
+                    Op::SetScene(vec![LayerPlacement {
+                        layer,
+                        x: 16,
+                        y: 16,
+                        clip: vec![],
+                        opacity: 255,
+                    }]),
+                ],
+            };
+            let f2 = Frame {
+                stamp: Stamp { epoch: 1, frame: 2 },
+                base: 1,
+                size,
+                ops: vec![
+                    Op::DefineAlphaGlyph(glyph.clone()),
+                    Op::UpdateLayer {
+                        layer,
+                        rect: layer_size.full(),
+                        data: full_buf,
+                    },
+                    Op::CopyLayer {
+                        layer,
+                        blit: Blit {
+                            sx: 0,
+                            sy: 0,
+                            to: Rect {
+                                x: 32,
+                                y: 32,
+                                size: Size { w: 48, h: 48 },
+                            },
+                        },
+                    },
+                    Op::GlyphRun {
+                        dst: layer,
+                        clip: Rect {
+                            x: 0,
+                            y: 0,
+                            size: layer_size,
+                        },
+                        fg: 0x00ff00,
+                        glyphs: vec![GlyphPlacement {
+                            index: 0,
+                            x: 10,
+                            y: 10,
+                        }],
+                    },
+                    Op::UpdateLayer {
+                        layer,
+                        rect: Rect {
+                            x: 12,
+                            y: 12,
+                            size: Size { w: 32, h: 32 },
+                        },
+                        data: partial_patch.clone(),
+                    },
+                ],
+            };
+            (f1, f2)
+        };
+
+        let mut oracle = Desktop::new(1).unwrap();
+        let mut sender = Desktop::new(1).unwrap();
+        let mut receiver = Desktop::new(1).unwrap();
+
+        let (of1, of2) = make_frames(layer_img1.clone());
+        oracle.apply(&of1).unwrap();
+        oracle.apply(&of2).unwrap();
+
+        let (mut sf1, mut sf2) = make_frames(oversized);
+        let mut recycled = Vec::new();
+        sender
+            .compact_motion_with_layers_into(&mut sf1, None, true, &mut recycled)
+            .unwrap();
+        sender
+            .compact_motion_with_layers_into(&mut sf2, None, true, &mut recycled)
+            .unwrap();
+        receiver.apply(&sf1).unwrap();
+        receiver.apply(&sf2).unwrap();
+        assert_eq!(receiver.composited_bgra(), oracle.composited_bgra());
+        assert_eq!(
+            sender.layers.get(&layer.id).unwrap().data.capacity(),
+            layer_img0.len()
+        );
+        assert!(recycled.iter().any(|b| b.as_ptr() == oversized_ptr));
+    }
+
+    #[test]
+    fn vertical_pan_diagonal_and_noise_equivalence() {
+        let size = Size { w: 640, h: 480 };
+        let img0 = test_window_pixels(size.w, size.h);
+        let stride = size.w as usize * 4;
+
+        // Vertical pan by +24px.
+        let mut v_next = vec![0u8; img0.len()];
+        let dy = 24usize;
+        for y in 0..(size.h as usize - dy) {
+            v_next[y * stride..(y + 1) * stride]
+                .copy_from_slice(&img0[(y + dy) * stride..(y + dy + 1) * stride]);
+        }
+        for y in (size.h as usize - dy)..size.h as usize {
+            for x in 0..size.w as usize {
+                let off = y * stride + x * 4;
+                v_next[off..off + 4].copy_from_slice(&[
+                    (x * 13) as u8,
+                    (y * 7) as u8,
+                    ((x ^ y) * 3) as u8,
+                    255,
+                ]);
+            }
+        }
+
+        // Pure noise (no motion match expected).
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut noise = vec![0u8; img0.len()];
+        for px in noise.as_chunks_mut::<4>().0 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *px = [(s >> 8) as u8, (s >> 16) as u8, (s >> 24) as u8, 255];
+        }
+
+        let mut oracle = Desktop::new(1).unwrap();
+        let mut sender = Desktop::new(1).unwrap();
+        let mut receiver = Desktop::new(1).unwrap();
+        let base = Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: img0.clone(),
+            }],
+        };
+        oracle.apply(&base).unwrap();
+        sender
+            .compact_motion_with_layers(&mut base.clone(), None, true)
+            .unwrap();
+        receiver.apply(&base).unwrap();
+
+        let mut f_v = Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: v_next,
+            }],
+        };
+        oracle.apply(&f_v).unwrap();
+        let mut recycled = Vec::new();
+        let st_v = sender
+            .compact_motion_with_layers_into(&mut f_v, None, true, &mut recycled)
+            .unwrap();
+        assert!(st_v.translated > 0, "expected vertical pan reuse: {st_v:?}");
+        receiver.apply(&f_v).unwrap();
+        assert_eq!(receiver.image(), oracle.image());
+
+        let mut f_n = Frame {
+            stamp: Stamp { epoch: 1, frame: 3 },
+            base: 2,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: noise,
+            }],
+        };
+        oracle.apply(&f_n).unwrap();
+        let st_n = sender
+            .compact_motion_with_layers_into(&mut f_n, None, true, &mut recycled)
+            .unwrap();
+        assert_eq!(st_n.translated, 0);
+        receiver.apply(&f_n).unwrap();
+        assert_eq!(receiver.image(), oracle.image());
     }
 }

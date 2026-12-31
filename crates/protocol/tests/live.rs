@@ -1373,3 +1373,106 @@ fn lz4_blocks_oversized_bound_frame_roundtrips_without_retaining() {
         f
     );
 }
+
+#[test]
+fn direct_append_xeda_roundtrips_patch_fallback_scroll_layer_and_preview() {
+    let size = Size { w: 256, h: 128 };
+    let layer = Handle {
+        id: 500,
+        generation: 2,
+    };
+    let solid_bgra = [0x11u8, 0x22, 0x33, 0xff].repeat(size.pixels().unwrap());
+    // Incompressible varying-alpha patch triggers tag=10 -> tag=5 fallback.
+    let mut s = 0xfeed_beef_u64;
+    let noisy_rect = Rect {
+        x: 0,
+        y: 0,
+        size: Size { w: 64, h: 64 },
+    };
+    let mut noisy_bgra = Vec::with_capacity(64 * 64 * 4);
+    for _ in 0..(64 * 64) {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        noisy_bgra.extend_from_slice(&[
+            (s >> 8) as u8,
+            (s >> 16) as u8,
+            (s >> 24) as u8,
+            (s >> 32) as u8,
+        ]);
+    }
+    let mut scroll_bgra = [0x44u8, 0x55, 0x66, 0xff].repeat(64 * 64);
+    for px in scroll_bgra.as_chunks_mut::<4>().0.iter_mut().step_by(2) {
+        *px = [0x33, 0x22, 0x11, 0xff];
+    }
+    let scroll = Scroll::new(
+        Rect {
+            x: 64,
+            y: 0,
+            size: Size { w: 64, h: 64 },
+        },
+        4,
+        0,
+        0x112233,
+        scroll_bgra,
+    )
+    .unwrap();
+    let f = Frame {
+        stamp: Stamp { epoch: 1, frame: 2 },
+        base: 1,
+        size,
+        ops: vec![
+            Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: solid_bgra,
+            },
+            Op::Patch {
+                dst: ROOT,
+                rect: noisy_rect,
+                bgra: noisy_bgra,
+            },
+            Op::Scroll(scroll),
+            Op::CreateLayer {
+                layer,
+                size: Size { w: 64, h: 64 },
+                opaque: true,
+            },
+            Op::UpdateLayer {
+                layer,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    size: Size { w: 64, h: 64 },
+                },
+                data: [0x77u8, 0x88, 0x99, 0xff].repeat(64 * 64),
+            },
+        ],
+    };
+    let mut enc = LiveCodecScratch::new();
+    let mut dec = LiveCodecScratch::new();
+    let pkt = encode_live_with_scratch(&f, true, Compression::Lz4, &mut enc).unwrap();
+    assert_eq!(decode_live_with_scratch(&pkt, &mut dec).unwrap(), f);
+
+    let prev = Frame {
+        stamp: Stamp { epoch: 1, frame: 3 },
+        base: 2,
+        size,
+        ops: vec![Op::PreviewPatch {
+            dst: ROOT,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                size: Size { w: 128, h: 64 },
+            },
+            sample_size: Size { w: 64, h: 32 },
+            data: [0xaau8, 0xbb, 0xcc, 0xff].repeat(64 * 32),
+        }],
+    };
+    let prev_pkt =
+        encode_preview_live_with_scratch(&prev, true, Compression::Lz4, &mut enc).unwrap();
+    assert_eq!(
+        decode_preview_live_with_scratch(&prev_pkt, &mut dec).unwrap(),
+        prev
+    );
+}

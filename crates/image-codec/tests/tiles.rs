@@ -1,6 +1,6 @@
 use xb_image_codec::{
-    DecoderScratch, EncoderScratch, Error, decode, decode_into, decode_into_with_scratch, encode,
-    encode_into, encode_with_scratch,
+    DecoderScratch, EncodeAppend, EncoderScratch, Error, decode, decode_into,
+    decode_into_with_scratch, encode, encode_append, encode_into, encode_with_scratch,
 };
 
 const MAGIC_V3: &[u8] = b"XEDA\x03\x00";
@@ -862,4 +862,69 @@ fn bench_xeda_eda_patches() {
             d_us[d_us.len() - 1],
         );
     }
+}
+
+#[test]
+fn encode_append_preserves_prefix_and_handles_limits_and_smooth_early_exit() {
+    let mut scratch = EncoderScratch::new();
+    let prefix = b"HEADER-PREFIX".to_vec();
+
+    // Serial (< 512x512) and parallel (>= 512x512) Written + OverLimit.
+    for (w, h) in [(64u32, 64u32), (640, 640)] {
+        let img = ui_text_like(w, h);
+        let expected = encode(w, h, &img).unwrap().unwrap();
+        let mut out = prefix.clone();
+        assert_eq!(
+            encode_append(w, h, &img, &mut scratch, &mut out, expected.len()).unwrap(),
+            EncodeAppend::Written(expected.len())
+        );
+        assert_eq!(&out[..prefix.len()], prefix.as_slice());
+        assert_eq!(&out[prefix.len()..], expected.as_slice());
+        assert_eq!(decode(w, h, &out[prefix.len()..]).unwrap(), img);
+
+        let mut out_lim = prefix.clone();
+        assert_eq!(
+            encode_append(w, h, &img, &mut scratch, &mut out_lim, expected.len() - 1).unwrap(),
+            EncodeAppend::OverLimit
+        );
+        assert_eq!(out_lim, prefix);
+    }
+
+    // NotSmaller must restore prefix and take precedence over max_payload = 0.
+    for (w, h) in [(64u32, 64u32), (512, 512)] {
+        let inc = noisy(w, h, 0x1357_2468, |_, _, s| (s >> 48) as u8);
+        let mut out = prefix.clone();
+        assert_eq!(
+            encode_append(w, h, &inc, &mut scratch, &mut out, 0).unwrap(),
+            EncodeAppend::NotSmaller
+        );
+        assert_eq!(out, prefix);
+    }
+
+    // Mixed smooth gradient + cliff/noise tiles roundtrip cleanly with early-exit RCT heuristic.
+    let mut mixed = gradient(256, 256, |_, _| 255);
+    let noise = noisy(256, 256, 0x9999_aaaa, |_, _, _| 255);
+    for y in 0..256usize {
+        for x in 128..256usize {
+            let off = (y * 256 + x) * 4;
+            mixed[off..off + 4].copy_from_slice(&noise[off..off + 4]);
+        }
+    }
+    let mut out = prefix.clone();
+    let EncodeAppend::Written(n) =
+        encode_append(256, 256, &mixed, &mut scratch, &mut out, usize::MAX).unwrap()
+    else {
+        panic!("expected Written");
+    };
+    assert_eq!(
+        decode(256, 256, &out[prefix.len()..prefix.len() + n]).unwrap(),
+        mixed
+    );
+
+    // Geometry / length error restores prefix.
+    assert_eq!(
+        encode_append(64, 64, &[0u8; 16], &mut scratch, &mut out, usize::MAX),
+        Err(Error::Length)
+    );
+    assert_eq!(out.len(), prefix.len() + n);
 }

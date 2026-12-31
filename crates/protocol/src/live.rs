@@ -974,7 +974,6 @@ pub struct LiveCodecScratch {
     decode_buf: Vec<u8>,
     lz4_dec_in: Vec<u8>,
     lz4_block_bufs: [Vec<u8>; MAX_BLOCKS],
-    tile_buf: Vec<u8>,
     image_pool: Vec<Vec<u8>>,
     image_enc: Option<xb_image_codec::EncoderScratch>,
     image_dec: Option<xb_image_codec::DecoderScratch>,
@@ -1069,7 +1068,6 @@ impl LiveCodecScratch {
         self.frame_buf.clear();
         self.compress_buf.clear();
         self.decode_buf.clear();
-        self.tile_buf.clear();
         self.image_pool.clear();
         if let Some(enc) = self.zstd_stream_enc_l1.as_mut() {
             enc.reset();
@@ -1149,7 +1147,6 @@ fn encode_stateless_with_tag(
         want_delta,
         &mut scratch.frame_buf,
         &mut scratch.image_enc,
-        &mut scratch.tile_buf,
     )?;
     let raw_len = scratch.frame_buf.len();
     if raw_len < 1024 {
@@ -1160,7 +1157,6 @@ fn encode_stateless_with_tag(
                 false,
                 &mut scratch.frame_buf,
                 &mut scratch.image_enc,
-                &mut scratch.tile_buf,
             )?;
         }
         if scratch.encode_timing {
@@ -1277,7 +1273,6 @@ fn encode_stateless_with_tag(
                     false,
                     &mut scratch.frame_buf,
                     &mut scratch.image_enc,
-                    &mut scratch.tile_buf,
                 )?;
                 if scratch.encode_timing {
                     ser_us = ser_us.saturating_add(elapsed_us(re_t0));
@@ -1342,7 +1337,6 @@ pub fn encode_live_streaming_with_scratch(
         want_delta,
         &mut scratch.frame_buf,
         &mut scratch.image_enc,
-        &mut scratch.tile_buf,
     )?;
     let raw_len = scratch.frame_buf.len();
     if raw_len < 1024 {
@@ -1354,7 +1348,6 @@ pub fn encode_live_streaming_with_scratch(
                 false,
                 &mut scratch.frame_buf,
                 &mut scratch.image_enc,
-                &mut scratch.tile_buf,
             )?;
         }
         if scratch.encode_timing {
@@ -1447,7 +1440,6 @@ pub fn encode_live_streaming_with_scratch(
             false,
             &mut scratch.frame_buf,
             &mut scratch.image_enc,
-            &mut scratch.tile_buf,
         )?;
         if scratch.encode_timing {
             ser_us = ser_us.saturating_add(elapsed_us(re_t0));

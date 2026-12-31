@@ -12,7 +12,9 @@ mod encode;
 pub use decode::{
     DecodeStats, DecoderScratch, decode, decode_into, decode_into_with_scratch, decode_with_scratch,
 };
-pub use encode::{EncoderScratch, encode, encode_into, encode_with_scratch};
+pub use encode::{
+    EncodeAppend, EncoderScratch, encode, encode_append, encode_into, encode_with_scratch,
+};
 
 const TILE: usize = 64;
 const HEADER_LEN: usize = 14;
@@ -45,12 +47,23 @@ const MIN_TILE_BYTES: usize = 4;
 
 type Color = [u8; 4];
 
-/// Require opaque BGRA throughout a patch. An AND reduction lets the
-/// compiler check several pixels at a time without skipping any channel.
+/// Require opaque BGRA throughout a patch. 16-pixel (64-byte) chunks with
+/// two independent `u32` AND-accumulators exit early on the first transparent block.
 #[inline]
 pub fn is_opaque(pixels: &[[u8; 4]]) -> bool {
-    pixels
-        .iter()
+    let (chunks, tail) = pixels.as_chunks::<16>();
+    for chunk in chunks {
+        let mut m0 = u32::MAX;
+        let mut m1 = u32::MAX;
+        for i in 0..8 {
+            m0 &= u32::from_le_bytes(chunk[i]);
+            m1 &= u32::from_le_bytes(chunk[i + 8]);
+        }
+        if (m0 & m1) >> 24 != 255 {
+            return false;
+        }
+    }
+    tail.iter()
         .fold(u32::MAX, |mask, pixel| mask & u32::from_le_bytes(*pixel))
         >> 24
         == 255

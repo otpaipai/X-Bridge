@@ -379,8 +379,7 @@ pub fn check_frame_body_limit(f: &Frame, max_body: usize) -> Result<()> {
 pub fn encode_frame(f: &Frame) -> Result<Packet> {
     let mut body = Vec::new();
     let mut image_enc = None;
-    let mut tile_buf = Vec::new();
-    encode_frame_options_into(f, false, false, &mut body, &mut image_enc, &mut tile_buf)?;
+    encode_frame_options_into(f, false, false, &mut body, &mut image_enc)?;
     Ok(Packet {
         tag: FRAME,
         flags: 0,
@@ -389,13 +388,45 @@ pub fn encode_frame(f: &Frame) -> Result<Packet> {
     })
 }
 
+fn try_append_xeda(
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+    image_enc: &mut Option<xb_image_codec::EncoderScratch>,
+    v: &mut Vec<u8>,
+) -> Result<bool> {
+    let Some(max_payload) = MAX_BODY.checked_sub(v.len().saturating_add(4)) else {
+        return Err(Error::Limit);
+    };
+    let len_pos = v.len();
+    words(v, &[0]);
+    let enc = image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new);
+    match xb_image_codec::encode_append(w, h, bgra, enc, v, max_payload) {
+        Ok(xb_image_codec::EncodeAppend::Written(len)) => {
+            v[len_pos..len_pos + 4].copy_from_slice(&(len as u32).to_le_bytes());
+            Ok(true)
+        }
+        Ok(xb_image_codec::EncodeAppend::NotSmaller) | Err(xb_image_codec::Error::Geometry) => {
+            v.truncate(len_pos);
+            Ok(false)
+        }
+        Ok(xb_image_codec::EncodeAppend::OverLimit) => {
+            v.truncate(len_pos);
+            Err(Error::Limit)
+        }
+        Err(_) => {
+            v.truncate(len_pos);
+            Err(Error::Pixels)
+        }
+    }
+}
+
 pub(crate) fn encode_frame_options_into(
     f: &Frame,
     xeda: bool,
     row_delta: bool,
     v: &mut Vec<u8>,
     image_enc: &mut Option<xb_image_codec::EncoderScratch>,
-    tile_buf: &mut Vec<u8>,
 ) -> Result<bool> {
     if f.ops.len() > MAX_OPS {
         return Err(Error::Limit);
@@ -497,25 +528,7 @@ pub(crate) fn encode_frame_options_into(
                 op_header(v, 11, ROOT);
                 rect(v, r)?;
                 words(v, &[dx as u32, dy as u32, patch.key()]);
-                if xeda
-                    && match xb_image_codec::encode_into(
-                        r.size.w,
-                        r.size.h,
-                        bgra,
-                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
-                        tile_buf,
-                    ) {
-                        Ok(written) => written,
-                        Err(xb_image_codec::Error::Geometry) => false,
-                        Err(_) => return Err(Error::Pixels),
-                    }
-                {
-                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
-                        return Err(Error::Limit);
-                    }
-                    words(v, &[tile_buf.len() as u32]);
-                    v.extend_from_slice(tile_buf);
-                } else {
+                if !xeda || !try_append_xeda(r.size.w, r.size.h, bgra, image_enc, v)? {
                     words(v, &[0]);
                     if bgra.len() > MAX_BODY.saturating_sub(v.len()) {
                         return Err(Error::Limit);
@@ -528,29 +541,18 @@ pub(crate) fn encode_frame_options_into(
                     return Err(Error::Length);
                 }
                 expanded = expanded.checked_sub(bgra.len()).ok_or(Error::Limit)?;
-                if xeda
-                    && *dst == ROOT
-                    && bgra.len() >= 4096
-                    && match xb_image_codec::encode_into(
-                        r.size.w,
-                        r.size.h,
-                        bgra,
-                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
-                        tile_buf,
-                    ) {
-                        Ok(written) => written,
-                        Err(xb_image_codec::Error::Geometry) => false,
-                        Err(_) => return Err(Error::Pixels),
-                    }
-                {
+                if xeda && *dst == ROOT && bgra.len() >= 4096 {
+                    let op_pos = v.len();
                     op_header(v, 10, *dst);
                     rect(v, *r)?;
-                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
-                        return Err(Error::Limit);
+                    match try_append_xeda(r.size.w, r.size.h, bgra, image_enc, v) {
+                        Ok(true) => continue,
+                        Ok(false) => v.truncate(op_pos),
+                        Err(e) => {
+                            v.truncate(op_pos);
+                            return Err(e);
+                        }
                     }
-                    words(v, &[tile_buf.len() as u32]);
-                    v.extend_from_slice(tile_buf);
-                    continue;
                 }
                 op_header(v, 5, *dst);
                 rect(v, *r)?;
@@ -649,25 +651,7 @@ pub(crate) fn encode_frame_options_into(
                 expanded = expanded.checked_sub(data.len()).ok_or(Error::Limit)?;
                 op_header(v, OP_UPDATE_LAYER, *layer);
                 rect(v, *r)?;
-                if xeda
-                    && match xb_image_codec::encode_into(
-                        r.size.w,
-                        r.size.h,
-                        data,
-                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
-                        tile_buf,
-                    ) {
-                        Ok(written) => written,
-                        Err(xb_image_codec::Error::Geometry) => false,
-                        Err(_) => return Err(Error::Pixels),
-                    }
-                {
-                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
-                        return Err(Error::Limit);
-                    }
-                    words(v, &[tile_buf.len() as u32]);
-                    v.extend_from_slice(tile_buf);
-                } else {
+                if !xeda || !try_append_xeda(r.size.w, r.size.h, data, image_enc, v)? {
                     words(v, &[0]);
                     if data.len() > MAX_BODY.saturating_sub(v.len()) {
                         return Err(Error::Limit);
@@ -748,25 +732,7 @@ pub(crate) fn encode_frame_options_into(
                 rect(v, *r)?;
                 v.extend(sw.to_le_bytes());
                 v.extend(sh.to_le_bytes());
-                if xeda
-                    && match xb_image_codec::encode_into(
-                        sample_size.w,
-                        sample_size.h,
-                        data,
-                        image_enc.get_or_insert_with(xb_image_codec::EncoderScratch::new),
-                        tile_buf,
-                    ) {
-                        Ok(written) => written,
-                        Err(xb_image_codec::Error::Geometry) => false,
-                        Err(_) => return Err(Error::Pixels),
-                    }
-                {
-                    if 4 + tile_buf.len() > MAX_BODY.saturating_sub(v.len()) {
-                        return Err(Error::Limit);
-                    }
-                    words(v, &[tile_buf.len() as u32]);
-                    v.extend_from_slice(tile_buf);
-                } else {
+                if !xeda || !try_append_xeda(sample_size.w, sample_size.h, data, image_enc, v)? {
                     words(v, &[0]);
                     if data.len() > MAX_BODY.saturating_sub(v.len()) {
                         return Err(Error::Limit);
