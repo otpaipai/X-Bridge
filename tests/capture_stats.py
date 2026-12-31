@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the optional local producer counters against the live client trace."""
 import csv
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -57,6 +58,17 @@ def read(path, epoch, client):
                 and bool(r['compression_tier']) == bool(r['updated']), ('encode stages', i))
         require(bool(r['raw_frame_bytes']) == bool(r['updated'])
                 and (r['lz4_blocks'] >= 2) == bool(r['frame_flags'] & 32), ('encode meta', i))
+        require(r['shadow_tier'] in (0, 1, 2, 3)
+                and r['shadow_candidate_tier'] in (0, 1, 2, 3)
+                and r['shadow_probe_bytes'] <= 65536
+                and (r['shadow_probe_bytes'] == 0 or r['updated'] == 1), ('shadow bounds', i))
+        if os.environ.get('XB_SHADOW_PREDICTOR') != '0':
+            require(bool(r['shadow_tier']) == bool(r['updated'])
+                    and bool(r['shadow_candidate_tier']) == bool(r['updated'])
+                    and bool(r['shadow_pred_lz4_bytes']) == bool(r['updated'])
+                    and bool(r['shadow_pred_zstd1_bytes']) == bool(r['updated'])
+                    and bool(r['shadow_pred_zstd4_bytes']) == bool(r['updated']),
+                    ('shadow predictor', i))
         require(r['client_process_us'] < 5_000_000 and r['applied_frame'] <= r['frame'],
                 ('receipt sample', i))
         require(r['captures'] >= 1 and r['mask_history_draws'] <= r['mask_draws']

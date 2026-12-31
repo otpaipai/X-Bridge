@@ -15,7 +15,10 @@ use std::{
     time::Instant,
 };
 use xb_capture::{Capture, metrics::KEYS};
-use xb_protocol::{Frame, MAX_MASKS, Op, ROOT, Stamp, live::Compression};
+use xb_protocol::{
+    Frame, MAX_MASKS, Op, ROOT, Stamp,
+    live::{Compression, ShadowPrediction},
+};
 use xb_raster::DeltaStats;
 
 const TRANSPORT_HEADER: &str = "event,attachment,epoch,frame,serial,mono_us,changed,reset,bytes,pending,pending_bytes,wait_us,applied,client_process_valid,client_process_us";
@@ -75,6 +78,7 @@ pub(super) struct Costs {
     pub repairs: usize,
     pub tier: Option<Compression>,
     pub rate: Option<u64>,
+    pub shadow: ShadowPrediction,
 }
 
 impl Costs {
@@ -206,6 +210,7 @@ impl Transport {
 pub struct Sample {
     line: String,
     done: Instant,
+    encode_us: Option<u128>,
     applied: Application,
 }
 
@@ -228,7 +233,7 @@ impl Log {
         )?;
         writeln!(
             file,
-            ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes,captures,underlay_tested,underlay_restored,scenes,mask_defs,mask_draws,mask_history_draws,alpha_defs,alpha_glyphs,raw_frame_bytes,lz4_blocks"
+            ",serialize_image_us,outer_compress_us,cache_skip_size,cache_skip_uniform,cache_skip_budget,cache_reset_entries,cache_peak_bytes,captures,underlay_tested,underlay_restored,scenes,mask_defs,mask_draws,mask_history_draws,alpha_defs,alpha_glyphs,raw_frame_bytes,lz4_blocks,shadow_tier,shadow_candidate_tier,shadow_pred_lz4_us,shadow_pred_zstd1_us,shadow_pred_zstd4_us,shadow_pred_lz4_bytes,shadow_pred_zstd1_bytes,shadow_pred_zstd4_bytes,shadow_probe_bytes"
         )?;
         let sidecar = transport_path(path);
         let mut transport = OpenOptions::new()
@@ -305,6 +310,7 @@ impl Observer {
         Ok(Sample {
             line,
             applied: flow.applied,
+            encode_us: None,
             done: Instant::now(),
         })
     }
@@ -316,7 +322,9 @@ impl Observer {
         update: &Update,
         costs: &Costs,
     ) -> Result<()> {
-        let encode_us = sample.done.elapsed().as_micros();
+        let encode_us = sample
+            .encode_us
+            .unwrap_or_else(|| sample.done.elapsed().as_micros());
         let (mut copied, mut restored, mut patched, mut draw_ops) = (0, 0, 0, 0);
         let mut layer_patched = 0;
         let mut layer_copied = 0;
@@ -390,12 +398,15 @@ impl Observer {
         // This counts planned XBR2 bytes. An independent preview may still
         // be cancelled before or during transport.
         let separate = update.preview.as_ref().map_or(0, Update::packet_wire_bytes);
-        let tier = match costs.tier {
-            None => 0,
+        let tier_code = |t: Option<Compression>| match t {
+            None => 0u8,
             Some(Compression::Lz4) => 1,
             Some(Compression::Zstd1) => 2,
             Some(Compression::Zstd4) => 3,
         };
+        let tier = tier_code(costs.tier);
+        let shadow_tier = tier_code(costs.shadow.recommended);
+        let shadow_cand = tier_code(costs.shadow.candidate);
         let cache = costs.cache;
         write!(
             sample.line,
@@ -414,7 +425,7 @@ impl Observer {
         )?;
         writeln!(
             sample.line,
-            ",{},{},{},{},{},{},{},{},{},{},{scenes},{mask_defs},{masks},{history},{alpha_defs},{glyphs},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{scenes},{mask_defs},{masks},{history},{alpha_defs},{glyphs},{},{},{shadow_tier},{shadow_cand},{},{},{},{},{},{},{}",
             costs.serialize_us,
             costs.compress_us,
             cache.skipped_size,
@@ -427,6 +438,13 @@ impl Observer {
             costs.underlay_restored,
             costs.raw_bytes,
             costs.lz4_blocks,
+            costs.shadow.pred_lz4_us,
+            costs.shadow.pred_zstd1_us,
+            costs.shadow.pred_zstd4_us,
+            costs.shadow.pred_lz4_bytes,
+            costs.shadow.pred_zstd1_bytes,
+            costs.shadow.pred_zstd4_bytes,
+            costs.shadow.probe_bytes,
         )?;
         self.log
             .file
@@ -456,8 +474,13 @@ impl Sample {
             moves.missing,
             moves.unchanged
         )?;
+        self.encode_us = None;
         self.done = Instant::now();
         Ok(())
+    }
+
+    pub fn mark_encoded(&mut self) {
+        self.encode_us = Some(self.done.elapsed().as_micros());
     }
 }
 

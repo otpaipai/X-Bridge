@@ -22,7 +22,7 @@ use xb_protocol::{Handle, MAX_CAPTURE_SURFACES, MAX_OPS, Op, ROOT, Size};
 const ALPHA_BYTES_OFFSET: usize = 25 * 4;
 const LAYERS_BYTES_OFFSET: usize = 28 * 4;
 
-fn env_flag_enabled(name: &str, default_on: bool) -> bool {
+pub(crate) fn env_flag_enabled(name: &str, default_on: bool) -> bool {
     match std::env::var(name) {
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "on" | "yes" => true,
@@ -156,9 +156,8 @@ impl Slot {
         cmd.env_remove("XB_FAST_LAYER_READ");
         if layers_on {
             cmd.env("XB_LAYERS", "1");
-            if env_flag_enabled("XB_FAST_LAYER_READ", false) {
-                cmd.env("XB_FAST_LAYER_READ", "1");
-            }
+            let fast_read = env_flag_enabled("XB_FAST_LAYER_READ", true);
+            cmd.env("XB_FAST_LAYER_READ", if fast_read { "1" } else { "0" });
         }
         file.set_len(slot_file_len(
             config.capacity,

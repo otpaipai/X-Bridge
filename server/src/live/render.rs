@@ -1210,6 +1210,7 @@ struct RenderCore {
     codec_scratch: LiveCodecScratch,
     stream_reset_pending: bool,
     rate: Option<Arc<Mutex<RateEstimator>>>,
+    shadow_predictor: Option<xb_protocol::live::ShadowTierPredictor>,
     preview: progressive::PreviewState,
 }
 
@@ -1239,9 +1240,9 @@ impl Renderer {
         core.codec_scratch
             .set_lz4_blocks(neg.has(xb_protocol::control::FEAT_LZ4_BLOCKS));
         let fine_blocks = neg.has(xb_protocol::control::FEAT_LZ4_FINE_BLOCKS)
-            && std::env::var_os("XB_LZ4_FINE_BLOCKS").as_deref() == Some(std::ffi::OsStr::new("1"));
+            && crate::display::env_flag_enabled("XB_LZ4_FINE_BLOCKS", true);
         core.codec_scratch.set_lz4_fine_blocks(fine_blocks);
-        if std::env::var_os("XB_LZ4_POOL").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        if !crate::display::env_flag_enabled("XB_LZ4_POOL", true) {
             core.codec_scratch.set_lz4_pool(false);
         }
         let worker = RenderWorker::spawn(format!("xb-render-{epoch}"), core)?;
@@ -1332,6 +1333,9 @@ impl RenderCore {
         options: &RenderOptions,
         rate: Option<Arc<Mutex<RateEstimator>>>,
     ) -> Result<Self> {
+        let shadow_predictor = (options.stats.is_some()
+            && crate::display::env_flag_enabled("XB_SHADOW_PREDICTOR", true))
+        .then(xb_protocol::live::ShadowTierPredictor::new);
         Ok(Self {
             stats: options.stats.as_ref().map(stats::Log::attach),
             strict_lossless: options.strict_lossless,
@@ -1364,6 +1368,7 @@ impl RenderCore {
             codec_scratch: LiveCodecScratch::new(),
             stream_reset_pending: true,
             rate,
+            shadow_predictor,
             preview: progressive::PreviewState::default(),
         })
     }
@@ -1413,6 +1418,47 @@ impl RenderCore {
             self.costs.raw_bytes += raw_bytes;
             self.costs.lz4_blocks = self.costs.lz4_blocks.max(lz4_blocks);
         }
+    }
+
+    fn finish_stats(
+        &mut self,
+        mut measurement: stats::Sample,
+        planned: Option<&Frame>,
+        update: &Update,
+        flow: stats::Flow,
+        now: Instant,
+    ) -> Result<()> {
+        measurement.mark_encoded();
+        if planned.is_some()
+            && let Some(predictor) = self.shadow_predictor.as_mut()
+            && let Some(active_tier) = self.costs.tier
+        {
+            let compressed_body_bytes =
+                update.image.body.len() + update.preview.as_ref().map_or(0, |pkt| pkt.body.len());
+            let extra_wire_bytes = update.cursor.as_ref().map_or(0, Update::packet_wire_bytes)
+                + update.assist.as_ref().map_or(0, Update::packet_wire_bytes);
+            self.costs.shadow = predictor.observe_and_predict(
+                xb_protocol::live::ShadowFrameObs {
+                    frame: update.image.stamp.frame,
+                    active_tier,
+                    raw_bytes: self.costs.raw_bytes,
+                    compressed_body_bytes,
+                    extra_wire_bytes,
+                    serialize_us: self.costs.serialize_us,
+                    outer_compress_us: self.costs.compress_us,
+                    estimated_bps: self.costs.rate,
+                    applied_frame: flow.applied.frame,
+                    client_process_us: flow.applied.elapsed_us,
+                    allow_probe: !flow.congested && flow.deferred == 0 && flow.pending == 0,
+                    now,
+                },
+                &self.codec_scratch,
+            );
+        }
+        if let Some(log) = self.stats.as_ref() {
+            log.finish(measurement, planned, update, &self.costs)?;
+        }
+        Ok(())
     }
 
     pub(super) fn encode_ephemeral_preview(&mut self, frame: &Frame) -> Result<Packet> {
@@ -1489,6 +1535,9 @@ impl RenderCore {
                 self.last_emitted_scene.clear();
                 self.alpha_dict.clear();
                 self.preview.clear();
+                if let Some(pred) = self.shadow_predictor.as_mut() {
+                    pred.reset_epoch();
+                }
             }
             let arm = matches!(sample, Sample::Window { arm: true, .. });
             let sampled = lease_for_sample.sample(
@@ -1558,17 +1607,15 @@ impl RenderCore {
         let move_groups = capture.move_groups;
         let redirected_subtrees = capture.redirected_subtrees;
         let stopped_after = capture.stopped_after;
+        let flow = match sample {
+            Sample::Window { flow, .. } => flow,
+            Sample::Poll(_) => stats::Flow::default(),
+        };
         let mut measurement = self
             .stats
             .as_ref()
             .zip(started)
-            .map(|(log, start)| {
-                let flow = match sample {
-                    Sample::Window { flow, .. } => flow,
-                    Sample::Poll(_) => stats::Flow::default(),
-                };
-                log.sampled(&capture, start, flow)
-            })
+            .map(|(log, start)| log.sampled(&capture, start, flow))
             .transpose()?;
         let mut server_overflow_frame = None;
         let (mut frame, has_phase2, scene_meta, redirected_subtrees, stopped_after, move_groups) =
@@ -1704,13 +1751,7 @@ impl RenderCore {
                             .stats
                             .as_ref()
                             .zip(started)
-                            .map(|(log, start)| {
-                                let flow = match sample {
-                                    Sample::Window { flow, .. } => flow,
-                                    Sample::Poll(_) => stats::Flow::default(),
-                                };
-                                log.sampled(&fallback_cap, start, flow)
-                            })
+                            .map(|(log, start)| log.sampled(&fallback_cap, start, flow))
                             .transpose()?;
                         (
                             fallback_cap.frame,
@@ -1753,13 +1794,7 @@ impl RenderCore {
                 .stats
                 .as_ref()
                 .zip(started)
-                .map(|(log, start)| {
-                    let flow = match sample {
-                        Sample::Window { flow, .. } => flow,
-                        Sample::Poll(_) => stats::Flow::default(),
-                    };
-                    log.sampled(&fallback_cap, start, flow)
-                })
+                .map(|(log, start)| log.sampled(&fallback_cap, start, flow))
                 .transpose()?;
             frame = fallback_cap.frame;
             let (planned, delta) = self.plan_converted(
@@ -1795,8 +1830,8 @@ impl RenderCore {
                 move_groups: fallback_cap.move_groups,
                 motion: fallback_cap.move_groups != 0 || delta.translated >= 96 * 96,
             };
-            if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
-                log.finish(s, planned.as_ref(), &update, &self.costs)?;
+            if let Some(s) = measurement {
+                self.finish_stats(s, planned.as_ref(), &update, flow, now)?;
             }
             if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
                 pool.recycle_frame(&mut frame);
@@ -1864,8 +1899,8 @@ impl RenderCore {
             move_groups,
             motion: move_groups != 0 || delta.translated >= 96 * 96,
         };
-        if let Some((log, s)) = self.stats.as_ref().zip(measurement) {
-            log.finish(s, planned.as_ref(), &update, &self.costs)?;
+        if let Some(s) = measurement {
+            self.finish_stats(s, planned.as_ref(), &update, flow, now)?;
         }
         if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
             pool.recycle_frame(&mut frame);

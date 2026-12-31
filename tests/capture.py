@@ -186,8 +186,8 @@ def display(binary, log, slot=None, split=False, pixmaps=False, raster=False, fl
         if slot:
             if slot.layers:
                 server_env.update(XB_LAYERS='1', XB_ALPHA_GLYPHS='1')
-                if os.environ.get('XB_FAST_LAYER_READ') == '1':
-                    server_env['XB_FAST_LAYER_READ'] = '1'
+                if 'XB_FAST_LAYER_READ' in os.environ:
+                    server_env['XB_FAST_LAYER_READ'] = os.environ['XB_FAST_LAYER_READ']
             if slot.tree:
                 server_env['XB_SCENE'] = '1'
             if slot.masks:

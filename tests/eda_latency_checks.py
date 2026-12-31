@@ -1,7 +1,7 @@
 """Deterministic checks for capture/presentation association and offline tier costs."""
 from unittest import TestCase, main
-from eda_latency import PREVIEW, displayed_age, pair, transport_summary
-from eda_tiers import TIERS, compare
+from eda_latency import PREVIEW, displayed_age, pair, summarize, transport_summary
+from eda_tiers import TIERS, compare, evaluate_shadow
 
 
 class TraceTests(TestCase):
@@ -141,6 +141,47 @@ class TraceTests(TestCase):
                   if r['event'] == 'ack' and r['serial'] == 12 else r for r in tr_rows]
         with self.assertRaises(ValueError):
             transport_summary(slots, bad_cp, marks)
+
+    def test_shadow_summary_and_offline_evaluation(self):
+        slots = [
+            dict(attachment=1, epoch=1, frame=i, updated=1, wire_bytes=4800,
+                 publish_us=100*i, readback_end_us=110*i, capture_us=10, plan_us=10,
+                 serialize_image_us=10, outer_compress_us=10, encode_us=25,
+                 raw_frame_bytes=8000, lz4_blocks=1,
+                 shadow_tier=1, shadow_candidate_tier=1 if i < 4 else 2,
+                 shadow_pred_lz4_us=140, shadow_pred_zstd1_us=332, shadow_pred_zstd4_us=625,
+                 shadow_pred_lz4_bytes=5000, shadow_pred_zstd1_bytes=1500,
+                 shadow_pred_zstd4_bytes=1000,
+                 shadow_probe_bytes=65536 if i == 1 else 0,
+                 estimated_Bps=125_000_000,
+                 **dict.fromkeys(PREVIEW, 0))
+            for i in range(1, 5)
+        ]
+        view = []
+        for i in range(1, 5):
+            view.append(dict(event='frame', frame=i, begin_us=100*i, read_us=120*i,
+                             decoded_us=130*i, applied_us=135*i, decompress_us=4,
+                             xeda_us=5, body_us=1, xeda_tiles=4, lz4_parallel=0))
+            view.append(dict(event='paint', frame=i, begin_us=136*i, end_us=145*i))
+        decoded, painted = pair(slots, view, True)
+        summary = summarize(slots, decoded, painted)
+        self.assertEqual(summary['shadow_tiers'], {'lz4': 4, 'zstd1': 0, 'zstd4': 0})
+        self.assertEqual(summary['shadow_candidates'], {'lz4': 3, 'zstd1': 1, 'zstd4': 0})
+        self.assertEqual(summary['shadow_probes'], 1)
+        self.assertEqual(summary['shadow_probe_bytes'], 65536)
+
+        traces = {
+            'lz4': [(i, 100, 5000) for i in range(4)],
+            'zstd1': [(i, 320, 1500) for i in range(4)],
+            'zstd4': [(i, 617, 1000) for i in range(4)],
+            'auto': [(i, 100, 5000) for i in range(4)],
+        }
+        for mbps, expected in ((1000, 'lz4'), (100, 'zstd1'), (10, 'zstd4')):
+            entry = compare(traces, mbps)
+            sh = evaluate_shadow(slots, entry, mbps)
+            self.assertEqual(sh['shadow_candidate'], expected)
+            self.assertTrue(sh['matches_held_out'])
+            self.assertEqual(sh['shadow_excess_us'], 0)
 
 
 if __name__ == '__main__':

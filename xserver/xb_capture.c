@@ -3989,6 +3989,25 @@ xb_reset_state(void)
     next_serial = 0;
 }
 
+static Bool
+xb_env_enabled(const char *name, Bool default_on)
+{
+    const char *v = getenv(name);
+    if (!v || v[0] == '\0')
+        return default_on;
+    if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 ||
+        strcmp(v, "FALSE") == 0 || strcmp(v, "False") == 0 ||
+        strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0 ||
+        strcmp(v, "no") == 0 || strcmp(v, "NO") == 0)
+        return FALSE;
+    if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 ||
+        strcmp(v, "TRUE") == 0 || strcmp(v, "True") == 0 ||
+        strcmp(v, "on") == 0 || strcmp(v, "ON") == 0 ||
+        strcmp(v, "yes") == 0 || strcmp(v, "YES") == 0)
+        return TRUE;
+    return default_on;
+}
+
 void
 xb_init(void)
 {
@@ -4006,7 +4025,7 @@ xb_init(void)
     with_masks = capture && getenv("XB_MASKS") != NULL;
     with_alpha_glyphs = capture && getenv("XB_ALPHA_GLYPHS") != NULL;
     with_layers = capture && getenv("XB_LAYERS") != NULL;
-    fast_layer_read = with_layers && getenv("XB_FAST_LAYER_READ") != NULL;
+    fast_layer_read = with_layers && xb_env_enabled("XB_FAST_LAYER_READ", TRUE);
     if ((with_layers || with_tree) && generation == 1)
         generation = 2;
     root_only = !visible_pixmaps && (with_tree || raster_ops || with_masks ||

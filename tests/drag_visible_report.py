@@ -110,6 +110,8 @@ def analyze(root):
     check=load(root/'report.json')
     cfg=check['options']
     support={'capture.csv'}
+    if 'capture-transport.csv' in check['files']:
+        support.add('capture-transport.csv')
     for i in range(1,len(check['runs'])+1):
         support.update(f'{i:04d}.'+suffix for suffix in ['tx','source','outer','log'])
     require(support==set(check['files']) and

@@ -64,11 +64,74 @@ def compare(records, mbps):
                 tiers=result)
 
 
+FIXED_TIERS = ('lz4', 'zstd1', 'zstd4')
+SHADOW_COLS = ('shadow_pred_lz4_us', 'shadow_pred_zstd1_us', 'shadow_pred_zstd4_us',
+               'shadow_pred_lz4_bytes', 'shadow_pred_zstd1_bytes', 'shadow_pred_zstd4_bytes',
+               'shadow_probe_bytes', 'estimated_Bps')
+
+
+def shadow_updates(path):
+    slots = rows(path/'capture.csv')
+    if not slots or not all(k in slots[0] for k in SHADOW_COLS):
+        return None
+    out = {}
+    for phase in sorted(path.glob('test-*.csv')):
+        with phase.open() as source:
+            events = list(csv.reader(source))
+        start, end = int(events[0][3]), int(events[-1][4])
+        updates = [s for s in slots if start <= s['publish_us'] <= end+450_000 and s['updated']]
+        require(len(events) == len(updates), 'merged or extra updates')
+        out[phase.stem] = updates
+    return out
+
+
+def evaluate_shadow(updates, entry, mbps):
+    require(len(updates) >= 4 and mbps > 0, 'need shadow updates and positive goodput')
+    split = len(updates)//2
+    tiers = {}
+    for name in FIXED_TIERS:
+        pred_us_col = f'shadow_pred_{name}_us'
+        pred_b_col = f'shadow_pred_{name}_bytes'
+        projected = []
+        for u in updates:
+            wb = u[pred_b_col]
+            beff = u['estimated_Bps']
+            live_xfer_us = (wb * 1_000_000) // beff if beff > 0 else 0
+            cpu_us = max(0, u[pred_us_col] - live_xfer_us)
+            projected.append(cpu_us + 8 * wb / mbps)
+        tiers[name] = dict(
+            predicted_bytes=sum(u[pred_b_col] for u in updates),
+            actual_bytes=entry['tiers'][name]['protocol_bytes'],
+            prediction_us=round(fmean(projected[:split])),
+            full_prediction_us=round(fmean(projected)),
+        )
+    pick = min(FIXED_TIERS, key=lambda t: tiers[t]['full_prediction_us'])
+    best = entry['best_held_out']
+    return dict(
+        shadow_candidate=pick,
+        matches_held_out=(pick == best),
+        shadow_excess_us=entry['tiers'][pick]['held_out_estimate_us']
+        - entry['tiers'][best]['held_out_estimate_us'],
+        probes=sum(1 for u in updates if u['shadow_probe_bytes'] > 0),
+        probe_bytes=sum(u['shadow_probe_bytes'] for u in updates),
+        tiers=tiers,
+    )
+
+
 def report(root, rates):
     runs = {name: trace(root/name, tier) for name, tier in TIERS.items()}
     require(all(run.keys() == runs['lz4'].keys() for run in runs.values()), 'unequal sections')
-    return {phase: [compare({t: runs[t][phase] for t in TIERS}, mbps) for mbps in rates]
-            for phase in runs['lz4']}
+    shadow = shadow_updates(root/'auto')
+    out = {}
+    for phase in runs['lz4']:
+        entries = []
+        for mbps in rates:
+            entry = compare({t: runs[t][phase] for t in TIERS}, mbps)
+            if shadow is not None and phase in shadow:
+                entry['shadow_auto'] = evaluate_shadow(shadow[phase], entry, mbps)
+            entries.append(entry)
+        out[phase] = entries
+    return out
 
 
 if __name__ == '__main__':

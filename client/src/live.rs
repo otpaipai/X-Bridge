@@ -179,12 +179,21 @@ impl View {
             s.id == id && s.live,
             "this session is not an interactive desktop"
         );
+        let env_flag = |name: &str, default_on: bool| -> bool {
+            match std::env::var(name) {
+                Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "on" | "yes" => true,
+                    "0" | "false" | "off" | "no" => false,
+                    _ => default_on,
+                },
+                Err(_) => default_on,
+            }
+        };
         let mut codec_scratch = LiveCodecScratch::new();
-        if std::env::var_os("XB_LZ4_PARALLEL_DECODE").as_deref() == Some(std::ffi::OsStr::new("1"))
-        {
+        if env_flag("XB_LZ4_PARALLEL_DECODE", false) {
             codec_scratch.set_parallel_lz4_decode(true);
         }
-        if std::env::var_os("XB_LZ4_POOL").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        if !env_flag("XB_LZ4_POOL", true) {
             codec_scratch.set_lz4_pool(false);
         }
         let desktop = Desktop::new(s.epoch)?;

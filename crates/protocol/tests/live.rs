@@ -1476,3 +1476,375 @@ fn direct_append_xeda_roundtrips_patch_fallback_scroll_layer_and_preview() {
         prev
     );
 }
+
+#[test]
+fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
+    use xb_protocol::live::{ShadowFrameObs, ShadowTierPredictor};
+
+    // Build a realistic 512x256 structured gradient+grid frame (~524 KiB BGRA)
+    // where LZ4, Zstd-1, and Zstd-4 exhibit distinct compression ratios and CPU costs.
+    let size = Size { w: 512, h: 256 };
+    let make_frame = |seq: u64, base: u64| -> Frame {
+        let mut bgra = Vec::with_capacity(size.pixels().unwrap() * 4);
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let grid =
+                    if (x + seq as u32).is_multiple_of(17) || (y + seq as u32).is_multiple_of(19) {
+                        220u8
+                    } else {
+                        ((x * 3 + y * 5 + seq as u32 * 7) & 0x7f) as u8
+                    };
+                let b = grid.wrapping_add(((x >> 2) & 0x1f) as u8);
+                let g = grid.wrapping_add(((y >> 2) & 0x1f) as u8);
+                let r = (b ^ g).wrapping_add((seq & 0x0f) as u8);
+                bgra.extend_from_slice(&[b, g, r, 0xff]);
+            }
+        }
+        Frame {
+            stamp: Stamp {
+                epoch: 1,
+                frame: seq,
+            },
+            base,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra,
+            }],
+        }
+    };
+
+    // 1. Verify streaming Zstd bit-exact isolation when interleaved with shadow probes.
+    for tier in [Compression::Zstd1, Compression::Zstd4] {
+        let mut clean_enc = LiveCodecScratch::new();
+        let mut probed_enc = LiveCodecScratch::new();
+        clean_enc.set_encode_timing(true);
+        probed_enc.set_encode_timing(true);
+        let mut predictor = ShadowTierPredictor::new();
+        let mut dec = LiveCodecScratch::new();
+        let t0 = std::time::Instant::now();
+
+        for i in 1..=6u64 {
+            let f = make_frame(i, i - 1);
+            let expected =
+                encode_live_streaming_with_scratch(&f, true, tier, i == 1, &mut clean_enc).unwrap();
+            let actual =
+                encode_live_streaming_with_scratch(&f, true, tier, i == 1, &mut probed_enc)
+                    .unwrap();
+            let (ser_us, cmp_us) = probed_enc.encode_times_us();
+            let (raw_bytes, _) = probed_enc.encode_meta();
+            let pred = predictor.observe_and_predict(
+                ShadowFrameObs {
+                    frame: i,
+                    active_tier: tier,
+                    raw_bytes,
+                    compressed_body_bytes: actual.body.len(),
+                    extra_wire_bytes: 0,
+                    serialize_us: ser_us,
+                    outer_compress_us: cmp_us,
+                    estimated_bps: Some(12_500_000),
+                    applied_frame: i.saturating_sub(1),
+                    client_process_us: 1_800,
+                    allow_probe: true,
+                    now: t0 + std::time::Duration::from_secs(i * 2),
+                },
+                &probed_enc,
+            );
+            assert_eq!(
+                actual, expected,
+                "shadow probe mutated streaming Zstd output"
+            );
+            assert_eq!(decode_live_with_scratch(&actual, &mut dec).unwrap(), f);
+            assert!(pred.probe_bytes <= 64 * 1024);
+        }
+        // Only frame 1 runs a probe because 6 < 64 frames, despite > 1s intervals.
+        assert_eq!(predictor.probes_done(), 1);
+    }
+
+    // 2. Verify cold start, probe rate limits (<= 1/64 frames, <= 1/s, <= 64 KiB, skip congested),
+    // bandwidth tier differentiation, and 3-window hysteresis + fast backoff.
+    let mut enc = LiveCodecScratch::new();
+    enc.set_encode_timing(true);
+    enc.set_lz4_blocks(true);
+    enc.set_lz4_fine_blocks(true);
+    let mut predictor = ShadowTierPredictor::new();
+    let t0 = std::time::Instant::now();
+
+    let f1 = make_frame(1, 0);
+    let pkt1 =
+        encode_live_streaming_with_scratch(&f1, true, Compression::Lz4, true, &mut enc).unwrap();
+    let (ser1, cmp1) = enc.encode_times_us();
+    let (raw1, _) = enc.encode_meta();
+    assert!(raw1 > 64 * 1024, "expected >64 KiB serialized frame");
+
+    // Congestion / queue backlog skips probing even on cold start; cold B_eff -> Lz4.
+    let cold_congested = predictor.observe_and_predict(
+        ShadowFrameObs {
+            frame: 1,
+            active_tier: Compression::Lz4,
+            raw_bytes: raw1,
+            compressed_body_bytes: pkt1.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: ser1,
+            outer_compress_us: cmp1,
+            estimated_bps: None,
+            applied_frame: 0,
+            client_process_us: 0,
+            allow_probe: false,
+            now: t0,
+        },
+        &enc,
+    );
+    assert_eq!(cold_congested.probe_bytes, 0);
+    assert_eq!(predictor.probes_done(), 0);
+    assert_eq!(cold_congested.candidate, Some(Compression::Lz4));
+    assert_eq!(cold_congested.recommended, Some(Compression::Lz4));
+
+    // First uncongested frame triggers the initial <= 64 KiB bootstrap probe.
+    let boot = predictor.observe_and_predict(
+        ShadowFrameObs {
+            frame: 2,
+            active_tier: Compression::Lz4,
+            raw_bytes: raw1,
+            compressed_body_bytes: pkt1.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: ser1,
+            outer_compress_us: cmp1,
+            estimated_bps: Some(125_000_000), // 1000 Mbit/s
+            applied_frame: 1,
+            client_process_us: 1_500,
+            allow_probe: true,
+            now: t0 + std::time::Duration::from_millis(20),
+        },
+        &enc,
+    );
+    assert_eq!(boot.probe_bytes, 64 * 1024);
+    assert_eq!(predictor.probes_done(), 1);
+    // In release builds, optimized pure-Rust lz4_flex beats C libzstd on 1000 Mbit/s;
+    // in unoptimized debug builds, -O0 lz4_flex can be slower than cc -O3 libzstd,
+    // so assert argmin consistency everywhere and strict Lz4 winner in release.
+    let min_pred = boot
+        .pred_lz4_us
+        .min(boot.pred_zstd1_us)
+        .min(boot.pred_zstd4_us);
+    let expected_cand = if boot.pred_lz4_us == min_pred {
+        Compression::Lz4
+    } else if boot.pred_zstd1_us == min_pred {
+        Compression::Zstd1
+    } else {
+        Compression::Zstd4
+    };
+    assert_eq!(boot.candidate, Some(expected_cand));
+    #[cfg(not(debug_assertions))]
+    assert_eq!(boot.candidate, Some(Compression::Lz4));
+    assert!(boot.pred_zstd4_bytes <= boot.pred_zstd1_bytes);
+    assert!(boot.pred_zstd1_bytes < boot.pred_lz4_bytes);
+
+    // Next 65 frames at < 1s must NOT trigger another probe; only after both
+    // >= 64 frames AND >= 1s wall time may the second 64 KiB probe run.
+    for step in 0..65u64 {
+        let frame_no = 3 + step;
+        let pred = predictor.observe_and_predict(
+            ShadowFrameObs {
+                frame: frame_no,
+                active_tier: Compression::Lz4,
+                raw_bytes: raw1,
+                compressed_body_bytes: pkt1.body.len(),
+                extra_wire_bytes: 0,
+                serialize_us: ser1,
+                outer_compress_us: cmp1,
+                estimated_bps: Some(250_000),
+                applied_frame: frame_no - 1,
+                client_process_us: 1_500,
+                allow_probe: true,
+                now: t0 + std::time::Duration::from_millis(500),
+            },
+            &enc,
+        );
+        assert_eq!(pred.probe_bytes, 0);
+    }
+    assert_eq!(predictor.probes_done(), 1);
+    let reprobe = predictor.observe_and_predict(
+        ShadowFrameObs {
+            frame: 68,
+            active_tier: Compression::Lz4,
+            raw_bytes: raw1,
+            compressed_body_bytes: pkt1.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: ser1,
+            outer_compress_us: cmp1,
+            estimated_bps: Some(250_000),
+            applied_frame: 67,
+            client_process_us: 1_500,
+            allow_probe: true,
+            now: t0 + std::time::Duration::from_millis(1_500),
+        },
+        &enc,
+    );
+    assert_eq!(reprobe.probe_bytes, 64 * 1024);
+    assert_eq!(predictor.probes_done(), 2);
+
+    // 3. Deterministic cost-crossover, 3-window hysteresis, and 1-window fast backoff
+    // (allow_probe=false so debug -O0 vs release -O3 wall-clock timing cannot jitter).
+    let mut det = ShadowTierPredictor::new();
+    let big_raw = 4 * 1024 * 1024;
+    let lz4_body = (big_raw * 65) / 100;
+    // At 1000 Mbit/s (125 MB/s), Lz4 wins.
+    let hi = det.observe_and_predict(
+        ShadowFrameObs {
+            frame: 1,
+            active_tier: Compression::Lz4,
+            raw_bytes: big_raw,
+            compressed_body_bytes: lz4_body,
+            extra_wire_bytes: 0,
+            serialize_us: 6_000,
+            outer_compress_us: 8_000,
+            estimated_bps: Some(125_000_000),
+            applied_frame: 0,
+            client_process_us: 0,
+            allow_probe: false,
+            now: t0,
+        },
+        &enc,
+    );
+    assert_eq!(hi.candidate, Some(Compression::Lz4));
+    assert_eq!(hi.recommended, Some(Compression::Lz4));
+
+    // At 100 Mbit/s (12.5 MB/s), Zstd1 wins; at 10 Mbit/s (1.25 MB/s), Zstd4 wins.
+    // Feed 10 Mbit/s across three 8-frame windows (frames 2..=25): windows 1 and 2
+    // must hold Lz4, and window 3 (frame 24, since frame 1 already added 1 sample)
+    // promotes recommended to Zstd4.
+    let mid = det.observe_and_predict(
+        ShadowFrameObs {
+            frame: 2,
+            active_tier: Compression::Lz4,
+            raw_bytes: big_raw,
+            compressed_body_bytes: lz4_body,
+            extra_wire_bytes: 0,
+            serialize_us: 6_000,
+            outer_compress_us: 8_000,
+            estimated_bps: Some(12_500_000),
+            applied_frame: 1,
+            client_process_us: 10_000,
+            allow_probe: false,
+            now: t0,
+        },
+        &enc,
+    );
+    assert_eq!(mid.candidate, Some(Compression::Zstd1));
+
+    let mut det = ShadowTierPredictor::new();
+    for fno in 1..=24u64 {
+        let p = det.observe_and_predict(
+            ShadowFrameObs {
+                frame: fno,
+                active_tier: Compression::Lz4,
+                raw_bytes: big_raw,
+                compressed_body_bytes: lz4_body,
+                extra_wire_bytes: 0,
+                serialize_us: 6_000,
+                outer_compress_us: 8_000,
+                estimated_bps: Some(1_250_000), // 10 Mbit/s -> Zstd4
+                applied_frame: fno.saturating_sub(1),
+                client_process_us: 10_000,
+                allow_probe: false,
+                now: t0,
+            },
+            &enc,
+        );
+        assert_eq!(p.candidate, Some(Compression::Zstd4));
+        if fno < 24 {
+            assert_eq!(p.recommended, Some(Compression::Lz4));
+        } else {
+            assert_eq!(p.recommended, Some(Compression::Zstd4));
+        }
+    }
+
+    // Sudden recovery to 1000 Mbit/s triggers asymmetric 1-window fast backoff to Lz4
+    // (8 frames instead of waiting 24 frames), overriding post-switch cooldown.
+    for fno in 25..=32u64 {
+        let p = det.observe_and_predict(
+            ShadowFrameObs {
+                frame: fno,
+                active_tier: Compression::Lz4,
+                raw_bytes: big_raw,
+                compressed_body_bytes: lz4_body,
+                extra_wire_bytes: 0,
+                serialize_us: 6_000,
+                outer_compress_us: 8_000,
+                estimated_bps: Some(125_000_000),
+                applied_frame: fno - 1,
+                client_process_us: 10_000,
+                allow_probe: false,
+                now: t0,
+            },
+            &enc,
+        );
+        assert_eq!(p.candidate, Some(Compression::Lz4));
+        if fno < 32 {
+            assert_eq!(p.recommended, Some(Compression::Zstd4));
+        } else {
+            assert_eq!(p.recommended, Some(Compression::Lz4));
+        }
+    }
+
+    // 4. Bouncing active tier (Lz4 -> Zstd1 on an easy frame -> Lz4 on a dense frame)
+    // must never invert predicted byte ordering (Zstd4 <= Zstd1 <= Lz4).
+    let mut bounce = ShadowTierPredictor::new();
+    let _ = bounce.observe_and_predict(
+        ShadowFrameObs {
+            frame: 1,
+            active_tier: Compression::Lz4,
+            raw_bytes: raw1,
+            compressed_body_bytes: pkt1.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: ser1,
+            outer_compress_us: cmp1,
+            estimated_bps: None,
+            applied_frame: 0,
+            client_process_us: 0,
+            allow_probe: true,
+            now: t0,
+        },
+        &enc,
+    );
+    let _ = bounce.observe_and_predict(
+        ShadowFrameObs {
+            frame: 2,
+            active_tier: Compression::Zstd1,
+            raw_bytes: 1_800_000,
+            compressed_body_bytes: 150_000, // transient flat frame on Zstd1
+            extra_wire_bytes: 0,
+            serialize_us: 5_000,
+            outer_compress_us: 4_000,
+            estimated_bps: Some(15_000_000),
+            applied_frame: 1,
+            client_process_us: 4_000,
+            allow_probe: false,
+            now: t0 + std::time::Duration::from_millis(50),
+        },
+        &enc,
+    );
+    for fno in 3..=6u64 {
+        let p = bounce.observe_and_predict(
+            ShadowFrameObs {
+                frame: fno,
+                active_tier: Compression::Lz4,
+                raw_bytes: 1_800_000,
+                compressed_body_bytes: 360_000, // denser frame back on Lz4
+                extra_wire_bytes: 0,
+                serialize_us: 5_000,
+                outer_compress_us: 2_500,
+                estimated_bps: Some(125_000_000),
+                applied_frame: fno - 1,
+                client_process_us: 4_000,
+                allow_probe: false,
+                now: t0 + std::time::Duration::from_millis(50 * fno),
+            },
+            &enc,
+        );
+        assert!(p.pred_zstd4_bytes <= p.pred_zstd1_bytes);
+        assert!(p.pred_zstd1_bytes <= p.pred_lz4_bytes);
+    }
+}

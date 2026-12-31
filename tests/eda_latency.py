@@ -96,10 +96,22 @@ def summarize(slots, decoded, painted):
         result[k] = sum(s[k] for s in slots) if k in slots[0] else None
     for group, fields in ((sent, ('capture_us', 'plan_us', 'serialize_image_us',
                                    'outer_compress_us', 'encode_us', 'wire_bytes',
-                                   'raw_frame_bytes', 'lz4_blocks')),
+                                   'raw_frame_bytes', 'lz4_blocks',
+                                   'shadow_pred_lz4_us', 'shadow_pred_zstd1_us',
+                                   'shadow_pred_zstd4_us')),
                           (views, ('decompress_us', 'xeda_us', 'body_us', 'xeda_tiles'))):
         for k in fields:
             result[k] = samples(v[k] for v in group) if k in group[0] else None
+    if 'shadow_tier' in sent[0]:
+        names = {1: 'lz4', 2: 'zstd1', 3: 'zstd4'}
+        result['shadow_tiers'] = {name: sum(1 for s in sent if s['shadow_tier'] == code)
+                                  for code, name in names.items()}
+        result['shadow_candidates'] = {
+            name: sum(1 for s in sent if s.get('shadow_candidate_tier') == code)
+            for code, name in names.items()
+        }
+        result['shadow_probes'] = sum(1 for s in sent if s.get('shadow_probe_bytes', 0) > 0)
+        result['shadow_probe_bytes'] = sum(s.get('shadow_probe_bytes', 0) for s in sent)
     result['parallel_frames'] = sum(v['lz4_parallel'] for v in views) if 'lz4_parallel' in views[0] else None
     result['readback_us'] = samples(s['readback_end_us']-s['publish_us'] for s in sent)
     result['wait_for_frame_us'] = samples(v['read_us']-v['begin_us'] for v in views)

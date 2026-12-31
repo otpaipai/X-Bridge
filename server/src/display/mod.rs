@@ -28,6 +28,7 @@ use seed::{
     sweep_orphan_profiles_once, write_lock_screen_guards,
 };
 use slot::Slot;
+pub(crate) use slot::env_flag_enabled;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
