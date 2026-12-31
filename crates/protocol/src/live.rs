@@ -911,6 +911,36 @@ fn decode_stream_chunk(
     true
 }
 
+/// Fully consume `payload` AND drain all `expected_len` uncompressed prefix bytes
+/// from `dec` into bounded `scratch_out` chunks so no buffered prefix tail can
+/// leak into the subsequent timed `target` decode.
+fn drain_stream_prefix(
+    dec: &mut zstd_native::StreamDecoder,
+    mut payload: &[u8],
+    expected_len: usize,
+    scratch_out: &mut [u8],
+) -> bool {
+    if scratch_out.is_empty() {
+        return expected_len == 0 && payload.is_empty();
+    }
+    let mut have = 0usize;
+    while !payload.is_empty() || have < expected_len {
+        let cap = (expected_len - have).min(scratch_out.len());
+        if cap == 0 {
+            return false;
+        }
+        let Ok(p) = dec.decode(payload, &mut scratch_out[..cap]) else {
+            return false;
+        };
+        if p.read == 0 && p.written == 0 {
+            return false;
+        }
+        payload = &payload[p.read..];
+        have += p.written;
+    }
+    have == expected_len && payload.is_empty()
+}
+
 impl ShadowProbeScratch {
     fn new() -> Self {
         let max_lz4_in = SHADOW_LZ4_WINDOW_BYTES + SHADOW_MAX_PROBE_BYTES;
@@ -951,17 +981,18 @@ impl ShadowProbeScratch {
             )
         {
             scratch.zstd_dec.reset();
-            let mut sink = vec![0u8; SHADOW_MAX_PREFIX_BYTES];
-            let _ = decode_stream_chunk(
+            if drain_stream_prefix(
                 &mut scratch.zstd_dec,
                 &scratch.prefix_cmp_buf[..np],
-                &mut sink,
-            );
-            let _ = decode_stream_chunk(
-                &mut scratch.zstd_dec,
-                &scratch.out_buf[..nt],
+                init_buf.len(),
                 &mut scratch.dec_buf,
-            );
+            ) {
+                let _ = decode_stream_chunk(
+                    &mut scratch.zstd_dec,
+                    &scratch.out_buf[..nt],
+                    &mut scratch.dec_buf,
+                );
+            }
         }
         let _ = flush_stream_chunk(&mut scratch.zstd_l4, &init_buf, &mut scratch.prefix_cmp_buf);
         let _ = flush_stream_chunk(
@@ -982,7 +1013,7 @@ impl ShadowProbeScratch {
 /// ratio and outer-encode speed EWMAs, client `Receipt` decode/apply
 /// throughput, and bounded idle micro-sampling (`<= 1/s`, `<= 1/64` stationary
 /// frames or regime shift, `<= 64 KiB` target compressed against the preceding
-/// `<= 448 KiB` slice matching the `512 KiB` `ZSTD_STREAM` window in an isolated
+/// `<= 512 KiB` slice matching the `512 KiB` `ZSTD_STREAM` window in an isolated
 /// scratch compressor that never touches streaming Zstd state).
 pub struct ShadowTierPredictor {
     sample_ratio_fp: [u64; 3],
@@ -1003,7 +1034,7 @@ pub struct ShadowTierPredictor {
     last_probe_was_reset: bool,
     probe_scratch: Option<Box<ShadowProbeScratch>>,
     recommended: Compression,
-    active_seeded: bool,
+    sub_lan_seeded: bool,
     last_active_tier: Compression,
     last_raw_bytes: usize,
     window_count: u8,
@@ -1041,7 +1072,7 @@ impl ShadowTierPredictor {
             last_probe_was_reset: false,
             probe_scratch: None,
             recommended: Compression::Lz4,
-            active_seeded: false,
+            sub_lan_seeded: false,
             last_active_tier: Compression::Lz4,
             last_raw_bytes: 1024 * 1024,
             window_count: 0,
@@ -1060,7 +1091,7 @@ impl ShadowTierPredictor {
         self.sent_ring = [(0, 0, Compression::Lz4); 16];
         self.sent_cursor = 0;
         self.last_applied_frame = 0;
-        self.active_seeded = false;
+        self.sub_lan_seeded = false;
         self.window_count = 0;
         self.window_cost_us = [0; 3];
         self.streak_tier = None;
@@ -1071,10 +1102,10 @@ impl ShadowTierPredictor {
     /// Stage-2 active wire tier selector for `CompressionMode::Auto`.
     ///
     /// Falls back to `Compression::Lz4` when `estimated_bps` is unknown, or to
-    /// `fallback` (`RateEstimator::select()`) before the first content probe.
-    /// Once both a content probe and a valid `estimated_bps` exist, seeds
-    /// `recommended` from the calibrated cost model on first acquisition and
-    /// thereafter follows the 3-window hysteresis + 1-window fast-backoff state.
+    /// `fallback` (`RateEstimator::select()`, with `Lz4` above `50 MB/s`) before
+    /// the first content probe. High-goodput LAN (`>= 50 MB/s`) stays on `Lz4`
+    /// without marking sub-LAN calibration seeded, so the first sub-LAN decision
+    /// with a completed probe always seeds `recommended` from `predict_costs`.
     pub fn select_tier(
         &mut self,
         estimated_bps: Option<u64>,
@@ -1082,18 +1113,21 @@ impl ShadowTierPredictor {
         scratch: &LiveCodecScratch,
     ) -> Compression {
         let Some(bps) = estimated_bps.filter(|&b| b > 0) else {
-            self.active_seeded = false;
+            self.sub_lan_seeded = false;
             return Compression::Lz4;
         };
-        if bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
-            self.recommended = Compression::Lz4;
-            self.active_seeded = true;
-            return Compression::Lz4;
-        }
         if self.probes_done == 0 {
-            return fallback;
+            return if bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
+                Compression::Lz4
+            } else {
+                fallback
+            };
         }
-        if !self.active_seeded {
+        if !self.sub_lan_seeded {
+            if bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
+                self.recommended = Compression::Lz4;
+                return Compression::Lz4;
+            }
             let ref_raw = self.last_raw_bytes.max(SHADOW_MAX_PROBE_BYTES);
             let active_idx = shadow_tier_index(self.last_active_tier);
             let (_, pred_us) = self.predict_costs(ref_raw, active_idx, 0, 0, Some(bps), scratch);
@@ -1104,11 +1138,12 @@ impl ShadowTierPredictor {
                 }
             }
             self.recommended = SHADOW_ALL_TIERS[best];
-            self.active_seeded = true;
+            self.sub_lan_seeded = true;
             self.window_count = 0;
             self.window_cost_us = [0; 3];
             self.streak_tier = None;
             self.win_streak = 0;
+            self.cooldown_windows = 0;
         }
         self.recommended
     }
@@ -1220,7 +1255,7 @@ impl ShadowTierPredictor {
             )
             .is_ok_and(|n| n == sample_len);
             let dec_ns = td.elapsed().as_nanos();
-            if ok {
+            if ok && probe.dec_buf[..sample_len] == *target {
                 update_speed(
                     &mut self.sample_dec_bpms[0],
                     ns_to_bpms(dec_ns).clamp(50_000, 10_000_000),
@@ -1280,21 +1315,13 @@ impl ShadowTierPredictor {
                 && nt < sample_len
             {
                 probe.zstd_dec.reset();
-                let mut prefix_ok = true;
-                if np > 0 {
-                    let mut rem = &probe.prefix_cmp_buf[..np];
-                    while !rem.is_empty() {
-                        let Ok(p) = probe.zstd_dec.decode(rem, &mut probe.dec_buf) else {
-                            prefix_ok = false;
-                            break;
-                        };
-                        rem = &rem[p.read..];
-                        if p.read == 0 && p.written == 0 {
-                            prefix_ok = false;
-                            break;
-                        }
-                    }
-                }
+                let prefix_ok = np == 0
+                    || drain_stream_prefix(
+                        &mut probe.zstd_dec,
+                        &probe.prefix_cmp_buf[..np],
+                        prefix.len(),
+                        &mut probe.dec_buf,
+                    );
                 if prefix_ok {
                     let td = std::time::Instant::now();
                     let ok = decode_stream_chunk(
@@ -1303,7 +1330,7 @@ impl ShadowTierPredictor {
                         &mut probe.dec_buf[..sample_len],
                     );
                     let dec_ns = td.elapsed().as_nanos();
-                    if ok {
+                    if ok && probe.dec_buf[..sample_len] == *target {
                         update_speed(
                             &mut self.sample_dec_bpms[tier_idx],
                             ns_to_bpms(dec_ns).clamp(50_000, 10_000_000),
@@ -1424,6 +1451,17 @@ impl ShadowTierPredictor {
             self.win_streak = 0;
             return;
         };
+        // On high-goodput LAN links (>= 50 MB/s), never accumulate promotion
+        // streaks away from Lz4; if currently on Zstd, still run the window
+        // below so asymmetric fast-backoff steps cleanly back to Lz4.
+        if self.recommended == Compression::Lz4 && bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
+            self.window_count = 0;
+            self.window_cost_us = [0; 3];
+            self.streak_tier = None;
+            self.win_streak = 0;
+            self.cooldown_windows = 0;
+            return;
+        }
         if raw_bytes < 4 * 1024 {
             return;
         }
@@ -2768,6 +2806,64 @@ impl AssistNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_stream_prefix_exhausts_buffered_512k_prefix_before_target_decode() {
+        // Construct > 576 KiB of compressible data where StreamDecoder buffers
+        // hundreds of KiB internally if callers only check `!rem.is_empty()`.
+        let mut raw = Vec::with_capacity(640 * 1024);
+        let mut st = 0x1234_5678_9abc_def0u64;
+        for blk in 0..(640 * 1024 / 32) {
+            if blk % 4 != 0 {
+                let pat = ((blk % 17) as u64).wrapping_mul(0x0102_0304_0506_0708);
+                for _ in 0..4 {
+                    raw.extend_from_slice(&pat.to_le_bytes());
+                }
+            } else {
+                for _ in 0..4 {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    raw.extend_from_slice(&st.to_le_bytes());
+                }
+            }
+        }
+        let (prefix, target) = select_probe_window(&raw);
+        assert_eq!(prefix.len(), SHADOW_MAX_PREFIX_BYTES);
+        assert_eq!(target.len(), SHADOW_MAX_PROBE_BYTES);
+
+        let mut probe = ShadowProbeScratch::new();
+        for level in [1, 4] {
+            let enc = if level == 4 {
+                &mut probe.zstd_l4
+            } else {
+                &mut probe.zstd_l1
+            };
+            enc.reset();
+            enc.set_window_log(ZSTD_STREAM_WINDOW_LOG).unwrap();
+            let np = flush_stream_chunk(enc, prefix, &mut probe.prefix_cmp_buf).unwrap();
+            let nt = flush_stream_chunk(enc, target, &mut probe.out_buf).unwrap();
+            assert!(nt < target.len());
+
+            probe.zstd_dec.reset();
+            assert!(drain_stream_prefix(
+                &mut probe.zstd_dec,
+                &probe.prefix_cmp_buf[..np],
+                prefix.len(),
+                &mut probe.dec_buf,
+            ));
+            assert!(decode_stream_chunk(
+                &mut probe.zstd_dec,
+                &probe.out_buf[..nt],
+                &mut probe.dec_buf[..target.len()],
+            ));
+            assert_eq!(
+                &probe.dec_buf[..target.len()],
+                target,
+                "level {level} decoded prefix tail instead of target"
+            );
+        }
+    }
 
     #[test]
     fn asynchronous_input_rejects_gaps_replays_and_prior_geometry() {

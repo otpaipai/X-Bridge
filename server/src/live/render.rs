@@ -1208,6 +1208,7 @@ struct RenderCore {
     xeda: bool,
     compression: CompressionMode,
     auto_cost_selection: bool,
+    pending_split_snapshot: Option<(Compression, Option<u64>)>,
     codec_scratch: LiveCodecScratch,
     stream_reset_pending: bool,
     rate: Option<Arc<Mutex<RateEstimator>>>,
@@ -1342,9 +1343,19 @@ impl RenderCore {
         rate: Option<Arc<Mutex<RateEstimator>>>,
     ) -> Result<Self> {
         let predictor_on = crate::display::env_flag_enabled("XB_SHADOW_PREDICTOR", true);
-        let auto_cost_selection = options.compression == CompressionMode::Auto
-            && predictor_on
-            && crate::display::env_flag_enabled("XB_AUTO_TIER_COST", true);
+        let auto_cost_on = crate::display::env_flag_enabled("XB_AUTO_TIER_COST", true);
+        Self::new_with_flags(epoch, options, rate, predictor_on, auto_cost_on)
+    }
+
+    fn new_with_flags(
+        epoch: u64,
+        options: &RenderOptions,
+        rate: Option<Arc<Mutex<RateEstimator>>>,
+        predictor_on: bool,
+        auto_cost_on: bool,
+    ) -> Result<Self> {
+        let auto_cost_selection =
+            options.compression == CompressionMode::Auto && predictor_on && auto_cost_on;
         let shadow_predictor = (auto_cost_selection || (options.stats.is_some() && predictor_on))
             .then(xb_protocol::live::ShadowTierPredictor::new);
         let track_codec = options.stats.is_some() || shadow_predictor.is_some();
@@ -1380,6 +1391,7 @@ impl RenderCore {
             xeda: options.xeda,
             compression: options.compression,
             auto_cost_selection,
+            pending_split_snapshot: None,
             codec_scratch,
             stream_reset_pending: true,
             rate,
@@ -1388,7 +1400,7 @@ impl RenderCore {
         })
     }
 
-    fn active_compression(&mut self) -> Compression {
+    fn snapshot_update_compression(&mut self) -> (Compression, Option<u64>) {
         let track_codec = self.stats.is_some() || self.shadow_predictor.is_some();
         let (fallback_auto, estimated_bps) =
             if self.compression == CompressionMode::Auto || track_codec {
@@ -1419,11 +1431,14 @@ impl RenderCore {
             self.costs.tier = Some(tier);
             self.costs.rate = estimated_bps;
         }
-        tier
+        (tier, estimated_bps)
     }
 
-    fn encode_reliable_frame(&mut self, frame: &Frame) -> Result<Packet> {
-        let tier = self.active_compression();
+    fn encode_reliable_frame_with_tier(
+        &mut self,
+        frame: &Frame,
+        tier: Compression,
+    ) -> Result<Packet> {
         let reset_stream = std::mem::take(&mut self.stream_reset_pending) || frame.base == 0;
         let res = encode_live_streaming_with_scratch(
             frame,
@@ -1438,6 +1453,21 @@ impl RenderCore {
             self.record_encode_times();
         }
         res.map_err(Into::into)
+    }
+
+    fn encode_reliable_frame(&mut self, frame: &Frame) -> Result<Packet> {
+        // When paired after `encode_ephemeral_preview`, reuse the single logical
+        // update `(tier, rate)` snapshot so an interleaved `Receipt` on the reader
+        // task cannot overwrite `costs.tier` / `costs.rate` on the zero-op marker.
+        let tier = if frame.ops.is_empty()
+            && let Some((snap_tier, _)) = self.pending_split_snapshot.take()
+        {
+            snap_tier
+        } else {
+            self.pending_split_snapshot = None;
+            self.snapshot_update_compression().0
+        };
+        self.encode_reliable_frame_with_tier(frame, tier)
     }
 
     // A split preview and its reliable marker are two encodes for one sample.
@@ -1460,6 +1490,7 @@ impl RenderCore {
         flow: stats::Flow,
         now: Instant,
     ) -> Result<()> {
+        self.pending_split_snapshot = None;
         if let Some(s) = &mut measurement {
             s.mark_encoded();
         }
@@ -1510,12 +1541,22 @@ impl RenderCore {
         Ok(())
     }
 
-    pub(super) fn encode_ephemeral_preview(&mut self, frame: &Frame) -> Result<Packet> {
-        let tier = self.active_compression();
+    fn encode_ephemeral_preview_with_tier(
+        &mut self,
+        frame: &Frame,
+        tier: Compression,
+    ) -> Result<Packet> {
         let packet =
             encode_preview_live_with_scratch(frame, self.xeda, tier, &mut self.codec_scratch)?;
         self.record_encode_times();
         Ok(packet)
+    }
+
+    pub(super) fn encode_ephemeral_preview(&mut self, frame: &Frame) -> Result<Packet> {
+        let snap = self.snapshot_update_compression();
+        let pkt = self.encode_ephemeral_preview_with_tier(frame, snap.0)?;
+        self.pending_split_snapshot = Some(snap);
+        Ok(pkt)
     }
 
     fn encode_update_packets(
@@ -1523,6 +1564,7 @@ impl RenderCore {
         frame: &Frame,
         ephemeral_preview: bool,
     ) -> Result<(Option<Packet>, Packet)> {
+        self.pending_split_snapshot = None;
         let is_pure_preview = frame.base != 0
             && !frame.ops.is_empty()
             && frame
@@ -1557,6 +1599,7 @@ impl RenderCore {
         stop: &AtomicBool,
     ) -> Result<RenderReply> {
         self.costs = stats::Costs::default();
+        self.pending_split_snapshot = None;
         let started = self.stats.as_ref().map(|_| Instant::now());
         let need_shadow_init = lease_for_sample.hub.total_viewers() > 1 && self.shadow.is_none();
         if need_shadow_init {
@@ -2811,21 +2854,26 @@ mod tests {
 
     #[test]
     fn auto_compression_stage2_operates_without_capture_stats() -> Result<()> {
-        let rate = Arc::new(Mutex::new(RateEstimator::default()));
-        let mut core = RenderCore::new(
-            19,
-            &RenderOptions::new(
-                false,
-                false,
-                true,
-                false,
-                CompressionMode::Auto,
-                true,
-                false,
-                None,
-            )?,
-            Some(rate.clone()),
+        let opts = RenderOptions::new(
+            false,
+            false,
+            true,
+            false,
+            CompressionMode::Auto,
+            true,
+            false,
+            None,
         )?;
+        // Explicit opt-out flag configurations work deterministically regardless of shell env.
+        let legacy_auto = RenderCore::new_with_flags(19, &opts, None, true, false)?;
+        assert!(!legacy_auto.auto_cost_selection);
+        assert!(legacy_auto.shadow_predictor.is_none());
+        let no_pred = RenderCore::new_with_flags(19, &opts, None, false, true)?;
+        assert!(!no_pred.auto_cost_selection);
+        assert!(no_pred.shadow_predictor.is_none());
+
+        let rate = Arc::new(Mutex::new(RateEstimator::default()));
+        let mut core = RenderCore::new_with_flags(19, &opts, Some(rate.clone()), true, true)?;
         assert!(core.stats.is_none());
         assert!(core.auto_cost_selection);
         assert!(core.shadow_predictor.is_some());
@@ -2899,6 +2947,192 @@ mod tests {
         assert_eq!(pkt2.flags & 0b11, 2);
         assert_ne!(pkt2.flags & xb_protocol::live::ZSTD_STREAM, 0);
         assert_ne!(pkt2.flags & xb_protocol::live::ZSTD_STREAM_RESET, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_compression_high_to_low_rate_after_lan_start_seeds_zstd_without_lz4_bounce()
+    -> Result<()> {
+        let set_bps = |r: &Arc<Mutex<RateEstimator>>, bps: u64| {
+            let mut guard = r.lock().unwrap();
+            *guard = RateEstimator::default();
+            guard.observe(512, 1_000);
+            guard.observe((bps / 10) as usize, 101_000);
+            assert_eq!(guard.estimated_bytes_per_sec(), Some(bps));
+        };
+        let opts = RenderOptions::new(
+            false,
+            false,
+            true,
+            false,
+            CompressionMode::Auto,
+            true,
+            false,
+            None,
+        )?;
+        let size = Size { w: 512, h: 256 };
+        let mut bgra = Vec::with_capacity(size.pixels()? * 4);
+        let mut st = 0x517c_c1b7_2722_0a95u64;
+        for y in 0..size.h {
+            for x in 0..size.w {
+                if (x + y) % 5 == 0 {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    bgra.extend_from_slice(&[st as u8, (st >> 16) as u8, (st >> 32) as u8, 255]);
+                } else {
+                    let wire = ((x / 8) ^ (y / 16)) as u8;
+                    bgra.extend_from_slice(&[
+                        wire.wrapping_mul(29),
+                        wire.wrapping_mul(71),
+                        (x / 4) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+
+        // Test both congested Frame-1 (probe deferred to Frame 2) and uncongested Frame-1
+        // (probe runs at 70 MB/s on Frame 1 before rate drops to 1.25 MB/s on Frame 2).
+        for first_congested in [true, false] {
+            let rate = Arc::new(Mutex::new(RateEstimator::default()));
+            let mut core = RenderCore::new_with_flags(23, &opts, Some(rate.clone()), true, true)?;
+            let mut view = LiveCodecScratch::new();
+            let t0 = Instant::now();
+
+            for i in 1..=4u64 {
+                core.costs = stats::Costs::default();
+                set_bps(&rate, if i == 1 { 70_000_000 } else { 1_250_000 });
+                let frame = Frame {
+                    stamp: Stamp {
+                        epoch: 23,
+                        frame: i,
+                    },
+                    base: i - 1,
+                    size,
+                    ops: vec![Op::Patch {
+                        dst: ROOT,
+                        rect: size.full(),
+                        bgra: bgra.clone(),
+                    }],
+                };
+                let image = core.encode_reliable_frame(&frame)?;
+                let decoded = xb_protocol::live::decode_live_with_scratch(&image, &mut view)?;
+                assert_eq!(decoded, frame);
+                if i == 1 {
+                    assert_eq!(image.flags & 0b11, 1); // 70 MB/s -> LZ4
+                } else {
+                    // Must stay in streaming Zstd across Frames 2..=4 without bouncing back to LZ4!
+                    assert_eq!(
+                        image.flags & 0b11,
+                        2,
+                        "first_congested={first_congested} frame {i} bounced back to LZ4"
+                    );
+                }
+                let upd = Update {
+                    preview: None,
+                    image,
+                    cursor: None,
+                    assist: None,
+                    reset: i == 1,
+                    move_groups: 0,
+                    motion: false,
+                };
+                let flow = stats::Flow {
+                    congested: first_congested && i == 1,
+                    ..Default::default()
+                };
+                core.finish_frame_telemetry(
+                    None,
+                    Some(&frame),
+                    &upd,
+                    flow,
+                    t0 + Duration::from_millis(i * 250),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_preview_and_marker_share_single_tier_and_rate_snapshot() -> Result<()> {
+        let rate = Arc::new(Mutex::new(RateEstimator::default()));
+        let opts = RenderOptions::new(
+            false,
+            false,
+            true,
+            false,
+            CompressionMode::Auto,
+            true,
+            false,
+            None,
+        )?;
+        let mut core = RenderCore::new_with_flags(29, &opts, Some(rate.clone()), true, true)?;
+        let size = Size { w: 1024, h: 768 };
+        let pix: Vec<u8> = (0u32..(512 * 384))
+            .flat_map(|n| [n as u8, (n / 750) as u8, (n / 8) as u8, 255])
+            .collect();
+        let preview_frame = Frame {
+            stamp: Stamp {
+                epoch: 29,
+                frame: 3,
+            },
+            base: 2,
+            size,
+            ops: vec![Op::PreviewPatch {
+                dst: ROOT,
+                rect: size.full(),
+                sample_size: Size { w: 512, h: 384 },
+                data: pix,
+            }],
+        };
+        let marker = Frame {
+            stamp: preview_frame.stamp,
+            base: 2,
+            size,
+            ops: Vec::new(),
+        };
+
+        {
+            let mut r = rate.lock().unwrap();
+            r.observe(512, 1_000);
+            r.observe(7_000_000, 101_000); // 70 MB/s -> Lz4
+        }
+        let preview_pkt = core.encode_ephemeral_preview(&preview_frame)?;
+        assert_eq!(preview_pkt.flags & 0b11, 1);
+        assert_eq!(core.costs.tier, Some(Compression::Lz4));
+        assert_eq!(core.costs.rate, Some(70_000_000));
+
+        // Interleave an async Receipt updating RateEstimator to 1.25 MB/s before marker encode.
+        {
+            let mut r = rate.lock().unwrap();
+            *r = RateEstimator::default();
+            r.observe(512, 1_000);
+            r.observe(125_000, 101_000);
+        }
+        let marker_pkt = core.encode_reliable_frame(&marker)?;
+        assert_eq!(marker_pkt.flags, 0);
+        // Logical update must retain the preview's Lz4 tier and 70 MB/s snapshot!
+        assert_eq!(core.costs.tier, Some(Compression::Lz4));
+        assert_eq!(core.costs.rate, Some(70_000_000));
+
+        let upd = Update {
+            preview: Some(preview_pkt),
+            image: marker_pkt,
+            cursor: None,
+            assist: None,
+            reset: false,
+            move_groups: 0,
+            motion: false,
+        };
+        core.finish_frame_telemetry(
+            None,
+            Some(&preview_frame),
+            &upd,
+            stats::Flow::default(),
+            Instant::now(),
+        )?;
+        assert_eq!(core.costs.shadow.probe_bytes, 0);
         Ok(())
     }
 

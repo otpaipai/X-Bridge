@@ -1915,6 +1915,8 @@ fn shadow_tier_predictor_512k_prefix_calibrates_wide_row_zstd4_delta_and_stage2_
             }
         }
     }
+    let small_size = Size { w: 1024, h: 128 };
+    let small_bgra = bgra[..(small_size.w * small_size.h * 4) as usize].to_vec();
     let frame = Frame {
         stamp: Stamp { epoch: 1, frame: 1 },
         base: 0,
@@ -1986,14 +1988,40 @@ fn shadow_tier_predictor_512k_prefix_calibrates_wide_row_zstd4_delta_and_stage2_
     );
     assert!(obs1.pred_zstd1_bytes < obs1.pred_lz4_bytes);
 
-    // >= 2x raw_bytes regime shift still obeys the hard 1s rate limit, then re-probes at >= 1s.
+    // >= 2x raw_bytes regime shift with an actual smaller serialized buffer still
+    // obeys the hard 1s rate limit at +400 ms, then re-probes once >= 1s elapses.
+    let small_frame = Frame {
+        stamp: Stamp { epoch: 1, frame: 2 },
+        base: 1,
+        size: small_size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: small_size.full(),
+            bgra: small_bgra,
+        }],
+    };
+    let mut enc_small = LiveCodecScratch::new();
+    enc_small.set_encode_timing(true);
+    let pkt_small = encode_live_streaming_with_scratch(
+        &small_frame,
+        true,
+        Compression::Lz4,
+        false,
+        &mut enc_small,
+    )
+    .unwrap();
+    let (raw_small, _) = enc_small.encode_meta();
+    assert!(
+        raw_bytes >= raw_small * 2 && raw_small >= 32 * 1024,
+        "expected >=2x smaller valid probe frame: {raw_bytes} vs {raw_small}"
+    );
     let sub_sec_shift = pred.observe_and_predict(
         ShadowFrameObs {
             frame: 2,
             is_reset: true,
             active_tier: Compression::Lz4,
-            raw_bytes: raw_bytes / 3,
-            compressed_body_bytes: pkt_lz4.body.len() / 3,
+            raw_bytes: raw_small,
+            compressed_body_bytes: pkt_small.body.len(),
             extra_wire_bytes: 0,
             serialize_us: 1_500,
             outer_compress_us: 1_000,
@@ -2003,10 +2031,30 @@ fn shadow_tier_predictor_512k_prefix_calibrates_wide_row_zstd4_delta_and_stage2_
             allow_probe: true,
             now: t0 + std::time::Duration::from_millis(400),
         },
-        &enc_lz4,
+        &enc_small,
     );
     assert_eq!(sub_sec_shift.probe_bytes, 0);
     assert_eq!(pred.probes_done(), 1);
+    let after_sec_shift = pred.observe_and_predict(
+        ShadowFrameObs {
+            frame: 3,
+            is_reset: true,
+            active_tier: Compression::Lz4,
+            raw_bytes: raw_small,
+            compressed_body_bytes: pkt_small.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: 1_500,
+            outer_compress_us: 1_000,
+            estimated_bps: Some(125_000_000),
+            applied_frame: 2,
+            client_process_us: 2_000,
+            allow_probe: true,
+            now: t0 + std::time::Duration::from_millis(1_100),
+        },
+        &enc_small,
+    );
+    assert!(after_sec_shift.probe_bytes > 0);
+    assert_eq!(pred.probes_done(), 2);
 
     // Once B_eff first arrives after bootstrap probe, select_tier seeds immediately from
     // the calibrated model (tested deterministically at 1000 Mbit/s and very low WAN rate).
