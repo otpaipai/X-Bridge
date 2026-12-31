@@ -1939,18 +1939,21 @@ impl Desktop {
             &masks,
             touches_scene,
             ops,
-            |_, _, _, _| false,
+            &mut (),
+            |_, _, _, _, _| false,
         )
     }
 
     // The hook sees the validated source exactly at this write in the
     // transaction. This includes all earlier scrolls and overlapping patches.
-    // Returning `true` lets the caller transfer a full-surface replacement
-    // buffer into `self` with an O(1) swap when length and capacity match.
-    fn apply_observing_mut(
+    // `prepare` runs strictly after `self.validate(f)` succeeds and before `f.ops`
+    // is borrowed mutably. Returning `true` lets the caller transfer a full-surface
+    // replacement buffer into `self` with an O(1) swap when length and capacity match.
+    fn apply_observing_mut<C>(
         &mut self,
         f: &mut Frame,
-        before_patch: impl FnMut(usize, PatchTarget<'_>, Rect, &[u8]) -> bool,
+        prepare: impl FnOnce(&Frame) -> C,
+        before_patch: impl FnMut(&mut C, usize, PatchTarget<'_>, Rect, &[u8]) -> bool,
     ) -> Result<Stamp> {
         let (catalog, new, new_layers, mut scratch, owned_masks, touches_scene) = {
             let tx = match self.validate(f) {
@@ -1972,6 +1975,7 @@ impl Desktop {
                 tx.touches_scene,
             )
         };
+        let mut ctx = prepare(f);
         let mask_refs: Vec<&Bitmap> = owned_masks.iter().collect();
         let ops = f.ops.iter_mut().map(OpRef::Mut);
         self.apply_observing_inner(
@@ -1985,12 +1989,13 @@ impl Desktop {
             &mask_refs,
             touches_scene,
             ops,
+            &mut ctx,
             before_patch,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_observing_inner<'a>(
+    fn apply_observing_inner<'a, C>(
         &mut self,
         stamp: Stamp,
         base: u64,
@@ -2002,7 +2007,8 @@ impl Desktop {
         tx_masks: &[&Bitmap],
         touches_scene: bool,
         ops: impl Iterator<Item = OpRef<'a>>,
-        mut before_patch: impl FnMut(usize, PatchTarget<'_>, Rect, &[u8]) -> bool,
+        ctx: &mut C,
+        mut before_patch: impl FnMut(&mut C, usize, PatchTarget<'_>, Rect, &[u8]) -> bool,
     ) -> Result<Stamp> {
         let mut generation = if base == 0 { 1 } else { self.max_generation };
         let mut created = new.into_iter();
@@ -2135,7 +2141,7 @@ impl Desktop {
                         let surface = self.surfaces.get_mut(&dst.id).unwrap();
                         let adopt = if dst == ROOT {
                             push_dirty(&mut frame_dirty, canvas, rect);
-                            before_patch(position, PatchTarget::Root(surface), rect, bgra)
+                            before_patch(ctx, position, PatchTarget::Root(surface), rect, bgra)
                         } else {
                             false
                         };
@@ -2244,7 +2250,7 @@ impl Desktop {
                         let target = self.layers.get_mut(&layer.id).unwrap();
                         let adopt = match op_ref.as_ref() {
                             Op::UpdateLayer { data, .. } => {
-                                before_patch(position, PatchTarget::Layer(target), rect, data)
+                                before_patch(ctx, position, PatchTarget::Layer(target), rect, data)
                             }
                             Op::CopyLayer { blit, .. } => {
                                 let stride = target.stride();

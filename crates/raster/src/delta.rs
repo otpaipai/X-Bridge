@@ -192,9 +192,11 @@ fn initial_shifts(
         } = op
         {
             for b in rects {
-                push_shift(&mut shifts, (b.sx - b.to.x, b.sy - b.to.y));
-                if shifts.len() == MAX_SHIFTS {
-                    return shifts;
+                if let (Some(dx), Some(dy)) = (b.sx.checked_sub(b.to.x), b.sy.checked_sub(b.to.y)) {
+                    push_shift(&mut shifts, (dx, dy));
+                    if shifts.len() == MAX_SHIFTS {
+                        return shifts;
+                    }
                 }
             }
         }
@@ -277,11 +279,6 @@ impl Desktop {
         let base = f.base;
         let frame_size = f.size;
         let previous_shift = self.last_shift;
-        let mut hints = if translate && base != 0 {
-            Some(initial_shifts(&f.ops, frame_size, shift, previous_shift))
-        } else {
-            None
-        };
         let mut verified_shift: Option<(i32, i32)> = None;
         let mut remaining_2d_steps = motion::BUDGET_2D_STEPS;
         let kept_bytes = |bands: &[Band]| -> usize {
@@ -304,116 +301,160 @@ impl Desktop {
                 push_shift(shifts, s);
             }
         };
-        self.apply_observing_mut(f, |pos, target, rect, bgra| {
-            let surface = match target {
-                PatchTarget::Root(s) => s,
-                PatchTarget::Layer(_) if !layer_copy || base == 0 => return false,
-                PatchTarget::Layer(layer) => {
-                    stats.inspected += bgra.len() / 4;
-                    if let Some(Plan::Areas(blits, bands)) = motion::layer_plan(
-                        layer,
-                        rect,
-                        bgra,
-                        available + 1,
-                        &mut stats,
-                        previous_shift,
-                        &mut remaining_2d_steps,
-                    ) {
-                        let parts = blits.len() + bands.len();
-                        stats.omitted += (bgra.len() - kept_bytes(&bands)) / 4;
-                        stats.fragments += parts;
-                        available = available + 1 - parts;
-                        let layer_handle = layer.info.handle;
-                        let plan = Plan::Areas(blits, bands);
-                        record_shift(hints.get_or_insert_with(Vec::new), &plan);
-                        let Plan::Areas(blits, bands) = plan else {
-                            unreachable!()
-                        };
-                        let mut out_ops = Vec::with_capacity(blits.len() + bands.len());
-                        out_ops.extend(blits.into_iter().map(|blit| Op::CopyLayer {
-                            layer: layer_handle,
-                            blit,
-                        }));
-                        for band in bands {
-                            let Op::Patch { rect, bgra, .. } = crop(rect, bgra, band) else {
+        self.apply_observing_mut(
+            f,
+            |validated| {
+                if translate && base != 0 {
+                    initial_shifts(&validated.ops, frame_size, shift, previous_shift)
+                } else {
+                    Vec::new()
+                }
+            },
+            |frame_shifts, pos, target, rect, bgra| {
+                let surface = match target {
+                    PatchTarget::Root(s) => s,
+                    PatchTarget::Layer(_) if !layer_copy || base == 0 => return false,
+                    PatchTarget::Layer(layer) => {
+                        stats.inspected += bgra.len() / 4;
+                        if let Some(Plan::Areas(blits, bands)) = motion::layer_plan(
+                            layer,
+                            rect,
+                            bgra,
+                            available + 1,
+                            &mut stats,
+                            previous_shift,
+                            &mut remaining_2d_steps,
+                        ) {
+                            let parts = blits.len() + bands.len();
+                            stats.omitted += (bgra.len() - kept_bytes(&bands)) / 4;
+                            stats.fragments += parts;
+                            available = available + 1 - parts;
+                            let layer_handle = layer.info.handle;
+                            let plan = Plan::Areas(blits, bands);
+                            record_shift(frame_shifts, &plan);
+                            let Plan::Areas(blits, bands) = plan else {
                                 unreachable!()
                             };
-                            out_ops.push(Op::UpdateLayer {
+                            let mut out_ops = Vec::with_capacity(blits.len() + bands.len());
+                            out_ops.extend(blits.into_iter().map(|blit| Op::CopyLayer {
                                 layer: layer_handle,
-                                rect,
-                                data: bgra,
-                            });
-                        }
-                        replacements.push((pos, out_ops));
-                        return true;
-                    }
-                    return false;
-                }
-            };
-            let frame_shifts = hints.get_or_insert_with(Vec::new);
-            stats.inspected += bgra.len() / 4;
-            let budget = available + 1;
-            let replacement = if let Some(bands) = plan(surface, rect, bgra, budget) {
-                let raw_kept = kept_bytes(&bands);
-                if translate
-                    && bands.len() == 1
-                    && let Op::Patch {
-                        rect: sub_rect,
-                        bgra: sub_bgra,
-                        ..
-                    } = crop(rect, bgra, bands[0])
-                {
-                    let mut inner = None;
-                    for &(dx, dy) in frame_shifts.iter() {
-                        let saved_translated = stats.translated;
-                        if let Some((blits, sub_bands)) = motion::reuse_hint(
-                            surface, sub_rect, &sub_bgra, dx, dy, budget, &mut stats,
-                        ) {
-                            if kept_bytes(&sub_bands) < raw_kept {
-                                inner = Some(Plan::Areas(blits, sub_bands));
-                                break;
+                                blit,
+                            }));
+                            for band in bands {
+                                let Op::Patch { rect, bgra, .. } = crop(rect, bgra, band) else {
+                                    unreachable!()
+                                };
+                                out_ops.push(Op::UpdateLayer {
+                                    layer: layer_handle,
+                                    rect,
+                                    data: bgra,
+                                });
                             }
-                            stats.translated = saved_translated;
+                            replacements.push((pos, out_ops));
+                            return true;
                         }
+                        return false;
                     }
-                    match inner.or_else(|| {
-                        motion::plan(
-                            surface,
-                            sub_rect,
-                            &sub_bgra,
-                            budget,
-                            &mut stats,
-                            &mut remaining_2d_steps,
-                        )
-                    }) {
-                        Some(Plan::Areas(copies, sub_bands)) => {
-                            Plan::Trimmed(sub_rect, copies, sub_bgra, sub_bands)
-                        }
-                        Some(Plan::Sparse(patch)) => Plan::Sparse(patch),
-                        Some(Plan::Trimmed(..)) => unreachable!(),
-                        None => Plan::Areas(Vec::new(), bands),
-                    }
-                } else {
-                    let mut chosen = None;
-                    if translate && raw_kept >= 4_096 {
+                };
+                stats.inspected += bgra.len() / 4;
+                let budget = available + 1;
+                let replacement = if let Some(bands) = plan(surface, rect, bgra, budget) {
+                    let raw_kept = kept_bytes(&bands);
+                    if translate
+                        && bands.len() == 1
+                        && let Op::Patch {
+                            rect: sub_rect,
+                            bgra: sub_bgra,
+                            ..
+                        } = crop(rect, bgra, bands[0])
+                    {
+                        let mut inner = None;
                         for &(dx, dy) in frame_shifts.iter() {
                             let saved_translated = stats.translated;
-                            if let Some((blits, new_bands)) =
-                                motion::reuse_hint(surface, rect, bgra, dx, dy, budget, &mut stats)
-                            {
-                                if kept_bytes(&new_bands) < raw_kept {
-                                    chosen = Some(Plan::Areas(blits, new_bands));
+                            if let Some((blits, sub_bands)) = motion::reuse_hint(
+                                surface, sub_rect, &sub_bgra, dx, dy, budget, &mut stats,
+                            ) {
+                                if kept_bytes(&sub_bands) < raw_kept {
+                                    inner = Some(Plan::Areas(blits, sub_bands));
                                     break;
                                 }
                                 stats.translated = saved_translated;
                             }
                         }
+                        match inner.or_else(|| {
+                            motion::plan(
+                                surface,
+                                sub_rect,
+                                &sub_bgra,
+                                budget,
+                                &mut stats,
+                                &mut remaining_2d_steps,
+                            )
+                        }) {
+                            Some(Plan::Areas(copies, sub_bands)) => {
+                                Plan::Trimmed(sub_rect, copies, sub_bgra, sub_bands)
+                            }
+                            Some(Plan::Sparse(patch)) => Plan::Sparse(patch),
+                            Some(Plan::Trimmed(..)) => unreachable!(),
+                            None => Plan::Areas(Vec::new(), bands),
+                        }
+                    } else {
+                        let mut chosen = None;
+                        if translate && raw_kept >= 4_096 {
+                            for &(dx, dy) in frame_shifts.iter() {
+                                let saved_translated = stats.translated;
+                                if let Some((blits, new_bands)) = motion::reuse_hint(
+                                    surface, rect, bgra, dx, dy, budget, &mut stats,
+                                ) {
+                                    if kept_bytes(&new_bands) < raw_kept {
+                                        chosen = Some(Plan::Areas(blits, new_bands));
+                                        break;
+                                    }
+                                    stats.translated = saved_translated;
+                                }
+                            }
+                        }
+                        if translate
+                            && chosen.is_none()
+                            && bands.len() >= 2
+                            && raw_kept >= 16_384 * 4
+                        {
+                            // Keep ordinary row reduction if the proposed move
+                            // leaves at least as many literal pixels to send.
+                            let saved = stats.translated;
+                            chosen = motion::plan_omitting(
+                                surface,
+                                rect,
+                                bgra,
+                                budget,
+                                &mut stats,
+                                &mut remaining_2d_steps,
+                            )
+                            .filter(|p| match p {
+                                Plan::Areas(_, rest) => kept_bytes(rest) < raw_kept,
+                                Plan::Sparse(scroll) => {
+                                    bgra.len() - scroll.inherited() * 4 < raw_kept
+                                }
+                                Plan::Trimmed(..) => unreachable!(),
+                            });
+                            if chosen.is_none() {
+                                stats.translated = saved;
+                            }
+                        }
+                        chosen.unwrap_or_else(|| Plan::Areas(Vec::new(), bands))
                     }
-                    if translate && chosen.is_none() && bands.len() >= 2 && raw_kept >= 16_384 * 4 {
-                        // Keep ordinary row reduction if the proposed move
-                        // leaves at least as many literal pixels to send.
-                        let saved = stats.translated;
-                        chosen = motion::plan_omitting(
+                } else if translate {
+                    let mut chosen = None;
+                    for &(dx, dy) in frame_shifts.iter() {
+                        if let Some((blits, bands)) =
+                            motion::reuse_hint(surface, rect, bgra, dx, dy, budget, &mut stats)
+                        {
+                            chosen = Some(Plan::Areas(blits, bands));
+                            break;
+                        }
+                    }
+                    let Some(parts) = chosen.or_else(|| {
+                        motion::plan(
                             surface,
                             rect,
                             bgra,
@@ -421,93 +462,66 @@ impl Desktop {
                             &mut stats,
                             &mut remaining_2d_steps,
                         )
-                        .filter(|p| match p {
-                            Plan::Areas(_, rest) => kept_bytes(rest) < raw_kept,
-                            Plan::Sparse(scroll) => bgra.len() - scroll.inherited() * 4 < raw_kept,
-                            Plan::Trimmed(..) => unreachable!(),
-                        });
-                        if chosen.is_none() {
-                            stats.translated = saved;
-                        }
-                    }
-                    chosen.unwrap_or_else(|| Plan::Areas(Vec::new(), bands))
-                }
-            } else if translate {
-                let mut chosen = None;
-                for &(dx, dy) in frame_shifts.iter() {
-                    if let Some((blits, bands)) =
-                        motion::reuse_hint(surface, rect, bgra, dx, dy, budget, &mut stats)
-                    {
-                        chosen = Some(Plan::Areas(blits, bands));
-                        break;
-                    }
-                }
-                let Some(parts) = chosen.or_else(|| {
-                    motion::plan(
-                        surface,
-                        rect,
-                        bgra,
-                        budget,
-                        &mut stats,
-                        &mut remaining_2d_steps,
-                    )
-                }) else {
+                    }) else {
+                        return false;
+                    };
+                    parts
+                } else {
                     return false;
                 };
-                parts
-            } else {
-                return false;
-            };
-            record_shift(frame_shifts, &replacement);
-            let parts = match &replacement {
-                Plan::Areas(copies, bands) | Plan::Trimmed(_, copies, _, bands) => {
-                    stats.omitted += (bgra.len() - kept_bytes(bands)) / 4;
-                    copies.len() + bands.len()
-                }
-                Plan::Sparse(patch) => {
-                    stats.predicted += patch.inherited();
-                    stats.translated += patch.inherited();
-                    stats.omitted += patch.inherited();
-                    1
-                }
-            };
-            stats.unchanged += usize::from(parts == 0);
-            stats.fragments += parts;
-            available = budget - parts;
-            let out_ops = match replacement {
-                Plan::Sparse(patch) => vec![Op::Scroll(patch)],
-                Plan::Trimmed(sub_rect, copies, sub_bgra, bands) => {
-                    let mut v = Vec::with_capacity(usize::from(!copies.is_empty()) + bands.len());
-                    if !copies.is_empty() {
-                        v.push(Op::Copy {
-                            src: ROOT,
-                            dst: ROOT,
-                            rects: copies,
-                        });
+                record_shift(frame_shifts, &replacement);
+                let parts = match &replacement {
+                    Plan::Areas(copies, bands) | Plan::Trimmed(_, copies, _, bands) => {
+                        stats.omitted += (bgra.len() - kept_bytes(bands)) / 4;
+                        copies.len() + bands.len()
                     }
-                    v.extend(
-                        bands
-                            .into_iter()
-                            .map(|band| crop(sub_rect, &sub_bgra, band)),
-                    );
-                    v
-                }
-                Plan::Areas(copies, bands) => {
-                    let mut v = Vec::with_capacity(usize::from(!copies.is_empty()) + bands.len());
-                    if !copies.is_empty() {
-                        v.push(Op::Copy {
-                            src: ROOT,
-                            dst: ROOT,
-                            rects: copies,
-                        });
+                    Plan::Sparse(patch) => {
+                        stats.predicted += patch.inherited();
+                        stats.translated += patch.inherited();
+                        stats.omitted += patch.inherited();
+                        1
                     }
-                    v.extend(bands.into_iter().map(|band| crop(rect, bgra, band)));
-                    v
-                }
-            };
-            replacements.push((pos, out_ops));
-            true
-        })?;
+                };
+                stats.unchanged += usize::from(parts == 0);
+                stats.fragments += parts;
+                available = budget - parts;
+                let out_ops = match replacement {
+                    Plan::Sparse(patch) => vec![Op::Scroll(patch)],
+                    Plan::Trimmed(sub_rect, copies, sub_bgra, bands) => {
+                        let mut v =
+                            Vec::with_capacity(usize::from(!copies.is_empty()) + bands.len());
+                        if !copies.is_empty() {
+                            v.push(Op::Copy {
+                                src: ROOT,
+                                dst: ROOT,
+                                rects: copies,
+                            });
+                        }
+                        v.extend(
+                            bands
+                                .into_iter()
+                                .map(|band| crop(sub_rect, &sub_bgra, band)),
+                        );
+                        v
+                    }
+                    Plan::Areas(copies, bands) => {
+                        let mut v =
+                            Vec::with_capacity(usize::from(!copies.is_empty()) + bands.len());
+                        if !copies.is_empty() {
+                            v.push(Op::Copy {
+                                src: ROOT,
+                                dst: ROOT,
+                                rects: copies,
+                            });
+                        }
+                        v.extend(bands.into_iter().map(|band| crop(rect, bgra, band)));
+                        v
+                    }
+                };
+                replacements.push((pos, out_ops));
+                true
+            },
+        )?;
         if !replacements.is_empty() {
             let ops = std::mem::take(&mut f.ops);
             f.ops.reserve(ops.len());
@@ -953,6 +967,193 @@ mod tests {
             layer_img0.len()
         );
         assert!(recycled.iter().any(|b| b.as_ptr() == oversized_ptr));
+
+        // Equal-capacity `UpdateLayer` and `ROOT` `Op::Patch` replacements must perform O(1) swap:
+        // the incoming pointer is adopted by `shadow` and the old `shadow` pointer is recycled.
+        let mut eq_layer = Vec::with_capacity(layer_img1.len());
+        eq_layer.extend_from_slice(&layer_img1);
+        let eq_layer_ptr = eq_layer.as_ptr();
+        let old_shadow_layer_ptr = sender.layers.get(&layer.id).unwrap().data.as_ptr();
+        // Reset frame 2 baseline on a fresh equal-capacity sender/receiver/oracle tuple.
+        let mut eq_sender = Desktop::new(1).unwrap();
+        let mut eq_receiver = Desktop::new(1).unwrap();
+        let mut eq_oracle = Desktop::new(1).unwrap();
+        let (of1, of2) = make_frames(layer_img1.clone());
+        eq_oracle.apply(&of1).unwrap();
+        eq_oracle.apply(&of2).unwrap();
+        let (mut ef1, mut ef2) = make_frames(eq_layer);
+        let mut eq_recycled = Vec::new();
+        eq_sender
+            .compact_motion_with_layers_into(&mut ef1, None, true, &mut eq_recycled)
+            .unwrap();
+        let old_eq_layer_ptr = eq_sender.layers.get(&layer.id).unwrap().data.as_ptr();
+        assert_ne!(old_eq_layer_ptr, old_shadow_layer_ptr);
+        eq_sender
+            .compact_motion_with_layers_into(&mut ef2, None, true, &mut eq_recycled)
+            .unwrap();
+        assert_eq!(
+            eq_sender.layers.get(&layer.id).unwrap().data.as_ptr(),
+            eq_layer_ptr,
+            "expected equal-capacity UpdateLayer buffer swap into shadow layer"
+        );
+        assert!(
+            eq_recycled.iter().any(|b| b.as_ptr() == old_eq_layer_ptr),
+            "expected swapped-out shadow layer buffer to be recycled"
+        );
+        eq_receiver.apply(&ef1).unwrap();
+        eq_receiver.apply(&ef2).unwrap();
+        assert_eq!(eq_receiver.composited_bgra(), eq_oracle.composited_bgra());
+
+        // Equal-capacity `ROOT` full `Op::Patch` swap assertion.
+        let rstride = size.w as usize * 4;
+        let mut r_sender = Desktop::new(1).unwrap();
+        let mut r_receiver = Desktop::new(1).unwrap();
+        let rf1 = Frame {
+            stamp: Stamp { epoch: 1, frame: 1 },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: root_bg,
+            }],
+        };
+        let mut r_recycled = Vec::new();
+        let mut rf1_s = rf1.clone();
+        r_sender
+            .compact_motion_with_layers_into(&mut rf1_s, None, true, &mut r_recycled)
+            .unwrap();
+        let old_root_ptr = r_sender.surfaces.get(&ROOT.id).unwrap().data.as_ptr();
+        // Force a replacement by making frame 2 a valid partial-band diff
+        // (left half unchanged, right half changed) so `reduce` returns `adopt = true`.
+        let mut half_next = r_sender.surfaces.get(&ROOT.id).unwrap().data.clone();
+        for y in 0..size.h as usize {
+            for x in (size.w as usize / 2)..size.w as usize {
+                let off = y * rstride + x * 4;
+                half_next[off..off + 4].copy_from_slice(&[
+                    (x * 11) as u8,
+                    (y * 13) as u8,
+                    ((x ^ y) * 17) as u8,
+                    255,
+                ]);
+            }
+        }
+        let mut eq_half = Vec::with_capacity(half_next.len());
+        eq_half.extend_from_slice(&half_next);
+        let eq_half_ptr = eq_half.as_ptr();
+        let mut rf2_s = Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: eq_half,
+            }],
+        };
+        let rf2_half_o = Frame {
+            stamp: Stamp { epoch: 1, frame: 2 },
+            base: 1,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: half_next,
+            }],
+        };
+        let mut r_oracle_half = Desktop::new(1).unwrap();
+        r_oracle_half.apply(&rf1).unwrap();
+        r_oracle_half.apply(&rf2_half_o).unwrap();
+        r_sender
+            .compact_motion_with_layers_into(&mut rf2_s, None, true, &mut r_recycled)
+            .unwrap();
+        assert_eq!(
+            r_sender.surfaces.get(&ROOT.id).unwrap().data.as_ptr(),
+            eq_half_ptr,
+            "expected equal-capacity ROOT Op::Patch buffer swap into shadow surface"
+        );
+        assert!(
+            r_recycled.iter().any(|b| b.as_ptr() == old_root_ptr),
+            "expected swapped-out shadow ROOT buffer to be recycled"
+        );
+        r_receiver.apply(&rf1).unwrap();
+        r_receiver.apply(&rf2_s).unwrap();
+        assert_eq!(r_receiver.image(), r_oracle_half.image());
+    }
+
+    #[test]
+    fn invalid_extreme_copy_coordinates_return_bounds_without_overflow_panic() {
+        let size = Size { w: 64, h: 64 };
+        let base_img = vec![255u8; size.pixels().unwrap() * 4];
+        for with_trailing_patch in [false, true] {
+            for (sx, sy, tx, ty) in [
+                (i32::MAX, 0, i32::MIN, 0),
+                (i32::MIN, 0, i32::MAX, 0),
+                (0, i32::MAX, 0, i32::MIN),
+                (0, i32::MIN, 0, i32::MAX),
+                (i32::MAX, i32::MAX, -1, -1),
+                (i32::MIN, i32::MIN, 1, 1),
+            ] {
+                let mut sender = Desktop::new(1).unwrap();
+                let mut base = Frame {
+                    stamp: Stamp { epoch: 1, frame: 1 },
+                    base: 0,
+                    size,
+                    ops: vec![Op::Patch {
+                        dst: ROOT,
+                        rect: size.full(),
+                        bgra: base_img.clone(),
+                    }],
+                };
+                sender
+                    .compact_motion_with_layers(&mut base, None, true)
+                    .unwrap();
+                let mut ops = vec![Op::Copy {
+                    src: ROOT,
+                    dst: ROOT,
+                    rects: vec![Blit {
+                        sx,
+                        sy,
+                        to: Rect {
+                            x: tx,
+                            y: ty,
+                            size: Size { w: 16, h: 16 },
+                        },
+                    }],
+                }];
+                if with_trailing_patch {
+                    ops.push(Op::Patch {
+                        dst: ROOT,
+                        rect: Rect {
+                            x: 0,
+                            y: 0,
+                            size: Size { w: 16, h: 16 },
+                        },
+                        bgra: [11u8, 22, 33, 255].repeat(16 * 16),
+                    });
+                }
+                let mut bad = Frame {
+                    stamp: Stamp { epoch: 1, frame: 2 },
+                    base: 1,
+                    size,
+                    ops,
+                };
+                let expected_bad = bad.clone();
+                let err = sender
+                    .compact_motion_with_layers(&mut bad, Some((4, -4)), true)
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    Error::Bounds,
+                    "trailing={with_trailing_patch} ({sx},{sy}) -> ({tx},{ty})"
+                );
+                assert!(
+                    sender.needs_reset,
+                    "expected needs_reset after invalid frame"
+                );
+                assert_eq!(bad, expected_bad, "invalid frame must remain untouched");
+            }
+        }
     }
 
     #[test]
