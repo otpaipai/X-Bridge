@@ -2111,7 +2111,7 @@ fn shadow_tier_predictor_512k_prefix_calibrates_wide_row_zstd4_delta_and_stage2_
     // Returning to >= 50_000_000 B/s must immediately return and recommend Lz4
     // (even on < 4 KiB tiny patches or modest cost gaps) and clear `sub_lan_seeded`,
     // while 49_999_999 B/s remains governed by sub-LAN hysteresis; dropping back
-    // to 1.25 MB/s after LAN must immediately re-seed Zstd4 on the first frame.
+    // to 100 KB/s (`100_000` B/s) after LAN must immediately re-seed Zstd4 on the first frame.
     assert_eq!(
         wan_pred.select_tier(Some(49_999_999), Compression::Lz4, &enc_lz4),
         Compression::Zstd4

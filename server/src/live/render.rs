@@ -3202,7 +3202,7 @@ mod tests {
                 )?;
 
                 // f3..=66: Recover to LAN (50 or 70 MB/s) -> 64/64 frames MUST immediately
-                // select LZ4 (never stay stuck in Zstd), including <4 KiB 48x32 patches.
+                // select LZ4 (never stay stuck in Zstd), including <4 KiB 32x24 patches.
                 set_bps(&rate, lan_bps);
                 let mut saw_sub_4k_raw = false;
                 for fno in 3..=66u64 {
