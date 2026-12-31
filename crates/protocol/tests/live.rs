@@ -1773,8 +1773,9 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
         }
     }
 
-    // Sudden recovery to 1000 Mbit/s triggers asymmetric 1-window fast backoff to Lz4
-    // (8 frames instead of waiting 24 frames), overriding post-switch cooldown.
+    // Sub-LAN recovery below the 50 MB/s LAN hard floor (e.g. 35 MB/s) triggers
+    // asymmetric 1-window fast backoff to Lz4 (8 frames instead of 24 frames),
+    // overriding post-switch cooldown.
     for fno in 25..=32u64 {
         let p = det.observe_and_predict(
             ShadowFrameObs {
@@ -1786,7 +1787,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
                 extra_wire_bytes: 0,
                 serialize_us: 6_000,
                 outer_compress_us: 8_000,
-                estimated_bps: Some(125_000_000),
+                estimated_bps: Some(35_000_000),
                 applied_frame: fno - 1,
                 client_process_us: 10_000,
                 allow_probe: false,
@@ -2105,4 +2106,103 @@ fn shadow_tier_predictor_512k_prefix_calibrates_wide_row_zstd4_delta_and_stage2_
         wan_pred.select_tier(Some(100_000), Compression::Zstd4, &enc_lz4),
         Compression::Zstd4
     );
+
+    // Low -> LAN (>= 50 MB/s, including exact 50 MB/s and < 4 KiB frames) -> Low:
+    // Returning to >= 50_000_000 B/s must immediately return and recommend Lz4
+    // (even on < 4 KiB tiny patches or modest cost gaps) and clear `sub_lan_seeded`,
+    // while 49_999_999 B/s remains governed by sub-LAN hysteresis; dropping back
+    // to 1.25 MB/s after LAN must immediately re-seed Zstd4 on the first frame.
+    assert_eq!(
+        wan_pred.select_tier(Some(49_999_999), Compression::Lz4, &enc_lz4),
+        Compression::Zstd4
+    );
+    assert_eq!(
+        wan_pred.select_tier(Some(50_000_000), Compression::Zstd4, &enc_lz4),
+        Compression::Lz4
+    );
+    let tiny_lan = wan_pred.observe_and_predict(
+        ShadowFrameObs {
+            frame: 2,
+            is_reset: false,
+            active_tier: Compression::Lz4,
+            raw_bytes: 2_048, // < 4 KiB frame on exact 50 MB/s LAN floor
+            compressed_body_bytes: 1_200,
+            extra_wire_bytes: 0,
+            serialize_us: 120,
+            outer_compress_us: 40,
+            estimated_bps: Some(50_000_000),
+            applied_frame: 1,
+            client_process_us: 200,
+            allow_probe: false,
+            now: t0 + std::time::Duration::from_millis(50),
+        },
+        &enc_lz4,
+    );
+    assert_eq!(tiny_lan.recommended, Some(Compression::Lz4));
+    assert_eq!(
+        wan_pred.select_tier(Some(100_000), Compression::Zstd4, &enc_lz4),
+        Compression::Zstd4
+    );
+
+    // Shadow-only path (`observe_and_predict` without `select_tier`) also snaps
+    // `recommended` back to Lz4 immediately at >= 50 MB/s on < 4 KiB frames.
+    let mut shadow_only = ShadowTierPredictor::new();
+    for fno in 1..=24u64 {
+        let _ = shadow_only.observe_and_predict(
+            ShadowFrameObs {
+                frame: fno,
+                is_reset: fno == 1,
+                active_tier: Compression::Zstd4,
+                raw_bytes: 64 * 1024,
+                compressed_body_bytes: 24 * 1024,
+                extra_wire_bytes: 0,
+                serialize_us: 500,
+                outer_compress_us: 800,
+                estimated_bps: Some(1_250_000),
+                applied_frame: fno.saturating_sub(1),
+                client_process_us: 700,
+                allow_probe: false,
+                now: t0,
+            },
+            &enc_lz4,
+        );
+    }
+    let below_floor = shadow_only.observe_and_predict(
+        ShadowFrameObs {
+            frame: 25,
+            is_reset: false,
+            active_tier: Compression::Zstd4,
+            raw_bytes: 2_048,
+            compressed_body_bytes: 1_024,
+            extra_wire_bytes: 0,
+            serialize_us: 100,
+            outer_compress_us: 80,
+            estimated_bps: Some(49_999_999),
+            applied_frame: 24,
+            client_process_us: 150,
+            allow_probe: false,
+            now: t0,
+        },
+        &enc_lz4,
+    );
+    assert_eq!(below_floor.recommended, Some(Compression::Zstd4));
+    let at_floor = shadow_only.observe_and_predict(
+        ShadowFrameObs {
+            frame: 26,
+            is_reset: false,
+            active_tier: Compression::Zstd4,
+            raw_bytes: 2_048,
+            compressed_body_bytes: 1_024,
+            extra_wire_bytes: 0,
+            serialize_us: 100,
+            outer_compress_us: 80,
+            estimated_bps: Some(50_000_000),
+            applied_frame: 25,
+            client_process_us: 150,
+            allow_probe: false,
+            now: t0,
+        },
+        &enc_lz4,
+    );
+    assert_eq!(at_floor.recommended, Some(Compression::Lz4));
 }

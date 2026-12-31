@@ -3055,6 +3055,264 @@ mod tests {
     }
 
     #[test]
+    fn auto_compression_low_to_lan_to_low_recovers_lz4_at_50mbps_and_small_frames_then_reseeds()
+    -> Result<()> {
+        let set_bps = |r: &Arc<Mutex<RateEstimator>>, bps: u64| {
+            let mut guard = r.lock().unwrap();
+            *guard = RateEstimator::default();
+            guard.observe(512, 1_000);
+            guard.observe((bps / 10) as usize, 101_000);
+            assert_eq!(guard.estimated_bytes_per_sec(), Some(bps));
+        };
+        let opts = RenderOptions::new(
+            false,
+            false,
+            true,
+            false,
+            CompressionMode::Auto,
+            true,
+            false,
+            None,
+        )?;
+        let canvas = Size { w: 640, h: 320 };
+        let mut master = Vec::with_capacity(canvas.pixels()? * 4);
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        for y in 0..canvas.h {
+            for x in 0..canvas.w {
+                if (x + y) % 5 == 0 {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    master.extend_from_slice(&[st as u8, (st >> 16) as u8, (st >> 32) as u8, 255]);
+                } else {
+                    let wire = ((x / 8) ^ (y / 16)) as u8;
+                    master.extend_from_slice(&[
+                        wire.wrapping_mul(31),
+                        wire.wrapping_mul(67),
+                        (x / 4) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        let crop = |w: u32, h: u32, ox: u32, oy: u32| -> (xb_protocol::Rect, Vec<u8>) {
+            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for row in 0..h {
+                let sy = (oy + row) as usize;
+                let sx = ox as usize;
+                let start = (sy * (canvas.w as usize) + sx) * 4;
+                out.extend_from_slice(&master[start..start + (w as usize) * 4]);
+            }
+            (
+                xb_protocol::Rect {
+                    x: ox as i32,
+                    y: oy as i32,
+                    size: Size { w, h },
+                },
+                out,
+            )
+        };
+
+        // Cover exact 50 MB/s LAN floor and 70 MB/s across <4 KiB (`32x24`,
+        // `1024 <= raw < 4096`), `48x32`, medium (`160x96`), and large (`512x256`).
+        for lan_bps in [50_000_000u64, 70_000_000] {
+            for (pw, ph) in [(32u32, 24u32), (48, 32), (160, 96), (512, 256)] {
+                let rate = Arc::new(Mutex::new(RateEstimator::default()));
+                let mut core =
+                    RenderCore::new_with_flags(31, &opts, Some(rate.clone()), true, true)?;
+                let mut view = LiveCodecScratch::new();
+                let t0 = Instant::now();
+
+                // f1: Cold start (no B_eff) runs initial probe on 512x256 patch in LZ4.
+                let (r1, b1) = crop(512, 256, 0, 0);
+                let f1 = Frame {
+                    stamp: Stamp {
+                        epoch: 31,
+                        frame: 1,
+                    },
+                    base: 0,
+                    size: canvas,
+                    ops: vec![Op::Patch {
+                        dst: ROOT,
+                        rect: r1,
+                        bgra: b1,
+                    }],
+                };
+                core.costs = stats::Costs::default();
+                let p1 = core.encode_reliable_frame(&f1)?;
+                assert_eq!(p1.flags & 0b11, 1);
+                assert_eq!(
+                    xb_protocol::live::decode_live_with_scratch(&p1, &mut view)?,
+                    f1
+                );
+                core.finish_frame_telemetry(
+                    None,
+                    Some(&f1),
+                    &Update {
+                        preview: None,
+                        image: p1,
+                        cursor: None,
+                        assist: None,
+                        reset: true,
+                        move_groups: 0,
+                        motion: false,
+                    },
+                    stats::Flow::default(),
+                    t0,
+                )?;
+
+                // f2: Drop to 1.25 MB/s -> seeds streaming Zstd with ZSTD_STREAM_RESET.
+                set_bps(&rate, 1_250_000);
+                let (r2, b2) = crop(512, 256, 4, 2);
+                let f2 = Frame {
+                    stamp: Stamp {
+                        epoch: 31,
+                        frame: 2,
+                    },
+                    base: 1,
+                    size: canvas,
+                    ops: vec![Op::Patch {
+                        dst: ROOT,
+                        rect: r2,
+                        bgra: b2,
+                    }],
+                };
+                core.costs = stats::Costs::default();
+                let p2 = core.encode_reliable_frame(&f2)?;
+                assert_eq!(p2.flags & 0b11, 2);
+                assert_ne!(p2.flags & xb_protocol::live::ZSTD_STREAM_RESET, 0);
+                assert_eq!(
+                    xb_protocol::live::decode_live_with_scratch(&p2, &mut view)?,
+                    f2
+                );
+                core.finish_frame_telemetry(
+                    None,
+                    Some(&f2),
+                    &Update {
+                        preview: None,
+                        image: p2,
+                        cursor: None,
+                        assist: None,
+                        reset: false,
+                        move_groups: 0,
+                        motion: false,
+                    },
+                    stats::Flow::default(),
+                    t0 + Duration::from_millis(50),
+                )?;
+
+                // f3..=66: Recover to LAN (50 or 70 MB/s) -> 64/64 frames MUST immediately
+                // select LZ4 (never stay stuck in Zstd), including <4 KiB 48x32 patches.
+                set_bps(&rate, lan_bps);
+                let mut saw_sub_4k_raw = false;
+                for fno in 3..=66u64 {
+                    let ox = ((fno as u32) * 3) % (canvas.w - pw);
+                    let oy = ((fno as u32) * 2) % (canvas.h - ph);
+                    let (rect, bgra) = crop(pw, ph, ox, oy);
+                    let frame = Frame {
+                        stamp: Stamp {
+                            epoch: 31,
+                            frame: fno,
+                        },
+                        base: fno - 1,
+                        size: canvas,
+                        ops: vec![Op::Patch {
+                            dst: ROOT,
+                            rect,
+                            bgra,
+                        }],
+                    };
+                    core.costs = stats::Costs::default();
+                    let pkt = core.encode_reliable_frame(&frame)?;
+                    assert_eq!(
+                        core.costs.tier,
+                        Some(Compression::Lz4),
+                        "lan_bps={lan_bps} patch={pw}x{ph} frame={fno} failed to return to Lz4"
+                    );
+                    assert_ne!(pkt.flags & 0b11, 2);
+                    if core.costs.raw_bytes < 4 * 1024 {
+                        saw_sub_4k_raw = true;
+                    } else {
+                        assert_eq!(pkt.flags & 0b11, 1);
+                    }
+                    assert_eq!(
+                        xb_protocol::live::decode_live_with_scratch(&pkt, &mut view)?,
+                        frame
+                    );
+                    core.finish_frame_telemetry(
+                        None,
+                        Some(&frame),
+                        &Update {
+                            preview: None,
+                            image: pkt,
+                            cursor: None,
+                            assist: None,
+                            reset: false,
+                            move_groups: 0,
+                            motion: false,
+                        },
+                        stats::Flow::default(),
+                        t0 + Duration::from_millis(fno * 30),
+                    )?;
+                }
+                if (pw, ph) == (32, 24) {
+                    assert!(saw_sub_4k_raw, "32x24 case must exercise raw_bytes < 4 KiB");
+                }
+
+                // f67..=70: Drop back to 1.25 MB/s -> f67 MUST immediately re-seed streaming
+                // Zstd (with ZSTD_STREAM_RESET after the LZ4 segment) without lingering on LZ4.
+                set_bps(&rate, 1_250_000);
+                for fno in 67..=70u64 {
+                    let (rect, bgra) = crop(512, 256, ((fno - 67) * 4) as u32, 6);
+                    let frame = Frame {
+                        stamp: Stamp {
+                            epoch: 31,
+                            frame: fno,
+                        },
+                        base: fno - 1,
+                        size: canvas,
+                        ops: vec![Op::Patch {
+                            dst: ROOT,
+                            rect,
+                            bgra,
+                        }],
+                    };
+                    core.costs = stats::Costs::default();
+                    let pkt = core.encode_reliable_frame(&frame)?;
+                    assert_eq!(
+                        pkt.flags & 0b11,
+                        2,
+                        "lan_bps={lan_bps} patch={pw}x{ph} frame={fno} failed to re-seed Zstd after LAN"
+                    );
+                    if fno == 67 {
+                        assert_ne!(pkt.flags & xb_protocol::live::ZSTD_STREAM_RESET, 0);
+                    }
+                    assert_eq!(
+                        xb_protocol::live::decode_live_with_scratch(&pkt, &mut view)?,
+                        frame
+                    );
+                    core.finish_frame_telemetry(
+                        None,
+                        Some(&frame),
+                        &Update {
+                            preview: None,
+                            image: pkt,
+                            cursor: None,
+                            assist: None,
+                            reset: false,
+                            move_groups: 0,
+                            motion: false,
+                        },
+                        stats::Flow::default(),
+                        t0 + Duration::from_millis(fno * 30),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn split_preview_and_marker_share_single_tier_and_rate_snapshot() -> Result<()> {
         let rate = Arc::new(Mutex::new(RateEstimator::default()));
         let opts = RenderOptions::new(

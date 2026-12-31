@@ -1091,6 +1091,11 @@ impl ShadowTierPredictor {
         self.sent_ring = [(0, 0, Compression::Lz4); 16];
         self.sent_cursor = 0;
         self.last_applied_frame = 0;
+        self.reset_to_lan_lz4();
+    }
+
+    fn reset_to_lan_lz4(&mut self) {
+        self.recommended = Compression::Lz4;
         self.sub_lan_seeded = false;
         self.window_count = 0;
         self.window_cost_us = [0; 3];
@@ -1101,11 +1106,12 @@ impl ShadowTierPredictor {
 
     /// Stage-2 active wire tier selector for `CompressionMode::Auto`.
     ///
-    /// Falls back to `Compression::Lz4` when `estimated_bps` is unknown, or to
-    /// `fallback` (`RateEstimator::select()`, with `Lz4` above `50 MB/s`) before
-    /// the first content probe. High-goodput LAN (`>= 50 MB/s`) stays on `Lz4`
-    /// without marking sub-LAN calibration seeded, so the first sub-LAN decision
-    /// with a completed probe always seeds `recommended` from `predict_costs`.
+    /// Falls back to `Compression::Lz4` when `estimated_bps` is unknown,
+    /// immediately locks to `Compression::Lz4` on high-goodput LAN (`>= 50 MB/s`)
+    /// while clearing `sub_lan_seeded` and hysteresis state (so any later drop
+    /// below `50 MB/s` re-seeds immediately from `predict_costs`), and uses
+    /// `fallback` (`RateEstimator::select()`) below `50 MB/s` until the first
+    /// content probe completes.
     pub fn select_tier(
         &mut self,
         estimated_bps: Option<u64>,
@@ -1113,21 +1119,17 @@ impl ShadowTierPredictor {
         scratch: &LiveCodecScratch,
     ) -> Compression {
         let Some(bps) = estimated_bps.filter(|&b| b > 0) else {
-            self.sub_lan_seeded = false;
+            self.reset_to_lan_lz4();
             return Compression::Lz4;
         };
+        if bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
+            self.reset_to_lan_lz4();
+            return Compression::Lz4;
+        }
         if self.probes_done == 0 {
-            return if bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
-                Compression::Lz4
-            } else {
-                fallback
-            };
+            return fallback;
         }
         if !self.sub_lan_seeded {
-            if bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
-                self.recommended = Compression::Lz4;
-                return Compression::Lz4;
-            }
             let ref_raw = self.last_raw_bytes.max(SHADOW_MAX_PROBE_BYTES);
             let active_idx = shadow_tier_index(self.last_active_tier);
             let (_, pred_us) = self.predict_costs(ref_raw, active_idx, 0, 0, Some(bps), scratch);
@@ -1444,22 +1446,15 @@ impl ShadowTierPredictor {
 
     fn update_hysteresis(&mut self, pred_us: [u64; 3], raw_bytes: usize, bps: Option<u64>) {
         let Some(bps) = bps.filter(|&b| b > 0) else {
-            self.recommended = Compression::Lz4;
-            self.window_count = 0;
-            self.window_cost_us = [0; 3];
-            self.streak_tier = None;
-            self.win_streak = 0;
+            self.reset_to_lan_lz4();
             return;
         };
-        // On high-goodput LAN links (>= 50 MB/s), never accumulate promotion
-        // streaks away from Lz4; if currently on Zstd, still run the window
-        // below so asymmetric fast-backoff steps cleanly back to Lz4.
-        if self.recommended == Compression::Lz4 && bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
-            self.window_count = 0;
-            self.window_cost_us = [0; 3];
-            self.streak_tier = None;
-            self.win_streak = 0;
-            self.cooldown_windows = 0;
+        // High-goodput LAN hard lock (>= 50 MB/s): immediately return to and
+        // hold Lz4 regardless of frame size or prior sub-LAN seeding, clearing
+        // sub-LAN seed/window/streak/cooldown so any subsequent drop below
+        // 50 MB/s re-seeds directly from the calibrated cost model.
+        if bps >= SHADOW_LAN_LZ4_FLOOR_BPS {
+            self.reset_to_lan_lz4();
             return;
         }
         if raw_bytes < 4 * 1024 {
