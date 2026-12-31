@@ -306,7 +306,10 @@ fn decode_prescanned(
             // rows/band) instead of `div_ceil`, which produced lopsided `[5,5,5,3]`
             // bands on 18-row frames. Give `base + 1` rows to the earliest-spawned
             // workers (`1..=extra_rows`) so the calling thread (`bi == 0`, which
-            // starts after spawning) and the last-spawned worker take `base_rows`.
+            // starts after spawning) always takes `base_rows` (and trailing bands
+            // `(extra_rows + 1)..threads`, when `extra_rows < threads - 1`, also
+            // take `base_rows`; when `extra_rows == threads - 1`, the final band
+            // takes `base_rows + 1`).
             let base_rows = g.tiles_y / threads;
             let extra_rows = g.tiles_y % threads;
             let mut bands: Vec<(usize, usize, &mut [Color])> = Vec::with_capacity(threads);

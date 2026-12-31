@@ -609,16 +609,21 @@ fn batch_2bpp_4bpp_raw_and_mru_alternation_exact_and_reject_every_lane() {
         }
     }
 
-    // Reject out-of-range palette indices in every lane (0..8) and tail of 8bpp BYTE tiles,
-    // and verify full 256-color fast path across full and partial widths.
-    for w in [61u32, 64, 67] {
+    // Reject out-of-range palette indices in every lane (0..8) and actual row tails
+    // (`(tile_w / 8) * 8 .. tile_w`) of 8bpp BYTE tiles, and verify full 256-color
+    // fast path across full and partial widths.
+    for w in [59u32, 61, 64, 67, 75] {
+        let tile0_w = w.min(64) as usize;
+        let tail_start = (tile0_w / 8) * 8;
         for n in [17u32, 120, 255] {
             let byte_img = pixels(w, 64, n);
             let byte_enc = encode(w, 64, &byte_img).unwrap().unwrap();
             assert_eq!(decode(w, 64, &byte_enc).unwrap(), byte_img);
             let byte_idx_off = 14 + 1 + 1 + n as usize * 3;
-            let max_pos = (w.min(64) as usize).min(11);
-            for pos in (0..8usize).chain(8..max_pos) {
+            for pos in (0..8usize)
+                .chain(tail_start..tile0_w)
+                .chain((63 * tile0_w + tail_start)..(64 * tile0_w))
+            {
                 for bad_val in [n as u8, 255u8] {
                     let mut bad = byte_enc.clone();
                     bad[byte_idx_off + pos] = bad_val;
@@ -627,6 +632,32 @@ fn batch_2bpp_4bpp_raw_and_mru_alternation_exact_and_reject_every_lane() {
                         Err(Error::Palette),
                         "BYTE w={w} n={n} pos={pos} bad_val={bad_val}"
                     );
+                }
+            }
+            if w > 64 {
+                let tile1_w = (w - 64) as usize;
+                let tile1_tail = (tile1_w / 8) * 8;
+                let tile1_off = byte_idx_off + 64 * 64;
+                if w >= 75 || n <= 120 {
+                    assert_eq!(byte_enc[tile1_off], 2, "w={w} n={n}"); // BYTE | ALPHA_NONE
+                }
+                if byte_enc[tile1_off] == 2 {
+                    let tile1_n = usize::from(byte_enc[tile1_off + 1]) + 1;
+                    let tile1_idx_off = tile1_off + 2 + tile1_n * 3;
+                    for pos in (0..tile1_w.min(8))
+                        .chain(tile1_tail..tile1_w)
+                        .chain((63 * tile1_w + tile1_tail)..(64 * tile1_w))
+                    {
+                        for bad_val in [tile1_n as u8, 255u8] {
+                            let mut bad = byte_enc.clone();
+                            bad[tile1_idx_off + pos] = bad_val;
+                            assert_eq!(
+                                decode(w, 64, &bad),
+                                Err(Error::Palette),
+                                "BYTE right-edge tile1 w={w} n={n} pos={pos} bad_val={bad_val}"
+                            );
+                        }
+                    }
                 }
             }
         }
