@@ -155,15 +155,13 @@ def run(work,out,env,config):
     if getattr(config,'return_clicks',False):
         programs.append(BUILD/'turn_clock')
     (out/'sha256.txt').write_text(''.join(f'{sha(p)}  {p.name}\n' for p in programs))
-    launch=source(profiles,audit=config.audit)
+    launch=source(profiles,audit=config.audit,isolated=True)
     if config.capture_stats:
         launch+=['--capture-stats',out/'capture.csv']
     if config.idle_wake:
         launch.append('--idle-wake')
     if config.scroll:
         launch.append('--scroll')
-    if config.adaptive:
-        launch.append('--adaptive-window')
     relay=functools.partial(SharedLink,mbps=config.mbps,kib=config.queue_kib) if config.mbps else Delayed
     if config.switch_rtt:
         relay=functools.partial(PathSteps,mbps=config.mbps,kib=config.queue_kib,
@@ -217,7 +215,6 @@ def main():
     p.add_argument('--scroll',action='store_true')
     p.add_argument('--return-clicks',action='store_true',
                    help='time four synthetic clicks around the final RTT and bandwidth switch')
-    p.add_argument('--adaptive',action='store_true')
     p.add_argument('--capture-stats',action='store_true')
     p.add_argument('--tick-us',type=int,default=16000,
                    help='producer period in microseconds. Use 16050 for a slow phase sweep')

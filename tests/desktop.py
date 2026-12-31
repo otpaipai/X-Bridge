@@ -95,10 +95,13 @@ def desktop_ready(home,timeout=30):
         time.sleep(.1)
 
 
-def source(profiles,pixels=False,audit=True):
+def source(profiles,pixels=False,audit=True,*,isolated=False):
+    # Preserve the no-optimizations baseline in tests comparing individual
+    # algorithms. Normal callers exercise the same defaults as a bare serve.
+    baseline=['--profile','default'] if isolated and not pixels else []
     xvfb=Path(os.environ['XBRIDGE_TEST_LINUX'])/'Xvfb' if 'XBRIDGE_TEST_LINUX' in os.environ else BUILD/'xserver/probe/Xvfb'
     return ['--xvfb',xvfb,'--profiles',profiles,
-            '--width',str(WIDTH),'--height',str(HEIGHT)] + (['--audit'] if audit else []) + (['--pixels'] if pixels else [])
+            '--width',str(WIDTH),'--height',str(HEIGHT)] + baseline + (['--audit'] if audit else []) + (['--pixels'] if pixels else [])
 
 
 def observe(work,endpoint,sid,ticks,actions='',snapshot=False,interval=24):

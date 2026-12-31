@@ -161,7 +161,7 @@ def run(work,out,env,cfg):
     certificates(work)
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
-    launch=source(profiles,audit=cfg.audit,pixels=cfg.graphics=='pixels')
+    launch=source(profiles,audit=cfg.audit,pixels=cfg.graphics=='pixels',isolated=True)
     launch[launch.index('--width')+1]=str(cfg.width)
     launch[launch.index('--height')+1]=str(cfg.width*9//16)
     launch+=['--capture-stats',out/'capture.csv']
@@ -175,8 +175,6 @@ def run(work,out,env,cfg):
         launch.append('--idle-wake')
     if cfg.merge_moves:
         launch.append('--merge-moves')
-    if cfg.adaptive:
-        launch.append('--adaptive-window')
     programs=[CLIENT,SERVER,launch[1],SCENE,PROBE,BIN/'xb-viewer.exe']
     hashes={p.name:sha(p) for p in programs}
     cases=list(itertools.product(cfg.routes,cfg.rtt,cfg.depths,cfg.paint,cfg.scene,cfg.align_us or [None]))
@@ -217,7 +215,7 @@ def main():
     p.add_argument('--warm',type=int,default=2)
     p.add_argument('--seconds',type=int,default=8)
     p.add_argument('--blocks',type=int,default=1)
-    for key in ('audit','adaptive','idle-wake','merge-moves','require-merge'):
+    for key in ('audit','idle-wake','merge-moves','require-merge'):
         p.add_argument('--'+key,action='store_true')
     cfg=p.parse_args()
     require(1<=cfg.warm<=10 and 2<=cfg.seconds<=120 and 1<=cfg.blocks<=20 and

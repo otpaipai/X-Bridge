@@ -194,7 +194,12 @@ pub struct Serve {
     #[arg(long)]
     pub socket: PathBuf,
     /// Use a synthetic .cap recording for transport verification.
-    #[arg(long, conflicts_with = "xvfb", required_unless_present = "xvfb")]
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with = "xvfb",
+        required_unless_present = "xvfb"
+    )]
     pub trace: Option<PathBuf>,
     /// Use the X-Bridge Xvfb binary for persistent XFCE desktops.
     #[arg(long, requires = "profiles", required_unless_present = "trace")]
@@ -221,70 +226,59 @@ pub struct Serve {
     /// Use the current user's real HOME, USER, SHELL, and native XFCE desktop instead of a synthetic sandbox HOME.
     #[arg(long, requires = "xvfb")]
     pub real_home: bool,
-    /// Preset optimization bundle: 'default' (conservative) or 'eda' (full lossless pipeline).
-    #[arg(
-        long,
-        requires = "xvfb",
-        conflicts_with = "pixels",
-        default_value = "default"
-    )]
-    pub profile: Profile,
+    /// Compatibility with pipeline comparisons in the test harness.
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
+    profile: Option<Profile>,
     /// Disable drawing commands and send only lossless images.
-    #[arg(long, requires = "xvfb")]
+    #[arg(long, hide = true, requires = "xvfb")]
     pub pixels: bool,
     /// Split mixed-validity copies into known rectangles and lossless residuals.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub split: bool,
     /// Combine compatible root copies within a single window movement update.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub merge_moves: bool,
     /// Enable the experimental window tree and verified underlay. Implies --split.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub layers: bool,
     /// Cache visible areas of regular pixmaps on the client. Implies --split.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub pixmaps: bool,
     /// Replay reduced X11 solid raster operations and verified zero-width lines.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub raster: bool,
     /// Use visible monochrome glyphs and verified binary patterns. Implies --split.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub masks: bool,
     /// Compare root patches with the ordered client shadow. Costs an extra desktop.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub delta: bool,
     /// Reuse byte-exact translations, including diagonal moves, in root patches. Implies --delta.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub scroll: bool,
     /// Encode eligible remaining patches as opaque XEDA tiles before frame compression.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub xeda: bool,
     /// Cache recurring residual root image patches across frames in bounded client surfaces.
-    #[arg(long, requires = "xvfb", conflicts_with = "pixels")]
+    #[arg(long, hide = true, requires = "xvfb", conflicts_with = "pixels")]
     pub image_cache: bool,
-    /// Frame lossless compression policy: 'lz4', 'zstd1', 'zstd4', or 'auto' (rate-based).
+    /// Frame compression policy ('auto' by default, 'lz4', 'zstd1', or 'zstd4').
     #[arg(long)]
     pub compression: Option<live::CompressionMode>,
-    /// Forbid temporary downsampled previews on all live connections, including EDA.
+    /// Forbid temporary downsampled previews and predictive window movement.
     #[arg(long, requires = "xvfb")]
     pub strict_lossless: bool,
     /// Test only. Grab the isolated X server and compare every tick to GetImage.
-    #[arg(long, requires = "xvfb")]
+    #[arg(long, hide = true, requires = "xvfb")]
     pub audit: bool,
     /// Wake idle update windows on X11 damage instead of sending continuous idle replies.
-    #[arg(long, requires = "xvfb")]
+    #[arg(long, hide = true, requires = "xvfb")]
     pub idle_wake: bool,
-    /// Limit outstanding updates using ordered receipt timings (experimental).
-    #[arg(long, requires = "xvfb")]
-    pub adaptive_window: bool,
-    /// Minimum spacing of consecutive detents in one direction. Set to 0 to disable.
-    #[arg(long, requires = "xvfb", default_value_t = 4, value_parser = clap::value_parser!(u8).range(0..=8))]
-    pub wheel_gap_ms: u8,
     /// Per-session NUMA socket affinity: 'auto' (round-robin on multi-socket), 'off', or node ID.
     #[arg(long, requires = "xvfb", default_value = "auto")]
     pub numa: NumaMode,
     /// Diagnostic only. Write local, per-sample counts and timings to a new CSV file.
-    #[arg(long, requires = "xvfb")]
+    #[arg(long, hide = true, requires = "xvfb")]
     pub capture_stats: Option<PathBuf>,
     #[arg(long)]
     pub listen: Option<std::net::SocketAddr>,
@@ -370,4 +364,138 @@ pub struct Serve {
     /// Structured JSON SIEM audit log destination: 'stderr', 'off', or file path.
     #[arg(long, default_value = "off")]
     pub audit_log: crate::audit::AuditLogTarget,
+}
+
+impl Serve {
+    /// Live desktops use the complete pipeline. Only isolated algorithm fixtures
+    /// and synthetic trace replay start with the conservative set of operations.
+    pub fn configure_graphics(&mut self) -> live::CompressionMode {
+        let isolated = self.pixels
+            || self.split
+            || self.merge_moves
+            || self.layers
+            || self.pixmaps
+            || self.raster
+            || self.masks
+            || self.delta
+            || self.scroll
+            || self.xeda
+            || self.image_cache
+            || self.idle_wake;
+        let full = self.xvfb.is_some() && self.profile.map_or(!isolated, |p| p == Profile::Eda);
+        if full {
+            self.split = true;
+            self.merge_moves = true;
+            self.layers = true;
+            self.pixmaps = true;
+            self.raster = true;
+            self.masks = true;
+            self.delta = true;
+            self.scroll = true;
+            self.xeda = true;
+            self.image_cache = true;
+            self.idle_wake = true;
+        }
+        self.compression.unwrap_or(if full {
+            live::CompressionMode::Auto
+        } else {
+            live::CompressionMode::Lz4
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use live::CompressionMode;
+
+    fn desktop(extra: &[&str]) -> Box<Serve> {
+        let args = [
+            "xb-server",
+            "serve",
+            "--socket",
+            "s",
+            "--xvfb",
+            "Xvfb",
+            "--profiles",
+            "p",
+        ];
+        let Action::Serve(opts) =
+            Options::try_parse_from(args.into_iter().chain(extra.iter().copied()))
+                .unwrap()
+                .command
+        else {
+            unreachable!()
+        };
+        opts
+    }
+
+    #[test]
+    fn live_defaults_enable_full_pipeline_without_forcing_strict_mode() {
+        let mut live = desktop(&[]);
+        assert_eq!(live.configure_graphics(), CompressionMode::Auto);
+        assert!(
+            live.split
+                && live.merge_moves
+                && live.layers
+                && live.pixmaps
+                && live.raster
+                && live.masks
+        );
+        assert!(live.delta && live.scroll && live.xeda && live.image_cache && live.idle_wake);
+        assert!(!live.pixels && !live.strict_lossless);
+        let mut strict = desktop(&[
+            "--compression",
+            "zstd4",
+            "--strict-lossless",
+            "--audit",
+            "--capture-stats",
+            "log",
+        ]);
+        assert_eq!(strict.configure_graphics(), CompressionMode::Zstd4);
+        assert!(strict.xeda && strict.idle_wake && strict.strict_lossless);
+        let mut fixture = desktop(&["--pixmaps"]);
+        assert_eq!(fixture.configure_graphics(), CompressionMode::Lz4);
+        assert!(fixture.pixmaps && !fixture.xeda && !fixture.idle_wake);
+    }
+
+    #[test]
+    fn serve_help_shows_operations_and_hides_algorithm_fixtures() {
+        let mut cmd = Options::command();
+        let serve = cmd.find_subcommand_mut("serve").unwrap();
+        let help = serve.render_long_help().to_string();
+        for arg in [
+            "compression",
+            "strict-lossless",
+            "numa",
+            "quic",
+            "audit-log",
+        ] {
+            assert!(help.contains(&format!("--{arg}")), "{arg}");
+        }
+        for arg in [
+            "trace",
+            "profile",
+            "audit",
+            "capture-stats",
+            "pixels",
+            "split",
+            "merge-moves",
+            "layers",
+            "pixmaps",
+            "raster",
+            "masks",
+            "delta",
+            "scroll",
+            "xeda",
+            "image-cache",
+            "idle-wake",
+        ] {
+            assert!(
+                !help.split_whitespace().any(|s| s == format!("--{arg}")),
+                "{arg}"
+            );
+        }
+    }
 }

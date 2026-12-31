@@ -80,21 +80,18 @@ def read(path, epoch, client):
                 and r['shadow_candidate_tier'] in (0, 1, 2, 3)
                 and r['shadow_probe_bytes'] <= 65536
                 and (r['shadow_probe_bytes'] == 0 or r['updated'] == 1), ('shadow bounds', i))
-        if env_flag_enabled('XB_SHADOW_PREDICTOR', True):
-            require(bool(r['shadow_tier']) == bool(r['updated'])
-                    and bool(r['shadow_candidate_tier']) == bool(r['updated'])
-                    and bool(r['shadow_pred_lz4_bytes']) == bool(r['updated'])
-                    and bool(r['shadow_pred_zstd1_bytes']) == bool(r['updated'])
-                    and bool(r['shadow_pred_zstd4_bytes']) == bool(r['updated']),
-                    ('shadow predictor', i))
-            if r['updated']:
-                require(r['shadow_pred_lz4_bytes'] >= r['shadow_pred_zstd1_bytes']
-                        >= r['shadow_pred_zstd4_bytes'] > 0,
-                        ('shadow byte order', i))
-            else:
-                require(all(r[k] == 0 for k in SHADOW_COLS), ('shadow idle zero', i))
+        require(bool(r['shadow_tier']) == bool(r['updated'])
+                and bool(r['shadow_candidate_tier']) == bool(r['updated'])
+                and bool(r['shadow_pred_lz4_bytes']) == bool(r['updated'])
+                and bool(r['shadow_pred_zstd1_bytes']) == bool(r['updated'])
+                and bool(r['shadow_pred_zstd4_bytes']) == bool(r['updated']),
+                ('shadow predictor', i))
+        if r['updated']:
+            require(r['shadow_pred_lz4_bytes'] >= r['shadow_pred_zstd1_bytes']
+                    >= r['shadow_pred_zstd4_bytes'] > 0,
+                    ('shadow byte order', i))
         else:
-            require(all(r[k] == 0 for k in SHADOW_COLS), ('shadow disabled zero', i))
+            require(all(r[k] == 0 for k in SHADOW_COLS), ('shadow idle zero', i))
         require(r['client_process_us'] < 5_000_000 and r['applied_frame'] <= r['frame'],
                 ('receipt sample', i))
         require(r['captures'] >= 1 and r['mask_history_draws'] <= r['mask_draws']

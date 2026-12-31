@@ -30,7 +30,7 @@ use authn::{
 use clap::Parser;
 use cli::{
     Action, DeviceAction, DevicesOptions, LocalCreate, LocalKill, LocalList, Options,
-    PasswdOptions, Profile, Serve,
+    PasswdOptions, Serve,
 };
 use cluster::{
     NodePublisher, cluster_nodes_dir, default_node_name, read_user_cluster_sessions_async,
@@ -1225,24 +1225,7 @@ async fn serve(mut args: Serve) -> Result<()> {
     } else {
         None
     };
-    if args.profile == Profile::Eda {
-        args.split = true;
-        args.merge_moves = true;
-        args.layers = true;
-        args.pixmaps = true;
-        args.raster = true;
-        args.masks = true;
-        args.delta = true;
-        args.scroll = true;
-        args.xeda = true;
-        args.image_cache = true;
-        args.idle_wake = true;
-        args.adaptive_window = true;
-    }
-    let compression = args.compression.unwrap_or(match args.profile {
-        Profile::Default => live::CompressionMode::Lz4,
-        Profile::Eda => live::CompressionMode::Auto,
-    });
+    let compression = args.configure_graphics();
     private_dir(&args.socket)?;
     let trace = args
         .trace
@@ -1342,7 +1325,6 @@ async fn serve(mut args: Serve) -> Result<()> {
             masks: args.masks,
             audit: args.audit,
             idle_wake: args.idle_wake,
-            wheel_gap_ms: args.wheel_gap_ms,
             capture_stats: args.capture_stats.is_some(),
             numa: NumaPolicy::resolve(args.numa)?,
             dlp_policy,
@@ -1493,7 +1475,6 @@ async fn serve(mut args: Serve) -> Result<()> {
             args.xeda,
             args.image_cache,
             compression,
-            args.adaptive_window,
             args.merge_moves,
             args.capture_stats.as_deref(),
         )?
@@ -2165,7 +2146,6 @@ mod tests {
                 false,
                 live::CompressionMode::Lz4,
                 false,
-                false,
                 None,
             )?,
             owner_user: "alice".into(),
@@ -2438,7 +2418,6 @@ mod tests {
                 false,
                 false,
                 live::CompressionMode::Lz4,
-                false,
                 false,
                 None,
             )?,

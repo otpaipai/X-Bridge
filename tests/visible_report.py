@@ -86,7 +86,8 @@ def analyze(path):
                     and all(0<int(row[d+'_queue_peak'])<=config['queue_kib']*1024+8192
                             for d in ('up','down')),'invalid link accounting')
         result.update(wake=int(config.get('idle_wake',False)),mbps=config.get('mbps',0),
-                      adaptive=int(config.get('adaptive',False)),scroll=int(config.get('scroll',False)))
+                      adaptive=int(config.get('adaptive',int(row['depth'])>=3)),
+                      scroll=int(config.get('scroll',False)))
         data.append(result)
     expected=sorted(itertools.product(range(1,config['blocks']+1),config['routes'],
                     config['rtt'],config['depths'],config.get('paint',['full'])))

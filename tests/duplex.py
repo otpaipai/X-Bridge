@@ -158,7 +158,7 @@ def main():
         profiles=work/'profiles'
         profiles.mkdir(mode=0o700)
         certificates(work)
-        with service(work,source=source(profiles)) as (path,port):
+        with service(work,source=source(profiles)+['--compression','lz4']) as (path,port):
             ep=tls(work,port)
             sid=cli(ep,'create','Duplex')['id']
             home=profiles/sid

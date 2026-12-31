@@ -67,7 +67,7 @@ class Lab:
         if config.application:
             files.update({'site.py':LAB.parent/'site.py','eda_probe':config.bin/'eda_probe'})
         headers={k:(p.stat().st_size,sha(p)) for k,p in files.items()}
-        info={k:getattr(config,k) for k in ['scratch','application','mode','scroll','audit','wake','adaptive']}
+        info={k:getattr(config,k) for k in ['scratch','application','mode','scroll','audit','wake']}
         send_data(self.proc,dict(files=headers,**info))
         for name in sorted(files):
             with files[name].open('rb') as stream:
@@ -149,7 +149,7 @@ def run(work,config):
             require([s['id'] for s in cli(ep,'list')]==[sid],'session list mismatch')
             print('test desktop ready',flush=True)
             report=dict(mode=config.mode,scroll=config.scroll,wake=config.wake,audit=config.audit,
-                        adaptive=config.adaptive,
+                        adaptive=config.depth>=3,
                         remote=lab.files,local={p.name:sha(p) for p in [CLIENT,SERVER,LAB]},
                         transport='isolated SSH subsystem + SSH streamlocal',epochs=[])
             for i in range(2):
@@ -186,7 +186,7 @@ def main():
     parser.add_argument('--bin',type=Path,required=True)
     parser.add_argument('--mode',choices=['default','optimized','pixels','stock'],default='default',
                         help='stock uses host Xvfb and no X-Bridge service or viewer')
-    for flag in ('audit','wake','scroll','adaptive'):
+    for flag in ('audit','wake','scroll'):
         parser.add_argument('--'+flag,action='store_true')
     parser.add_argument('--visible',action='store_true',help='also verify a local Win32 viewer')
     parser.add_argument('--exit-idle-ms',type=int,default=0,metavar='MS',
@@ -225,8 +225,7 @@ def main():
     require(not config.ciw_closes_editors or config.application,'CIW exit requires a test layout')
     require(config.manager or (config.mode=='stock' and config.application),
             'without-manager requires a stock layout control')
-    require(config.mode!='stock' or not any((config.visible,config.scroll,config.audit,config.wake,
-            config.adaptive)),'stock requires no viewer or X-Bridge controls')
+    require(config.mode!='stock' or not any((config.visible,config.scroll,config.audit,config.wake)),'stock requires no viewer or X-Bridge controls')
     require(all(bool(getattr(config,k))==config.application for k in fields),'specify all site settings')
     require(0<=config.exit_idle_ms<=10000 and (not config.exit_idle_ms or config.exit_attached),
             'a nonzero exit-idle-ms requires exit-attached')

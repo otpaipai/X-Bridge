@@ -161,7 +161,7 @@ def analyze(root):
         row.setdefault('align_us',None)
         row.update(width=cfg['width'],period_ms=cfg['period_ms'],warm=cfg['warm'],
                    seconds=cfg['seconds'],graphics=cfg['graphics'],audit=int(cfg['audit']),
-                   wake=int(cfg['idle_wake']),adaptive=int(cfg['adaptive']),
+                   wake=int(cfg['idle_wake']),adaptive=int(cfg.get('adaptive',run['depth']>=3)),
                    inputs=len(measured),duration_us=b-a,late_max_us=max(jitter))
         row.update(quantiles('late',jitter))
         positions=[]

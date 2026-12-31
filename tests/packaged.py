@@ -57,6 +57,11 @@ def verify_tree(target):
                 file=(doc.parent/link.split('#')[0]).resolve()
                 require(file.is_relative_to(target) and file.is_file(),(doc,link))
     lines=(target/'BUILD.txt').read_text().splitlines()
+    version=load_deb_module().VERSION
+    require(lines and lines[0]==f'X-Bridge {version}',('BUILD version',target,lines[:1]))
+    for man in (target/'man/man1').glob('*.1'):
+        require(f'"X-Bridge {version}"' in man.read_text().splitlines()[0],
+                ('manual version',man))
     require(re.fullmatch(r'source sha256 [0-9a-f]{64}',lines[-1]),'build identifier')
     epochs=[s for s in lines if s.startswith('SOURCE_DATE_EPOCH=')]
     require(len(epochs)==1 and re.fullmatch(r'SOURCE_DATE_EPOCH=[0-9]+',epochs[0]),('epoch',epochs))
@@ -461,7 +466,7 @@ def main():
             if name=='window.py':
                 print('package verification window.py (fixed)',flush=True)
                 sp.run(test,check=True,env=env,cwd=work,timeout=deadline)
-                test+=['--idle-wake','--adaptive']
+                test+=['--idle-wake']
             if name=='wake.py':
                 test+=['--cursor-only','--out',str(work/'wake.json')]
             if name=='files.py':
@@ -471,7 +476,7 @@ def main():
             if name=='navigation.py':
                 test+=['--batch','--repeats','2']
             if name=='drag_visible.py':
-                test+=['--graphics','split','--idle-wake','--adaptive','--period-ms','8',
+                test+=['--graphics','split','--idle-wake','--period-ms','8',
                        '--warm','1','--seconds','4']
                 # Earlier previews of 0.3.0 have no merge option.
                 server=Path(env['XBRIDGE_TEST_LINUX'])/'xb-server'

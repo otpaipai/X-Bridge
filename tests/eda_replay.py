@@ -62,7 +62,7 @@ def run(args, work):
             else BUILD/'xserver/probe/Xvfb')
     src = ['--xvfb', xvfb, '--profiles', profiles, '--width', '3440', '--height', '1440',
            '--channel', channel, '--ingress-uid', str(os.getuid()), '--owner-user', 'viewer',
-           '--owner-home', work, '--node-name', 'test-node', '--profile', 'eda',
+           '--owner-home', work, '--node-name', 'test-node',
            '--compression', args.compression, '--desktop', 'xfce']
     if not args.reference:
         src += ['--strict-lossless']

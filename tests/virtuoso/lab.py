@@ -240,14 +240,12 @@ def run(root,info):
     sock=root/'bridge'
     args=[str(root/'xb-server'),'serve','--socket',str(sock),'--xvfb',str(root/'Xvfb'),
           '--profiles',str(profiles),'--width','1280','--height','800']
-    modes={'default':[], 'pixels':['--pixels'], 'optimized':['--masks','--raster','--pixmaps',
+    modes={'default':['--profile','default'], 'pixels':['--pixels'], 'optimized':['--masks','--raster','--pixmaps',
             '--delta','--xeda']}
     args.extend(modes[info['mode']])
     if info['scroll']:
         check(info['mode']=='optimized','unexpected scroll mode')
         args.append('--scroll')
-    if info['adaptive']:
-        args.append('--adaptive-window')
     if info['wake']:
         args.append('--idle-wake')
     if info['audit']:

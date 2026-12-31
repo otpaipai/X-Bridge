@@ -183,7 +183,6 @@ pub struct RenderOptions {
     xeda: bool,
     image_cache: bool,
     compression: CompressionMode,
-    pub(super) adaptive_window: bool,
     merge_moves: bool,
     stats: Option<Arc<stats::Log>>,
 }
@@ -194,14 +193,12 @@ impl RenderOptions {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         delta: bool,
         scroll: bool,
         xeda: bool,
         image_cache: bool,
         compression: CompressionMode,
-        adaptive_window: bool,
         merge_moves: bool,
         stats: Option<&Path>,
     ) -> Result<Self> {
@@ -212,7 +209,6 @@ impl RenderOptions {
             xeda,
             image_cache,
             compression,
-            adaptive_window,
             merge_moves,
             stats: stats.map(stats::Log::create).transpose()?,
         })
@@ -1219,7 +1215,6 @@ struct RenderCore {
     merge_moves: bool,
     xeda: bool,
     compression: CompressionMode,
-    auto_cost_selection: bool,
     pending_split_snapshot: Option<(Compression, Option<u64>)>,
     codec_scratch: LiveCodecScratch,
     stream_reset_pending: bool,
@@ -1252,20 +1247,14 @@ impl Renderer {
         let transport = core.stats.as_ref().map(stats::Observer::transport);
         core.max_body = (neg.max_body as usize).min(MAX_BODY);
         core.layer_copy = neg.has(xb_protocol::control::FEAT_LAYER_COPY);
-        core.interactive_move = neg.has(xb_protocol::control::FEAT_INTERACTIVE_MOVE)
-            && !options.strict_lossless
-            && crate::display::env_flag_enabled("XB_INTERACTIVE_MOVE", true);
-        core.slices_enabled = neg.has(xb_protocol::control::FEAT_XBR3_SLICES)
-            && crate::display::env_flag_enabled("XB_XBR3_SLICES", true);
+        core.interactive_move =
+            neg.has(xb_protocol::control::FEAT_INTERACTIVE_MOVE) && !options.strict_lossless;
+        core.slices_enabled = neg.has(xb_protocol::control::FEAT_XBR3_SLICES);
         core.codec_scratch.set_encode_timing(wants_flow);
         core.codec_scratch
             .set_lz4_blocks(neg.has(xb_protocol::control::FEAT_LZ4_BLOCKS));
-        let fine_blocks = neg.has(xb_protocol::control::FEAT_LZ4_FINE_BLOCKS)
-            && crate::display::env_flag_enabled("XB_LZ4_FINE_BLOCKS", true);
-        core.codec_scratch.set_lz4_fine_blocks(fine_blocks);
-        if !crate::display::env_flag_enabled("XB_LZ4_POOL", true) {
-            core.codec_scratch.set_lz4_pool(false);
-        }
+        core.codec_scratch
+            .set_lz4_fine_blocks(neg.has(xb_protocol::control::FEAT_LZ4_FINE_BLOCKS));
         let worker = RenderWorker::spawn(format!("xb-render-{epoch}"), core)?;
         Ok(Self {
             wake: None,
@@ -1504,22 +1493,9 @@ impl RenderCore {
         options: &RenderOptions,
         rate: Option<Arc<Mutex<RateEstimator>>>,
     ) -> Result<Self> {
-        let predictor_on = crate::display::env_flag_enabled("XB_SHADOW_PREDICTOR", true);
-        let auto_cost_on = crate::display::env_flag_enabled("XB_AUTO_TIER_COST", true);
-        Self::new_with_flags(epoch, options, rate, predictor_on, auto_cost_on)
-    }
-
-    fn new_with_flags(
-        epoch: u64,
-        options: &RenderOptions,
-        rate: Option<Arc<Mutex<RateEstimator>>>,
-        predictor_on: bool,
-        auto_cost_on: bool,
-    ) -> Result<Self> {
-        let auto_cost_selection =
-            options.compression == CompressionMode::Auto && predictor_on && auto_cost_on;
-        let shadow_predictor = (auto_cost_selection || (options.stats.is_some() && predictor_on))
-            .then(xb_protocol::live::ShadowTierPredictor::new);
+        let shadow_predictor = (options.compression == CompressionMode::Auto
+            || options.stats.is_some())
+        .then(xb_protocol::live::ShadowTierPredictor::new);
         let track_codec = options.stats.is_some() || shadow_predictor.is_some();
         let mut codec_scratch = LiveCodecScratch::new();
         codec_scratch.set_encode_timing(track_codec);
@@ -1554,7 +1530,6 @@ impl RenderCore {
             interactive_move: false,
             xeda: options.xeda,
             compression: options.compression,
-            auto_cost_selection,
             pending_split_snapshot: None,
             codec_scratch,
             stream_reset_pending: true,
@@ -1582,9 +1557,7 @@ impl RenderCore {
             CompressionMode::Zstd1 => Compression::Zstd1,
             CompressionMode::Zstd4 => Compression::Zstd4,
             CompressionMode::Auto => {
-                if self.auto_cost_selection
-                    && let Some(pred) = self.shadow_predictor.as_mut()
-                {
+                if let Some(pred) = self.shadow_predictor.as_mut() {
                     pred.select_tier(estimated_bps, fallback_auto, &self.codec_scratch)
                 } else {
                     fallback_auto
@@ -2672,7 +2645,6 @@ mod tests {
                 false,
                 CompressionMode::Lz4,
                 false,
-                false,
                 None,
             )?,
             None,
@@ -2721,16 +2693,7 @@ mod tests {
 
         let mut renderer = RenderCore::new(
             7,
-            &RenderOptions::new(
-                false,
-                false,
-                false,
-                true,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(false, false, false, true, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let size = Size { w: 128, h: 128 };
@@ -3105,22 +3068,23 @@ mod tests {
             true,
             false,
             CompressionMode::Auto,
-            true,
             false,
             None,
         )?;
-        // Explicit opt-out flag configurations work deterministically regardless of shell env.
-        let legacy_auto = RenderCore::new_with_flags(19, &opts, None, true, false)?;
-        assert!(!legacy_auto.auto_cost_selection);
-        assert!(legacy_auto.shadow_predictor.is_none());
-        let no_pred = RenderCore::new_with_flags(19, &opts, None, false, true)?;
-        assert!(!no_pred.auto_cost_selection);
-        assert!(no_pred.shadow_predictor.is_none());
+        // Fixed tiers do not pay for a predictor without telemetry.
+        let fixed = RenderOptions {
+            compression: CompressionMode::Lz4,
+            ..opts.clone()
+        };
+        assert!(
+            RenderCore::new(19, &fixed, None)?
+                .shadow_predictor
+                .is_none()
+        );
 
         let rate = Arc::new(Mutex::new(RateEstimator::default()));
-        let mut core = RenderCore::new_with_flags(19, &opts, Some(rate.clone()), true, true)?;
+        let mut core = RenderCore::new(19, &opts, Some(rate.clone()))?;
         assert!(core.stats.is_none());
-        assert!(core.auto_cost_selection);
         assert!(core.shadow_predictor.is_some());
 
         let size = Size { w: 512, h: 256 };
@@ -3212,7 +3176,6 @@ mod tests {
             true,
             false,
             CompressionMode::Auto,
-            true,
             false,
             None,
         )?;
@@ -3242,7 +3205,7 @@ mod tests {
         // (probe runs at 70 MB/s on Frame 1 before rate drops to 1.25 MB/s on Frame 2).
         for first_congested in [true, false] {
             let rate = Arc::new(Mutex::new(RateEstimator::default()));
-            let mut core = RenderCore::new_with_flags(23, &opts, Some(rate.clone()), true, true)?;
+            let mut core = RenderCore::new(23, &opts, Some(rate.clone()))?;
             let mut view = LiveCodecScratch::new();
             let t0 = Instant::now();
 
@@ -3317,7 +3280,6 @@ mod tests {
             true,
             false,
             CompressionMode::Auto,
-            true,
             false,
             None,
         )?;
@@ -3365,8 +3327,7 @@ mod tests {
         for lan_bps in [50_000_000u64, 70_000_000] {
             for (pw, ph) in [(32u32, 24u32), (48, 32), (160, 96), (512, 256)] {
                 let rate = Arc::new(Mutex::new(RateEstimator::default()));
-                let mut core =
-                    RenderCore::new_with_flags(31, &opts, Some(rate.clone()), true, true)?;
+                let mut core = RenderCore::new(31, &opts, Some(rate.clone()))?;
                 let mut view = LiveCodecScratch::new();
                 let t0 = Instant::now();
 
@@ -3572,11 +3533,10 @@ mod tests {
             true,
             false,
             CompressionMode::Auto,
-            true,
             false,
             None,
         )?;
-        let mut core = RenderCore::new_with_flags(29, &opts, Some(rate.clone()), true, true)?;
+        let mut core = RenderCore::new(29, &opts, Some(rate.clone()))?;
         let size = Size { w: 1024, h: 768 };
         let pix: Vec<u8> = (0u32..(512 * 384))
             .flat_map(|n| [n as u8, (n / 750) as u8, (n / 8) as u8, 255])
@@ -3660,7 +3620,6 @@ mod tests {
                 false,
                 false,
                 CompressionMode::Lz4,
-                false,
                 false,
                 None,
             )?,
@@ -3829,16 +3788,7 @@ mod tests {
         };
         let mut renderer = RenderCore::new(
             12,
-            &RenderOptions::new(
-                true,
-                true,
-                true,
-                true,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, true, true, true, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(12)?;
@@ -4276,16 +4226,7 @@ mod tests {
         let size = Size { w: 64, h: 64 };
         let mut renderer = RenderCore::new(
             21,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let f1 = phase2_capture(
@@ -4429,16 +4370,7 @@ mod tests {
         };
         let mut renderer = RenderCore::new(
             22,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let f1 = phase2_capture(
@@ -4631,17 +4563,9 @@ mod tests {
     #[test]
     fn strict_lossless_never_downgrades_or_owes_a_repair() -> Result<()> {
         let size = Size { w: 256, h: 160 };
-        let options = RenderOptions::new(
-            true,
-            true,
-            true,
-            false,
-            CompressionMode::Auto,
-            true,
-            false,
-            None,
-        )?
-        .with_strict_lossless(true);
+        let options =
+            RenderOptions::new(true, true, true, false, CompressionMode::Auto, false, None)?
+                .with_strict_lossless(true);
         for split in [false, true] {
             let mut server = RenderCore::new(30, &options, None)?;
             let mut peer = Desktop::new(30)?;
@@ -4741,16 +4665,7 @@ mod tests {
 
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -5038,16 +4953,7 @@ mod tests {
 
         let mut server = RenderCore::new(
             31,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         server.max_body = 4 * 1024 * 1024;
@@ -5317,16 +5223,7 @@ mod tests {
         // The barrier MUST keep Patch(ROOT) lossless so client's offscreen cache never holds preview pixels.
         let mut server = RenderCore::new(
             40,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                true,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, true, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(40)?;
@@ -5402,16 +5299,7 @@ mod tests {
         // Pre-frame lossless repair Op::Patch MUST be prepended before the Copy so the saved copy is bit-exact!
         let mut s2 = RenderCore::new(
             41,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut c2 = Desktop::new(41)?;
@@ -5710,16 +5598,7 @@ mod tests {
         };
         let mut server = RenderCore::new(
             42,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(42)?;
@@ -5847,16 +5726,7 @@ mod tests {
         };
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                true,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, true, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -5979,16 +5849,7 @@ mod tests {
         };
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -6152,16 +6013,7 @@ mod tests {
         };
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -6285,16 +6137,7 @@ mod tests {
 
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -6459,16 +6302,7 @@ mod tests {
 
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -6630,16 +6464,7 @@ mod tests {
 
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -6795,16 +6620,7 @@ mod tests {
 
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -6960,16 +6776,7 @@ mod tests {
 
         let mut server = RenderCore::new(
             30,
-            &RenderOptions::new(
-                true,
-                false,
-                false,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(true, false, false, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut client = Desktop::new(30)?;
@@ -7160,16 +6967,7 @@ mod tests {
 
         let mut core = RenderCore::new(
             21,
-            &RenderOptions::new(
-                false,
-                false,
-                true,
-                false,
-                CompressionMode::Lz4,
-                false,
-                false,
-                None,
-            )?,
+            &RenderOptions::new(false, false, true, false, CompressionMode::Lz4, false, None)?,
             None,
         )?;
         let mut view_scratch = LiveCodecScratch::new();
@@ -7360,8 +7158,8 @@ mod tests {
                 r.observe(512, 1_000);
                 r.observe(125_000, 101_000);
             }
-            let opts = RenderOptions::new(false, false, true, false, mode, true, false, None)?;
-            let mut core = RenderCore::new_with_flags(33, &opts, Some(rate), true, true)?;
+            let opts = RenderOptions::new(false, false, true, false, mode, false, None)?;
+            let mut core = RenderCore::new(33, &opts, Some(rate))?;
             core.slices_enabled = true;
             core.codec_scratch.set_lz4_blocks(true);
             core.codec_scratch.set_lz4_fine_blocks(true);

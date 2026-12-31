@@ -19,8 +19,7 @@ from visible_report import analyze,report
 
 def verify(slots,run):
     depth=int(run['depth'])
-    # Window feedback is automatic at depth >= 3. The separate CLI flag
-    # still controls drag sampling, not whether receipts are measured.
+    # Window feedback is automatic at depth >= 3. Drag timing uses wake and credits.
     adaptive=depth>=3
     require(slots and slots[0]['flags']&1 and slots[0]['frame']==1 and
             len({s['attachment'] for s in slots})==1,'baseline')
@@ -39,7 +38,7 @@ def verify(slots,run):
             if 0 < shift <= 750:
                 # XBR3 VSync slewing only runs on the 8 ms adaptive drag
                 # clock with a recent acknowledgement and an armed wake.
-                require(i and s['credits'] and run.get('wake') and run.get('adaptive')
+                require(i and s['credits'] and run.get('wake') and adaptive
                         and slots[i-1]['credits'], ('unexpected vsync correction', i))
             elif shift:
                 # All fixtures in this report use a 16 ms target period.

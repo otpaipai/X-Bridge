@@ -190,7 +190,7 @@ class TraceTests(TestCase):
         self.assertTrue(validate_shadow_slots(no_probe))
         self.assertEqual(evaluate_shadow(no_probe, compare(traces, 100), 100)['probes'], 0)
 
-        # Disabled XB_SHADOW_PREDICTOR=0 (all 9 shadow columns zero) or legacy CSV
+        # Historical disabled predictor (all 9 shadow columns zero) or legacy CSV
         # without shadow columns must return False (omit shadow_auto), whereas mixed
         # or partially populated rows must raise ValueError.
         legacy = [{k: v for k, v in s.items() if k not in SHADOW_ALL_COLS} for s in slots]

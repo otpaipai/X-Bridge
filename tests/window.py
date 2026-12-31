@@ -174,7 +174,6 @@ def rejected(conn,epoch,case):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--idle-wake',action='store_true')
-    parser.add_argument('--adaptive',action='store_true')
     args=parser.parse_args()
     data={'sha256':{p.name:sha(p) for p in (CLIENT,SERVER,BUILD/'ticker',BUILD/'inspect_x11')}}
     with on_termination(),tempfile.TemporaryDirectory(dir=BUILD,prefix='window-home-') as folder:
@@ -182,12 +181,11 @@ def main():
         profiles=work/'profiles'
         profiles.mkdir(mode=0o700)
         certificates(work)
-        launch=source(profiles)
+        # The raw packet fixture controls idle wake and only decodes LZ4.
+        launch=source(profiles,isolated=True)
         if args.idle_wake:
             launch.append('--idle-wake')
-        if args.adaptive:
-            launch.append('--adaptive-window')
-        data.update(idle_wake=args.idle_wake,adaptive=args.adaptive)
+        data.update(idle_wake=args.idle_wake,adaptive=True)
         with service(work,source=launch) as (path,port):
             ep=tls(work,port)
             sid=cli(ep,'create','Window')['id']
@@ -221,7 +219,7 @@ def main():
             require(recovered['resets']==1 and recovered['idle']+recovered['frames']==10,'recovery')
             cli(ep,'terminate',sid,'--epoch',str(recovered['epoch']))
             require(not cli(ep,'list'),'stale session')
-    name='window'+('-wake' if args.idle_wake else '')+('-adaptive' if args.adaptive else '')
+    name='window'+('-wake' if args.idle_wake else '')
     (BUILD/(name+'.json')).write_text(json.dumps(data,indent=2)+'\n')
 
 

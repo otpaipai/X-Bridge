@@ -248,7 +248,7 @@ def bridge(work,out,config):
     certificates(work)
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
-    args=source(profiles,pixels=config.peer=='pixels',audit=config.audit)
+    args=source(profiles,pixels=config.peer=='pixels',audit=config.audit,isolated=True)
     if config.peer in ('optimized','scroll'):
         args+=['--pixmaps','--masks','--raster','--xeda','--delta']
     if config.peer=='scroll':
@@ -257,14 +257,11 @@ def bridge(work,out,config):
         args+=['--idle-wake']
     if getattr(config,'capture_stats',False):
         args+=['--capture-stats',out/'capture.csv']
-    gap=getattr(config,'wheel_gap_ms',None)
-    if gap is not None:
-        args+=['--wheel-gap-ms',str(gap)]
     xvfb=Path(args[1])
     executable=BIN/'xb-viewer.exe'
     info=dict(server=sha(xvfb),service=sha(SERVER),cli=sha(CLIENT),viewer=sha(executable),
               encoding=config.peer,transport=config.route,paint=config.paint,wake=config.wake,
-              depth=config.depth,wheel_gap_ms=gap)
+              depth=config.depth,wheel_gap_ms=4)
     with service(work,source=args,include_process=True) as (sock,port,daemon),ssh_pair(work,sock), \
             wine_display(work,work/'wine.log') as env:
         native=tls(work,port)

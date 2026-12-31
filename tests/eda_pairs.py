@@ -89,7 +89,6 @@ def main():
     p.add_argument('--manager',action='store_true')
     p.add_argument('--route',choices=['tls','ssh','jump'],default='tls')
     p.add_argument('--blocks',type=int,choices=range(1,13),default=5)
-    p.add_argument('--wheel-gap-ms',type=int,choices=range(9))
     p.add_argument('--delays',nargs='+',type=int,default=[0,1,4])
     p.set_defaults(peer='default',audit=False,wake=True,depth=6,paint='dirty')
     config=p.parse_args()

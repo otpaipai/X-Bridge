@@ -232,7 +232,6 @@ fn apply_xkb_lock_state(
 // Some toolkits then invoke just one action. Only space consecutive presses
 // in the same direction. Never delay a release, a key, or an ordinary click.
 pub(super) struct WheelPacing {
-    pub(super) gap_ms: u8,
     pub(super) last: Option<(u8, Instant)>,
 }
 
@@ -242,7 +241,7 @@ impl WheelPacing {
             && previous == button
         {
             let elapsed = now.saturating_duration_since(when).as_millis();
-            u128::from(self.gap_ms).saturating_sub(elapsed) as u32
+            4_u128.saturating_sub(elapsed) as u32
         } else {
             0
         }
@@ -439,10 +438,7 @@ mod tests {
     #[test]
     fn wheel_gap_only_fills_the_remaining_time_in_the_same_direction() {
         let now = Instant::now();
-        let mut window = WheelPacing {
-            gap_ms: 4,
-            last: None,
-        };
+        let mut window = WheelPacing { last: None };
         assert_eq!(window.delay(4, now), 0);
         for button in 4..=7 {
             window.last = Some((button, now));
@@ -454,8 +450,6 @@ mod tests {
                 assert_eq!(window.delay(d, now), if button == d { 4 } else { 0 });
             }
         }
-        window.gap_ms = 0;
-        assert_eq!(window.delay(7, now), 0);
     }
 
     struct RawXkbGetStateReply {
@@ -600,10 +594,7 @@ mod tests {
         // Verify batched XTEST input delivers events cleanly with a single check()
         let mut buttons = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        let mut wheel = WheelPacing {
-            gap_ms: 4,
-            last: None,
-        };
+        let mut wheel = WheelPacing { last: None };
         send_input_batch(
             &conn,
             root_win,

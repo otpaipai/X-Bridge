@@ -42,7 +42,7 @@ export LANG
 
 parse_user_env() {
     local file="$1" count=0 line key val sq="'" dq='"' cr=$'\r'
-    local re="^[[:space:]]*(export[[:space:]]+)?(XBRIDGE_PROFILE|XBRIDGE_DESKTOP)=([A-Za-z0-9._-]+|${dq}[A-Za-z0-9._-]+${dq}|${sq}[A-Za-z0-9._-]+${sq})[[:space:]]*(#.*)?$"
+    local re="^[[:space:]]*(export[[:space:]]+)?(XBRIDGE_DESKTOP)=([A-Za-z0-9._-]+|${dq}[A-Za-z0-9._-]+${dq}|${sq}[A-Za-z0-9._-]+${sq})[[:space:]]*(#.*)?$"
     [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         count=$((count + 1))
@@ -112,7 +112,6 @@ exec /opt/xbridge/xb-server serve --managed \
     --profiles "/var/lib/xbridge-${uid}" \
     --xvfb /opt/xbridge/Xvfb \
     --real-home \
-    --profile "${XBRIDGE_PROFILE:-eda}" \
     --desktop "${XBRIDGE_DESKTOP:-auto}" \
     "${INGRESS_ARGS[@]}" \
     "${SHARED_AUTH_ARGS[@]}" \

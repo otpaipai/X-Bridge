@@ -160,7 +160,6 @@ pub async fn serve(wire: &mut Wire, lease: &Lease, options: &RenderOptions) -> R
             ensure!(ready, "window before desktop baseline");
             let stream = window::Stream {
                 config: Window::parse(&msg, previous)?,
-                adaptive: options.adaptive_window,
                 base: previous,
                 serial,
                 size,

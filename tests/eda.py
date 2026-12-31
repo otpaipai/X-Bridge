@@ -493,7 +493,7 @@ def run(work,out,config):
     certificates(work)
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
-    args=source(profiles,pixels=config.mode=='pixels',audit=config.audit)
+    args=source(profiles,pixels=config.mode=='pixels',audit=config.audit,isolated=True)
     if config.mode=='pixmaps':
         args+=['--pixmaps']
     if config.mode in ('delta','xeda'):
@@ -502,8 +502,6 @@ def run(work,out,config):
         args+=['--scroll']
     if config.mode=='optimized':
         args+=['--pixmaps','--masks','--raster','--xeda','--delta']
-    if config.adaptive:
-        args+=['--adaptive-window']
     if config.wake:
         args+=['--idle-wake']
     stats_file=out/'capture.csv' if config.capture_stats else None
@@ -511,7 +509,7 @@ def run(work,out,config):
         args+=['--capture-stats',stats_file]
     xvfb=Path(args[1])
     result=dict(mode=config.mode,scroll=config.scroll,audit=config.audit,wake=config.wake,
-                adaptive=config.adaptive,detail=config.detail,
+                adaptive=config.depth>=3,detail=config.detail,
                 size=[WIDTH,HEIGHT],linux=[],visible=[],complete=False,
                 programs={p.name:sha(p) for p in (CLIENT,SERVER,xvfb,CODE/'check'/'main.il',
                                                    CODE/'layout.il',CODE/'site.py',CODE/'start.il')})
@@ -637,7 +635,6 @@ def main():
     p.add_argument('--audit',action='store_true')
     p.add_argument('--wake',action='store_true')
     p.add_argument('--scroll',action='store_true')
-    p.add_argument('--adaptive',action='store_true')
     p.add_argument('--capture-stats',action='store_true',help='verify local producer counters per CLI tick')
     config=p.parse_args()
     require(not config.single_viewer or (config.visible and not config.reference and
@@ -647,7 +644,7 @@ def main():
     if config.reference:
         require(config.visible and config.routes==['tls'] and config.mode=='default' and
                 config.depth==1 and config.paint=='full' and not any((config.audit,config.wake,
-                config.scroll,config.capture_stats,config.adaptive)), 'use --reference with --visible and no X-Bridge flags')
+                config.scroll,config.capture_stats)), 'use --reference with --visible and no X-Bridge flags')
     require(not config.scroll or config.mode!='pixels','scroll with pixels')
     require(not config.motion or (config.visible and len(set(config.motion))==len(config.motion)
             and all(12<=v<=200 for v in config.motion) and 4<=config.motion_count<=128 and

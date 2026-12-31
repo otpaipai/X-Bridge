@@ -349,7 +349,7 @@ fn pack_blocks(
             }
         }
     } else {
-        // Legacy scoped-thread path for XB_LZ4_POOL=0 A/B comparison.
+        // Scoped threads for explicit library callers and equivalence tests.
         for slot in block_bufs.iter_mut().take(count) {
             if slot.len() < bound {
                 slot.resize(bound, 0);

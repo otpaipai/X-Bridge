@@ -197,7 +197,6 @@ wake: all wake-slot build/inspect_x11 build/ticker
 	$(PYTHON) tests/wake.py --cursor-only
 	$(PYTHON) tests/wake.py --audit --modes optimized --seconds 2
 	$(PYTHON) tests/window.py --idle-wake
-	$(PYTHON) tests/window.py --idle-wake --adaptive
 
 profiles: all windows build/inspect_x11 build/wine_input
 	$(PYTHON) tests/launcher_profiles.py

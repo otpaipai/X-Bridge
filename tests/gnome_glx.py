@@ -27,7 +27,7 @@ Exec=/usr/bin/sleep 60
 Type=Application
 SESSION
 /opt/xb-server serve --profiles /tmp/desktops --socket /tmp/tester/service.sock --real-home \
-    --desktop auto --numa off --cluster-dir /tmp/cluster --profile eda \
+    --desktop auto --numa off --cluster-dir /tmp/cluster \
     --xvfb /opt/Xvfb >/tmp/service.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT

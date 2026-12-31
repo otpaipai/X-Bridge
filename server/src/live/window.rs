@@ -452,15 +452,13 @@ pub(super) enum WindowOutcome {
     Completed(Stamp),
 }
 
-/// Adaptive windowing is enabled by default whenever the negotiated pipeline
-/// depth is 3 or more, keeping legacy `--adaptive-window` callers compatible.
-pub(super) fn adaptive_enabled(_flag: bool, config: Window) -> bool {
+/// Receipt feedback needs at least three negotiated slots.
+fn adaptive_enabled(config: Window) -> bool {
     config.depth >= 3
 }
 
 pub(super) struct Stream {
     pub config: Window,
-    pub adaptive: bool,
     pub base: Stamp,
     pub serial: u64,
     pub size: Size,
@@ -480,7 +478,7 @@ impl Stream {
         }
         let mut queue = Queue::new(self.config, self.base, self.serial);
         queue.rate = renderer.rate_tracker();
-        if adaptive_enabled(self.adaptive, self.config) {
+        if adaptive_enabled(self.config) {
             queue.feedback = Some(Feedback::new(self.config));
         }
         let queue = Mutex::new(queue);
@@ -497,7 +495,7 @@ impl Stream {
             let mut due = Instant::now();
             let normal = Duration::from_millis(u64::from(self.config.period_ms));
             let mut period = normal;
-            let adaptive_drag = self.adaptive && normal == drag::NORMAL;
+            let adaptive_drag = normal == drag::NORMAL;
             let mut quiet = 0u8;
             let mut armed = false;
             let mut motion = MovePhase::default();
@@ -1268,22 +1266,20 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_window_defaults_on_for_depth_three_and_off_below() {
+    fn adaptive_window_requires_depth_three() {
         for depth in 0..3 {
             let cfg = Window {
                 depth,
                 period_ms: 16,
             };
-            assert!(!adaptive_enabled(false, cfg));
-            assert!(!adaptive_enabled(true, cfg));
+            assert!(!adaptive_enabled(cfg));
         }
         for depth in 3..=8 {
             let cfg = Window {
                 depth,
                 period_ms: 16,
             };
-            assert!(adaptive_enabled(false, cfg));
-            assert!(adaptive_enabled(true, cfg));
+            assert!(adaptive_enabled(cfg));
         }
     }
 

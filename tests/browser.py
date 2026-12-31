@@ -156,12 +156,12 @@ def main():
     parser.add_argument('--win32',action='store_true')
     parser.add_argument('--motion',action='store_true')
     parser.add_argument('--graphics',choices=['default','pixels','scroll','optimized'],default='default')
-    parser.add_argument('--adaptive',action='store_true')
     parser.add_argument('--audit',action='store_true')
     parser.add_argument('--tls-only',action='store_true')
     opt=parser.parse_args()
+    opt.adaptive=True
     require(not opt.motion or opt.win32,'motion requires --win32')
-    require(opt.motion or not (opt.adaptive or opt.audit or opt.tls_only or opt.graphics!='default'),
+    require(opt.motion or not (opt.audit or opt.tls_only or opt.graphics!='default'),
             'non-default settings require --motion')
     output=None
     if opt.motion:
@@ -186,8 +186,6 @@ def main():
                 launch+=['--pixmaps','--masks','--raster','--xeda','--delta']
             if opt.graphics=='scroll':
                 launch.append('--scroll')
-            if opt.adaptive:
-                launch.append('--adaptive-window')
         with service(work,source=launch) as (path,port),ssh_pair(work,path):
             direct=tls(work,port)
             sid=cli(direct,'create','Browser fixture')['id']

@@ -387,7 +387,6 @@ exec /opt/xbridge/xb-server serve --managed \
     --profiles "$PROFILES_DIR" \
     --xvfb /opt/xbridge/Xvfb \
     --real-home \
-    --profile "${XBRIDGE_PROFILE:-eda}" \
     --desktop "${XBRIDGE_DESKTOP:-auto}" \
     "${LISTEN_ARGS[@]}" \
     "${PINYIN_ARGS[@]}" \

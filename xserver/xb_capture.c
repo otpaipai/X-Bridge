@@ -117,7 +117,6 @@ static Bool raster_ops;
 static Bool with_masks;
 static Bool with_alpha_glyphs;
 static Bool with_layers;
-static Bool fast_layer_read;
 static unsigned mask_rows, mask_count;
 static uint32_t mask_data[MAX_MASK_ROWS];
 /* Frame-local XBA1 alpha glyph staging buffers. */
@@ -3224,7 +3223,7 @@ static Bool
 read_opaque_layer(const Layer *layer, const BoxRec *box, unsigned char *out)
 {
     PixmapPtr pix = layer->pix;
-    if (!fast_layer_read || IMAGE_BYTE_ORDER != LSBFirst ||
+    if (IMAGE_BYTE_ORDER != LSBFirst ||
         !layer->opaque || !pix->devPrivate.ptr ||
         pix->drawable.bitsPerPixel != 32 ||
         (pix->drawable.depth != 24 && pix->drawable.depth != 32) ||
@@ -4148,29 +4147,11 @@ xb_reset_state(void)
     next_serial = 0;
 }
 
-static Bool
-xb_env_enabled(const char *name, Bool default_on)
-{
-    const char *v = getenv(name);
-    if (!v || v[0] == '\0')
-        return default_on;
-    if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 ||
-        strcmp(v, "FALSE") == 0 || strcmp(v, "False") == 0 ||
-        strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0 ||
-        strcmp(v, "no") == 0 || strcmp(v, "NO") == 0)
-        return FALSE;
-    if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 ||
-        strcmp(v, "TRUE") == 0 || strcmp(v, "True") == 0 ||
-        strcmp(v, "on") == 0 || strcmp(v, "ON") == 0 ||
-        strcmp(v, "yes") == 0 || strcmp(v, "YES") == 0)
-        return TRUE;
-    return default_on;
-}
-
 void
 xb_init(void)
 {
-    Bool live = getenv("XB_LIVE_CAPTURE") != NULL;
+    const char *mode = getenv("XB_LIVE_CAPTURE");
+    Bool live = mode != NULL;
     Bool capture = live || getenv("XB_CAPTURE_FD") != NULL;
     with_metrics = live && getenv("XB_CAPTURE_METRICS") != NULL;
     with_tree = capture && getenv("XB_SCENE") != NULL;
@@ -4184,9 +4165,9 @@ xb_init(void)
     with_masks = capture && getenv("XB_MASKS") != NULL;
     with_alpha_glyphs = capture && getenv("XB_ALPHA_GLYPHS") != NULL;
     with_layers = capture && getenv("XB_LAYERS") != NULL;
-    paint_gate = live && with_layers && xb_env_enabled("XB_FIRST_PAINT", TRUE);
-    movable_layers = live && with_layers && xb_env_enabled("XB_INTERACTIVE_MOVE", FALSE);
-    fast_layer_read = with_layers && xb_env_enabled("XB_FAST_LAYER_READ", TRUE);
+    /* Audits compare each tick with the immediate GetImage snapshot. */
+    movable_layers = live && with_layers;
+    paint_gate = movable_layers && strcmp(mode, "audit") != 0;
     if ((with_layers || with_tree) && generation == 1)
         generation = 2;
     root_only = !visible_pixmaps && (with_tree || raster_ops || with_masks ||

@@ -175,7 +175,7 @@ def exercise(env,home,link,noise,sink,x,y,b,stall_ms,defer_check_ms):
 def run(work,env,args,out):
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
-    launch=source(profiles,audit=False)
+    launch=source(profiles,audit=False,isolated=True)
     if args.idle_wake:
         launch.append('--idle-wake')
     with service(work,source=launch) as (path,port),ssh_pair(work,path):

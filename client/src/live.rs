@@ -295,9 +295,6 @@ impl View {
         if env_flag("XB_LZ4_PARALLEL_DECODE", false) {
             codec_scratch.set_parallel_lz4_decode(true);
         }
-        if !env_flag("XB_LZ4_POOL", true) {
-            codec_scratch.set_lz4_pool(false);
-        }
         let desktop = Desktop::new(s.epoch)?;
         Ok(Self {
             damage: None,

@@ -181,7 +181,7 @@ def trial(work,label,args,block,audit):
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
     certificates(work)
-    config=source(profiles,audit=audit)
+    config=source(profiles,audit=audit,isolated=True)
     path=work/'capture.csv' if args.capture_stats else None
     if path:
         config+=['--capture-stats',path]

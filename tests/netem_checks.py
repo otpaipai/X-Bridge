@@ -227,8 +227,19 @@ class Evidence(TestCase):
             with self.subTest(field=field),self.assertRaises(RuntimeError):
                 netem.verify(params,dict(record,**{field:v}))
 
-    def test_matching_scenarios(self):
+    def test_xbr3_scenarios(self):
         trials=list(scenarios(5,30,5))
+        self.assertEqual(len(trials),20)
+        for block in range(1,6):
+            cases=[(label,cfg) for i,label,cfg in trials if i==block]
+            self.assertEqual({name for name,_ in cases},{'delay','jitter','loss','both'})
+            for _,cfg in cases:
+                self.assertTrue(cfg['adaptive'])
+                self.assertEqual(cfg['depths'],[8])
+                self.assertEqual(sorted(cfg['routes']),['jump','ssh','tls'])
+
+    def test_archived_matching_scenarios(self):
+        trials=list(scenarios(5,30,5,legacy_pairs=True))
         self.assertEqual(len(trials),40)
         seen=set()
         for (a,label,left),(b,other,right) in zip(trials[::2],trials[1::2],strict=True):

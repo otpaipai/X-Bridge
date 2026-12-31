@@ -22,7 +22,7 @@ use xb_protocol::{Handle, MAX_CAPTURE_SURFACES, MAX_OPS, Op, ROOT, Size};
 const ALPHA_BYTES_OFFSET: usize = 25 * 4;
 const LAYERS_BYTES_OFFSET: usize = 28 * 4;
 
-pub(crate) fn env_flag_enabled(name: &str, default_on: bool) -> bool {
+fn env_flag_enabled(name: &str, default_on: bool) -> bool {
     match std::env::var(name) {
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "on" | "yes" => true,
@@ -172,18 +172,8 @@ impl Slot {
             cmd.env("XB_ALPHA_GLYPHS", "1");
         }
         cmd.env_remove("XB_LAYERS");
-        cmd.env_remove("XB_FAST_LAYER_READ");
-        cmd.env_remove("XB_FIRST_PAINT");
-        cmd.env_remove("XB_INTERACTIVE_MOVE");
         if layers_on {
             cmd.env("XB_LAYERS", "1");
-            // GetImage in audit mode is an immediate snapshot of the full X tree.
-            let gate = !config.audit && env_flag_enabled("XB_FIRST_PAINT", true);
-            cmd.env("XB_FIRST_PAINT", if gate { "1" } else { "0" });
-            let movable = env_flag_enabled("XB_INTERACTIVE_MOVE", true);
-            cmd.env("XB_INTERACTIVE_MOVE", if movable { "1" } else { "0" });
-            let fast_read = env_flag_enabled("XB_FAST_LAYER_READ", true);
-            cmd.env("XB_FAST_LAYER_READ", if fast_read { "1" } else { "0" });
         }
         file.set_len(slot_file_len(
             config.capacity,
@@ -209,7 +199,8 @@ impl Slot {
         } else {
             None
         };
-        cmd.env("XB_LIVE_CAPTURE", "1")
+        // Private capture mode. Audit compares the immediate X tree, without a paint delay.
+        cmd.env("XB_LIVE_CAPTURE", if config.audit { "audit" } else { "1" })
             .stdin(Stdio::from(file.try_clone()?))
             .stdout(Stdio::from(theirs));
         Ok(Self {
@@ -224,7 +215,7 @@ impl Slot {
             force_reset: false,
             scratch: vec![0; HEADER_SIZE],
             pool: xb_capture::ImagePool::new(),
-            use_pool: layers_on && env_flag_enabled("XB_CAPTURE_POOL", true),
+            use_pool: layers_on,
             size,
             tree_capacity,
             mask_capacity,

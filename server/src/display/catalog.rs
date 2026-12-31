@@ -1384,7 +1384,6 @@ pub struct Launch {
     pub masks: bool,
     pub audit: bool,
     pub idle_wake: bool,
-    pub wheel_gap_ms: u8,
     pub capture_stats: bool,
     pub numa: NumaPolicy,
     pub dlp_policy: DlpPolicy,
@@ -2074,7 +2073,6 @@ Exec=FOO=1 /bin/sh -c true\n";
             masks: false,
             audit: false,
             idle_wake: false,
-            wheel_gap_ms: 4,
             capture_stats: false,
             numa: NumaPolicy::resolve(NumaMode::Off).unwrap(),
             dlp_policy: DlpPolicy {

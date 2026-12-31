@@ -176,7 +176,7 @@ def run(work,out,config):
     xvfb=BIN_DIR/'Xvfb' if (BIN_DIR/'Xvfb').is_file() else BUILD/'xserver/probe/Xvfb'
     programs=[CLIENT,SERVER,xvfb,TICKER,METER]
     (out/'sha256.txt').write_text(''.join(f'{sha(p)}  {p.name}\n' for p in programs))
-    launch=['--xvfb',xvfb,'--profiles',profiles]
+    launch=['--xvfb',xvfb,'--profiles',profiles,'--profile','default']
     if config.audit:
         launch.append('--audit')
     if config.capture_stats:

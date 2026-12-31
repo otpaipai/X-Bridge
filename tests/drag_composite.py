@@ -110,7 +110,7 @@ def trial(work, enabled):
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(launch[1]))} "$@" {switch} COMPOSITE\n')
     wrapper.chmod(0o700)
     launch[1] = wrapper
-    launch += ['--profile', 'eda', '--capture-stats', work/'capture']
+    launch += ['--capture-stats', work/'capture']
     with service(work, source=launch) as (_, port):
         endpoint = tls(work, port)
         sid = cli(endpoint, 'create', 'Composite drag')['id']

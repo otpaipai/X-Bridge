@@ -82,8 +82,6 @@ def run(work,config):
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
     options=source(profiles)+['--idle-wake']
-    if config.wheel_gap_ms is not None:
-        options+=['--wheel-gap-ms',str(config.wheel_gap_ms)]
     with service(work,source=options) as (sock,port),ssh_pair(work,sock):
         native=tls(work,port)
         sid=cli(native,'create','Navigation')['id']
@@ -118,7 +116,6 @@ if __name__=='__main__':
     p.add_argument('--rtt',type=int,default=60)
     p.add_argument('--batch',action='store_true')
     p.add_argument('--batch-only',action='store_true')
-    p.add_argument('--wheel-gap-ms',type=int,choices=range(9))
     p.add_argument('--minimum',type=int,choices=range(9),default=4)
     args=p.parse_args()
     require(0<=args.rtt<=200 and all(12<=v<=80 for v in args.intervals),'timing')

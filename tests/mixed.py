@@ -85,7 +85,7 @@ def run(work,out,env,config):
     profiles=work/'profiles'
     profiles.mkdir(mode=0o700)
     env=dict(env,XBRIDGE_LANG='en')
-    launch=source(profiles,audit=config.audit)
+    launch=source(profiles,audit=config.audit,isolated=True)
     if config.wake:
         launch.append('--idle-wake')
     if config.scroll:
