@@ -1537,6 +1537,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
             let pred = predictor.observe_and_predict(
                 ShadowFrameObs {
                     frame: i,
+                    is_reset: i == 1,
                     active_tier: tier,
                     raw_bytes,
                     compressed_body_bytes: actual.body.len(),
@@ -1557,9 +1558,15 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
             );
             assert_eq!(decode_live_with_scratch(&actual, &mut dec).unwrap(), f);
             assert!(pred.probe_bytes <= 64 * 1024);
+            if i <= 2 {
+                assert!(pred.probe_bytes > 0);
+            } else {
+                assert_eq!(pred.probe_bytes, 0);
+            }
         }
-        // Only frame 1 runs a probe because 6 < 64 frames, despite > 1s intervals.
-        assert_eq!(predictor.probes_done(), 1);
+        // Frame 1 (reset) and Frame 2 (first incremental workload >= 1s after reset)
+        // run probes; frames 3..=6 remain stationary (< 64 frames) and do not probe.
+        assert_eq!(predictor.probes_done(), 2);
     }
 
     // 2. Verify cold start, probe rate limits (<= 1/64 frames, <= 1/s, <= 64 KiB, skip congested),
@@ -1582,6 +1589,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     let cold_congested = predictor.observe_and_predict(
         ShadowFrameObs {
             frame: 1,
+            is_reset: true,
             active_tier: Compression::Lz4,
             raw_bytes: raw1,
             compressed_body_bytes: pkt1.body.len(),
@@ -1605,6 +1613,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     let boot = predictor.observe_and_predict(
         ShadowFrameObs {
             frame: 2,
+            is_reset: false,
             active_tier: Compression::Lz4,
             raw_bytes: raw1,
             compressed_body_bytes: pkt1.body.len(),
@@ -1646,6 +1655,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
         let pred = predictor.observe_and_predict(
             ShadowFrameObs {
                 frame: frame_no,
+                is_reset: false,
                 active_tier: Compression::Lz4,
                 raw_bytes: raw1,
                 compressed_body_bytes: pkt1.body.len(),
@@ -1666,6 +1676,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     let reprobe = predictor.observe_and_predict(
         ShadowFrameObs {
             frame: 68,
+            is_reset: false,
             active_tier: Compression::Lz4,
             raw_bytes: raw1,
             compressed_body_bytes: pkt1.body.len(),
@@ -1692,6 +1703,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     let hi = det.observe_and_predict(
         ShadowFrameObs {
             frame: 1,
+            is_reset: true,
             active_tier: Compression::Lz4,
             raw_bytes: big_raw,
             compressed_body_bytes: lz4_body,
@@ -1716,6 +1728,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     let mid = det.observe_and_predict(
         ShadowFrameObs {
             frame: 2,
+            is_reset: false,
             active_tier: Compression::Lz4,
             raw_bytes: big_raw,
             compressed_body_bytes: lz4_body,
@@ -1737,6 +1750,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
         let p = det.observe_and_predict(
             ShadowFrameObs {
                 frame: fno,
+                is_reset: fno == 1,
                 active_tier: Compression::Lz4,
                 raw_bytes: big_raw,
                 compressed_body_bytes: lz4_body,
@@ -1765,6 +1779,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
         let p = det.observe_and_predict(
             ShadowFrameObs {
                 frame: fno,
+                is_reset: false,
                 active_tier: Compression::Lz4,
                 raw_bytes: big_raw,
                 compressed_body_bytes: lz4_body,
@@ -1793,6 +1808,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     let _ = bounce.observe_and_predict(
         ShadowFrameObs {
             frame: 1,
+            is_reset: true,
             active_tier: Compression::Lz4,
             raw_bytes: raw1,
             compressed_body_bytes: pkt1.body.len(),
@@ -1810,6 +1826,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
     let _ = bounce.observe_and_predict(
         ShadowFrameObs {
             frame: 2,
+            is_reset: false,
             active_tier: Compression::Zstd1,
             raw_bytes: 1_800_000,
             compressed_body_bytes: 150_000, // transient flat frame on Zstd1
@@ -1828,6 +1845,7 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
         let p = bounce.observe_and_predict(
             ShadowFrameObs {
                 frame: fno,
+                is_reset: false,
                 active_tier: Compression::Lz4,
                 raw_bytes: 1_800_000,
                 compressed_body_bytes: 360_000, // denser frame back on Lz4
@@ -1845,4 +1863,198 @@ fn shadow_predictor_isolates_zstd_streams_bounds_probes_and_stabilizes_tiers() {
         assert!(p.pred_zstd4_bytes <= p.pred_zstd1_bytes);
         assert!(p.pred_zstd1_bytes <= p.pred_lz4_bytes);
     }
+}
+
+#[test]
+fn shadow_tier_predictor_512k_prefix_calibrates_wide_row_zstd4_delta_and_stage2_selection() {
+    use xb_protocol::live::{
+        Compression, LiveCodecScratch, ShadowFrameObs, ShadowTierPredictor,
+        encode_live_streaming_with_scratch,
+    };
+
+    // Build a 2048x256 dense schematic-like frame (~1.5 MiB serialized XEDA,
+    // ~384 KiB per tile row: > 64 KiB LZ4 window, <= 512 KiB Zstd window).
+    // Keep overall compressibility around ~35-65% (well above the 1/64 floor)
+    // while repeating multi-pixel motifs across rows ~384 KiB apart amidst
+    // 4-byte hash collisions that Zstd-4 (`dfast`) resolves better than Zstd-1 (`fast`).
+    let size = Size { w: 2048, h: 256 };
+    let mut phrases = vec![[0u8; 32]; 2048];
+    let mut st = 0x243f_6a88_85a3_08d3u64;
+    for (idx, phrase) in phrases.iter_mut().enumerate() {
+        let head = ((idx % 32) as u32).wrapping_mul(0x9e37_79b1);
+        phrase[..4].copy_from_slice(&[
+            (head & 0xff) as u8,
+            ((head >> 8) & 0xff) as u8,
+            ((head >> 16) & 0xff) as u8,
+            0xff,
+        ]);
+        for px in phrase[4..].as_chunks_mut::<4>().0 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *px = [st as u8, (st >> 16) as u8, (st >> 32) as u8, 0xff];
+        }
+    }
+    let mut bgra = Vec::with_capacity((size.w * size.h * 4) as usize);
+    for y in 0..size.h {
+        let tile_row = (y / 64) as usize;
+        let in_row = (y % 64) as usize;
+        for seg in 0..(size.w as usize / 8) {
+            if (seg + in_row).is_multiple_of(3) {
+                // Unmatched high-entropy cell (~33% literals) so ratio stays ~0.40-0.60.
+                for k in 0..8usize {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1 + (k as u64));
+                    bgra.extend_from_slice(&[st as u8, (st >> 16) as u8, (st >> 32) as u8, 0xff]);
+                }
+            } else {
+                // Cross-row phrase ~384 KiB apart with colliding 4-byte prefixes.
+                let pid = (seg * 13 + in_row * 29 + (tile_row / 2) * 7) % phrases.len();
+                bgra.extend_from_slice(&phrases[pid]);
+            }
+        }
+    }
+    let frame = Frame {
+        stamp: Stamp { epoch: 1, frame: 1 },
+        base: 0,
+        size,
+        ops: vec![Op::Patch {
+            dst: ROOT,
+            rect: size.full(),
+            bgra,
+        }],
+    };
+
+    let mut enc_lz4 = LiveCodecScratch::new();
+    enc_lz4.set_encode_timing(true);
+    enc_lz4.set_lz4_blocks(true);
+    enc_lz4.set_lz4_fine_blocks(true);
+    let mut enc_z1 = LiveCodecScratch::new();
+    let mut enc_z4 = LiveCodecScratch::new();
+
+    let pkt_lz4 =
+        encode_live_streaming_with_scratch(&frame, true, Compression::Lz4, true, &mut enc_lz4)
+            .unwrap();
+    let pkt_z1 =
+        encode_live_streaming_with_scratch(&frame, true, Compression::Zstd1, true, &mut enc_z1)
+            .unwrap();
+    let pkt_z4 =
+        encode_live_streaming_with_scratch(&frame, true, Compression::Zstd4, true, &mut enc_z4)
+            .unwrap();
+    let (raw_bytes, _) = enc_lz4.encode_meta();
+    assert!(raw_bytes > 512 * 1024, "expected > 512 KiB serialized XEDA");
+    assert!(pkt_z4.body.len() < pkt_z1.body.len());
+    assert!(pkt_z1.body.len() < pkt_lz4.body.len());
+
+    let mut pred = ShadowTierPredictor::new();
+    let t0 = std::time::Instant::now();
+    // Before probing or rate estimation, select_tier returns fallback / Lz4.
+    assert_eq!(
+        pred.select_tier(None, Compression::Zstd4, &enc_lz4),
+        Compression::Lz4
+    );
+    assert_eq!(
+        pred.select_tier(Some(1_250_000), Compression::Zstd4, &enc_lz4),
+        Compression::Zstd4
+    );
+
+    let obs1 = pred.observe_and_predict(
+        ShadowFrameObs {
+            frame: 1,
+            is_reset: true,
+            active_tier: Compression::Lz4,
+            raw_bytes,
+            compressed_body_bytes: pkt_lz4.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: 4_000,
+            outer_compress_us: 3_000,
+            estimated_bps: None,
+            applied_frame: 0,
+            client_process_us: 0,
+            allow_probe: true,
+            now: t0,
+        },
+        &enc_lz4,
+    );
+    assert_eq!(obs1.probe_bytes, 64 * 1024);
+    assert!(
+        obs1.pred_zstd4_bytes < obs1.pred_zstd1_bytes,
+        "512 KiB prefix probe must separate Zstd-4 ({}) from Zstd-1 ({})",
+        obs1.pred_zstd4_bytes,
+        obs1.pred_zstd1_bytes
+    );
+    assert!(obs1.pred_zstd1_bytes < obs1.pred_lz4_bytes);
+
+    // >= 2x raw_bytes regime shift still obeys the hard 1s rate limit, then re-probes at >= 1s.
+    let sub_sec_shift = pred.observe_and_predict(
+        ShadowFrameObs {
+            frame: 2,
+            is_reset: true,
+            active_tier: Compression::Lz4,
+            raw_bytes: raw_bytes / 3,
+            compressed_body_bytes: pkt_lz4.body.len() / 3,
+            extra_wire_bytes: 0,
+            serialize_us: 1_500,
+            outer_compress_us: 1_000,
+            estimated_bps: Some(125_000_000),
+            applied_frame: 1,
+            client_process_us: 2_000,
+            allow_probe: true,
+            now: t0 + std::time::Duration::from_millis(400),
+        },
+        &enc_lz4,
+    );
+    assert_eq!(sub_sec_shift.probe_bytes, 0);
+    assert_eq!(pred.probes_done(), 1);
+
+    // Once B_eff first arrives after bootstrap probe, select_tier seeds immediately from
+    // the calibrated model (tested deterministically at 1000 Mbit/s and very low WAN rate).
+    let mut lan_pred = ShadowTierPredictor::new();
+    let _ = lan_pred.observe_and_predict(
+        ShadowFrameObs {
+            frame: 1,
+            is_reset: true,
+            active_tier: Compression::Lz4,
+            raw_bytes,
+            compressed_body_bytes: pkt_lz4.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: 4_000,
+            outer_compress_us: 3_000,
+            estimated_bps: None,
+            applied_frame: 0,
+            client_process_us: 0,
+            allow_probe: true,
+            now: t0,
+        },
+        &enc_lz4,
+    );
+    assert_eq!(
+        lan_pred.select_tier(Some(125_000_000), Compression::Lz4, &enc_lz4),
+        Compression::Lz4
+    );
+
+    let mut wan_pred = ShadowTierPredictor::new();
+    let _ = wan_pred.observe_and_predict(
+        ShadowFrameObs {
+            frame: 1,
+            is_reset: true,
+            active_tier: Compression::Lz4,
+            raw_bytes,
+            compressed_body_bytes: pkt_lz4.body.len(),
+            extra_wire_bytes: 0,
+            serialize_us: 4_000,
+            outer_compress_us: 3_000,
+            estimated_bps: None,
+            applied_frame: 0,
+            client_process_us: 0,
+            allow_probe: true,
+            now: t0,
+        },
+        &enc_lz4,
+    );
+    assert_eq!(
+        wan_pred.select_tier(Some(100_000), Compression::Zstd4, &enc_lz4),
+        Compression::Zstd4
+    );
 }

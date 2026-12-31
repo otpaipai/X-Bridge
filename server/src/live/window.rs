@@ -485,6 +485,7 @@ impl Stream {
         let activity = Activity::default();
         let writer = wire.writer();
         let stats = renderer.has_stats();
+        let track_flow = stats || renderer.wants_flow();
         let transport = renderer.transport();
         let mut assist_watch = lease.hub.subscribe_assist();
         // Clear initial unseen flag so only subsequent changes wake early.
@@ -515,7 +516,7 @@ impl Stream {
                         let ready = q.available();
                         if ready && (paced || q.invalid) {
                             flow.congested = q.is_congested();
-                            if stats {
+                            if track_flow {
                                 q.status(&mut flow);
                             }
                             break (q.tail, q.invalid, q.draining);
@@ -530,7 +531,7 @@ impl Stream {
                         {
                             due = due.max(at);
                         }
-                        if !ready && stats {
+                        if !ready && track_flow {
                             flow.deferred |= q.blocked();
                         }
                         ready

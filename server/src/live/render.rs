@@ -1207,6 +1207,7 @@ struct RenderCore {
     merge_moves: bool,
     xeda: bool,
     compression: CompressionMode,
+    auto_cost_selection: bool,
     codec_scratch: LiveCodecScratch,
     stream_reset_pending: bool,
     rate: Option<Arc<Mutex<RateEstimator>>>,
@@ -1217,6 +1218,7 @@ struct RenderCore {
 pub(super) struct Renderer {
     pub wake: Option<Wake>,
     has_stats: bool,
+    wants_flow: bool,
     transport: Option<stats::Transport>,
     last_size: Option<xb_protocol::Size>,
     convergence_deadline: Option<Instant>,
@@ -1233,10 +1235,11 @@ impl Renderer {
         let rate = Some(Arc::new(Mutex::new(RateEstimator::default())));
         let has_stats = options.stats.is_some();
         let mut core = RenderCore::new(epoch, options, rate.clone())?;
+        let wants_flow = has_stats || core.shadow_predictor.is_some();
         let transport = core.stats.as_ref().map(stats::Observer::transport);
         core.max_body = (neg.max_body as usize).min(MAX_BODY);
         core.layer_copy = neg.has(xb_protocol::control::FEAT_LAYER_COPY);
-        core.codec_scratch.set_encode_timing(has_stats);
+        core.codec_scratch.set_encode_timing(wants_flow);
         core.codec_scratch
             .set_lz4_blocks(neg.has(xb_protocol::control::FEAT_LZ4_BLOCKS));
         let fine_blocks = neg.has(xb_protocol::control::FEAT_LZ4_FINE_BLOCKS)
@@ -1249,6 +1252,7 @@ impl Renderer {
         Ok(Self {
             wake: None,
             has_stats,
+            wants_flow,
             transport,
             last_size: None,
             convergence_deadline: None,
@@ -1282,6 +1286,10 @@ impl Renderer {
 
     pub(super) fn has_stats(&self) -> bool {
         self.has_stats
+    }
+
+    pub(super) fn wants_flow(&self) -> bool {
+        self.wants_flow
     }
 
     pub(super) fn last_size(&self) -> Option<xb_protocol::Size> {
@@ -1333,9 +1341,15 @@ impl RenderCore {
         options: &RenderOptions,
         rate: Option<Arc<Mutex<RateEstimator>>>,
     ) -> Result<Self> {
-        let shadow_predictor = (options.stats.is_some()
-            && crate::display::env_flag_enabled("XB_SHADOW_PREDICTOR", true))
-        .then(xb_protocol::live::ShadowTierPredictor::new);
+        let predictor_on = crate::display::env_flag_enabled("XB_SHADOW_PREDICTOR", true);
+        let auto_cost_selection = options.compression == CompressionMode::Auto
+            && predictor_on
+            && crate::display::env_flag_enabled("XB_AUTO_TIER_COST", true);
+        let shadow_predictor = (auto_cost_selection || (options.stats.is_some() && predictor_on))
+            .then(xb_protocol::live::ShadowTierPredictor::new);
+        let track_codec = options.stats.is_some() || shadow_predictor.is_some();
+        let mut codec_scratch = LiveCodecScratch::new();
+        codec_scratch.set_encode_timing(track_codec);
         Ok(Self {
             stats: options.stats.as_ref().map(stats::Log::attach),
             strict_lossless: options.strict_lossless,
@@ -1365,7 +1379,8 @@ impl RenderCore {
             layer_copy: false,
             xeda: options.xeda,
             compression: options.compression,
-            codec_scratch: LiveCodecScratch::new(),
+            auto_cost_selection,
+            codec_scratch,
             stream_reset_pending: true,
             rate,
             shadow_predictor,
@@ -1374,18 +1389,35 @@ impl RenderCore {
     }
 
     fn active_compression(&mut self) -> Compression {
-        let rate = (self.compression == CompressionMode::Auto || self.stats.is_some())
-            .then(|| self.rate.as_ref().and_then(|t| t.lock().ok()))
-            .flatten();
+        let track_codec = self.stats.is_some() || self.shadow_predictor.is_some();
+        let (fallback_auto, estimated_bps) =
+            if self.compression == CompressionMode::Auto || track_codec {
+                self.rate
+                    .as_ref()
+                    .and_then(|t| t.lock().ok())
+                    .map_or((Compression::Lz4, None), |r| {
+                        (r.select(), r.estimated_bytes_per_sec())
+                    })
+            } else {
+                (Compression::Lz4, None)
+            };
         let tier = match self.compression {
             CompressionMode::Lz4 => Compression::Lz4,
             CompressionMode::Zstd1 => Compression::Zstd1,
             CompressionMode::Zstd4 => Compression::Zstd4,
-            CompressionMode::Auto => rate.as_ref().map_or(Compression::Lz4, |r| r.select()),
+            CompressionMode::Auto => {
+                if self.auto_cost_selection
+                    && let Some(pred) = self.shadow_predictor.as_mut()
+                {
+                    pred.select_tier(estimated_bps, fallback_auto, &self.codec_scratch)
+                } else {
+                    fallback_auto
+                }
+            }
         };
-        if self.stats.is_some() {
+        if track_codec {
             self.costs.tier = Some(tier);
-            self.costs.rate = rate.as_ref().and_then(|r| r.estimated_bytes_per_sec());
+            self.costs.rate = estimated_bps;
         }
         tier
     }
@@ -1410,7 +1442,7 @@ impl RenderCore {
 
     // A split preview and its reliable marker are two encodes for one sample.
     fn record_encode_times(&mut self) {
-        if self.stats.is_some() {
+        if self.stats.is_some() || self.shadow_predictor.is_some() {
             let (serialize, compress) = self.codec_scratch.encode_times_us();
             let (raw_bytes, lz4_blocks) = self.codec_scratch.encode_meta();
             self.costs.serialize_us += serialize;
@@ -1420,28 +1452,45 @@ impl RenderCore {
         }
     }
 
-    fn finish_stats(
+    fn finish_frame_telemetry(
         &mut self,
-        mut measurement: stats::Sample,
+        mut measurement: Option<stats::Sample>,
         planned: Option<&Frame>,
         update: &Update,
         flow: stats::Flow,
         now: Instant,
     ) -> Result<()> {
-        measurement.mark_encoded();
-        if planned.is_some()
+        if let Some(s) = &mut measurement {
+            s.mark_encoded();
+        }
+        if let Some(frame) = planned
             && let Some(predictor) = self.shadow_predictor.as_mut()
             && let Some(active_tier) = self.costs.tier
         {
-            let compressed_body_bytes =
-                update.image.body.len() + update.preview.as_ref().map_or(0, |pkt| pkt.body.len());
-            let extra_wire_bytes = update.cursor.as_ref().map_or(0, Update::packet_wire_bytes)
+            let aux_wire = update.cursor.as_ref().map_or(0, Update::packet_wire_bytes)
                 + update.assist.as_ref().map_or(0, Update::packet_wire_bytes);
+            let (raw_bytes, compressed_body_bytes, extra_wire_bytes, allow_probe) =
+                if let Some(preview_pkt) = &update.preview {
+                    (
+                        self.costs.raw_bytes.saturating_sub(update.image.body.len()),
+                        preview_pkt.body.len(),
+                        aux_wire + Update::packet_wire_bytes(&update.image),
+                        false,
+                    )
+                } else {
+                    (
+                        self.costs.raw_bytes,
+                        update.image.body.len(),
+                        aux_wire,
+                        !flow.congested && flow.deferred == 0 && flow.pending == 0,
+                    )
+                };
             self.costs.shadow = predictor.observe_and_predict(
                 xb_protocol::live::ShadowFrameObs {
                     frame: update.image.stamp.frame,
+                    is_reset: frame.base == 0,
                     active_tier,
-                    raw_bytes: self.costs.raw_bytes,
+                    raw_bytes,
                     compressed_body_bytes,
                     extra_wire_bytes,
                     serialize_us: self.costs.serialize_us,
@@ -1449,14 +1498,14 @@ impl RenderCore {
                     estimated_bps: self.costs.rate,
                     applied_frame: flow.applied.frame,
                     client_process_us: flow.applied.elapsed_us,
-                    allow_probe: !flow.congested && flow.deferred == 0 && flow.pending == 0,
+                    allow_probe,
                     now,
                 },
                 &self.codec_scratch,
             );
         }
-        if let Some(log) = self.stats.as_ref() {
-            log.finish(measurement, planned, update, &self.costs)?;
+        if let (Some(log), Some(s)) = (self.stats.as_ref(), measurement) {
+            log.finish(s, planned, update, &self.costs)?;
         }
         Ok(())
     }
@@ -1830,9 +1879,7 @@ impl RenderCore {
                 move_groups: fallback_cap.move_groups,
                 motion: fallback_cap.move_groups != 0 || delta.translated >= 96 * 96,
             };
-            if let Some(s) = measurement {
-                self.finish_stats(s, planned.as_ref(), &update, flow, now)?;
-            }
+            self.finish_frame_telemetry(measurement, planned.as_ref(), &update, flow, now)?;
             if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
                 pool.recycle_frame(&mut frame);
             }
@@ -1899,9 +1946,7 @@ impl RenderCore {
             move_groups,
             motion: move_groups != 0 || delta.translated >= 96 * 96,
         };
-        if let Some(s) = measurement {
-            self.finish_stats(s, planned.as_ref(), &update, flow, now)?;
-        }
+        self.finish_frame_telemetry(measurement, planned.as_ref(), &update, flow, now)?;
         if let (Some(pool), Some(mut frame)) = (&self.image_pool, planned) {
             pool.recycle_frame(&mut frame);
         }
@@ -2762,6 +2807,99 @@ mod tests {
             motion: false,
         };
         assert_eq!(paired_u.bytes(), HEADER + 20 + HEADER + 8192);
+    }
+
+    #[test]
+    fn auto_compression_stage2_operates_without_capture_stats() -> Result<()> {
+        let rate = Arc::new(Mutex::new(RateEstimator::default()));
+        let mut core = RenderCore::new(
+            19,
+            &RenderOptions::new(
+                false,
+                false,
+                true,
+                false,
+                CompressionMode::Auto,
+                true,
+                false,
+                None,
+            )?,
+            Some(rate.clone()),
+        )?;
+        assert!(core.stats.is_none());
+        assert!(core.auto_cost_selection);
+        assert!(core.shadow_predictor.is_some());
+
+        let size = Size { w: 512, h: 256 };
+        let mut bgra = Vec::with_capacity(size.pixels()? * 4);
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let wire = ((x / 8) ^ (y / 16)) as u8;
+                bgra.extend_from_slice(&[
+                    wire.wrapping_mul(29),
+                    wire.wrapping_mul(71),
+                    x as u8,
+                    255,
+                ]);
+            }
+        }
+        let f1 = Frame {
+            stamp: Stamp {
+                epoch: 19,
+                frame: 1,
+            },
+            base: 0,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra: bgra.clone(),
+            }],
+        };
+        let pkt1 = core.encode_reliable_frame(&f1)?;
+        assert_eq!(pkt1.flags & 0b11, 1); // Cold start without B_eff -> LZ4
+        let upd1 = Update {
+            preview: None,
+            image: pkt1,
+            cursor: None,
+            assist: None,
+            reset: true,
+            move_groups: 0,
+            motion: false,
+        };
+        let t0 = Instant::now();
+        core.finish_frame_telemetry(None, Some(&f1), &upd1, stats::Flow::default(), t0)?;
+        assert_eq!(
+            core.shadow_predictor.as_ref().map(|p| p.probes_done()),
+            Some(1)
+        );
+
+        // Simulate a 10 Mbit/s (1.25 MB/s) link calibration in RateEstimator:
+        // 125 KB delivered in 100 ms above unloaded RTT floor.
+        {
+            let mut r = rate.lock().unwrap();
+            r.observe(512, 1_000);
+            r.observe(125_000, 101_000);
+        }
+        let f2 = Frame {
+            stamp: Stamp {
+                epoch: 19,
+                frame: 2,
+            },
+            base: 1,
+            size,
+            ops: vec![Op::Patch {
+                dst: ROOT,
+                rect: size.full(),
+                bgra,
+            }],
+        };
+        let pkt2 = core.encode_reliable_frame(&f2)?;
+        // Stage-2 switches away from LZ4 into streaming Zstd with ZSTD_STREAM_RESET.
+        assert_eq!(pkt2.flags & 0b11, 2);
+        assert_ne!(pkt2.flags & xb_protocol::live::ZSTD_STREAM, 0);
+        assert_ne!(pkt2.flags & xb_protocol::live::ZSTD_STREAM_RESET, 0);
+        Ok(())
     }
 
     #[test]
