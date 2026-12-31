@@ -367,7 +367,10 @@ impl Display {
     }
 
     pub fn resize(&mut self, size: Size) -> Result<Size> {
-        if size != self.slot.size && size.w <= self.capacity.w && size.h <= self.capacity.h {
+        if (size != self.slot.size || self.slot.has_pending_recovery())
+            && size.w <= self.capacity.w
+            && size.h <= self.capacity.h
+        {
             self.release()?;
             self.conn.get_input_focus()?.reply()?;
             self.slot.resize(size)?;

@@ -100,7 +100,7 @@ fn validate_live_ops(cap: &Capture, pixmaps: bool, raster: bool, masks: bool) ->
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingRequest {
     Resize(Size),
-    RestoreResize { desired: Size, live_on_fail: Size },
+    RestoreResize(Size),
     Capture(u32),
 }
 
@@ -114,7 +114,9 @@ pub(super) struct Slot {
     channel: UnixStream,
     sequence: u32,
     pending: Option<PendingRequest>,
-    need_release: bool,
+    needs_restore: Option<Size>,
+    unverified_ack: Option<u32>,
+    need_release: Option<u32>,
     force_reset: bool,
     scratch: Vec<u8>,
     pool: xb_capture::ImagePool,
@@ -164,9 +166,11 @@ impl Slot {
         let alpha_on = !config.pixels && env_flag_enabled("XB_ALPHA_GLYPHS", true);
         let layers_on = !config.pixels && config.composite && env_flag_enabled("XB_LAYERS", true);
         let (alpha_capacity, layer_capacity) = slot_capacities(alpha_on, layers_on);
+        cmd.env_remove("XB_ALPHA_GLYPHS");
         if alpha_on {
             cmd.env("XB_ALPHA_GLYPHS", "1");
         }
+        cmd.env_remove("XB_LAYERS");
         cmd.env_remove("XB_FAST_LAYER_READ");
         if layers_on {
             cmd.env("XB_LAYERS", "1");
@@ -206,7 +210,9 @@ impl Slot {
             channel,
             sequence: 0,
             pending: None,
-            need_release: false,
+            needs_restore: None,
+            unverified_ack: None,
+            need_release: None,
             force_reset: false,
             scratch: vec![0; HEADER_SIZE],
             pool: xb_capture::ImagePool::new(),
@@ -222,10 +228,17 @@ impl Slot {
         })
     }
 
-    /// Drain any response left in flight by an earlier timed-out request and
-    /// release `slot->ready` once Xvfb is quiescent, before issuing a new request.
-    fn settle(&mut self) -> Result<()> {
-        while let Some(pending) = self.pending {
+    pub(super) fn has_pending_recovery(&self) -> bool {
+        self.pending.is_some()
+            || self.needs_restore.is_some()
+            || self.unverified_ack.is_some()
+            || self.need_release.is_some()
+    }
+
+    /// Drain at most one in-flight response left behind by an earlier timed-out
+    /// request and verify/release `slot->ready` once Xvfb is quiescent.
+    fn settle_inflight(&mut self) -> Result<()> {
+        if let Some(pending) = self.pending {
             let mut ack = [0u8; 4];
             self.channel.read_exact(&mut ack)?;
             self.pending = None;
@@ -236,54 +249,85 @@ impl Slot {
                     let ack_id = u32::from_le_bytes(ack);
                     if ack_id != 0 {
                         self.sequence = self.sequence.max(ack_id);
-                        let mut ready = [0u8; 4];
-                        self.file.read_exact_at(&mut ready, 0)?;
-                        if ready == ack {
-                            self.need_release = true;
-                        }
+                        self.unverified_ack = Some(ack_id);
                     }
                 }
                 PendingRequest::Resize(target) => {
-                    if target != self.size && u32::from_le_bytes(ack) == encode_geometry(target) {
+                    if u32::from_le_bytes(ack) == encode_geometry(target) {
                         self.force_reset = true;
                         self.pool.clear();
-                        if self.need_release {
-                            self.file.write_all_at(&[0; 4], 0)?;
-                            self.need_release = false;
+                        if target == self.size {
+                            self.needs_restore = None;
+                        } else {
+                            self.needs_restore = Some(target);
                         }
-                        let restore = encode_geometry(self.size);
-                        let mut request = [0u8; 8];
-                        request[4..].copy_from_slice(&restore.to_le_bytes());
-                        self.channel.write_all(&request)?;
-                        self.pending = Some(PendingRequest::RestoreResize {
-                            desired: self.size,
-                            live_on_fail: target,
-                        });
                     }
                 }
-                PendingRequest::RestoreResize {
-                    desired,
-                    live_on_fail,
-                } => {
+                PendingRequest::RestoreResize(desired) => {
                     self.force_reset = true;
                     self.pool.clear();
-                    if u32::from_le_bytes(ack) != encode_geometry(desired) {
-                        self.size = live_on_fail;
+                    if u32::from_le_bytes(ack) == encode_geometry(desired) {
+                        if desired == self.size {
+                            self.needs_restore = None;
+                        } else {
+                            self.needs_restore = Some(desired);
+                        }
+                    } else {
+                        // Keep `self.size` and `self.needs_restore` intact so the
+                        // next operation retries once instead of busy-looping or
+                        // desynchronizing `Slot.size` from `Sessions`.
                         bail!("Xvfb rejected geometry");
                     }
                 }
             }
         }
-        if self.need_release {
+        if let Some(unv_id) = self.unverified_ack {
+            let mut ready = [0u8; 4];
+            self.file.read_exact_at(&mut ready, 0)?;
+            self.unverified_ack = None;
+            self.sequence = self.sequence.max(unv_id);
+            if u32::from_le_bytes(ready) == unv_id {
+                self.need_release = Some(unv_id);
+            }
+        }
+        if let Some(rel_id) = self.need_release {
             self.file.write_all_at(&[0; 4], 0)?;
-            self.need_release = false;
+            self.sequence = self.sequence.max(rel_id);
+            self.need_release = None;
+        }
+        Ok(())
+    }
+
+    /// Settle in-flight socket/shared-memory state and, if an earlier timed-out
+    /// resize changed Xvfb geometry away from `self.size`, attempt at most one
+    /// rollback to `self.size`.
+    fn settle(&mut self) -> Result<()> {
+        self.settle_inflight()?;
+        if let Some(live) = self.needs_restore {
+            if live == self.size {
+                self.needs_restore = None;
+            } else {
+                let desired = self.size;
+                let restore = encode_geometry(desired);
+                let mut request = [0u8; 8];
+                request[4..].copy_from_slice(&restore.to_le_bytes());
+                self.channel.write_all(&request)?;
+                self.pending = Some(PendingRequest::RestoreResize(desired));
+                let mut ack = [0u8; 4];
+                self.channel.read_exact(&mut ack)?;
+                self.pending = None;
+                self.force_reset = true;
+                self.pool.clear();
+                ensure!(u32::from_le_bytes(ack) == restore, "Xvfb rejected geometry");
+                self.needs_restore = None;
+            }
         }
         Ok(())
     }
 
     pub(super) fn resize(&mut self, size: Size) -> Result<()> {
         xb_protocol::control::desktop_size(size)?;
-        self.settle()?;
+        self.settle_inflight()?;
         // Request 0 is reserved for a geometry change between publications.
         let geometry = encode_geometry(size);
         let mut request = [0u8; 8];
@@ -298,6 +342,7 @@ impl Slot {
             "Xvfb rejected geometry"
         );
         self.size = size;
+        self.needs_restore = None;
         self.force_reset = true;
         self.pool.clear();
         Ok(())
@@ -340,25 +385,35 @@ impl Slot {
         if ack_id != id {
             self.sequence = self.sequence.max(id).max(ack_id);
             if ack_id != 0 {
+                self.unverified_ack = Some(ack_id);
                 let mut ready = [0u8; 4];
-                if self.file.read_exact_at(&mut ready, 0).is_ok() && ready == ack {
-                    self.need_release = true;
-                    if self.file.write_all_at(&[0; 4], 0).is_ok() {
-                        self.need_release = false;
+                if self.file.read_exact_at(&mut ready, 0).is_ok() {
+                    self.unverified_ack = None;
+                    if ready == ack {
+                        self.need_release = Some(ack_id);
+                        if self.file.write_all_at(&[0; 4], 0).is_ok() {
+                            self.need_release = None;
+                        }
                     }
                 }
             }
             bail!("lost live snapshot");
         }
+        // Record the consumed socket `ack == id` before touching `self.file`:
+        // if the header pread fails, `settle()` will still advance `sequence`
+        // past `id` and release `ready == id` so a `BUSY` echo can never be
+        // mistaken for a fresh publication on a reused `id`.
+        self.unverified_ack = Some(id);
         // The producer cannot touch the record or pixel data until the next
         // control request. Read only the valid bytes, with no shared Rust references.
         let data = &mut self.scratch;
         self.file.read_exact_at(&mut data[..HEADER_SIZE], 0)?;
+        self.unverified_ack = None;
         ensure!(data[..4] == ack, "mismatched shared memory publication");
         // Once the publication ID matches, always release `ready` back to Xvfb
-        // (and advance `sequence` only if clearing succeeded) even when header
+        // (and advance `sequence` once clearing succeeds) even when header
         // checks, prefix reads, or XBL1 direct reads fail.
-        self.need_release = true;
+        self.need_release = Some(id);
         let mut io_err: Option<std::io::Error> = None;
         let read_result: Result<Capture> = (|| {
             let count = u32::from_le_bytes(data[32..36].try_into()?) as usize;
@@ -431,8 +486,8 @@ impl Slot {
         })();
         let release = self.file.write_all_at(&[0; 4], 0);
         if release.is_ok() {
-            self.need_release = false;
-            self.sequence = id;
+            self.need_release = None;
+            self.sequence = self.sequence.max(id);
         }
         if let Some(err) = io_err {
             return Err(err.into());
@@ -611,7 +666,9 @@ mod tests {
             channel,
             sequence: 0,
             pending: None,
-            need_release: false,
+            needs_restore: None,
+            unverified_ack: None,
+            need_release: None,
             force_reset: false,
             scratch: vec![0; HEADER_SIZE],
             pool: xb_capture::ImagePool::new(),
@@ -983,6 +1040,296 @@ mod tests {
         assert_eq!(cap.frame.base, 0);
         assert_eq!(slot.sequence, 6);
         assert_eq!(read_ready(&peer_file), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_rejection_preserves_authoritative_size_and_recovers_on_retry() -> Result<()> {
+        use std::time::Duration;
+        let initial = Size { w: 800, h: 600 };
+        let target = Size { w: 952, h: 704 };
+
+        // Case A: Immediate single rejection of rollback, followed by successful retry on capture.
+        {
+            let (mut slot, peer_file, mut peer_chan) =
+                make_timed_test_slot(target, 0, Duration::from_millis(35))?;
+            slot.size = initial;
+            let worker_file = peer_file.try_clone()?;
+            let worker = std::thread::spawn(move || -> Result<()> {
+                // 1. Timed-out resize to `target` applies late.
+                let mut req1 = [0u8; 8];
+                peer_chan.read_exact(&mut req1)?;
+                assert_eq!(u32::from_le_bytes(req1[..4].try_into()?), 0);
+                assert_eq!(
+                    u32::from_le_bytes(req1[4..].try_into()?),
+                    encode_geometry(target)
+                );
+                std::thread::sleep(Duration::from_millis(75));
+                peer_chan.write_all(&encode_geometry(target).to_le_bytes())?;
+
+                // 2. First rollback attempt to `initial` is rejected once by Xvfb.
+                let mut req2 = [0u8; 8];
+                peer_chan.read_exact(&mut req2)?;
+                assert_eq!(u32::from_le_bytes(req2[..4].try_into()?), 0);
+                assert_eq!(
+                    u32::from_le_bytes(req2[4..].try_into()?),
+                    encode_geometry(initial)
+                );
+                peer_chan.write_all(&encode_geometry(target).to_le_bytes())?;
+
+                // 3. Second reconnect/capture retries rollback once and succeeds, then captures.
+                let mut req3 = [0u8; 8];
+                peer_chan.read_exact(&mut req3)?;
+                assert_eq!(u32::from_le_bytes(req3[..4].try_into()?), 0);
+                assert_eq!(
+                    u32::from_le_bytes(req3[4..].try_into()?),
+                    encode_geometry(initial)
+                );
+                peer_chan.write_all(&encode_geometry(initial).to_le_bytes())?;
+
+                let mut req4 = [0u8; 8];
+                peer_chan.read_exact(&mut req4)?;
+                let id4 = u32::from_le_bytes(req4[..4].try_into()?);
+                let flags4 = u32::from_le_bytes(req4[4..].try_into()?);
+                assert_eq!(id4, 1);
+                assert_ne!(flags4 & FORCED, 0);
+                write_mock_publication(&worker_file, id4, initial, true)?;
+                peer_chan.write_all(&id4.to_le_bytes())?;
+                Ok(())
+            });
+
+            assert!(slot.resize(target).is_err());
+            assert_eq!(slot.size, initial);
+            std::thread::sleep(Duration::from_millis(65));
+
+            let err = slot.capture(1, false, false, false).unwrap_err();
+            assert!(format!("{err:#}").contains("Xvfb rejected geometry"));
+            assert_eq!(
+                slot.size, initial,
+                "Slot.size must stay aligned with Sessions"
+            );
+            assert!(slot.has_pending_recovery());
+
+            let cap = slot.capture(2, false, false, false)?;
+            worker.join().unwrap()?;
+            assert_eq!(slot.size, initial);
+            assert!(!slot.has_pending_recovery());
+            assert_eq!(cap.frame.size, initial);
+            assert_eq!(cap.frame.base, 0);
+        }
+
+        // Case B: Delayed rollback that ALSO gets rejected once, then heals via same-size resize + capture.
+        let delayed_target = Size { w: 968, h: 704 };
+        {
+            let (mut slot, peer_file, mut peer_chan) =
+                make_timed_test_slot(delayed_target, 0, Duration::from_millis(35))?;
+            slot.size = initial;
+            let worker_file = peer_file.try_clone()?;
+            let worker = std::thread::spawn(move || -> Result<()> {
+                // 1. Timed-out resize to `delayed_target` applies late.
+                let mut req1 = [0u8; 8];
+                peer_chan.read_exact(&mut req1)?;
+                std::thread::sleep(Duration::from_millis(75));
+                peer_chan.write_all(&encode_geometry(delayed_target).to_le_bytes())?;
+
+                // 2. First rollback attempt stalls past read_timeout AND replies with rejection.
+                let mut req2 = [0u8; 8];
+                peer_chan.read_exact(&mut req2)?;
+                assert_eq!(
+                    u32::from_le_bytes(req2[4..].try_into()?),
+                    encode_geometry(initial)
+                );
+                std::thread::sleep(Duration::from_millis(75));
+                peer_chan.write_all(&encode_geometry(delayed_target).to_le_bytes())?;
+
+                // 3. Same-size `slot.resize(initial)` triggers pending rollback and succeeds.
+                let mut req3 = [0u8; 8];
+                peer_chan.read_exact(&mut req3)?;
+                assert_eq!(u32::from_le_bytes(req3[..4].try_into()?), 0);
+                assert_eq!(
+                    u32::from_le_bytes(req3[4..].try_into()?),
+                    encode_geometry(initial)
+                );
+                peer_chan.write_all(&encode_geometry(initial).to_le_bytes())?;
+
+                // 4. Subsequent capture at `initial` succeeds with FORCED baseline.
+                let mut req4 = [0u8; 8];
+                peer_chan.read_exact(&mut req4)?;
+                let id4 = u32::from_le_bytes(req4[..4].try_into()?);
+                let flags4 = u32::from_le_bytes(req4[4..].try_into()?);
+                assert_eq!(id4, 1);
+                assert_ne!(flags4 & FORCED, 0);
+                write_mock_publication(&worker_file, id4, initial, true)?;
+                peer_chan.write_all(&id4.to_le_bytes())?;
+                Ok(())
+            });
+
+            assert!(slot.resize(delayed_target).is_err());
+            std::thread::sleep(Duration::from_millis(65));
+
+            // Attempt 1: drains late resize, sends RestoreResize(initial), times out waiting for ack.
+            assert!(slot.capture(1, false, false, false).is_err());
+            assert_eq!(slot.size, initial);
+            assert_eq!(slot.pending, Some(PendingRequest::RestoreResize(initial)));
+            std::thread::sleep(Duration::from_millis(65));
+
+            // Attempt 2: drains late rejected rollback ack without busy-looping; preserves target.
+            let err2 = slot.capture(2, false, false, false).unwrap_err();
+            assert!(format!("{err2:#}").contains("Xvfb rejected geometry"));
+            assert_eq!(slot.size, initial);
+            assert!(slot.pending.is_none());
+            assert_eq!(slot.needs_restore, Some(delayed_target));
+
+            // Attempt 3: same-size `resize(initial)` settles the pending rollback, then capture succeeds.
+            slot.resize(initial)?;
+            assert_eq!(slot.size, initial);
+            assert!(!slot.has_pending_recovery());
+            let cap = slot.capture(3, false, false, false)?;
+            worker.join().unwrap()?;
+            assert_eq!(cap.frame.size, initial);
+            assert_eq!(cap.frame.base, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsent_rollback_wouldblock_preserves_needs_restore_and_retries() -> Result<()> {
+        use std::time::Duration;
+        let initial = Size { w: 320, h: 240 };
+        let target = Size { w: 480, h: 320 };
+        let (mut slot, _file, mut peer) =
+            make_timed_test_slot(target, 0, Duration::from_millis(20))?;
+        slot.size = initial;
+        peer.set_read_timeout(Some(Duration::from_millis(20)))?;
+
+        assert!(slot.resize(target).is_err());
+        let mut req = [0u8; 8];
+        peer.read_exact(&mut req)?;
+        assert_eq!(
+            u32::from_le_bytes(req[4..].try_into()?),
+            encode_geometry(target)
+        );
+        peer.write_all(&encode_geometry(target).to_le_bytes())?;
+
+        // Saturate the socket send buffer so the rollback write hits WouldBlock.
+        slot.channel.set_nonblocking(true)?;
+        let mut stuffed = 0usize;
+        loop {
+            match slot.channel.write_all(&[0u8; 8]) {
+                Ok(()) => {
+                    stuffed += 1;
+                    assert!(stuffed < 100_000);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let err = slot.settle().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(slot.pending.is_none());
+        assert_eq!(slot.needs_restore, Some(target));
+        assert_eq!(slot.size, initial);
+
+        for _ in 0..stuffed {
+            peer.read_exact(&mut req)?;
+        }
+        slot.channel.set_nonblocking(false)?;
+        let t = std::thread::spawn(move || -> Result<()> {
+            let mut restore_req = [0u8; 8];
+            peer.read_exact(&mut restore_req)?;
+            assert_eq!(u32::from_le_bytes(restore_req[..4].try_into()?), 0);
+            assert_eq!(
+                u32::from_le_bytes(restore_req[4..].try_into()?),
+                encode_geometry(initial)
+            );
+            peer.write_all(&encode_geometry(initial).to_le_bytes())?;
+            Ok(())
+        });
+        slot.settle()?;
+        t.join().unwrap()?;
+        assert!(!slot.has_pending_recovery());
+        assert_eq!(slot.size, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn header_read_and_release_write_errors_advance_sequence_without_accepting_busy_echo()
+    -> Result<()> {
+        use std::{os::fd::AsRawFd, time::Duration};
+        let size = Size { w: 320, h: 240 };
+
+        // 1. Header pread failure after socket ack == 5 must still clear ready == 5 and
+        // advance sequence to 5 on settle(), so a BUSY echo 5 is never accepted as fresh.
+        {
+            let (mut slot, file, mut peer) =
+                make_timed_test_slot(size, 0, Duration::from_millis(30))?;
+            slot.sequence = 4;
+            write_mock_publication(&file, 5, size, true)?;
+            let orig = std::mem::replace(&mut slot.file, File::open(".")?);
+            peer.write_all(&5u32.to_le_bytes())?;
+            assert!(slot.capture(1, true, false, false).is_err());
+            let mut req1 = [0u8; 8];
+            peer.read_exact(&mut req1)?;
+            assert_eq!(u32::from_le_bytes(req1[..4].try_into()?), 5);
+            assert_eq!(slot.unverified_ack, Some(5));
+            assert_eq!(read_ready(&file), 5);
+            slot.file = orig;
+
+            // Even if peer erroneously echoes stale id 5, next capture sends id 6 and rejects 5.
+            peer.write_all(&5u32.to_le_bytes())?;
+            let err = slot.capture(2, false, false, false).unwrap_err();
+            assert!(format!("{err:#}").contains("lost live snapshot"));
+            let mut req2 = [0u8; 8];
+            peer.read_exact(&mut req2)?;
+            assert_eq!(u32::from_le_bytes(req2[..4].try_into()?), 6);
+            assert_eq!(read_ready(&file), 0);
+            assert_eq!(slot.sequence, 6);
+        }
+
+        // 2. Header pread failure with genuinely mismatched ready (99 != 5) must consume id 5
+        // without clearing ready == 99.
+        {
+            let (mut slot, file, mut peer) =
+                make_timed_test_slot(size, 0, Duration::from_millis(30))?;
+            slot.sequence = 4;
+            write_mock_publication(&file, 99, size, true)?;
+            let orig = std::mem::replace(&mut slot.file, File::open(".")?);
+            peer.write_all(&5u32.to_le_bytes())?;
+            assert!(slot.capture(1, true, false, false).is_err());
+            let mut req1 = [0u8; 8];
+            peer.read_exact(&mut req1)?;
+            assert_eq!(u32::from_le_bytes(req1[..4].try_into()?), 5);
+            slot.file = orig;
+            slot.settle()?;
+            assert_eq!(read_ready(&file), 99);
+            assert_eq!(slot.sequence, 5);
+            assert!(!slot.has_pending_recovery());
+        }
+
+        // 3. Read-only memfd release write failure advances sequence past ack once settle() clears ready.
+        for ack in [5u32, 9] {
+            let (mut slot, file, mut peer) =
+                make_timed_test_slot(size, 0, Duration::from_millis(30))?;
+            slot.sequence = 4;
+            write_mock_publication(&file, ack, size, true)?;
+            let ro = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            let orig = std::mem::replace(&mut slot.file, ro);
+            peer.write_all(&ack.to_le_bytes())?;
+            assert!(slot.capture(1, false, false, false).is_err());
+            let mut req = [0u8; 8];
+            peer.read_exact(&mut req)?;
+            assert_eq!(u32::from_le_bytes(req[..4].try_into()?), 5);
+            assert_eq!(slot.need_release, Some(ack));
+            assert_eq!(read_ready(&file), ack);
+            slot.file = orig;
+            slot.settle()?;
+            assert_eq!(read_ready(&file), 0);
+            assert_eq!(slot.sequence, ack.max(5));
+            assert!(!slot.has_pending_recovery());
+        }
         Ok(())
     }
 }
