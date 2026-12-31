@@ -190,6 +190,7 @@ cluster: all build/inspect_x11
 	$(PYTHON) tests/cluster_auth_shadow.py
 
 wake-slot: xserver build/paint_cases
+	$(PYTHON) -B tests/first_paint.py
 	$(PYTHON) tests/wake_slot.py
 
 wake: all wake-slot build/inspect_x11 build/ticker

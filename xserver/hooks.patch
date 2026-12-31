@@ -400,7 +400,7 @@
 +    cs = GetCompScreen(pWin->drawable.pScreen);
 +    if (!cs || pWin == cs->pOverlayWin)
 +        return None;
-+    if (pWin->redirectDraw != RedirectDrawNone)
++    if (pWin->redirectDraw != RedirectDrawNone || (!pWin->realized && GetCompWindow(pWin)))
 +        return None;
 +    if (compRedirectWindow(serverClient, pWin, CompositeRedirectAutomatic) != Success)
 +        return None;
@@ -588,3 +588,18 @@
          if (pVisibleRegion)
              XaceCensorImage(client, pVisibleRegion,
                      PixmapBytePad(stuff->width, pDraw->depth), pDraw,
+--- a/dix/window.c
++++ b/dix/window.c
+@@ -106,6 +106,7 @@
+ #include "regionstr.h"
+ #include "validate.h"
+ #include "windowstr.h"
++#include "xb_capture.h"
+ #include "propertyst.h"
+ #include "input.h"
+ #include "inputstr.h"
+@@ -2600,3 +2601,4 @@
++    xb_before_realize(pWin);
+     Realize = pWin->drawable.pScreen->RealizeWindow;
+     pChild = pWin;
+     while (1) {

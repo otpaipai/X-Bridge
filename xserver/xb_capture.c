@@ -105,6 +105,10 @@ static CloseScreenProcPtr orig_close_screen;
 enum { ARM_WAKE = 64 };
 static int live_wake = -1;
 static Bool wake_armed;
+/* Timer and layer ownership stay on the DIX thread. Never sleep in dispatch. */
+static Bool paint_gate, live_layers_armed;
+static OsTimerPtr paint_timer;
+#define FIRST_PAINT_US 45000U
 static Bool split_copies;
 static Bool root_only;
 static Bool with_tree;
@@ -133,6 +137,8 @@ typedef struct {
     PixmapPtr pix;
     uint32_t id, gen;
     Bool opaque, announced;
+    uint64_t paint_until;
+    Bool held;
     DamagePtr damage;
     RegionRec invalid;
 } Layer;
@@ -327,14 +333,33 @@ queue_layer_drop(uint32_t id, uint32_t gen)
 
 static void signal_change(void);
 static Bool compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
-                              RegionPtr clip_rgn, RegionPtr out_vis);
+                              RegionPtr clip_rgn, RegionPtr out_vis, Bool scene);
 
 static void
 layer_nonempty(DamagePtr damage, RegionPtr region, void *context)
 {
     (void)damage;
     (void)region;
-    (void)context;
+    Layer *L = context;
+    if (L && L->paint_until) {
+        /* A map's background clear and a WM painting its border are not a
+         * client paint. Damage also covers Render and the SHM fast path. */
+        ClientPtr client = GetCurrentClient();
+        if (client && ((client->majorOp >= X_CopyArea && client->majorOp <= X_ImageText16) ||
+                       client->majorOp >= 128)) {
+            WindowPtr win = L->win;
+            int owner = CLIENT_ID(win->drawable.id);
+            for (WindowPtr child = win->firstChild; child; child = child->nextSib) {
+                if (child->drawable.class == InputOnly ||
+                    CLIENT_ID(child->drawable.id) == owner)
+                    continue;
+                owner = CLIENT_ID(child->drawable.id);
+                break;
+            }
+            if (client->index == owner)
+                L->paint_until = 0;
+        }
+    }
     signal_change();
 }
 
@@ -481,7 +506,7 @@ xb_auto_redir_forget_win(WindowPtr win)
 static Bool
 eligible_auto_redir_win(WindowPtr win)
 {
-    if (!win || !win->viewable || !win->parent ||
+    if (!win || !win->parent ||
         win->parent != win->drawable.pScreen->root ||
         win->drawable.class == InputOnly ||
         win->redirectDraw != RedirectDrawNone ||
@@ -496,6 +521,32 @@ eligible_auto_redir_win(WindowPtr win)
         (size_t)pw * (size_t)ph > MAX_PIXELS)
         return FALSE;
     return TRUE;
+}
+
+/* Called by both MapWindow and MapSubwindows, after map requests have
+ * been accepted and before RealizeTree makes the window viewable. At this
+ * point Composite can install the redirect without recursive validation. */
+void
+xb_before_realize(WindowPtr win)
+{
+    if (!live_layers_armed || !slot || publishing || noCompositeExtension ||
+        layers_in_fallback || layers_need_fallback || !win || win->realized ||
+        win->viewable || !eligible_auto_redir_win(win) || find_auto_redir_by_win(win) ||
+        xb_external_compositor_active(win->parent))
+        return;
+    size_t width = win->drawable.width + 2U * win->borderWidth;
+    size_t height = win->drawable.height + 2U * win->borderWidth;
+    size_t bytes = width * height * 4U;
+    if (bytes > RESOURCE_BUDGET || tracked_bytes > RESOURCE_BUDGET - bytes)
+        return;
+    for (unsigned i = 0; i < MAX_COMPOSITE_LAYERS; ++i) {
+        if (!auto_redirs[i].win) {
+            XID id = xb_comp_auto_redirect(win);
+            if (id != None)
+                record_auto_redir(win, id);
+            break;
+        }
+    }
 }
 
 static Bool
@@ -606,8 +657,11 @@ xb_layer_alloc(WindowPtr win)
             layers_need_fallback = TRUE;
         return;
     }
-    if (!enroll_layer(win, pix))
+    Layer *L = enroll_layer(win, pix);
+    if (!L)
         layers_need_fallback = TRUE;
+    else if (live_layers_armed && !L->announced && find_auto_redir_by_win(win))
+        L->paint_until = now_us() + FIRST_PAINT_US;
     signal_change();
 }
 
@@ -696,7 +750,7 @@ xb_overlay_auto_layers_for_getimage(DrawablePtr pDraw, int x, int y,
             pix->drawable.bitsPerPixel != 32)
             continue;
         RegionRec vis;
-        if (!compute_layer_vis(root, win, pix, &req_rgn, &vis)) {
+        if (!compute_layer_vis(root, win, pix, &req_rgn, &vis, FALSE)) {
             RegionUninit(&vis);
             continue;
         }
@@ -2205,12 +2259,14 @@ xb_request_done(void)
                     }
                     PixmapPtr pix = screen->GetWindowPixmap(win);
                     Layer *L = find_layer_by_pix(pix);
+                    if (L && L->held)
+                        continue;
                     if (!L) {
                         dirty_scene = TRUE;
                         break;
                     }
                     RegionRec vis;
-                    if (!compute_layer_vis(root, win, pix, &screen_rgn, &vis)) {
+                    if (!compute_layer_vis(root, win, pix, &screen_rgn, &vis, TRUE)) {
                         RegionUninit(&vis);
                         dirty_scene = TRUE;
                         break;
@@ -2510,7 +2566,7 @@ commit_learns(void)
 
 static Bool
 compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
-                  RegionPtr clip_rgn, RegionPtr out_vis)
+                  RegionPtr clip_rgn, RegionPtr out_vis, Bool scene)
 {
     ScreenPtr screen = root->drawable.pScreen;
     RegionNull(out_vis);
@@ -2529,6 +2585,13 @@ compute_layer_vis(WindowPtr root, WindowPtr win, PixmapPtr pix,
     for (WindowPtr above = root->firstChild; above && above != win; above = above->nextSib) {
         if (!above->viewable || above->drawable.class == InputOnly)
             continue;
+        /* A deferred layer must not punch a hole in its siblings. Real
+         * GetImage and fallback composition still see the actual X tree. */
+        if (scene && above->redirectDraw == RedirectDrawAutomatic) {
+            Layer *L = find_layer_by_win(above);
+            if (L && L->held)
+                continue;
+        }
         Bool occludes = (above->redirectDraw != RedirectDrawManual);
         if (!occludes) {
             PixmapPtr apix = screen->GetWindowPixmap(above);
@@ -2704,7 +2767,7 @@ layers_can_resume(WindowPtr root)
                 goto done;
             sz = (size_t)pix->drawable.width * pix->drawable.height * 4U;
             RegionRec vis;
-            Bool valid = compute_layer_vis(root, win, pix, &clip, &vis);
+            Bool valid = compute_layer_vis(root, win, pix, &clip, &vis, FALSE);
             nclip = valid ? RegionNumRects(&vis) : -1;
             RegionUninit(&vis);
             if (nclip < 0 || (unsigned)nclip > MAX_LAYER_CLIPS)
@@ -2768,7 +2831,7 @@ sync_fallback_wins(WindowPtr root, RegionPtr residual, Bool diff_into_dirty)
             continue;
         }
         RegionRec vis;
-        if (!compute_layer_vis(root, win, pix, &screen_rgn, &vis)) {
+        if (!compute_layer_vis(root, win, pix, &screen_rgn, &vis, FALSE)) {
             RegionUninit(&vis);
             overflow = TRUE;
             continue;
@@ -2971,7 +3034,7 @@ composite_manual_layers_into_box(WindowPtr root, const BoxRec *box, unsigned cha
         if (!opacity)
             continue;
         RegionRec vis;
-        if (!compute_layer_vis(root, win, pix, &box_rgn, &vis)) {
+        if (!compute_layer_vis(root, win, pix, &box_rgn, &vis, FALSE)) {
             RegionUninit(&vis);
             continue;
         }
@@ -3130,6 +3193,41 @@ read_opaque_layer(const Layer *layer, const BoxRec *box, unsigned char *out)
     return TRUE;
 }
 
+static CARD32
+first_paint_timeout(OsTimerPtr timer, CARD32 now, void *closure)
+{
+    (void)timer;
+    (void)now;
+    (void)closure;
+    signal_change();
+    return 0;
+}
+
+static void
+defer_unpainted_layers(Layer **all, unsigned n)
+{
+    uint64_t now = now_us(), next = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        Layer *L = all[i];
+        L->held = live_layers_armed && !(flags & RESET) && !L->announced &&
+                  L->paint_until > now && now;
+        if (L->held && (!next || L->paint_until < next))
+            next = L->paint_until;
+    }
+    if (!next) {
+        TimerCancel(paint_timer);
+        return;
+    }
+    /* Request another normal publication even when no client ever paints.
+     * A single earliest deadline covers all windows and does not hold a
+     * window pointer across destruction, reparenting or an X server reset. */
+    paint_timer = TimerSet(paint_timer, 0, (next - now + 999) / 1000,
+                           first_paint_timeout, NULL);
+    if (!paint_timer)
+        for (unsigned i = 0; i < n; ++i)
+            all[i]->held = FALSE;
+}
+
 static Bool
 build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
                      uint32_t *out_bytes, uint32_t *out_count)
@@ -3198,17 +3296,20 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
     RegionInit(&screen_rgn, &screen_box, 1);
     Bool ok = FALSE;
 
+    defer_unpainted_layers(all_layers, all_count);
     /* Compute effective shaped & sibling-occluded visible regions directly from
        `win->borderSize` (CompWindowPtr->borderClip is empty for manual redirects).
        Omit layers whose effective visible region is empty while keeping them enrolled. */
     for (unsigned i = 0; i < all_count; ++i) {
         Layer *L = all_layers[i];
+        if (L->held)
+            continue;
         int lx = L->pix->screen_x;
         int ly = L->pix->screen_y;
         if (lx < INT16_MIN || lx > INT16_MAX || ly < INT16_MIN || ly > INT16_MAX)
             goto done;
         RegionRec cur_vis;
-        if (!compute_layer_vis(root, L->win, L->pix, &screen_rgn, &cur_vis)) {
+        if (!compute_layer_vis(root, L->win, L->pix, &screen_rgn, &cur_vis, TRUE)) {
             RegionUninit(&cur_vis);
             goto done;
         }
@@ -3431,6 +3532,7 @@ build_layers_section(WindowPtr root, unsigned char *dst, size_t cap,
             clip_cursor += nclip;
         }
         L->announced = TRUE;
+        L->paint_until = 0;
         RegionEmpty(&L->invalid);
         if (L->damage)
             DamageEmpty(L->damage);
@@ -3866,6 +3968,7 @@ live_notify(int fd, int ready, void *data)
             live_size(screen, request[1] & 0xffff, request[1] >> 16))
             response = request[1];
     } else if (root && (slot || open_slot(root))) {
+        live_layers_armed = paint_gate && (request[1] & ARM_WAKE) && !(request[1] & PIXELS);
         __atomic_store_n(&slot->control, request[1] & ~ARM_WAKE, __ATOMIC_RELEASE);
         publish(root, request[0]);
         response = __atomic_load_n(&slot->ready, __ATOMIC_ACQUIRE);
@@ -3945,6 +4048,9 @@ receive_wake(int fd)
 static void
 xb_reset_state(void)
 {
+    TimerFree(paint_timer);
+    paint_timer = NULL;
+    live_layers_armed = FALSE;
     for (unsigned i = 0; i < MAX_OBJECTS; ++i)
         forget(&objects[i]);
     memset(auto_redirs, 0, sizeof(auto_redirs));
@@ -4025,6 +4131,7 @@ xb_init(void)
     with_masks = capture && getenv("XB_MASKS") != NULL;
     with_alpha_glyphs = capture && getenv("XB_ALPHA_GLYPHS") != NULL;
     with_layers = capture && getenv("XB_LAYERS") != NULL;
+    paint_gate = live && with_layers && xb_env_enabled("XB_FIRST_PAINT", TRUE);
     fast_layer_read = with_layers && xb_env_enabled("XB_FAST_LAYER_READ", TRUE);
     if ((with_layers || with_tree) && generation == 1)
         generation = 2;

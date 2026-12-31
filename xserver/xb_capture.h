@@ -24,6 +24,7 @@ void xb_composite_auto_begin(WindowPtr win, WindowPtr parent, RegionPtr region);
 void xb_composite_auto_end(void);
 void xb_comp_move_notify_begin(WindowPtr win);
 void xb_comp_move_notify_end(WindowPtr win);
+void xb_before_realize(WindowPtr win);
 void xb_layer_alloc(WindowPtr win);
 void xb_layer_realloc(WindowPtr win, PixmapPtr new_pixmap);
 void xb_layer_drop(WindowPtr win);
