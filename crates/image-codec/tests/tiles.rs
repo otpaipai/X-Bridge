@@ -608,6 +608,102 @@ fn batch_2bpp_4bpp_raw_and_mru_alternation_exact_and_reject_every_lane() {
             }
         }
     }
+
+    // Reject out-of-range palette indices in every lane (0..8) and tail of 8bpp BYTE tiles,
+    // and verify full 256-color fast path across full and partial widths.
+    for w in [61u32, 64, 67] {
+        for n in [17u32, 120, 255] {
+            let byte_img = pixels(w, 64, n);
+            let byte_enc = encode(w, 64, &byte_img).unwrap().unwrap();
+            assert_eq!(decode(w, 64, &byte_enc).unwrap(), byte_img);
+            let byte_idx_off = 14 + 1 + 1 + n as usize * 3;
+            let max_pos = (w.min(64) as usize).min(11);
+            for pos in (0..8usize).chain(8..max_pos) {
+                for bad_val in [n as u8, 255u8] {
+                    let mut bad = byte_enc.clone();
+                    bad[byte_idx_off + pos] = bad_val;
+                    assert_eq!(
+                        decode(w, 64, &bad),
+                        Err(Error::Palette),
+                        "BYTE w={w} n={n} pos={pos} bad_val={bad_val}"
+                    );
+                }
+            }
+        }
+        let full_256 = pixels(w, 64, 256);
+        let enc_256 = encode(w, 64, &full_256).unwrap().unwrap();
+        assert_eq!(decode(w, 64, &enc_256).unwrap(), full_256);
+    }
+
+    // Exercise balanced row-band partitioning across non-divisible tile row counts
+    // (12, 14, 17, 18, 20 rows) and mixed RAW / PLANAR_RCT / BYTE / FOUR tiles.
+    for (w, h) in [
+        (640u32, 705u32),
+        (640, 833),
+        (960, 1080),
+        (640, 1109),
+        (1025, 1217),
+    ] {
+        let mut mixed = ui_text_like(w, h);
+        // Overlay a smooth gradient strip and an 8bpp palette strip so all tile decoders run.
+        let grad = gradient(w.min(192), h.min(256), |_, _| 255);
+        for y in 0..h.min(256) as usize {
+            let src_off = y * w.min(192) as usize * 4;
+            let dst_off = y * w as usize * 4;
+            mixed[dst_off..dst_off + w.min(192) as usize * 4]
+                .copy_from_slice(&grad[src_off..src_off + w.min(192) as usize * 4]);
+        }
+        assert!(encode_into(w, h, &mixed, &mut enc, &mut buf).unwrap());
+        dst.resize(mixed.len(), 0);
+        dst.fill(0x33);
+        decode_into_with_scratch(w, h, &buf, &mut dst, &mut dec).unwrap();
+        assert_eq!(dst, mixed, "balanced bands mismatch {w}x{h}");
+    }
+}
+
+fn make_dense_eda_mix(w: u32, h: u32, raw_ratio_num: u32, raw_ratio_den: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let ty = y / 64;
+        for x in 0..w {
+            let tx = x / 64;
+            let tile_hash = (tx.wrapping_mul(17) + ty.wrapping_mul(31)) % raw_ratio_den;
+            let idx = ((y * w + x) * 4) as usize;
+            let rgb = if tile_hash < raw_ratio_num {
+                // High-density >256-color tile (anti-aliased routing + vias -> RAW BGR)
+                let v = x
+                    .wrapping_mul(37)
+                    .wrapping_add(y.wrapping_mul(73))
+                    .wrapping_add((x ^ y).wrapping_mul(11));
+                [
+                    (v & 0xff) as u8,
+                    ((v >> 3) & 0xff) as u8,
+                    ((v >> 6) & 0xff) as u8,
+                    255,
+                ]
+            } else if tile_hash + 1 == raw_ratio_den {
+                // Smooth gradient / density-heatmap tile -> PLANAR_RCT
+                [
+                    ((x % 64) * 4) as u8,
+                    ((y % 64) * 4) as u8,
+                    (((x % 64 + y % 64) * 2) & 0xff) as u8,
+                    255,
+                ]
+            } else {
+                // 180-color multi-layer EDA BYTE (8bpp) tile with realistic short runs
+                let layer =
+                    ((x / 2).wrapping_mul(13) + (y / 2).wrapping_mul(29) + (x & 1) * 7) % 180;
+                [
+                    (layer.wrapping_mul(43) + 17) as u8,
+                    (layer.wrapping_mul(89) + 53) as u8,
+                    (layer.wrapping_mul(137) + 97) as u8,
+                    255,
+                ]
+            };
+            out[idx..idx + 4].copy_from_slice(&rgb);
+        }
+    }
+    out
 }
 
 #[test]
@@ -637,25 +733,43 @@ fn bench_xeda_eda_patches() {
         out
     }
 
+    let cases: Vec<(&str, u32, u32, Vec<u8>)> = vec![
+        ("k-like-9c", 640, 1125, make_pattern(640, 1125, 9)),
+        ("k-like-48c", 640, 1125, make_pattern(640, 1125, 48)),
+        (
+            "k-dense-mix",
+            640,
+            1109,
+            make_dense_eda_mix(640, 1109, 13, 20),
+        ),
+        ("z-like-9c", 3250, 1125, make_pattern(3250, 1125, 9)),
+        ("z-like-48c", 3250, 1125, make_pattern(3250, 1125, 48)),
+        (
+            "z-dense-mix",
+            3250,
+            1125,
+            make_dense_eda_mix(3250, 1125, 9, 20),
+        ),
+    ];
+
     let mut enc = EncoderScratch::new();
     let mut dec = DecoderScratch::new();
     let mut encoded = Vec::new();
-    for (label, w, h, colors) in [
-        ("k-like-9c", 640u32, 1125u32, 9u32),
-        ("k-like-48c", 640, 1125, 48),
-        ("z-like-9c", 3250, 1125, 9),
-        ("z-like-48c", 3250, 1125, 48),
-    ] {
-        let img = make_pattern(w, h, colors);
+    for (label, w, h, img) in cases {
         let mut out = vec![0u8; img.len()];
         assert!(encode_into(w, h, &img, &mut enc, &mut encoded).unwrap());
+        dec.set_timing(true);
+        dec.reset_stats();
+        decode_into_with_scratch(w, h, &encoded, &mut out, &mut dec).unwrap();
+        let st = dec.stats();
+        dec.set_timing(false);
         for _ in 0..5 {
             assert!(encode_into(w, h, &img, &mut enc, &mut encoded).unwrap());
             decode_into_with_scratch(w, h, &encoded, &mut out, &mut dec).unwrap();
         }
-        let mut e_us = Vec::with_capacity(30);
-        let mut d_us = Vec::with_capacity(30);
-        for _ in 0..30 {
+        let mut e_us = Vec::with_capacity(31);
+        let mut d_us = Vec::with_capacity(31);
+        for _ in 0..31 {
             let t0 = std::time::Instant::now();
             encode_into(w, h, &img, &mut enc, &mut encoded).unwrap();
             e_us.push(t0.elapsed().as_micros() as u64);
@@ -667,10 +781,54 @@ fn bench_xeda_eda_patches() {
         e_us.sort_unstable();
         d_us.sort_unstable();
         println!(
-            "{label:12} {w}x{h} enc_bytes={} enc_med={}us dec_med={}us",
+            "{label:12} {w}x{h} enc_bytes={} (byte={} raw={} rct={} four={}) enc_med={}us dec_med={}us dec_p95={}us",
             encoded.len(),
+            st.byte,
+            st.raw,
+            st.planar_rct,
+            st.four,
             e_us[e_us.len() / 2],
             d_us[d_us.len() / 2],
+            d_us[(d_us.len() * 95 / 100).min(d_us.len() - 1)],
+        );
+    }
+
+    for (label, w, h, sleep_ms, iters, img) in [
+        (
+            "k-paced-90ms",
+            640u32,
+            1109u32,
+            90u64,
+            13usize,
+            make_dense_eda_mix(640, 1109, 13, 20),
+        ),
+        (
+            "z-paced-42ms",
+            3250,
+            1125,
+            42,
+            19,
+            make_dense_eda_mix(3250, 1125, 9, 20),
+        ),
+    ] {
+        let mut out = vec![0u8; img.len()];
+        assert!(encode_into(w, h, &img, &mut enc, &mut encoded).unwrap());
+        decode_into_with_scratch(w, h, &encoded, &mut out, &mut dec).unwrap();
+        let mut d_us = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            let t1 = std::time::Instant::now();
+            decode_into_with_scratch(w, h, &encoded, &mut out, &mut dec).unwrap();
+            d_us.push(t1.elapsed().as_micros() as u64);
+        }
+        assert_eq!(out, img);
+        d_us.sort_unstable();
+        println!(
+            "{label:12} {w}x{h} sleep={}ms dec_p50={}us dec_p95={}us dec_max={}us",
+            sleep_ms,
+            d_us[d_us.len() / 2],
+            d_us[(d_us.len() * 95 / 100).min(d_us.len() - 1)],
+            d_us[d_us.len() - 1],
         );
     }
 }

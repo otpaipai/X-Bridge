@@ -20,7 +20,7 @@ const MAGIC: &[u8] = b"XEDA\x03\x00";
 const PARALLEL_PIXELS: usize = 512 * 512;
 const MAX_THREADS: usize = 8;
 const MIN_PARALLEL_TILES: usize = 16;
-const MAX_DECODE_THREADS: usize = 4;
+const MAX_DECODE_THREADS: usize = 6;
 const DECODE_TILES_PER_THREAD: usize = 56;
 
 const SOLID: u8 = 0;

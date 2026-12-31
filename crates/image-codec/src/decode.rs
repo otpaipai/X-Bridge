@@ -302,12 +302,27 @@ fn decode_prescanned(
             .min(g.tiles_y)
             .min(g.tile_count() / DECODE_TILES_PER_THREAD);
         if threads >= 2 {
-            let band_tile_rows = g.tiles_y.div_ceil(threads);
-            let band_px_stride = band_tile_rows * TILE * g.width;
-            let bands: Vec<&mut [Color]> = dst.chunks_mut(band_px_stride).collect();
-            let run_band = |bi: usize, band: &mut [Color]| -> Result<()> {
-                let ty_start = bi * band_tile_rows;
-                let ty_end = (ty_start + band_tile_rows).min(g.tiles_y);
+            // Partition `tiles_y` evenly across `threads` (`base` or `base + 1`
+            // rows/band) instead of `div_ceil`, which produced lopsided `[5,5,5,3]`
+            // bands on 18-row frames. Give `base + 1` rows to the earliest-spawned
+            // workers (`1..=extra_rows`) so the calling thread (`bi == 0`, which
+            // starts after spawning) and the last-spawned worker take `base_rows`.
+            let base_rows = g.tiles_y / threads;
+            let extra_rows = g.tiles_y % threads;
+            let mut bands: Vec<(usize, usize, &mut [Color])> = Vec::with_capacity(threads);
+            let mut rest = dst;
+            let mut ty_start = 0usize;
+            for bi in 0..(threads - 1) {
+                let rows = base_rows + usize::from((1..=extra_rows).contains(&bi));
+                let ty_end = ty_start + rows;
+                let px = rows * TILE * g.width;
+                let (head, tail) = rest.split_at_mut(px);
+                rest = tail;
+                bands.push((ty_start, ty_end, head));
+                ty_start = ty_end;
+            }
+            bands.push((ty_start, g.tiles_y, rest));
+            let run_band = |ty_start: usize, ty_end: usize, band: &mut [Color]| -> Result<()> {
                 let band_h = band.len() / g.width;
                 let span_start = ty_start * g.tiles_x;
                 let span_end = ty_end * g.tiles_x;
@@ -321,14 +336,14 @@ fn decode_prescanned(
                 }
                 Ok(())
             };
-            let mut iter = bands.into_iter().enumerate();
-            let (bi0, band0) = iter.next().unwrap();
+            let mut iter = bands.into_iter();
+            let (ty0, ty0_end, band0) = iter.next().unwrap();
             return std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (bi, band) in iter {
-                    handles.push(scope.spawn(move || run_band(bi, band)));
+                let mut handles = Vec::with_capacity(threads - 1);
+                for (tys, tye, band) in iter {
+                    handles.push(scope.spawn(move || run_band(tys, tye, band)));
                 }
-                let mut first_err = run_band(bi0, band0).err();
+                let mut first_err = run_band(ty0, ty0_end, band0).err();
                 for handle in handles {
                     match handle.join() {
                         Ok(Ok(())) => {}
@@ -650,25 +665,53 @@ impl Tile {
         n: usize,
         packed: &[u8],
     ) -> Result<()> {
-        let mut largest = 0usize;
+        if n == 256 {
+            for (row, bytes) in self.rows().zip(packed.chunks_exact(self.w)) {
+                let (chunks, tail) = bytes.as_chunks::<8>();
+                let (dst_chunks, dst_tail) = dst[row].as_chunks_mut::<8>();
+                for (&c, out) in chunks.iter().zip(dst_chunks) {
+                    *out = [
+                        table[usize::from(c[0])],
+                        table[usize::from(c[1])],
+                        table[usize::from(c[2])],
+                        table[usize::from(c[3])],
+                        table[usize::from(c[4])],
+                        table[usize::from(c[5])],
+                        table[usize::from(c[6])],
+                        table[usize::from(c[7])],
+                    ];
+                }
+                for (&b, p) in tail.iter().zip(dst_tail) {
+                    *p = table[usize::from(b)];
+                }
+            }
+            return Ok(());
+        }
+        let mut largest = 0u8;
         for (row, bytes) in self.rows().zip(packed.chunks_exact(self.w)) {
             let (chunks, tail) = bytes.as_chunks::<8>();
             let (dst_chunks, dst_tail) = dst[row].as_chunks_mut::<8>();
             for (&c, out) in chunks.iter().zip(dst_chunks) {
-                let word = u64::from_le_bytes(c);
-                for (i, p) in out.iter_mut().enumerate() {
-                    let ix = ((word >> (i * 8)) & 0xff) as usize;
-                    largest = largest.max(ix);
-                    *p = table[ix];
-                }
+                let m0 = c[0].max(c[1]).max(c[2].max(c[3]));
+                let m1 = c[4].max(c[5]).max(c[6].max(c[7]));
+                largest = largest.max(m0.max(m1));
+                *out = [
+                    table[usize::from(c[0])],
+                    table[usize::from(c[1])],
+                    table[usize::from(c[2])],
+                    table[usize::from(c[3])],
+                    table[usize::from(c[4])],
+                    table[usize::from(c[5])],
+                    table[usize::from(c[6])],
+                    table[usize::from(c[7])],
+                ];
             }
             for (&b, p) in tail.iter().zip(dst_tail) {
-                let ix = usize::from(b);
-                largest = largest.max(ix);
-                *p = table[ix];
+                largest = largest.max(b);
+                *p = table[usize::from(b)];
             }
         }
-        if n == 256 || largest < n {
+        if usize::from(largest) < n {
             Ok(())
         } else {
             Err(Error::Palette)
@@ -676,26 +719,25 @@ impl Tile {
     }
 }
 
-fn unfilter_row(filter: u8, src: &[u8], prev: &[u8], out: &mut [u8]) {
+fn unfilter_row_in_place(filter: u8, src: &[u8], state: &mut [u8]) {
     match filter {
-        FILTER_NONE => out.copy_from_slice(src),
+        FILTER_NONE => state.copy_from_slice(src),
         FILTER_LEFT => {
             let mut acc = 0u8;
-            for (&s, o) in src.iter().zip(out.iter_mut()) {
+            for (&s, o) in src.iter().zip(state.iter_mut()) {
                 acc = acc.wrapping_add(s);
                 *o = acc;
             }
         }
         _ => {
             let (schunks, stail) = src.as_chunks::<8>();
-            let (pchunks, ptail) = prev.as_chunks::<8>();
-            let (ochunks, otail) = out.as_chunks_mut::<8>();
-            for ((&sc, &pc), oc) in schunks.iter().zip(pchunks).zip(ochunks) {
-                let sum = swar_add_u8(u64::from_le_bytes(sc), u64::from_le_bytes(pc));
+            let (ochunks, otail) = state.as_chunks_mut::<8>();
+            for (&sc, oc) in schunks.iter().zip(ochunks) {
+                let sum = swar_add_u8(u64::from_le_bytes(sc), u64::from_le_bytes(*oc));
                 *oc = sum.to_le_bytes();
             }
-            for ((&s, &p), o) in stail.iter().zip(ptail).zip(otail) {
-                *o = s.wrapping_add(p);
+            for (&s, o) in stail.iter().zip(otail) {
+                *o = o.wrapping_add(s);
             }
         }
     }
@@ -715,48 +757,107 @@ fn decode_planar_rct(
     let (u_plane, rest) = rest.split_at(count);
     let (v_plane, a_plane) = rest.split_at(count);
 
-    let mut prev_y = [0u8; TILE];
-    let mut prev_u = [0u8; TILE];
-    let mut prev_v = [0u8; TILE];
-    let mut prev_a = [0u8; TILE];
-    let mut cur_y = [0u8; TILE];
-    let mut cur_u = [0u8; TILE];
-    let mut cur_v = [0u8; TILE];
-    let mut cur_a = [0u8; TILE];
+    let mut row_y = [0u8; TILE];
+    let mut row_u = [0u8; TILE];
+    let mut row_v = [0u8; TILE];
+    let mut row_a = [0u8; TILE];
 
     let has_alpha_plane = alpha_mode == ALPHA_PLANE;
     for (dy, row) in tile.rows().enumerate() {
         let start = dy * tile.w;
         let end = start + tile.w;
         let filter = (filters[dy / 4] >> ((dy % 4) * 2)) & 3;
-        let ys = &mut cur_y[..tile.w];
-        let us = &mut cur_u[..tile.w];
-        let vs = &mut cur_v[..tile.w];
-        unfilter_row(filter, &y_plane[start..end], &prev_y[..tile.w], ys);
-        unfilter_row(filter, &u_plane[start..end], &prev_u[..tile.w], us);
-        unfilter_row(filter, &v_plane[start..end], &prev_v[..tile.w], vs);
+        let ys = &mut row_y[..tile.w];
+        let us = &mut row_u[..tile.w];
+        let vs = &mut row_v[..tile.w];
+        unfilter_row_in_place(filter, &y_plane[start..end], ys);
+        unfilter_row_in_place(filter, &u_plane[start..end], us);
+        unfilter_row_in_place(filter, &v_plane[start..end], vs);
 
         if has_alpha_plane {
-            let as_ = &mut cur_a[..tile.w];
-            unfilter_row(filter, &a_plane[start..end], &prev_a[..tile.w], as_);
-            for (dx, p) in dst[row].iter_mut().enumerate() {
-                let g = ys[dx];
-                let b = us[dx].wrapping_add(g);
-                let r = vs[dx].wrapping_add(g);
-                *p = [b, g, r, as_[dx]];
+            let as_ = &mut row_a[..tile.w];
+            unfilter_row_in_place(filter, &a_plane[start..end], as_);
+            let (yc, yt) = ys.as_chunks::<8>();
+            let (uc, ut) = us.as_chunks::<8>();
+            let (vc, vt) = vs.as_chunks::<8>();
+            let (ac, at) = as_.as_chunks::<8>();
+            let (dc, dt) = dst[row].as_chunks_mut::<8>();
+            for ((((&y, &u), &v), &a), out) in yc.iter().zip(uc).zip(vc).zip(ac).zip(dc) {
+                *out = [
+                    [u[0].wrapping_add(y[0]), y[0], v[0].wrapping_add(y[0]), a[0]],
+                    [u[1].wrapping_add(y[1]), y[1], v[1].wrapping_add(y[1]), a[1]],
+                    [u[2].wrapping_add(y[2]), y[2], v[2].wrapping_add(y[2]), a[2]],
+                    [u[3].wrapping_add(y[3]), y[3], v[3].wrapping_add(y[3]), a[3]],
+                    [u[4].wrapping_add(y[4]), y[4], v[4].wrapping_add(y[4]), a[4]],
+                    [u[5].wrapping_add(y[5]), y[5], v[5].wrapping_add(y[5]), a[5]],
+                    [u[6].wrapping_add(y[6]), y[6], v[6].wrapping_add(y[6]), a[6]],
+                    [u[7].wrapping_add(y[7]), y[7], v[7].wrapping_add(y[7]), a[7]],
+                ];
             }
-            prev_a[..tile.w].copy_from_slice(as_);
+            for ((((&y, &u), &v), &a), p) in yt.iter().zip(ut).zip(vt).zip(at).zip(dt) {
+                *p = [u.wrapping_add(y), y, v.wrapping_add(y), a];
+            }
         } else {
-            for (dx, p) in dst[row].iter_mut().enumerate() {
-                let g = ys[dx];
-                let b = us[dx].wrapping_add(g);
-                let r = vs[dx].wrapping_add(g);
-                *p = [b, g, r, const_alpha];
+            let (yc, yt) = ys.as_chunks::<8>();
+            let (uc, ut) = us.as_chunks::<8>();
+            let (vc, vt) = vs.as_chunks::<8>();
+            let (dc, dt) = dst[row].as_chunks_mut::<8>();
+            for (((&y, &u), &v), out) in yc.iter().zip(uc).zip(vc).zip(dc) {
+                *out = [
+                    [
+                        u[0].wrapping_add(y[0]),
+                        y[0],
+                        v[0].wrapping_add(y[0]),
+                        const_alpha,
+                    ],
+                    [
+                        u[1].wrapping_add(y[1]),
+                        y[1],
+                        v[1].wrapping_add(y[1]),
+                        const_alpha,
+                    ],
+                    [
+                        u[2].wrapping_add(y[2]),
+                        y[2],
+                        v[2].wrapping_add(y[2]),
+                        const_alpha,
+                    ],
+                    [
+                        u[3].wrapping_add(y[3]),
+                        y[3],
+                        v[3].wrapping_add(y[3]),
+                        const_alpha,
+                    ],
+                    [
+                        u[4].wrapping_add(y[4]),
+                        y[4],
+                        v[4].wrapping_add(y[4]),
+                        const_alpha,
+                    ],
+                    [
+                        u[5].wrapping_add(y[5]),
+                        y[5],
+                        v[5].wrapping_add(y[5]),
+                        const_alpha,
+                    ],
+                    [
+                        u[6].wrapping_add(y[6]),
+                        y[6],
+                        v[6].wrapping_add(y[6]),
+                        const_alpha,
+                    ],
+                    [
+                        u[7].wrapping_add(y[7]),
+                        y[7],
+                        v[7].wrapping_add(y[7]),
+                        const_alpha,
+                    ],
+                ];
+            }
+            for (((&y, &u), &v), p) in yt.iter().zip(ut).zip(vt).zip(dt) {
+                *p = [u.wrapping_add(y), y, v.wrapping_add(y), const_alpha];
             }
         }
-        prev_y[..tile.w].copy_from_slice(ys);
-        prev_u[..tile.w].copy_from_slice(us);
-        prev_v[..tile.w].copy_from_slice(vs);
     }
 }
 

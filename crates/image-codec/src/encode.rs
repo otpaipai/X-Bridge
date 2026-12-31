@@ -10,8 +10,7 @@ struct Palette {
     // Avoids zeroing 4 KiB of hash slots on every 64x64 tile in a 4K frame.
     slots: [u32; PALETTE_SLOTS],
     stamp: u32,
-    table: [Color; 256],
-    table_u32: [u32; 256],
+    table: [u32; 256],
     next: usize,
 }
 
@@ -20,8 +19,7 @@ impl Palette {
         Self {
             slots: [0; PALETTE_SLOTS],
             stamp: 0,
-            table: [[0; 4]; 256],
-            table_u32: [0; 256],
+            table: [0; 256],
             next: 0,
         }
     }
@@ -38,17 +36,16 @@ impl Palette {
     }
 
     #[inline]
-    fn insert_first(&mut self, pixel: Color, pu: u32) {
+    fn insert_first(&mut self, pu: u32) {
         let tag = self.stamp << 9;
         let key = pu.wrapping_mul(0x9e37_79b1) >> 22;
-        self.table[0] = pixel;
-        self.table_u32[0] = pu;
+        self.table[0] = pu;
         self.next = 1;
         self.slots[key as usize] = tag;
     }
 
     #[inline]
-    fn index_u32(&mut self, pu: u32, pixel: Color) -> Option<u8> {
+    fn index(&mut self, pu: u32) -> Option<u8> {
         let tag = self.stamp << 9;
         let key = pu.wrapping_mul(0x9e37_79b1) >> 22;
         for probe in 0..PALETTE_PROBES {
@@ -58,14 +55,13 @@ impl Palette {
                     return None;
                 }
                 let n = self.next;
-                self.table[n] = pixel;
-                self.table_u32[n] = pu;
+                self.table[n] = pu;
                 self.next += 1;
                 *slot = tag | (n as u32);
                 return Some(n as u8);
             }
             let index = (*slot & 0xff) as usize;
-            if self.table_u32[index] == pu {
+            if self.table[index] == pu {
                 return Some(index as u8);
             }
         }
@@ -79,8 +75,6 @@ struct TileScratch {
     plane_y: [u8; TILE * TILE],
     plane_u: [u8; TILE * TILE],
     plane_v: [u8; TILE * TILE],
-    filtered: [u8; TILE * TILE],
-    raw_bgr: [u8; TILE * TILE * 3],
     filters: [u8; TILE / 4],
 }
 
@@ -92,8 +86,6 @@ impl TileScratch {
             plane_y: [0; TILE * TILE],
             plane_u: [0; TILE * TILE],
             plane_v: [0; TILE * TILE],
-            filtered: [0; TILE * TILE],
-            raw_bgr: [0; TILE * TILE * 3],
             filters: [0; TILE / 4],
         }
     }
@@ -350,13 +342,11 @@ impl Tile {
 
         let palette = &mut scratch.palette;
         palette.clear();
-        palette.insert_first(first, first_u32);
+        palette.insert_first(first_u32);
 
         let mut palette_ok = true;
         let mut prev_u32 = first_u32;
         let mut prev_idx = 0u8;
-        let mut prev2_u32 = first_u32;
-        let mut prev2_idx = 0u8;
         let mut alpha_diff = 0u8;
 
         let mut cursor = pos;
@@ -365,47 +355,36 @@ impl Tile {
             let dx_start = if dy == start_dy { start_dx } else { 0 };
             for &p in &input[row_start + dx_start..row_start + self.w] {
                 let pu = u32::from_le_bytes(p);
-                alpha_diff |= p[3] ^ first_a;
-                let ix = if pu == prev_u32 {
-                    prev_idx
-                } else if pu == prev2_u32 {
-                    std::mem::swap(&mut prev_u32, &mut prev2_u32);
-                    std::mem::swap(&mut prev_idx, &mut prev2_idx);
-                    prev_idx
-                } else if let Some(ix) = palette.index_u32(pu, p) {
-                    prev2_u32 = prev_u32;
-                    prev2_idx = prev_idx;
-                    prev_u32 = pu;
-                    prev_idx = ix;
-                    ix
-                } else {
-                    palette_ok = false;
-                    break 'scan;
-                };
-                scratch.indices[cursor] = ix;
+                if pu != prev_u32 {
+                    alpha_diff |= p[3] ^ first_a;
+                    if let Some(ix) = palette.index(pu) {
+                        prev_u32 = pu;
+                        prev_idx = ix;
+                    } else {
+                        palette_ok = false;
+                        break 'scan;
+                    }
+                }
+                scratch.indices[cursor] = prev_idx;
                 cursor += 1;
             }
         }
 
-        if !palette_ok {
+        if !palette_ok && alpha_diff == 0 {
             // Finish scanning opacity only; skip RCT conversion and row-filter
             // scoring unless the tile passes the fast continuous-tone heuristic.
-            let mut c = cursor;
-            for dy in start_dy..self.h {
-                let row_start = self.first + dy * self.stride;
-                let row_len = self.w;
-                let row_base = dy * row_len;
-                let end_c = row_base + row_len;
-                if c >= end_c {
-                    continue;
+            let next_c = cursor + 1;
+            if next_c < count {
+                let rem_dy = next_c / self.w;
+                let rem_dx = next_c % self.w;
+                for dy in rem_dy..self.h {
+                    let row_start = self.first + dy * self.stride;
+                    let dx_start = if dy == rem_dy { rem_dx } else { 0 };
+                    if alpha_differs(&input[row_start + dx_start..row_start + self.w], first_a) {
+                        alpha_diff = 1;
+                        break;
+                    }
                 }
-                let dx_start = c - row_base;
-                let rem = &input[row_start + dx_start..row_start + row_len];
-                if alpha_differs(rem, first_a) {
-                    alpha_diff = 1;
-                    break;
-                }
-                c += rem.len();
             }
         }
 
@@ -443,10 +422,46 @@ impl Tile {
                     out.push((n - 1) as u8);
                 }
                 if alpha_mode == ALPHA_PLANE {
-                    out.extend_from_slice(palette.table[..n].as_flattened());
+                    let (chunks, tail) = palette.table[..n].as_chunks::<8>();
+                    for c in chunks {
+                        let b0 = c[0].to_le_bytes();
+                        let b1 = c[1].to_le_bytes();
+                        let b2 = c[2].to_le_bytes();
+                        let b3 = c[3].to_le_bytes();
+                        let b4 = c[4].to_le_bytes();
+                        let b5 = c[5].to_le_bytes();
+                        let b6 = c[6].to_le_bytes();
+                        let b7 = c[7].to_le_bytes();
+                        out.extend_from_slice(&[
+                            b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3], b2[0], b2[1],
+                            b2[2], b2[3], b3[0], b3[1], b3[2], b3[3], b4[0], b4[1], b4[2], b4[3],
+                            b5[0], b5[1], b5[2], b5[3], b6[0], b6[1], b6[2], b6[3], b7[0], b7[1],
+                            b7[2], b7[3],
+                        ]);
+                    }
+                    for &c in tail {
+                        out.extend_from_slice(&c.to_le_bytes());
+                    }
                 } else {
-                    for c in &palette.table[..n] {
-                        out.extend_from_slice(&c[..3]);
+                    let (chunks, tail) = palette.table[..n].as_chunks::<8>();
+                    for c in chunks {
+                        let b0 = c[0].to_le_bytes();
+                        let b1 = c[1].to_le_bytes();
+                        let b2 = c[2].to_le_bytes();
+                        let b3 = c[3].to_le_bytes();
+                        let b4 = c[4].to_le_bytes();
+                        let b5 = c[5].to_le_bytes();
+                        let b6 = c[6].to_le_bytes();
+                        let b7 = c[7].to_le_bytes();
+                        out.extend_from_slice(&[
+                            b0[0], b0[1], b0[2], b1[0], b1[1], b1[2], b2[0], b2[1], b2[2], b3[0],
+                            b3[1], b3[2], b4[0], b4[1], b4[2], b5[0], b5[1], b5[2], b6[0], b6[1],
+                            b6[2], b7[0], b7[1], b7[2],
+                        ]);
+                    }
+                    for &c in tail {
+                        let b = c.to_le_bytes();
+                        out.extend_from_slice(&[b[0], b[1], b[2]]);
                     }
                 }
                 let idx = &scratch.indices[..count];
@@ -489,30 +504,9 @@ impl Tile {
                 out.push(first_a);
             }
             out.extend_from_slice(filters);
-            emit_filtered_plane(
-                self.w,
-                self.h,
-                filters,
-                py,
-                &mut scratch.filtered[..count],
-                out,
-            );
-            emit_filtered_plane(
-                self.w,
-                self.h,
-                filters,
-                pu,
-                &mut scratch.filtered[..count],
-                out,
-            );
-            emit_filtered_plane(
-                self.w,
-                self.h,
-                filters,
-                pv,
-                &mut scratch.filtered[..count],
-                out,
-            );
+            emit_filtered_plane(self.w, self.h, filters, py, out);
+            emit_filtered_plane(self.w, self.h, filters, pu, out);
+            emit_filtered_plane(self.w, self.h, filters, pv, out);
             return;
         }
 
@@ -526,16 +520,19 @@ impl Tile {
             for row in self.rows() {
                 out.extend_from_slice(input[row].as_flattened());
             }
-        } else {
-            let mut dst = 0usize;
-            let raw_bgr = &mut scratch.raw_bgr[..count * 3];
+        } else if self.w == TILE {
+            let mut row_bgr = [0u8; TILE * 3];
             for row in self.rows() {
-                let src = &input[row];
-                let out_len = src.len() * 3;
-                pack_bgra_to_bgr(src, &mut raw_bgr[dst..dst + out_len]);
-                dst += out_len;
+                pack_bgra_to_bgr(&input[row], &mut row_bgr);
+                out.extend_from_slice(&row_bgr);
             }
-            out.extend_from_slice(raw_bgr);
+        } else {
+            let out_len = self.w * 3;
+            let mut row_bgr = [0u8; TILE * 3];
+            for row in self.rows() {
+                pack_bgra_to_bgr(&input[row], &mut row_bgr[..out_len]);
+                out.extend_from_slice(&row_bgr[..out_len]);
+            }
         }
     }
 
@@ -747,22 +744,16 @@ fn select_row_filter(w: usize, dy: usize, py: &[u8], pu: &[u8], pv: &[u8]) -> u8
     }
 }
 
-fn emit_filtered_plane(
-    w: usize,
-    h: usize,
-    filters: &[u8],
-    plane: &[u8],
-    dst: &mut [u8],
-    out: &mut Vec<u8>,
-) {
+fn emit_filtered_plane(w: usize, h: usize, filters: &[u8], plane: &[u8], out: &mut Vec<u8>) {
+    let mut drow_buf = [0u8; TILE];
     for dy in 0..h {
         let start = dy * w;
         let row = &plane[start..start + w];
-        let drow = &mut dst[start..start + w];
         let filter = (filters[dy / 4] >> ((dy % 4) * 2)) & 3;
         match filter {
-            FILTER_NONE => drow.copy_from_slice(row),
+            FILTER_NONE => out.extend_from_slice(row),
             FILTER_LEFT => {
+                let drow = &mut drow_buf[..w];
                 let (chunks, tail) = row.as_chunks::<8>();
                 let (dchunks, dtail) = drow.as_chunks_mut::<8>();
                 let mut last_byte = 0u8;
@@ -776,8 +767,10 @@ fn emit_filtered_plane(
                     *db = b.wrapping_sub(last_byte);
                     last_byte = b;
                 }
+                out.extend_from_slice(drow);
             }
             _ => {
+                let drow = &mut drow_buf[..w];
                 let prev = &plane[start - w..start];
                 let (chunks, tail) = row.as_chunks::<8>();
                 let (pchunks, ptail) = prev.as_chunks::<8>();
@@ -789,10 +782,10 @@ fn emit_filtered_plane(
                 for ((&b, &pb), db) in tail.iter().zip(ptail).zip(dtail) {
                     *db = b.wrapping_sub(pb);
                 }
+                out.extend_from_slice(drow);
             }
         }
     }
-    out.extend_from_slice(dst);
 }
 
 fn pack_1bpp(indices: &[u8], out: &mut Vec<u8>) {
